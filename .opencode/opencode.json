@@ -4,6 +4,24 @@
   "agents": {
     "build": {
       "mode": "all"
+    },
+    "hippocompass": {
+      "model": "opencode-go/deepseek-v4.1-flash#max"
+    },
+    "curator": {
+      "model": "opencode-go/deepseek-v4.1-flash#max"
+    },
+    "librarian": {
+      "model": "opencode-go/deepseek-v4.1-flash#max"
+    },
+    "researcher": {
+      "model": "opencode-go/deepseek-v4.1-flash#max"
+    },
+    "sparring": {
+      "model": "opencode-go/deepseek-v4.1-flash#max"
+    },
+    "tutor": {
+      "model": "opencode-go/deepseek-v4.1-flash#max"
     }
   }
 }

@@ -1,7 +1,7 @@
 ---
 description: Searches and reads the Hippocompass thought graph and returns relevant context
 mode: subagent
-model: opencode-go/beam-contributor
+model: opencode-go/deepseek-v4.1-flash#max
 color: "#8b93a7"
 ---
 
