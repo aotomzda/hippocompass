@@ -5,7 +5,7 @@ use std::sync::Once;
 
 use rusqlite::Connection;
 
-const INIT_SQL: &str = include_str!("../migrations/0001_init.sql");
+const INIT_SQL: &str = include_str!("../../migrations/0001_init.sql");
 
 /// Register the statically linked sqlite-vec extension as an auto-extension so
 /// every new connection in this process can use `vec0` and `vec_*` functions.

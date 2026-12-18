@@ -1,12 +1,6 @@
-//! Local authentication, signed sessions, and one-time pairing codes.
-//!
-//! Modeled on OpenCode's local daemon auth:
-//! - a server password (from `HIPPOCOMPASS_PASSWORD` or `<data>/password`, 0600)
-//! - HTTP Basic auth (`hippocompass:<password-or-session-token>`) for API clients
-//! - HttpOnly session cookie for the web UI
-//! - session tokens `<expiry>.<HMAC-SHA256>` signed with the password, so rotating
-//!   the password revokes every paired session
-//! - one-time pairing codes with a 5-minute TTL, redeemed at `/auth/connect/{code}`
+//! Imperative auth shell: password file/env loading, in-memory pairing-code
+//! store, HTTP middleware/headers/cookies. Pure decisions live in
+//! [`crate::core::auth`].
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -19,26 +13,18 @@ use axum::http::header::{ACCEPT, AUTHORIZATION, COOKIE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
-use base64::Engine as _;
-use hmac::{Hmac, Mac};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::core::auth::{self as rules, PAIR_CODE_TTL_SECS, SESSION_TTL_SECS};
 
-pub const USERNAME: &str = "hippocompass";
-pub const SESSION_COOKIE: &str = "hippocompass_session";
-pub const SESSION_TTL_SECS: i64 = 400 * 24 * 60 * 60;
-pub const PAIR_CODE_TTL_SECS: u64 = 300;
+pub use crate::core::auth::{SESSION_COOKIE, USERNAME};
 pub const ENV_PASSWORD: &str = "HIPPOCOMPASS_PASSWORD";
 const PASSWORD_FILE: &str = "password";
 const MAX_PAIR_CODES: usize = 1_000;
-const SESSION_CONTEXT: &[u8] = b"hippocompass-session-v1:";
 
-type HmacSha256 = Hmac<Sha256>;
-
-/// Shared authentication state kept in [`AppState`].
+/// Runtime authentication state: password plus expiring pairing codes.
 #[derive(Clone)]
 pub struct AuthState {
     password: Arc<String>,
@@ -53,46 +39,20 @@ impl AuthState {
         }
     }
 
-    /// Constant-time password check (compare SHA-256 digests).
     pub fn verify_password(&self, candidate: &str) -> bool {
-        constant_time_eq(
-            &Sha256::digest(candidate.as_bytes()),
-            &Sha256::digest(self.password.as_bytes()),
-        )
+        rules::verify_password(candidate, &self.password)
     }
 
-    /// Create a session token `<expiry_unix>.<hex_hmac>` valid for 400 days.
     pub fn issue_session(&self) -> String {
-        let expiry = unix_now() + SESSION_TTL_SECS;
-        let payload = expiry.to_string();
-        let signature = self.sign(&payload);
-        format!("{expiry}.{signature}")
-    }
-
-    /// Accept either the server password itself or a valid session token.
-    pub fn verify_secret(&self, secret: &str) -> bool {
-        self.verify_password(secret) || self.verify_session(secret)
+        rules::issue_session(&self.password, rules::session_expiry(unix_now()))
     }
 
     pub fn verify_session(&self, token: &str) -> bool {
-        let Some((payload, signature)) = token.split_once('.') else {
-            return false;
-        };
-        let Ok(expiry) = payload.parse::<i64>() else {
-            return false;
-        };
-        if expiry < unix_now() {
-            return false;
-        }
-        constant_time_eq(self.sign(payload).as_bytes(), signature.as_bytes())
+        rules::verify_session(&self.password, token, unix_now())
     }
 
-    fn sign(&self, payload: &str) -> String {
-        let mut mac =
-            HmacSha256::new_from_slice(self.password.as_bytes()).expect("HMAC accepts any key");
-        mac.update(SESSION_CONTEXT);
-        mac.update(payload.as_bytes());
-        hex(&mac.finalize().into_bytes())
+    pub fn verify_secret(&self, secret: &str) -> bool {
+        rules::verify_secret(&self.password, secret, unix_now())
     }
 
     /// Mint a one-time pairing code valid for [`PAIR_CODE_TTL_SECS`].
@@ -163,20 +123,23 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     match options.open(path) {
         Ok(mut file) => file.write_all(bytes),
-        // Another process created it concurrently; keep its value.
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(error),
     }
 }
 
-/// Extract and validate credentials from an Authorization header or session cookie.
+/// Validate credentials from an Authorization header or session cookie.
 pub fn is_authorized(auth: &AuthState, headers: &HeaderMap) -> bool {
-    if let Some(token) = cookie_value(headers, SESSION_COOKIE)
+    if let Some(cookie) = headers.get(COOKIE).and_then(|value| value.to_str().ok())
+        && let Some(token) = rules::parse_cookie(cookie, SESSION_COOKIE)
         && auth.verify_session(&token)
     {
         return true;
     }
-    if let Some((username, secret)) = basic_credentials(headers)
+    if let Some(header) = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        && let Some((username, secret)) = rules::parse_basic_credentials(header)
         && username == USERNAME
     {
         return auth.verify_secret(&secret);
@@ -237,9 +200,6 @@ pub async fn issue_pair(State(state): State<AppState>) -> Json<PairResponse> {
 }
 
 /// `GET /auth/connect/{code}` — redeem a pairing link.
-///
-/// Browsers get a session cookie and are redirected to the web UI; clients that
-/// ask for `Accept: application/json` receive `{ "token": ... }`.
 pub async fn connect_code(
     State(state): State<AppState>,
     AxumPath(code): AxumPath<String>,
@@ -263,18 +223,16 @@ pub async fn connect_code(
     if wants_json(&headers) {
         return Json(serde_json::json!({ "token": token })).into_response();
     }
-    let cookie = session_cookie(&token);
     let mut response = Redirect::to("/").into_response();
-    if let Ok(value) = HeaderValue::from_str(&cookie) {
+    if let Ok(value) = HeaderValue::from_str(&session_cookie(&token)) {
         response.headers_mut().insert(SET_COOKIE, value);
     }
     response
 }
 
 fn session_cookie_response(token: String) -> Response {
-    let cookie = session_cookie(&token);
     let mut response = StatusCode::NO_CONTENT.into_response();
-    if let Ok(value) = HeaderValue::from_str(&cookie) {
+    if let Ok(value) = HeaderValue::from_str(&session_cookie(&token)) {
         response.headers_mut().insert(SET_COOKIE, value);
     }
     response
@@ -289,52 +247,6 @@ fn wants_json(headers: &HeaderMap) -> bool {
         .get(ACCEPT)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.contains("application/json"))
-}
-
-fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
-    let header = headers.get(COOKIE)?.to_str().ok()?;
-    for part in header.split(';') {
-        let part = part.trim();
-        if let Some((key, value)) = part.split_once('=')
-            && key.trim() == name
-        {
-            return Some(value.trim().to_owned());
-        }
-    }
-    None
-}
-
-fn basic_credentials(headers: &HeaderMap) -> Option<(String, String)> {
-    let header = headers.get(AUTHORIZATION)?.to_str().ok()?;
-    let (scheme, encoded) = header.split_once(' ')?;
-    if !scheme.eq_ignore_ascii_case("basic") {
-        return None;
-    }
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(encoded.trim())
-        .ok()?;
-    let text = String::from_utf8(decoded).ok()?;
-    let (username, secret) = text.split_once(':')?;
-    Some((username.to_owned(), secret.to_owned()))
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    left.iter()
-        .zip(right.iter())
-        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-        == 0
-}
-
-fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 fn unix_now() -> i64 {
@@ -364,26 +276,8 @@ pub fn data_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn session_survives_until_expiry_and_password_rotation_revokes_it() {
-        let auth = AuthState::new("correct horse".into());
-        let token = auth.issue_session();
-        assert!(auth.verify_session(&token));
-        assert!(auth.verify_secret(&token));
-        assert!(auth.verify_secret("correct horse"));
-        assert!(!auth.verify_secret("wrong"));
-
-        // Tampering is rejected.
-        let mut parts = token.split('.');
-        let expiry = parts.next().unwrap().to_owned();
-        let forged = format!("{expiry}.deadbeef");
-        assert!(!auth.verify_session(&forged));
-
-        // Rotating the password invalidates existing sessions.
-        let rotated = AuthState::new("new secret".into());
-        assert!(!rotated.verify_session(&token));
-    }
+    use axum::http::HeaderValue;
+    use base64::Engine as _;
 
     #[test]
     fn pairing_codes_are_single_use() {
@@ -392,20 +286,6 @@ mod tests {
         assert_eq!(ttl, 300);
         assert!(auth.consume_pair_code(&code));
         assert!(!auth.consume_pair_code(&code));
-    }
-
-    #[test]
-    fn basic_credentials_parse_username_and_secret() {
-        let encoded = base64::engine::general_purpose::STANDARD.encode("hippocompass:secret");
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&format!("Basic {encoded}")).unwrap(),
-        );
-        assert_eq!(
-            basic_credentials(&headers),
-            Some(("hippocompass".to_owned(), "secret".to_owned()))
-        );
     }
 
     #[test]
@@ -426,5 +306,27 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn authorized_from_cookie_or_basic() {
+        let auth = AuthState::new("test-password".into());
+        assert!(!is_authorized(&auth, &HeaderMap::new()));
+        let token = auth.issue_session();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}={token}")).unwrap(),
+        );
+        assert!(is_authorized(&auth, &headers));
+
+        let mut basic = HeaderMap::new();
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode("hippocompass:test-password");
+        basic.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Basic {encoded}")).unwrap(),
+        );
+        assert!(is_authorized(&auth, &basic));
     }
 }

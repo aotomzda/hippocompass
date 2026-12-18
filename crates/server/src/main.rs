@@ -6,7 +6,8 @@
 
 use std::time::Duration;
 
-use hippocompass_server::{AppState, auth, db, demo, opencode, router};
+use hippocompass_server::shell::{db, opencode, repo};
+use hippocompass_server::{AppState, auth, router};
 use hippocompass_services::DEFAULT_SERVER_ADDR;
 use serde::Deserialize;
 use tokio::net::TcpListener;
@@ -39,7 +40,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
 
     let db_path = data_dir.join("hippocompass.db");
     let conn = db::open(&db_path)?;
-    let seeded = demo::seed_if_empty(&conn)?;
+    let seeded = repo::seed_demo_if_empty(&conn)?;
     if seeded > 0 {
         eprintln!("Seeded demo graph with {seeded} thoughts");
     }

@@ -1,9 +1,5 @@
-//! Embedded Psychoscript runtime for the server.
-//!
-//! The Rust `psychoscript` crate provides the confined VM used for card
-//! templates, user automation scripts, scheduling/study rules, and hooks.
-//! For now this module only carries a smoke evaluation so the dependency is
-//! exercised; host bindings and the script store arrive with the core loop.
+//! Embedded Psychoscript runtime shell. This executes the confined VM; the
+//! smoke check keeps the dependency exercised for future card templates.
 
 /// Evaluate a tiny program to verify the embedded VM is compiled in.
 pub fn eval_smoke() -> Result<serde_json::Value, String> {

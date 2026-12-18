@@ -29,14 +29,31 @@ Hippocompass server (Rust)         owns graph data + auth + proxies
 The Rune client never talks to OpenCode or Voxtype directly. The Hippocompass
 server exposes one authenticated API surface (and the paired web UI).
 
+Both the server and the Rune client follow **functional core, imperative shell**:
+
+- **Functional core (`core/`)** — pure, synchronous, deterministic rules and
+  state transitions with no I/O, database, network, process, clock, or Rune
+  rendering types. This covers thought/link validation, graph traversal and
+  classification, undo mapping, action-card construction, auth token/cookie
+  decisions, OpenCode event translation, Voxtype output parsing, the demo graph
+  spec, and (in the client) the reducer, transcript state, and Plex geometry.
+- **Imperative shell (`shell/`)** — adapters that gather input, call the pure
+  core, and execute returned decisions/effects: axum HTTP/SSE handlers, SQLite
+  repository and migrations, filesystem secrets, OpenCode/Voxtype HTTP and
+  subprocess clients, Rune rendering, and the client's background networking and
+  recording runtime.
+
+Shared domain types and pure graph/thought rules live in `crates/core`. Pure
+core modules have no runtime dependencies and are unit-tested directly.
+
 ## Workspace
 
 | Crate | Role |
 | --- | --- |
-| `crates/core` (`hippocompass-core`) | Shared domain types, chat events, API DTOs |
-| `crates/server` (`hippocompass-server`) | Local daemon + pairing CLI: axum, SQLite/FTS5/sqlite-vec, event journal, OpenCode chat proxy, Voxtype transcription, web UI |
+| `crates/core` (`hippocompass-core`) | Shared domain types, chat events, API DTOs, pure thought and graph rules |
+| `crates/server` (`hippocompass-server`) | Local daemon + pairing CLI: `core/` pure rules → `shell/` axum, SQLite/FTS5/sqlite-vec, event journal, OpenCode proxy, Voxtype transcription, web UI |
 | `crates/services` (`hippocompass-services`) | Endpoint config and launch specs for local services |
-| `crates/client` (`hippocompass-client`) | Rune desktop app: focus-centered Plex (left) + OpenCode-style conversation (right), pure-black OLED palette |
+| `crates/client` (`hippocompass-client`) | Rune desktop app: `core/` reducer + Plex geometry → `shell/` rendering, networking, recording |
 | `packaging/` | `.desktop` launcher for the Rune client, icon, install script |
 | `.opencode/` | Project-local OpenCode agent (`hippocompass`), subagents (`curator`, `librarian`, `tutor`, `sparring`, `researcher`), `hippocompass_*` tools plugin, and `hippocompass` skill |
 
@@ -54,7 +71,7 @@ Requirements for the conversational backend:
 
 ```sh
 # Tests / compile
-cargo test -p hippocompass-core -p hippocompass-services -p hippocompass-server
+cargo test --workspace
 cargo check --workspace
 
 # 1. Run the local server (seeds the English/Japanese demo graph when empty)

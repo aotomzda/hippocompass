@@ -1,28 +1,22 @@
-//! Proxy to the local OpenCode server (LLM backend).
-//!
-//! The Rune/web clients only talk to Hippocompass; this module talks to OpenCode:
-//! - discovers the running service from `<state>/opencode/service.json`
-//! - creates/reuses one persistent OpenCode session in the Hippocompass workspace
-//!   using the project-local `hippocompass` agent and free OpenCode Go model
-//! - relays chat prompts and translates OpenCode SSE events into our own
-//!   [`ChatEvent`] stream
+//! OpenCode shell adapter: service discovery, persistent session file, HTTP
+//! calls, and the SSE bridge. Protocol translation rules live in
+//! [`crate::core::opencode`].
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use hippocompass_core::{ChatEvent, ChatHistoryMessage};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::broadcast;
 
 use crate::AppState;
-use crate::auth;
+use crate::core::opencode as rules;
+use crate::shell::auth;
 
-/// Free model on the OpenCode Go provider; shared by the main agent and subagents.
-pub const OPENCODE_AGENT: &str = "hippocompass";
-pub const OPENCODE_MODEL_PROVIDER: &str = "opencode-go";
-pub const OPENCODE_MODEL_ID: &str = "beam-contributor";
-const OPENCODE_USERNAME: &str = "opencode";
+pub use crate::core::opencode::{
+    OPENCODE_AGENT, OPENCODE_MODEL_ID, OPENCODE_MODEL_PROVIDER, OPENCODE_USERNAME,
+};
 const SESSION_FILE: &str = "chat_session_id";
 
 #[derive(Debug, Clone)]
@@ -118,20 +112,8 @@ pub fn discover() -> Result<OpencodeConfig, String> {
             path.display()
         )
     })?;
-    let value: Value = serde_json::from_str(&raw)
-        .map_err(|error| format!("invalid OpenCode service.json: {error}"))?;
-    let url = value
-        .get("url")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "OpenCode service.json has no url".to_owned())?;
-    let password = value
-        .get("password")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "OpenCode service.json has no password".to_owned())?;
-    Ok(OpencodeConfig {
-        url: url.trim_end_matches('/').to_owned(),
-        password: password.to_owned(),
-    })
+    let (url, password) = rules::parse_service_registration(&raw)?;
+    Ok(OpencodeConfig { url, password })
 }
 
 fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
@@ -184,13 +166,7 @@ pub async fn ensure_session(state: &AppState) -> Result<String, String> {
 
     let cfg = discover()?;
     let client = http_client(Duration::from_secs(30))?;
-    let workspace = workspace_dir();
-    let body = json!({
-        "title": "Hippocompass",
-        "agent": OPENCODE_AGENT,
-        "model": { "id": OPENCODE_MODEL_ID, "providerID": OPENCODE_MODEL_PROVIDER },
-        "location": { "directory": workspace.to_string_lossy() }
-    });
+    let body = rules::create_session_body(&workspace_dir());
     let response = client
         .post(format!("{}/api/session", cfg.url))
         .basic_auth(OPENCODE_USERNAME, Some(&cfg.password))
@@ -205,16 +181,13 @@ pub async fn ensure_session(state: &AppState) -> Result<String, String> {
     }
     let value: Value = serde_json::from_str(&raw)
         .map_err(|error| format!("invalid OpenCode session response: {error}"))?;
-    let id = value
-        .pointer("/data/id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "OpenCode session response had no id".to_owned())?
-        .to_owned();
+    let id = rules::parse_created_session_id(&value)
+        .ok_or_else(|| "OpenCode session response had no id".to_owned())?;
     state.chat.set_session(id.clone());
     Ok(id)
 }
 
-/// Load the current conversation from OpenCode and adapt it to our simple history shape.
+/// Load the current conversation from OpenCode and adapt it to our history shape.
 pub async fn history(state: &AppState) -> Result<Vec<ChatHistoryMessage>, String> {
     let session_id = ensure_session(state).await?;
     let cfg = discover()?;
@@ -233,60 +206,7 @@ pub async fn history(state: &AppState) -> Result<Vec<ChatHistoryMessage>, String
     if !status.is_success() {
         return Err(format!("OpenCode message list failed ({status}): {raw}"));
     }
-    let value: Value = serde_json::from_str(&raw)
-        .map_err(|error| format!("invalid OpenCode messages response: {error}"))?;
-    let mut messages = Vec::new();
-    for item in value
-        .get("data")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-        let id = item
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        match kind {
-            "user" => {
-                if let Some(text) = item.get("text").and_then(Value::as_str)
-                    && !text.trim().is_empty()
-                {
-                    messages.push(ChatHistoryMessage {
-                        id,
-                        role: "user".to_owned(),
-                        text: text.to_owned(),
-                    });
-                }
-            }
-            "assistant" => {
-                let mut parts = Vec::new();
-                for content in item
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    if content.get("type").and_then(Value::as_str) == Some("text")
-                        && let Some(text) = content.get("text").and_then(Value::as_str)
-                        && !text.trim().is_empty()
-                    {
-                        parts.push(text.to_owned());
-                    }
-                }
-                if !parts.is_empty() {
-                    messages.push(ChatHistoryMessage {
-                        id,
-                        role: "assistant".to_owned(),
-                        text: parts.join("\n"),
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(messages)
+    rules::parse_history(&raw)
 }
 
 /// Send a user message to the current OpenCode session.
@@ -301,7 +221,7 @@ pub async fn send(state: &AppState, text: &str) -> Result<(), String> {
     let response = client
         .post(format!("{}/api/session/{session_id}/prompt", cfg.url))
         .basic_auth(OPENCODE_USERNAME, Some(&cfg.password))
-        .json(&json!({ "text": text }))
+        .json(&serde_json::json!({ "text": text }))
         .send()
         .await
         .map_err(|error| format!("OpenCode request failed: {error}"))?;
@@ -316,8 +236,8 @@ pub async fn send(state: &AppState, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Background task: subscribe to OpenCode's global SSE feed and relay events for
-/// Hippocompass' session as our own [`ChatEvent`]s. Reconnects forever.
+/// Background task: subscribe to OpenCode's SSE feed and relay translated
+/// events for Hippocompass' session. Reconnects forever.
 pub async fn run_event_bridge(state: AppState) {
     loop {
         if let Err(error) = bridge_once(&state).await {
@@ -353,13 +273,15 @@ async fn bridge_once(state: &AppState) -> Result<(), String> {
         .map_err(|error| format!("event stream read failed: {error}"))?
     {
         buffer.extend_from_slice(&chunk);
-        while let Some(index) = find_event_separator(&buffer) {
-            let block: Vec<u8> = buffer.drain(..index.0 + index.1).collect();
-            let block = &block[..index.0];
-            if let Some(event) = parse_sse_data(block)
-                && let Ok(value) = serde_json::from_str::<Value>(&event)
+        while let Some((index, separator)) = find_event_separator(&buffer) {
+            let block: Vec<u8> = buffer.drain(..index + separator).collect();
+            if let Some(data) = parse_sse_data(&block[..index])
+                && let Ok(value) = serde_json::from_str::<Value>(&data)
             {
-                relay_event(state, &value);
+                let current = state.chat.current_session();
+                for event in rules::translate_event(&value, current.as_deref()) {
+                    state.chat.broadcast(event);
+                }
             }
         }
     }
@@ -367,7 +289,6 @@ async fn bridge_once(state: &AppState) -> Result<(), String> {
 }
 
 fn find_event_separator(buffer: &[u8]) -> Option<(usize, usize)> {
-    // Accept both LF LF and CRLF CRLF.
     let mut i = 0;
     while i + 1 < buffer.len() {
         if buffer[i] == b'\n' && buffer[i + 1] == b'\n' {
@@ -399,136 +320,4 @@ fn parse_sse_data(block: &[u8]) -> Option<String> {
     } else {
         Some(data.join("\n"))
     }
-}
-
-fn relay_event(state: &AppState, value: &Value) {
-    let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
-    if kind.is_empty() || kind == "server.connected" {
-        return;
-    }
-    let data = value.get("data").unwrap_or(&Value::Null);
-    let session_id = data.get("sessionID").and_then(Value::as_str);
-    let Some(current) = state.chat.current_session() else {
-        return;
-    };
-    if session_id != Some(current.as_str()) {
-        return;
-    }
-
-    match kind {
-        "session.step.started" => {
-            if let Some(message_id) = data.get("assistantMessageID").and_then(Value::as_str) {
-                state.chat.broadcast(ChatEvent::TurnStarted {
-                    message_id: message_id.to_owned(),
-                });
-            }
-        }
-        "session.text.delta" => {
-            if let (Some(message_id), Some(delta)) = (
-                data.get("assistantMessageID").and_then(Value::as_str),
-                data.get("delta").and_then(Value::as_str),
-            ) {
-                state.chat.broadcast(ChatEvent::TextDelta {
-                    message_id: message_id.to_owned(),
-                    delta: delta.to_owned(),
-                });
-            }
-        }
-        "session.tool.called" => {
-            if let Some(call_id) = data.get("id").and_then(Value::as_str) {
-                let name = data
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool")
-                    .to_owned();
-                let input = data.get("input").cloned().unwrap_or(Value::Null);
-                state.chat.broadcast(ChatEvent::ToolStarted {
-                    call_id: call_id.to_owned(),
-                    name,
-                    input,
-                });
-            }
-        }
-        "session.tool.success" => {
-            if let Some(call_id) = data.get("id").and_then(Value::as_str) {
-                let summary = tool_content_summary(data.get("content"));
-                state.chat.broadcast(ChatEvent::ToolFinished {
-                    call_id: call_id.to_owned(),
-                    name: None,
-                    ok: true,
-                    summary,
-                });
-            }
-        }
-        "session.tool.failed" => {
-            if let Some(call_id) = data.get("id").and_then(Value::as_str) {
-                let summary = data
-                    .pointer("/error/message")
-                    .and_then(Value::as_str)
-                    .map(|text| truncate(text, 240));
-                state.chat.broadcast(ChatEvent::ToolFinished {
-                    call_id: call_id.to_owned(),
-                    name: None,
-                    ok: false,
-                    summary,
-                });
-            }
-        }
-        "session.step.failed" => {
-            if let Some(message) = data.pointer("/error/message").and_then(Value::as_str) {
-                state.chat.broadcast(ChatEvent::Error {
-                    message: message.to_owned(),
-                });
-            }
-        }
-        "session.execution.succeeded" => {
-            state.chat.broadcast(ChatEvent::TurnFinished {
-                outcome: "succeeded".to_owned(),
-            });
-        }
-        "session.execution.failed" => {
-            if let Some(message) = data.pointer("/error/message").and_then(Value::as_str) {
-                state.chat.broadcast(ChatEvent::Error {
-                    message: message.to_owned(),
-                });
-            }
-            state.chat.broadcast(ChatEvent::TurnFinished {
-                outcome: "failed".to_owned(),
-            });
-        }
-        "session.execution.interrupted" => {
-            state.chat.broadcast(ChatEvent::TurnFinished {
-                outcome: "interrupted".to_owned(),
-            });
-        }
-        _ => {}
-    }
-}
-
-fn tool_content_summary(content: Option<&Value>) -> Option<String> {
-    let content = content?;
-    let texts: Vec<String> = content
-        .as_array()?
-        .iter()
-        .filter_map(|item| {
-            (item.get("type").and_then(Value::as_str) == Some("text"))
-                .then(|| item.get("text").and_then(Value::as_str))
-                .flatten()
-                .map(str::to_owned)
-        })
-        .collect();
-    if texts.is_empty() {
-        None
-    } else {
-        Some(truncate(&texts.join("\n"), 240))
-    }
-}
-
-fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_owned();
-    }
-    let mut out: String = text.chars().take(max).collect();
-    out.push('…');
-    out
 }

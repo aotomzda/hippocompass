@@ -17,16 +17,12 @@ use rune::Waker;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use uuid::Uuid;
 
+use crate::core::state::{MicState, ServerMsg};
+
 const USERNAME: &str = "hippocompass";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MicState {
-    Idle,
-    Recording,
-    Transcribing,
-}
-
-pub enum UiCommand {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendCommand {
     SendChat(String),
     Undo {
         kind: String,
@@ -38,28 +34,9 @@ pub enum UiCommand {
     MicUploadFinished,
 }
 
-pub enum ServerMsg {
-    Graph(GraphResponse),
-    History(Vec<ChatHistoryMessage>),
-    ChatEvent(ChatEvent),
-    ChatError(String),
-    UndoDone {
-        kind: String,
-        id: i64,
-    },
-    UndoError {
-        kind: String,
-        id: i64,
-        message: String,
-    },
-    MicState(MicState),
-    Transcript(String),
-    MicError(String),
-}
-
 pub fn channels() -> (
-    UnboundedSender<UiCommand>,
-    UnboundedReceiver<UiCommand>,
+    UnboundedSender<BackendCommand>,
+    UnboundedReceiver<BackendCommand>,
     Sender<ServerMsg>,
     Receiver<ServerMsg>,
 ) {
@@ -71,8 +48,8 @@ pub fn channels() -> (
 /// Spawn the background runtime thread. It wakes the UI through `wake` whenever
 /// a [`ServerMsg`] is queued.
 pub fn spawn_runtime(
-    cmd_rx: UnboundedReceiver<UiCommand>,
-    cmd_tx: UnboundedSender<UiCommand>,
+    cmd_rx: UnboundedReceiver<BackendCommand>,
+    cmd_tx: UnboundedSender<BackendCommand>,
     msg_tx: Sender<ServerMsg>,
     wake: Waker,
 ) {
@@ -128,8 +105,8 @@ fn load_password() -> String {
 }
 
 async fn run(
-    mut cmd_rx: UnboundedReceiver<UiCommand>,
-    cmd_tx: UnboundedSender<UiCommand>,
+    mut cmd_rx: UnboundedReceiver<BackendCommand>,
+    cmd_tx: UnboundedSender<BackendCommand>,
     msg_tx: Sender<ServerMsg>,
     wake: Waker,
 ) {
@@ -173,7 +150,7 @@ async fn run(
 
     while let Some(command) = cmd_rx.recv().await {
         match command {
-            UiCommand::FetchGraph => {
+            BackendCommand::FetchGraph => {
                 spawn_fetch_graph(
                     http.clone(),
                     base.clone(),
@@ -182,7 +159,7 @@ async fn run(
                     wake.clone(),
                 );
             }
-            UiCommand::SendChat(text) => {
+            BackendCommand::SendChat(text) => {
                 let http = http.clone();
                 let base = base.clone();
                 let password = password.clone();
@@ -219,7 +196,7 @@ async fn run(
                     }
                 });
             }
-            UiCommand::Undo { kind, id } => {
+            BackendCommand::Undo { kind, id } => {
                 let http = http.clone();
                 let base = base.clone();
                 let password = password.clone();
@@ -268,7 +245,7 @@ async fn run(
                     }
                 });
             }
-            UiCommand::ToggleMic => match mic {
+            BackendCommand::ToggleMic => match mic {
                 MicState::Idle => match start_recording() {
                     Ok((child, path)) => {
                         recorder = Some((child, path));
@@ -307,14 +284,14 @@ async fn run(
                             Err(error) => emit(&msg_tx, &wake, ServerMsg::MicError(error)),
                         }
                         let _ = std::fs::remove_file(&path);
-                        let _ = cmd_tx.send(UiCommand::MicUploadFinished);
+                        let _ = cmd_tx.send(BackendCommand::MicUploadFinished);
                     });
                 }
                 MicState::Transcribing => {
                     // Wait for the current transcription to finish.
                 }
             },
-            UiCommand::MicUploadFinished => {
+            BackendCommand::MicUploadFinished => {
                 mic = MicState::Idle;
                 emit(&msg_tx, &wake, ServerMsg::MicState(mic));
             }

@@ -1,18 +1,13 @@
 //! Local Hippocompass app server.
 //!
-//! Owns the SQLite + sqlite-vec store, the event journal, domain logic, and
-//! embedded Psychoscript execution. Clients (Rune desktop, web UI) only talk to
-//! this server; it fans out to the OpenCode server (LLM conversations) and
-//! Voxtype (speech-to-text), with Kokoro/EmbeddingGemma to come.
+//! The crate is split into a pure functional core and an imperative shell:
+//! - [`core`]: deterministic rules, validation, graph/action logic, OpenCode
+//!   and Voxtype protocol translation. No I/O, database, clock, or randomness.
+//! - [`shell`]: SQLite repository, HTTP/SSE handlers, auth storage, subprocesses,
+//!   OpenCode/Voxtype adapters, and runtime services.
 
-pub mod auth;
-pub mod db;
-pub mod demo;
-pub mod error;
-pub mod opencode;
-pub mod routes;
-pub mod scripting;
-pub mod voice;
+pub mod core;
+pub mod shell;
 
 use std::sync::{Arc, Mutex};
 
@@ -20,13 +15,16 @@ use hippocompass_core::DomainEvent;
 use rusqlite::Connection;
 use tokio::sync::broadcast;
 
-/// Shared state passed to axum handlers.
+pub use shell::auth;
+pub use shell::routes::router;
+
+/// Shared state passed to axum handlers (imperative shell runtime state).
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Mutex<Connection>>,
     pub events: broadcast::Sender<DomainEvent>,
-    pub auth: auth::AuthState,
-    pub chat: opencode::ChatBridge,
+    pub auth: shell::auth::AuthState,
+    pub chat: shell::opencode::ChatBridge,
 }
 
 impl AppState {
@@ -35,10 +33,8 @@ impl AppState {
         Self {
             db: Arc::new(Mutex::new(conn)),
             events,
-            auth: auth::AuthState::new(password),
-            chat: opencode::ChatBridge::new(),
+            auth: shell::auth::AuthState::new(password),
+            chat: shell::opencode::ChatBridge::new(),
         }
     }
 }
-
-pub use routes::router;

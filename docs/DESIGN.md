@@ -228,6 +228,33 @@ added once real review data calibrates thresholds.
   Voxtype: existing standalone process (not supervised yet)
 ```
 
+### Functional core, imperative shell
+
+Both runtime crates are split into `src/core/` (pure) and `src/shell/`
+(imperative):
+
+- **Server core (`crates/server/src/core/`):** thought/link validation, undo
+  decoding, action-card construction, session/password/cookie decisions,
+  OpenCode service/prompt/SSE → `ChatEvent` translation, Voxtype output parsing,
+  and the demo graph spec. Timestamps, ids, and booleans are passed in by the
+  shell; nothing here touches SQLite, HTTP, files, processes, clocks, or
+  randomness.
+- **Server shell (`crates/server/src/shell/`):** axum route and SSE handlers,
+  SQLite connection/migrations/repository, password and pair-code storage,
+  OpenCode HTTP/SSE client and background bridge, Voxtype subprocess wrapper,
+  and event broadcast channels.
+- **Client core (`crates/client/src/core/`):** `update(CoreState, UiEvent) ->
+  (CoreState, Vec<Effect>)` reducer for transcript/activity/action-card/mic
+  state, transcript formatting helpers, and deterministic Plex layout geometry.
+  No Rune widgets, networking, threads, or filesystem.
+- **Client shell (`crates/client/src/shell/`):** Rune view rendering, runtime
+  state and `TextEdit`, effect execution, background Tokio HTTP/SSE runtime,
+  `pw-record` recording, and audio upload to the Hippocompass server.
+
+Shared DTOs and pure thought/graph rules live in `crates/core` and are reused by
+both cores. The server remains the only process that talks to OpenCode, Voxtype,
+and future services.
+
 ### 6.1 Client/server protocol
 
 - Local daemon modeled on OpenCode: server owns data, scheduling, scripts, and

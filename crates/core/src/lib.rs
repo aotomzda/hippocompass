@@ -9,6 +9,12 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod graph;
+pub mod thoughts;
+
+pub use graph::{Neighbor, Relation, choose_initial_focus, degree, neighbors};
+pub use thoughts::{ThoughtInputError, apply_update, new_thought, normalize_tags};
+
 pub const APP_NAME: &str = "Hippocompass";
 pub const APP_SLUG: &str = "hippocompass";
 
