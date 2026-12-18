@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/server", "crates/services", "crates/client"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+
+[workspace.dependencies]
+hippocompass-core = { path = "crates/core" }
+hippocompass-services = { path = "crates/services" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+base64 = "0.22"
+hmac = "0.12"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+sqlite-vec = "0.1"
+
+# Rune is pre-release: pin a dev revision. Bump the rev in one place and run
+# `scripts/check_rune_pins.py` from the Rune repo if the patch list changes.
+rune = { git = "https://github.com/anomalyco/rune", rev = "8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488" }
+# Keep this on the revision Rune's workspace pins so both sides share one crate.
+psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "8e22e3f360341c831c7483b6fa3589da310fd180" }

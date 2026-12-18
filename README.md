@@ -1,0 +1,184 @@
+# Hippocompass
+
+A personal **capture → connect → remember** workspace: a conversational
+second brain with a TheBrain-style associative graph and Anki-style spaced
+repetition underneath. Built with [Rune](https://github.com/anomalyco/rune) and
+the local [OpenCode](https://github.com/anomalyco/opencode) server as the LLM
+backend.
+
+*Status: first conversational Rune UI slice is live — split Plex + chat
+transcript proxied through the Hippocompass server to OpenCode, project-local
+Hippocompass agent/tools, Voxtype voice clips, auth/pairing, and OpenTunnel
+phone testing. Cards/FSRS core loop is next.*
+
+See [`docs/DESIGN.md`](docs/DESIGN.md) for the design and roadmap.
+
+## Architecture
+
+```
+Rune desktop client / web UI       (talk ONLY to the Hippocompass server)
+        │ HTTP + SSE
+        ▼
+Hippocompass server (Rust)         owns graph data + auth + proxies
+        ├── OpenCode server        LLM chat via project-local agent/tools
+        ├── Voxtype                WAV → transcript via `voxtype transcribe`
+        ├── Kokoro TTS             planned (standalone service)
+        └── EmbeddingGemma         planned (standalone service)
+```
+
+The Rune client never talks to OpenCode or Voxtype directly. The Hippocompass
+server exposes one authenticated API surface (and the paired web UI).
+
+## Workspace
+
+| Crate | Role |
+| --- | --- |
+| `crates/core` (`hippocompass-core`) | Shared domain types, chat events, API DTOs |
+| `crates/server` (`hippocompass-server`) | Local daemon + pairing CLI: axum, SQLite/FTS5/sqlite-vec, event journal, OpenCode chat proxy, Voxtype transcription, web UI |
+| `crates/services` (`hippocompass-services`) | Endpoint config and launch specs for local services |
+| `crates/client` (`hippocompass-client`) | Rune desktop app: focus-centered Plex (left) + OpenCode-style conversation (right), pure-black OLED palette |
+| `packaging/` | `.desktop` launcher for the Rune client, icon, install script |
+| `.opencode/` | Project-local OpenCode agent (`hippocompass`), subagents (`curator`, `librarian`, `tutor`, `sparring`, `researcher`), `hippocompass_*` tools plugin, and `hippocompass` skill |
+
+## Quick start
+
+Requirements for the conversational backend:
+
+- An OpenCode background service running on this machine (discovered from
+  `~/.local/state/opencode/service.json`).
+- The project-local `.opencode/` config is discovered automatically for
+  sessions created in this repo. The `hippocompass` agent and subagents use
+  the free `opencode-go/beam-contributor` model.
+- Voice uses `pw-record` (PipeWire) in the client and `voxtype transcribe` in
+  the server.
+
+```sh
+# Tests / compile
+cargo test -p hippocompass-core -p hippocompass-services -p hippocompass-server
+cargo check --workspace
+
+# 1. Run the local server (seeds the English/Japanese demo graph when empty)
+cargo run -p hippocompass-server
+
+# 2. Run the Rune desktop client (or launch Hippocompass from the app launcher)
+cargo run -p hippocompass-client
+
+# Headless snapshot check
+cargo run -p hippocompass-client -- --snap /tmp/hippocompass-ui.png
+```
+
+### What the first UI slice does
+
+- **Responsive split:** landscape/square windows put Plex left and conversation
+  right; slender/tall windows (height > width, e.g. tiled side by side) stack
+  Plex on top and conversation on the bottom. Layouts fill the whole window and
+  adapt on resize.
+- **Plex:** focus-centered graph on a pure-black canvas; parents are always
+  above the focused thought, children below it (grey hierarchy links), and
+  parallel jumps stay horizontal beside it (subtle amber links). Click any
+  neighbor to refocus.
+- **Right — Conversation:** OpenCode-style transcript streaming through the
+  Hippocompass server proxy; inline activity blocks for subagent/tool work and
+  inline action cards with **Undo** for graph mutations.
+- **Composer:** text input + Send + mic button. Click the mic to start a voice
+  clip, click again to stop; the clip is sent to Hippocompass → Voxtype and the
+  transcript lands in the composer. Send stays separate, so you can stage
+  several clips before sending.
+- **Demo graph:** `Language → English / Japanese`, `Vocabulary → apple`,
+  `語彙 → りんご`, jump links `apple ↔ りんご` and `Vocabulary ↔ 語彙`. Disable
+  auto-seeding with `HIPPOCOMPASS_NO_DEMO=1`.
+
+### How the conversational agent works
+
+- Project-local `.opencode/agents/hippocompass.md` is the primary agent; it is
+  instructed to stay responsive and delegate work to subagents:
+  - `curator` — all graph writes via `hippocompass_*` tools
+  - `librarian` — searches/reads the graph
+  - `tutor` — quizzes on request
+  - `sparring` — explores ideas and suggests connections
+  - `researcher` — web research
+- `.opencode/plugins/hippocompass.ts` registers the project-local tools
+  (`hippocompass_graph`, `hippocompass_search`, `hippocompass_create_thought`,
+  `hippocompass_update_thought`, `hippocompass_create_link`,
+  `hippocompass_delete_link`, `hippocompass_delete_thought`) which call the
+  authenticated Hippocompass HTTP API.
+- `.opencode/skills/hippocompass/SKILL.md` documents the graph modeling rules
+  (children for hierarchy, jumps for parallel/translation, shared parents for
+  cross-cutting categories).
+
+## Auth, pairing and phone testing
+
+Authentication is always on:
+
+- On first run the server generates a password in
+  `~/.local/share/hippocompass/password` (mode 0600). Set
+  `HIPPOCOMPASS_PASSWORD` to override it.
+- API clients use HTTP Basic auth with username `hippocompass` and the
+  password or a session token.
+- The web UI uses an HttpOnly `hippocompass_session` cookie (HMAC-SHA256 signed
+  with the password, 400-day expiry). Pair links are one-time codes valid for
+  5 minutes.
+
+```sh
+# One-time local pair link for the web UI
+./target/debug/hippocompass-server pair
+
+# Phone testing through OpenTunnel (adds/reuses a route to 127.0.0.1:4280)
+./target/debug/hippocompass-server pair --remote
+```
+
+### Desktop launcher (Rune client)
+
+`packaging/install.sh` installs:
+- `~/.local/share/applications/hippocompass.desktop` (launches the Rune client)
+- `~/.local/bin/hippocompass-launch` (starts the local server if needed, then
+  `exec`s `target/release/hippocompass` or `target/debug/hippocompass`)
+- `~/.local/share/icons/hicolor/scalable/apps/hippocompass.svg`
+
+```sh
+cargo build -p hippocompass-client
+./packaging/install.sh
+```
+
+## HTTP API (scaffold)
+
+| Route | Auth | Purpose |
+| --- | --- | --- |
+| `GET /` + `/app.js`, `/style.css` | public | Phone-friendly web UI shell |
+| `GET /health` | public | Server + SQLite + sqlite-vec versions |
+| `POST /api/auth` / `/api/auth/logout` | public | Password sign-in / clear cookie |
+| `GET /auth/connect/{code}` | public (code) | Redeem one-time pair link (cookie + redirect, or JSON token) |
+| `GET /api/graph` | required | All thoughts + links |
+| `GET/POST /api/thoughts` | required | List / create thoughts |
+| `PATCH/DELETE /api/thoughts/{id}` | required | Update / delete a thought |
+| `GET/POST /api/links` | required | List / create links (`child` or `jump`) |
+| `DELETE /api/links/{id}` | required | Delete a link |
+| `POST /api/undo` | required | Undo a `create_thought` / `create_link` action |
+| `GET /api/chat/history` | required | Conversation history from the OpenCode session |
+| `POST /api/chat` | required | Send a user message to the Hippocompass agent |
+| `GET /api/chat/events` | required | SSE stream of chat events (deltas, tool activity, action cards) |
+| `POST /api/voice/transcribe` | required | Raw WAV body → Voxtype transcript |
+| `GET /api/events` | required | SSE stream of domain events |
+| `POST /api/pair` | required | Mint a one-time pairing code |
+
+## Environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `HIPPOCOMPASS_ADDR` | `127.0.0.1:4280` | App server bind address |
+| `HIPPOCOMPASS_DATA_DIR` | `$XDG_DATA_HOME/hippocompass` or `~/.local/share/hippocompass` | Database, password file, media, chat session id |
+| `HIPPOCOMPASS_PASSWORD` | generated file | Override server password |
+| `HIPPOCOMPASS_SERVER_URL` | `http://127.0.0.1:4280` | Endpoint used by client/pair command |
+| `HIPPOCOMPASS_OPENCODE_URL` / `HIPPOCOMPASS_OPENCODE_PASSWORD` | from OpenCode `service.json` | OpenCode server override |
+| `HIPPOCOMPASS_WORKSPACE` | this repo | Working directory for the OpenCode session |
+| `HIPPOCOMPASS_NO_DEMO` | unset | Set to `1` to skip seeding the demo graph |
+| `HIPPOCOMPASS_KOKORO_URL` | `http://127.0.0.1:8880/v1` | Kokoro TTS endpoint (planned) |
+| `HIPPOCOMPASS_EMBEDDING_URL` | `http://127.0.0.1:8890/v1` | EmbeddingGemma endpoint (planned) |
+
+## Pinned dependencies
+
+Rune is pre-release; it is pinned to a `dev` revision in the workspace
+`Cargo.toml`. The server's `psychoscript` crate uses the same revision Rune's
+workspace pins so both sides share one version. Bump them together and verify
+with `cargo check --workspace` (and Rune's `scripts/check_rune_pins.py` if
+patches change).

@@ -1,0 +1,23 @@
+/target
+**/*.rs.bk
+.DS_Store
+
+# Local runtime data: never commit the database, media, password, chat session
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+/media/
+**/media/
+/data/
+**/data/
+/recordings/
+/password
+/chat_session_id
+
+# Local secrets / environment
+.env
+.env.*

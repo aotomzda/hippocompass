@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Launch the Hippocompass Rune desktop client. Ensures the local Hippocompass
+# server is running first (the Rune client only talks to that server).
+set -euo pipefail
+
+SELF="$(readlink -f "$0")"
+ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
+if [[ ! -d "$ROOT/crates/client" ]]; then
+  if [[ -n "${HIPPOCOMPASS_ROOT:-}" && -d "$HIPPOCOMPASS_ROOT/crates/client" ]]; then
+    ROOT="$HIPPOCOMPASS_ROOT"
+  else
+    echo "hippocompass-launch must run from the Hippocompass repo (or set HIPPOCOMPASS_ROOT)" >&2
+    exit 1
+  fi
+fi
+
+CLIENT="$ROOT/target/release/hippocompass"
+[[ -x "$CLIENT" ]] || CLIENT="$ROOT/target/debug/hippocompass"
+SERVER="$ROOT/target/release/hippocompass-server"
+[[ -x "$SERVER" ]] || SERVER="$ROOT/target/debug/hippocompass-server"
+
+notify() {
+  command -v notify-send >/dev/null 2>&1 && notify-send "Hippocompass" "$1" || true
+}
+
+if [[ ! -x "$CLIENT" ]]; then
+  notify "Rune client not built. Run: cd $ROOT && cargo build -p hippocompass-client"
+  echo "Hippocompass Rune client not built. Run: cd $ROOT && cargo build -p hippocompass-client" >&2
+  exit 1
+fi
+
+URL="${HIPPOCOMPASS_SERVER_URL:-http://127.0.0.1:4280}"
+URL="${URL%/}"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/hippocompass"
+LOG="$STATE/server.log"
+
+healthy() {
+  curl -fsS --max-time 1 "$URL/health" >/dev/null 2>&1
+}
+
+if ! healthy && [[ -x "$SERVER" ]]; then
+  mkdir -p "$STATE"
+  (cd "$ROOT" && setsid -f "$SERVER" >>"$LOG" 2>&1 </dev/null)
+  for _ in $(seq 1 40); do
+    healthy && break
+    sleep 0.1
+  done
+fi
+
+if ! healthy; then
+  notify "Hippocompass server is not reachable at $URL. See $LOG"
+  echo "Hippocompass server is not reachable at $URL" >&2
+  exit 1
+fi
+
+exec "$CLIENT" "$@"

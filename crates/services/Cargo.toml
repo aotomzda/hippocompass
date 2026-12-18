@@ -1,0 +1,7 @@
+[package]
+name = "hippocompass-services"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]

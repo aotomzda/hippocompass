@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0d0c12">
+  <meta name="color-scheme" content="dark">
+  <title>Hippocompass</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="top">
+    <h1>Hippocompass</h1>
+    <p class="tagline">capture · connect · remember</p>
+  </header>
+
+  <main id="login-view" hidden>
+    <section class="card">
+      <h2>Sign in</h2>
+      <p class="muted">Open a one-time pair link, or enter the server password stored on this machine.</p>
+      <form id="login-form">
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required>
+        <button type="submit">Sign in</button>
+        <p id="login-error" class="error" role="alert" hidden></p>
+      </form>
+    </section>
+  </main>
+
+  <main id="app-view" hidden>
+    <section class="card">
+      <h2>New thought</h2>
+      <form id="new-thought-form">
+        <label for="title">Title</label>
+        <input id="title" name="title" placeholder="What&rsquo;s on your mind?" maxlength="200" required>
+        <label for="note">Note <span class="muted">(Markdown)</span></label>
+        <textarea id="note" name="note" rows="3" placeholder="A quick note…"></textarea>
+        <label for="tags">Tags <span class="muted">(comma-separated)</span></label>
+        <input id="tags" name="tags" placeholder="memory, reading">
+        <button type="submit">Capture</button>
+        <p id="form-error" class="error" role="alert" hidden></p>
+      </form>
+    </section>
+
+    <section class="toolbar">
+      <h2>Thoughts <span id="count" class="count"></span></h2>
+      <div class="actions">
+        <span id="live" class="live" title="Live updates" aria-label="Live updates">●</span>
+        <button id="refresh" class="ghost" type="button">Refresh</button>
+        <button id="logout" class="ghost" type="button">Sign out</button>
+      </div>
+    </section>
+
+    <p id="list-error" class="error" role="alert" hidden></p>
+    <section id="thoughts" class="thoughts" aria-live="polite"></section>
+    <p id="empty" class="muted empty" hidden>No thoughts yet. Capture your first one above.</p>
+  </main>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

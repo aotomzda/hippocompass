@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Hippocompass
+GenericName=Knowledge & Memory
+Comment=Capture, connect, and remember
+Exec=hippocompass-launch
+Icon=hippocompass
+Terminal=false
+Categories=Utility;
+Keywords=notes;memory;knowledge;flashcards;spaced;repetition;
+StartupNotify=true
