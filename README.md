@@ -180,8 +180,9 @@ helper that atomically swaps the install folder and relaunches.
 - **UI:** the top bar shows the running version (`v0.1.0`) as a manual
   **Check updates** control; a verified staged update appears as an amber
   **Update `<version>` · Restart** pill, and downloading/installing show
-  progress. Install failures and manual check results appear as transcript
-  notices.
+  progress. Manual check failures become a compact top-bar
+  `Update check failed · Retry` state (repeated clicks replace it; update
+  status never spams the conversation transcript).
 - **Install layout:** self-update only runs from an installed copy
   (`~/.local/lib/hippocompass`); `cargo run` from the repo and headless `--snap`
   runs intentionally keep the updater disabled.

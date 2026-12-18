@@ -335,10 +335,12 @@ The Rune client uses the same self-update mechanism as OpenCode Desktop
     maps snapshots into pure `UpdateState` values.
   - `crates/client/src/core/update.rs` decides the top-bar chip label, tone and
     action (`v0.1.0` manual check, `Checking…`, `Updating 1.2%`,
-    `Update 0.2.0 · Restart`, `Download 0.2.0`, `Up to date`).
-  - `CoreState` tracks manual checks so only user-requested results (up to date,
-    staged/ready, failure) add transcript notices; automatic checks stay quiet
-    except for the ready pill.
+    `Update 0.2.0 · Restart`, `Download 0.2.0`, `Up to date`,
+    `Update check failed · Retry`) and the corner button.
+  - `CoreState` tracks manual checks and `UpdateProblem` so failures stay as a
+    single compact top-bar retry state; update status/errors never append to
+    the conversation transcript, and automatic checks stay quiet except for the
+    ready pill/corner button.
 
 ### 6.3 PsychoScript boundaries
 

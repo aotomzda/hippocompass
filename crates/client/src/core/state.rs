@@ -8,7 +8,7 @@ use hippocompass_core::{
     ChatEvent, ChatHistoryMessage, GraphResponse, ThoughtId, choose_initial_focus,
 };
 
-use crate::core::update::{self, UpdateAction, UpdatePhase, UpdateState};
+use crate::core::update::{self, UpdateAction, UpdatePhase, UpdateProblem, UpdateState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MicState {
@@ -122,6 +122,9 @@ pub struct CoreState {
     pub local_seq: u64,
     pub update: UpdateState,
     pub manual_check_pending: bool,
+    /// Manual update failures stay as a compact top-bar retry state instead of
+    /// being appended to the conversation transcript.
+    pub update_problem: UpdateProblem,
 }
 
 impl Default for CoreState {
@@ -138,6 +141,7 @@ impl Default for CoreState {
             local_seq: 0,
             update: UpdateState::default(),
             manual_check_pending: false,
+            update_problem: UpdateProblem::None,
         }
     }
 }
@@ -182,7 +186,11 @@ pub fn update(mut state: CoreState, event: UiEvent) -> (CoreState, Vec<Effect>) 
             }
         }
         UiEvent::UpdateChipClicked => {
-            let Some(chip) = update::update_chip(&state.update, state.manual_check_pending) else {
+            let Some(chip) = update::update_chip(
+                &state.update,
+                state.manual_check_pending,
+                state.update_problem,
+            ) else {
                 return (state, effects);
             };
             match chip.action {
@@ -194,6 +202,7 @@ pub fn update(mut state: CoreState, event: UiEvent) -> (CoreState, Vec<Effect>) 
                             | UpdatePhase::Installing(_)
                     ) {
                         state.manual_check_pending = true;
+                        state.update_problem = UpdateProblem::None;
                         effects.push(Effect::CheckUpdate);
                     }
                 }
@@ -286,51 +295,30 @@ fn apply_server_msg(state: &mut CoreState, message: ServerMsg, effects: &mut Vec
         }
         ServerMsg::Update(update) => {
             state.update = update;
-            if state.manual_check_pending {
-                match &state.update.phase {
-                    UpdatePhase::UpToDate => {
+            match &state.update.phase {
+                UpdatePhase::Error(_) => {
+                    if state.manual_check_pending {
                         state.manual_check_pending = false;
-                        state.items.push(Item::Notice {
-                            text: "Hippocompass is up to date.".to_owned(),
-                            error: false,
-                        });
+                        state.update_problem = UpdateProblem::CheckFailed;
                     }
-                    UpdatePhase::Ready(version) => {
-                        state.manual_check_pending = false;
-                        state.items.push(Item::Notice {
-                            text: format!(
-                                "Update {version} is downloaded and verified. Restart to apply it."
-                            ),
-                            error: false,
-                        });
-                    }
-                    UpdatePhase::DownloadRequired(version) => {
-                        state.manual_check_pending = false;
-                        state.items.push(Item::Notice {
-                            text: format!(
-                                "Update {version} is available. Click Download to open it."
-                            ),
-                            error: false,
-                        });
-                    }
-                    UpdatePhase::Error(message) => {
-                        let message = message.clone();
-                        state.manual_check_pending = false;
-                        state.items.push(Item::Notice {
-                            text: format!("Update check failed: {message}"),
-                            error: true,
-                        });
-                    }
-                    UpdatePhase::Disabled => state.manual_check_pending = false,
-                    _ => {}
+                }
+                UpdatePhase::Idle
+                | UpdatePhase::Checking
+                | UpdatePhase::Downloading
+                | UpdatePhase::Installing(_) => {}
+                UpdatePhase::Disabled
+                | UpdatePhase::UpToDate
+                | UpdatePhase::Installed(_)
+                | UpdatePhase::Ready(_)
+                | UpdatePhase::DownloadRequired(_) => {
+                    state.manual_check_pending = false;
+                    state.update_problem = UpdateProblem::None;
                 }
             }
         }
-        ServerMsg::UpdateError(message) => {
-            state.items.push(Item::Notice {
-                text: format!("Update failed: {message}"),
-                error: true,
-            });
+        ServerMsg::UpdateError(_message) => {
+            state.manual_check_pending = false;
+            state.update_problem = UpdateProblem::ApplyFailed;
         }
     }
 }
@@ -713,7 +701,7 @@ mod tests {
     }
 
     #[test]
-    fn update_chip_checks_and_reports_manual_result() {
+    fn manual_update_check_updates_top_bar_without_touching_transcript() {
         let (state, _) = update(
             CoreState::default(),
             UiEvent::Server(ServerMsg::Update(update_state(UpdatePhase::Idle))),
@@ -733,14 +721,12 @@ mod tests {
             UiEvent::Server(ServerMsg::Update(update_state(UpdatePhase::UpToDate))),
         );
         assert!(!state.manual_check_pending);
-        assert!(matches!(
-            state.items.last(),
-            Some(Item::Notice { text, error: false }) if text == "Hippocompass is up to date."
-        ));
+        assert_eq!(state.update_problem, UpdateProblem::None);
+        assert!(state.items.is_empty(), "up-to-date stays out of the chat");
     }
 
     #[test]
-    fn ready_update_installs_on_click_and_manual_check_announces_it() {
+    fn ready_update_installs_on_click_and_manual_check_is_quiet_in_chat() {
         let (state, effects) = update(
             CoreState::default(),
             UiEvent::Server(ServerMsg::Update(update_state(UpdatePhase::Ready(
@@ -748,6 +734,7 @@ mod tests {
             )))),
         );
         assert!(effects.is_empty());
+        assert!(update::corner_update_button(&state.update).is_some());
         let (state, effects) = update(state, UiEvent::UpdateChipClicked);
         assert_eq!(effects, vec![Effect::InstallUpdate]);
         assert!(state.items.is_empty());
@@ -764,14 +751,12 @@ mod tests {
             )))),
         );
         assert!(!manual.manual_check_pending);
-        assert!(matches!(
-            manual.items.last(),
-            Some(Item::Notice { text, error: false }) if text.contains("0.2.0")
-        ));
+        assert!(manual.items.is_empty());
+        assert!(update::corner_update_button(&manual.update).is_some());
     }
 
     #[test]
-    fn download_required_uses_install_action_and_errors_surface_for_manual_checks() {
+    fn manual_check_failures_stay_compact_in_top_bar_and_never_spam_chat() {
         let (state, _) = update(
             CoreState::default(),
             UiEvent::Server(ServerMsg::Update(update_state(
@@ -793,9 +778,32 @@ mod tests {
             )))),
         );
         assert!(!state.manual_check_pending);
-        assert!(matches!(
-            state.items.last(),
-            Some(Item::Notice { text, error: true }) if text.contains("offline")
-        ));
+        assert_eq!(state.update_problem, UpdateProblem::CheckFailed);
+        assert!(
+            state.items.is_empty(),
+            "failure must not append chat notices"
+        );
+
+        // Repeated manual clicks replace the same compact top-bar state.
+        let (state, _) = update(state, UiEvent::UpdateChipClicked);
+        assert_eq!(state.update_problem, UpdateProblem::None);
+        let (state, _) = update(
+            state,
+            UiEvent::Server(ServerMsg::Update(update_state(UpdatePhase::Error(
+                "offline".into(),
+            )))),
+        );
+        assert_eq!(state.update_problem, UpdateProblem::CheckFailed);
+        assert!(state.items.is_empty());
+
+        // Automatic failures (no manual check pending) stay invisible.
+        let (state, _) = update(
+            CoreState::default(),
+            UiEvent::Server(ServerMsg::Update(update_state(UpdatePhase::Error(
+                "offline".into(),
+            )))),
+        );
+        assert_eq!(state.update_problem, UpdateProblem::None);
+        assert!(state.items.is_empty());
     }
 }

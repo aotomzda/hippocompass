@@ -111,11 +111,21 @@ fn top_bar(state: &AppState, width: f32) -> El {
         );
     }
     bar = bar.child(el().grow(1.0));
-    if let Some(chip) = update::update_chip(&state.core.update, state.core.manual_check_pending) {
-        let accent = chip.tone == UpdateTone::Accent;
+    if let Some(chip) = update::update_chip(
+        &state.core.update,
+        state.core.manual_check_pending,
+        state.core.update_problem,
+    ) {
+        let emphasis = chip.tone != UpdateTone::Faint;
         let chip_color = match chip.tone {
             UpdateTone::Faint => TEXT_FAINT,
             UpdateTone::Accent => ACCENT,
+            UpdateTone::Error => ERROR,
+        };
+        let border_color = match chip.tone {
+            UpdateTone::Faint => BORDER,
+            UpdateTone::Accent => ACCENT_DIM,
+            UpdateTone::Error => ERROR,
         };
         let mut pill = el()
             .key("update-chip")
@@ -123,8 +133,8 @@ fn top_bar(state: &AppState, width: f32) -> El {
             .px(10.0)
             .center()
             .radius(999.0)
-            .fill(if accent { SURFACE2 } else { SURFACE })
-            .border(1.0, if accent { ACCENT_DIM } else { BORDER })
+            .fill(if emphasis { SURFACE2 } else { SURFACE })
+            .border(1.0, border_color)
             .child(
                 text(chip.label)
                     .font(TextStyle::new(11.0, 600.0))

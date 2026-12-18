@@ -47,6 +47,15 @@ impl Default for UpdateState {
 pub enum UpdateTone {
     Faint,
     Accent,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpdateProblem {
+    #[default]
+    None,
+    CheckFailed,
+    ApplyFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,8 +90,32 @@ fn version_chip(current: &str) -> UpdateChip {
 /// Mirrors OpenCode Desktop's titlebar update pill: only actionable states
 /// (ready / download required / in progress) are prominent; the resting state is
 /// the running version, which acts as a manual "check for updates" control.
-pub fn update_chip(state: &UpdateState, manual_check_pending: bool) -> Option<UpdateChip> {
+pub fn update_chip(
+    state: &UpdateState,
+    manual_check_pending: bool,
+    problem: UpdateProblem,
+) -> Option<UpdateChip> {
     use UpdatePhase::*;
+    if matches!(state.phase, Disabled) {
+        return None;
+    }
+    match problem {
+        UpdateProblem::CheckFailed => {
+            return Some(UpdateChip {
+                label: "Update check failed · Retry".to_owned(),
+                tone: UpdateTone::Error,
+                action: UpdateAction::Check,
+            });
+        }
+        UpdateProblem::ApplyFailed => {
+            return Some(UpdateChip {
+                label: "Update failed · Retry".to_owned(),
+                tone: UpdateTone::Error,
+                action: UpdateAction::Check,
+            });
+        }
+        UpdateProblem::None => {}
+    }
     match &state.phase {
         Disabled => None,
         Idle => Some(version_chip(&state.current_version)),
@@ -185,8 +218,11 @@ mod tests {
 
     #[test]
     fn disabled_shows_nothing_and_idle_offers_version_check() {
-        assert_eq!(update_chip(&state(Disabled), false), None);
-        let chip = update_chip(&state(Idle), false).unwrap();
+        assert_eq!(
+            update_chip(&state(Disabled), false, UpdateProblem::None),
+            None
+        );
+        let chip = update_chip(&state(Idle), false, UpdateProblem::None).unwrap();
         assert_eq!(chip.label, "v0.1.0");
         assert_eq!(chip.tone, UpdateTone::Faint);
         assert_eq!(chip.action, UpdateAction::Check);
@@ -194,12 +230,17 @@ mod tests {
 
     #[test]
     fn ready_and_download_required_are_prominent_install_actions() {
-        let ready = update_chip(&state(Ready("0.2.0".into())), false).unwrap();
+        let ready = update_chip(&state(Ready("0.2.0".into())), false, UpdateProblem::None).unwrap();
         assert_eq!(ready.label, "Update 0.2.0 · Restart");
         assert_eq!(ready.tone, UpdateTone::Accent);
         assert_eq!(ready.action, UpdateAction::Install);
 
-        let download = update_chip(&state(DownloadRequired("0.2.0".into())), false).unwrap();
+        let download = update_chip(
+            &state(DownloadRequired("0.2.0".into())),
+            false,
+            UpdateProblem::None,
+        )
+        .unwrap();
         assert_eq!(download.label, "Download 0.2.0");
         assert_eq!(download.action, UpdateAction::Install);
     }
@@ -209,11 +250,16 @@ mod tests {
         let mut downloading = state(Downloading);
         downloading.target_version = Some("0.2.0".into());
         downloading.progress_percent = Some(42);
-        let chip = update_chip(&downloading, false).unwrap();
+        let chip = update_chip(&downloading, false, UpdateProblem::None).unwrap();
         assert_eq!(chip.label, "Updating 0.2.0 · 42%");
         assert_eq!(chip.action, UpdateAction::None);
 
-        let installing = update_chip(&state(Installing("0.2.0".into())), false).unwrap();
+        let installing = update_chip(
+            &state(Installing("0.2.0".into())),
+            false,
+            UpdateProblem::None,
+        )
+        .unwrap();
         assert_eq!(installing.label, "Installing 0.2.0…");
         assert_eq!(installing.action, UpdateAction::None);
     }
@@ -221,17 +267,40 @@ mod tests {
     #[test]
     fn manual_check_is_only_emphasized_while_pending() {
         let checking = state(Checking);
-        assert_eq!(update_chip(&checking, false).unwrap().label, "v0.1.0");
-        let manual = update_chip(&checking, true).unwrap();
+        assert_eq!(
+            update_chip(&checking, false, UpdateProblem::None)
+                .unwrap()
+                .label,
+            "v0.1.0"
+        );
+        let manual = update_chip(&checking, true, UpdateProblem::None).unwrap();
         assert_eq!(manual.label, "Checking for updates…");
         assert_eq!(manual.action, UpdateAction::None);
     }
 
     #[test]
     fn automatic_errors_fall_back_to_version_chip() {
-        let chip = update_chip(&state(Error("offline".into())), false).unwrap();
+        let chip =
+            update_chip(&state(Error("offline".into())), false, UpdateProblem::None).unwrap();
         assert_eq!(chip.label, "v0.1.0");
         assert_eq!(chip.action, UpdateAction::Check);
+    }
+
+    #[test]
+    fn manual_problems_stay_in_the_top_bar_as_retry() {
+        let check = update_chip(
+            &state(Error("404".into())),
+            false,
+            UpdateProblem::CheckFailed,
+        )
+        .unwrap();
+        assert_eq!(check.label, "Update check failed · Retry");
+        assert_eq!(check.tone, UpdateTone::Error);
+        assert_eq!(check.action, UpdateAction::Check);
+
+        let apply = update_chip(&state(Idle), false, UpdateProblem::ApplyFailed).unwrap();
+        assert_eq!(apply.label, "Update failed · Retry");
+        assert_eq!(apply.action, UpdateAction::Check);
     }
 
     #[test]
