@@ -629,33 +629,35 @@ fn composer(state: &AppState, column_w: f32) -> El {
         .on_edit(|state: &mut AppState| &mut state.draft)
         .on_submit(|state: &mut AppState, _| crate::shell::app::submit(state));
 
+    // Mic and Send share the same button chrome (amber fill, border, radius
+    // and BG ink) so the voice control visually belongs with Send.
     let mic_button = match state.core.mic {
         MicState::Idle => el()
             .key("mic")
             .size(36.0, 36.0)
             .center()
-            .radius(18.0)
-            .fill(SURFACE2)
-            .border(1.0, BORDER)
-            .child(mic_icon(MicState::Idle, TEXT_DIM))
+            .radius(10.0)
+            .fill(ACCENT)
+            .border(1.0, ACCENT)
+            .child(mic_icon(MicState::Idle, BG))
             .on_press(|state: &mut AppState| crate::shell::app::toggle_mic(state)),
         MicState::Recording => el()
             .key("mic")
             .size(36.0, 36.0)
             .center()
-            .radius(18.0)
-            .fill(SURFACE2)
+            .radius(10.0)
+            .fill(ACCENT)
             .border(1.0, ACCENT)
-            .child(mic_icon(MicState::Recording, ACCENT))
+            .child(mic_icon(MicState::Recording, BG))
             .on_press(|state: &mut AppState| crate::shell::app::toggle_mic(state)),
         MicState::Transcribing => el()
             .key("mic")
             .size(36.0, 36.0)
             .center()
-            .radius(18.0)
-            .fill(SURFACE)
-            .border(1.0, BORDER)
-            .child(mic_icon(MicState::Transcribing, TEXT_FAINT)),
+            .radius(10.0)
+            .fill(ACCENT)
+            .border(1.0, ACCENT)
+            .child(mic_icon(MicState::Transcribing, BG)),
     };
 
     let send_button = el()
@@ -665,6 +667,7 @@ fn composer(state: &AppState, column_w: f32) -> El {
         .center()
         .radius(10.0)
         .fill(ACCENT)
+        .border(1.0, ACCENT)
         .child(text("Send").font(TextStyle::new(12.5, 700.0)).color(BG))
         .on_press(|state: &mut AppState| crate::shell::app::submit(state));
 
