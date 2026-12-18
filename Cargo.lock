@@ -386,6 +386,7 @@ dependencies = [
  "hippocompass-services",
  "reqwest",
  "rune",
+ "rune-update",
  "serde_json",
  "tokio",
  "uuid",
@@ -1642,6 +1643,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-http"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488#8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488"
+
+[[package]]
 name = "rune-hunspell"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488#8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488"
@@ -1866,6 +1872,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-sha"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488#8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488"
+
+[[package]]
 name = "rune-shape"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488#8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488"
@@ -2049,6 +2060,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-update"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488#8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488"
+dependencies = [
+ "libc",
+ "rune-core",
+ "rune-http",
+ "rune-json",
+ "rune-objc",
+ "rune-sha",
+ "rune-win32",
+ "rune-zstd",
+]
+
+[[package]]
 name = "rune-vector"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488#8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488"
@@ -2135,6 +2161,11 @@ source = "git+https://github.com/anomalyco/rune?rev=8e9ef575167a56fb6a1b794a4e3f
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "rune-zstd"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488#8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488"
 
 [[package]]
 name = "rusqlite"

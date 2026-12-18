@@ -8,6 +8,8 @@ use hippocompass_core::{
     ChatEvent, ChatHistoryMessage, GraphResponse, ThoughtId, choose_initial_focus,
 };
 
+use crate::core::update::{self, UpdateAction, UpdatePhase, UpdateState};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MicState {
     Idle,
@@ -34,6 +36,8 @@ pub enum ServerMsg {
     MicState(MicState),
     Transcript(String),
     MicError(String),
+    Update(UpdateState),
+    UpdateError(String),
 }
 
 /// Side effects requested by the pure core.
@@ -45,6 +49,8 @@ pub enum Effect {
     FetchGraph,
     ClearDraft,
     AppendDraft(String),
+    CheckUpdate,
+    InstallUpdate,
 }
 
 /// Inputs accepted by the pure reducer.
@@ -55,6 +61,7 @@ pub enum UiEvent {
     UndoClicked { kind: String, id: i64 },
     MicClicked,
     FocusThought(ThoughtId),
+    UpdateChipClicked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +120,8 @@ pub struct CoreState {
     pub mic: MicState,
     pub busy: bool,
     pub local_seq: u64,
+    pub update: UpdateState,
+    pub manual_check_pending: bool,
 }
 
 impl Default for CoreState {
@@ -127,6 +136,8 @@ impl Default for CoreState {
             mic: MicState::Idle,
             busy: false,
             local_seq: 0,
+            update: UpdateState::default(),
+            manual_check_pending: false,
         }
     }
 }
@@ -168,6 +179,33 @@ pub fn update(mut state: CoreState, event: UiEvent) -> (CoreState, Vec<Effect>) 
         UiEvent::FocusThought(id) => {
             if state.graph.thoughts.iter().any(|thought| thought.id == id) {
                 state.active = Some(id);
+            }
+        }
+        UiEvent::UpdateChipClicked => {
+            let Some(chip) = update::update_chip(&state.update, state.manual_check_pending) else {
+                return (state, effects);
+            };
+            match chip.action {
+                UpdateAction::Check => {
+                    if !matches!(
+                        state.update.phase,
+                        UpdatePhase::Checking
+                            | UpdatePhase::Downloading
+                            | UpdatePhase::Installing(_)
+                    ) {
+                        state.manual_check_pending = true;
+                        effects.push(Effect::CheckUpdate);
+                    }
+                }
+                UpdateAction::Install => {
+                    if matches!(
+                        state.update.phase,
+                        UpdatePhase::Ready(_) | UpdatePhase::DownloadRequired(_)
+                    ) {
+                        effects.push(Effect::InstallUpdate);
+                    }
+                }
+                UpdateAction::None => {}
             }
         }
         UiEvent::Server(message) => apply_server_msg(&mut state, message, &mut effects),
@@ -243,6 +281,54 @@ fn apply_server_msg(state: &mut CoreState, message: ServerMsg, effects: &mut Vec
             state.mic = MicState::Idle;
             state.items.push(Item::Notice {
                 text: message,
+                error: true,
+            });
+        }
+        ServerMsg::Update(update) => {
+            state.update = update;
+            if state.manual_check_pending {
+                match &state.update.phase {
+                    UpdatePhase::UpToDate => {
+                        state.manual_check_pending = false;
+                        state.items.push(Item::Notice {
+                            text: "Hippocompass is up to date.".to_owned(),
+                            error: false,
+                        });
+                    }
+                    UpdatePhase::Ready(version) => {
+                        state.manual_check_pending = false;
+                        state.items.push(Item::Notice {
+                            text: format!(
+                                "Update {version} is downloaded and verified. Restart to apply it."
+                            ),
+                            error: false,
+                        });
+                    }
+                    UpdatePhase::DownloadRequired(version) => {
+                        state.manual_check_pending = false;
+                        state.items.push(Item::Notice {
+                            text: format!(
+                                "Update {version} is available. Click Download to open it."
+                            ),
+                            error: false,
+                        });
+                    }
+                    UpdatePhase::Error(message) => {
+                        let message = message.clone();
+                        state.manual_check_pending = false;
+                        state.items.push(Item::Notice {
+                            text: format!("Update check failed: {message}"),
+                            error: true,
+                        });
+                    }
+                    UpdatePhase::Disabled => state.manual_check_pending = false,
+                    _ => {}
+                }
+            }
+        }
+        ServerMsg::UpdateError(message) => {
+            state.items.push(Item::Notice {
+                text: format!("Update failed: {message}"),
                 error: true,
             });
         }
@@ -614,5 +700,102 @@ mod tests {
         );
         let (_, effects) = update(state, UiEvent::MicClicked);
         assert!(effects.is_empty());
+    }
+
+    fn update_state(phase: UpdatePhase) -> UpdateState {
+        UpdateState {
+            phase,
+            current_version: "0.1.0".into(),
+            target_version: None,
+            progress_percent: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn update_chip_checks_and_reports_manual_result() {
+        let (state, _) = update(
+            CoreState::default(),
+            UiEvent::Server(ServerMsg::Update(update_state(UpdatePhase::Idle))),
+        );
+        let (state, effects) = update(state, UiEvent::UpdateChipClicked);
+        assert_eq!(effects, vec![Effect::CheckUpdate]);
+        assert!(state.manual_check_pending);
+
+        let (state, _) = update(
+            state,
+            UiEvent::Server(ServerMsg::Update(update_state(UpdatePhase::Checking))),
+        );
+        assert!(state.manual_check_pending);
+
+        let (state, _) = update(
+            state,
+            UiEvent::Server(ServerMsg::Update(update_state(UpdatePhase::UpToDate))),
+        );
+        assert!(!state.manual_check_pending);
+        assert!(matches!(
+            state.items.last(),
+            Some(Item::Notice { text, error: false }) if text == "Hippocompass is up to date."
+        ));
+    }
+
+    #[test]
+    fn ready_update_installs_on_click_and_manual_check_announces_it() {
+        let (state, effects) = update(
+            CoreState::default(),
+            UiEvent::Server(ServerMsg::Update(update_state(UpdatePhase::Ready(
+                "0.2.0".into(),
+            )))),
+        );
+        assert!(effects.is_empty());
+        let (state, effects) = update(state, UiEvent::UpdateChipClicked);
+        assert_eq!(effects, vec![Effect::InstallUpdate]);
+        assert!(state.items.is_empty());
+
+        let (mut manual, _) = update(
+            CoreState::default(),
+            UiEvent::Server(ServerMsg::Update(update_state(UpdatePhase::Idle))),
+        );
+        manual = update(manual, UiEvent::UpdateChipClicked).0;
+        let (manual, _) = update(
+            manual,
+            UiEvent::Server(ServerMsg::Update(update_state(UpdatePhase::Ready(
+                "0.2.0".into(),
+            )))),
+        );
+        assert!(!manual.manual_check_pending);
+        assert!(matches!(
+            manual.items.last(),
+            Some(Item::Notice { text, error: false }) if text.contains("0.2.0")
+        ));
+    }
+
+    #[test]
+    fn download_required_uses_install_action_and_errors_surface_for_manual_checks() {
+        let (state, _) = update(
+            CoreState::default(),
+            UiEvent::Server(ServerMsg::Update(update_state(
+                UpdatePhase::DownloadRequired("0.2.0".into()),
+            ))),
+        );
+        let (_, effects) = update(state, UiEvent::UpdateChipClicked);
+        assert_eq!(effects, vec![Effect::InstallUpdate]);
+
+        let (state, _) = update(
+            CoreState::default(),
+            UiEvent::Server(ServerMsg::Update(update_state(UpdatePhase::Idle))),
+        );
+        let (state, _) = update(state, UiEvent::UpdateChipClicked);
+        let (state, _) = update(
+            state,
+            UiEvent::Server(ServerMsg::Update(update_state(UpdatePhase::Error(
+                "offline".into(),
+            )))),
+        );
+        assert!(!state.manual_check_pending);
+        assert!(matches!(
+            state.items.last(),
+            Some(Item::Notice { text, error: true }) if text.contains("offline")
+        ));
     }
 }

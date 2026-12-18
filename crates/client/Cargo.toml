@@ -13,6 +13,7 @@ hippocompass-core = { workspace = true }
 hippocompass-services = { workspace = true }
 
 rune = { workspace = true }
+rune-update = { workspace = true }
 
 serde_json = { workspace = true }
 reqwest = { workspace = true }

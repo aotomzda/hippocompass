@@ -4,3 +4,4 @@
 
 pub mod plex;
 pub mod state;
+pub mod update;

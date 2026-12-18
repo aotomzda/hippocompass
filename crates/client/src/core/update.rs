@@ -1,0 +1,203 @@
+//! Pure updater presentation state and decisions.
+//!
+//! The imperative shell runs the updater service (feed checks, verified download,
+//! staged replacement) and feeds snapshots in as [`crate::core::state::ServerMsg`].
+//! Everything here decides what the UI shows and which effect a click requests.
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdatePhase {
+    /// No updater runs in this build or install (source checkout, headless, package-managed).
+    Disabled,
+    Idle,
+    Checking,
+    Downloading,
+    UpToDate,
+    /// Another process already placed this version on disk.
+    Installed(String),
+    /// A verified update is staged and ready to install on restart.
+    Ready(String),
+    /// This install cannot self-replace; offer the download instead.
+    DownloadRequired(String),
+    Installing(String),
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateState {
+    pub phase: UpdatePhase,
+    pub current_version: String,
+    pub target_version: Option<String>,
+    pub progress_percent: Option<u8>,
+    pub error: Option<String>,
+}
+
+impl Default for UpdateState {
+    fn default() -> Self {
+        Self {
+            phase: UpdatePhase::Disabled,
+            current_version: String::new(),
+            target_version: None,
+            progress_percent: None,
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateTone {
+    Faint,
+    Accent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateAction {
+    None,
+    Check,
+    Install,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateChip {
+    pub label: String,
+    pub tone: UpdateTone,
+    pub action: UpdateAction,
+}
+
+fn version_chip(current: &str) -> UpdateChip {
+    let label = if current.is_empty() {
+        "Check updates".to_owned()
+    } else {
+        format!("v{current}")
+    };
+    UpdateChip {
+        label,
+        tone: UpdateTone::Faint,
+        action: UpdateAction::Check,
+    }
+}
+
+/// What the top bar shows for updates, and what clicking it does.
+///
+/// Mirrors OpenCode Desktop's titlebar update pill: only actionable states
+/// (ready / download required / in progress) are prominent; the resting state is
+/// the running version, which acts as a manual "check for updates" control.
+pub fn update_chip(state: &UpdateState, manual_check_pending: bool) -> Option<UpdateChip> {
+    use UpdatePhase::*;
+    match &state.phase {
+        Disabled => None,
+        Idle => Some(version_chip(&state.current_version)),
+        Checking if manual_check_pending => Some(UpdateChip {
+            label: "Checking for updates…".to_owned(),
+            tone: UpdateTone::Faint,
+            action: UpdateAction::None,
+        }),
+        Checking => Some(version_chip(&state.current_version)),
+        Downloading => {
+            let percent = state.progress_percent.unwrap_or(0);
+            let label = match &state.target_version {
+                Some(version) if !version.is_empty() => {
+                    format!("Updating {version} · {percent}%")
+                }
+                _ => format!("Updating… · {percent}%"),
+            };
+            Some(UpdateChip {
+                label,
+                tone: UpdateTone::Accent,
+                action: UpdateAction::None,
+            })
+        }
+        UpToDate => Some(UpdateChip {
+            label: "Up to date".to_owned(),
+            tone: UpdateTone::Faint,
+            action: UpdateAction::Check,
+        }),
+        Installed(version) => Some(UpdateChip {
+            label: format!("Update {version} installed · Restart"),
+            tone: UpdateTone::Accent,
+            action: UpdateAction::None,
+        }),
+        Ready(version) => Some(UpdateChip {
+            label: format!("Update {version} · Restart"),
+            tone: UpdateTone::Accent,
+            action: UpdateAction::Install,
+        }),
+        DownloadRequired(version) => Some(UpdateChip {
+            label: format!("Download {version}"),
+            tone: UpdateTone::Accent,
+            action: UpdateAction::Install,
+        }),
+        Installing(version) => Some(UpdateChip {
+            label: format!("Installing {version}…"),
+            tone: UpdateTone::Accent,
+            action: UpdateAction::None,
+        }),
+        Error(_) => Some(version_chip(&state.current_version)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use UpdatePhase::*;
+
+    fn state(phase: UpdatePhase) -> UpdateState {
+        UpdateState {
+            phase,
+            current_version: "0.1.0".to_owned(),
+            target_version: None,
+            progress_percent: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn disabled_shows_nothing_and_idle_offers_version_check() {
+        assert_eq!(update_chip(&state(Disabled), false), None);
+        let chip = update_chip(&state(Idle), false).unwrap();
+        assert_eq!(chip.label, "v0.1.0");
+        assert_eq!(chip.tone, UpdateTone::Faint);
+        assert_eq!(chip.action, UpdateAction::Check);
+    }
+
+    #[test]
+    fn ready_and_download_required_are_prominent_install_actions() {
+        let ready = update_chip(&state(Ready("0.2.0".into())), false).unwrap();
+        assert_eq!(ready.label, "Update 0.2.0 · Restart");
+        assert_eq!(ready.tone, UpdateTone::Accent);
+        assert_eq!(ready.action, UpdateAction::Install);
+
+        let download = update_chip(&state(DownloadRequired("0.2.0".into())), false).unwrap();
+        assert_eq!(download.label, "Download 0.2.0");
+        assert_eq!(download.action, UpdateAction::Install);
+    }
+
+    #[test]
+    fn progress_is_visible_and_not_clickable() {
+        let mut downloading = state(Downloading);
+        downloading.target_version = Some("0.2.0".into());
+        downloading.progress_percent = Some(42);
+        let chip = update_chip(&downloading, false).unwrap();
+        assert_eq!(chip.label, "Updating 0.2.0 · 42%");
+        assert_eq!(chip.action, UpdateAction::None);
+
+        let installing = update_chip(&state(Installing("0.2.0".into())), false).unwrap();
+        assert_eq!(installing.label, "Installing 0.2.0…");
+        assert_eq!(installing.action, UpdateAction::None);
+    }
+
+    #[test]
+    fn manual_check_is_only_emphasized_while_pending() {
+        let checking = state(Checking);
+        assert_eq!(update_chip(&checking, false).unwrap().label, "v0.1.0");
+        let manual = update_chip(&checking, true).unwrap();
+        assert_eq!(manual.label, "Checking for updates…");
+        assert_eq!(manual.action, UpdateAction::None);
+    }
+
+    #[test]
+    fn automatic_errors_fall_back_to_version_chip() {
+        let chip = update_chip(&state(Error("offline".into())), false).unwrap();
+        assert_eq!(chip.label, "v0.1.0");
+        assert_eq!(chip.action, UpdateAction::Check);
+    }
+}

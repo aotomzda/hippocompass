@@ -282,7 +282,54 @@ and future services.
   tunneled requests alike (only static web assets, `/health`, login and pair
   redemption are public).
 
-### 6.2 PsychoScript boundaries
+### 6.2 Desktop client updates
+
+The Rune client uses the same self-update mechanism as OpenCode Desktop
+(`packages/desktop/features/updater`): the `rune-update` crate's background
+`UpdaterService` + platform backend + out-of-process `--apply-update` handoff.
+
+- **Background service:** on launch (after a 10 s delay) and every 10 minutes
+  the client checks its release feed. Source checkouts, headless runs, package
+  managers, and `HIPPOCOMPASS_DISABLE_AUTOUPDATE=1` disable it. The service runs
+  off the UI thread and wakes the Rune loop through its waker.
+- **Feed:** GitHub Releases `latest.json` (`releases/latest/download/latest.json`)
+  following Rune `schema: 1` (`app: hippocompass`, `artifact: client`,
+  `channel: stable`, `release.targets["linux-x64-zst"]` with relative `.tar.zst`
+  URL, size, and SHA-256). `packaging/build-client-release.sh <version> dist`
+  builds the versioned archive + `latest.json`; publishing both on a GitHub
+  Release (`gh release create "v<version>" dist/* --latest`) immediately makes
+  them the updater's feed (`releases/latest/download/latest.json`).
+- **Staging:** `rune-update` streams the `.tar.zst` into
+  `<data_dir>/updates`, enforces exact declared size + SHA-256, unpacks into a
+  private staging tree, runs the staged binary's `--version`
+  (`hippocompass <version> (stable)`) to verify identity, and persists the ready
+  receipt. TLS-only transport (`rune-update` `UreqTransport`) protects the
+  manifest; Ed25519 is left disabled like OpenCode's current trust config.
+- **Install/restart:** clicking **Update `<version>` · Restart** (or the
+  `install()` path via `install_with`) asks the service to hand off. On Linux
+  the running client spawns itself as `/proc/self/exe --apply-update ... --relaunch`,
+  then quits through `Tx::quit()`. The detached supervisor waits for the old
+  process, atomically exchanges the unpacked install directory
+  (`~/.local/lib/hippocompass`), starts the replacement with the original argv,
+  waits for the Rune handoff readiness bytes (`M` main entered, `G` gate, `R`
+  first frame), and rolls back if the new build fails before presenting.
+- **Install layout:** `hippocompass --install-linux [--prefix DIR] [--no-xdg]`
+  creates `<prefix>/bin/hippocompass` + `install.json` (default
+  `~/.local/lib/hippocompass`) and `~/.local/bin/hippocompass`. The existing
+  `hippocompass-launch` wrapper starts the server and execs that installed copy,
+  so updates survive relaunch; `--version` and `--uninstall-linux` are served
+  by the same early CLI hook before the Rune event loop starts.
+- **UI (functional core/imperative shell):**
+  - `crates/client/src/shell/updater.rs` configures the service/feed/store and
+    maps snapshots into pure `UpdateState` values.
+  - `crates/client/src/core/update.rs` decides the top-bar chip label, tone and
+    action (`v0.1.0` manual check, `Checking…`, `Updating 1.2%`,
+    `Update 0.2.0 · Restart`, `Download 0.2.0`, `Up to date`).
+  - `CoreState` tracks manual checks so only user-requested results (up to date,
+    staged/ready, failure) add transcript notices; automatic checks stay quiet
+    except for the ready pill.
+
+### 6.3 PsychoScript boundaries
 
 Both sides embed PsychoScript, with different jobs:
 
@@ -297,7 +344,7 @@ unless the host grants that capability. Card template scripts and user
 automation scripts are separate capability profiles (to be defined with the
 script store).
 
-### 6.3 Web UI and phone pairing
+### 6.4 Web UI and phone pairing
 
 - The server hosts a small dependency-free single-page web UI
   (`crates/server/web/`: `index.html`, `app.js`, `style.css`) with a strict CSP.
@@ -323,7 +370,7 @@ script store).
   `experimental.server.pair`) and automatic tunnel lifecycle management. For
   now routes are created by `pair --remote` and removed with the OpenTunnel CLI.
 
-### 6.4 Storage
+### 6.5 Storage
 
 Single SQLite file + media directory under the data dir
 (`~/.local/share/hippocompass/` by default, overridable with

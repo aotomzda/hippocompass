@@ -21,3 +21,6 @@
 # Local secrets / environment
 .env
 .env.*
+
+# Release output / local client install artifacts
+/dist/

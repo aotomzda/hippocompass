@@ -53,8 +53,8 @@ core modules have no runtime dependencies and are unit-tested directly.
 | `crates/core` (`hippocompass-core`) | Shared domain types, chat events, API DTOs, pure thought and graph rules |
 | `crates/server` (`hippocompass-server`) | Local daemon + pairing CLI: `core/` pure rules → `shell/` axum, SQLite/FTS5/sqlite-vec, event journal, OpenCode proxy, Voxtype transcription, web UI |
 | `crates/services` (`hippocompass-services`) | Endpoint config and launch specs for local services |
-| `crates/client` (`hippocompass-client`) | Rune desktop app: `core/` reducer + Plex geometry → `shell/` rendering, networking, recording |
-| `packaging/` | `.desktop` launcher for the Rune client, icon, install script |
+| `crates/client` (`hippocompass-client`) | Rune desktop app: `core/` reducer + Plex geometry → `shell/` rendering, networking, recording, updater |
+| `packaging/` | `.desktop` launcher, icon, install script, Linux client release/update-manifest builder |
 | `.opencode/` | Project-local OpenCode agent (`hippocompass`), subagents (`curator`, `librarian`, `tutor`, `sparring`, `researcher`), `hippocompass_*` tools plugin, and `hippocompass` skill |
 
 ## Quick start
@@ -144,18 +144,48 @@ Authentication is always on:
 ./target/debug/hippocompass-server pair --remote
 ```
 
-### Desktop launcher (Rune client)
+### Desktop launcher and client updates
 
 `packaging/install.sh` installs:
-- `~/.local/share/applications/hippocompass.desktop` (launches the Rune client)
-- `~/.local/bin/hippocompass-launch` (starts the local server if needed, then
-  `exec`s `target/release/hippocompass` or `target/debug/hippocompass`)
+- `~/.local/lib/hippocompass/bin/hippocompass` + `install.json` (unpacked
+  per-user client install managed by `rune-update`; `--install-linux`)
+- `~/.local/bin/hippocompass` (symlink to the installed client)
+- `~/.local/bin/hippocompass-launch` (starts the server if needed, then execs
+  the installed client; falls back to `target/{release,debug}/hippocompass`)
+- `~/.local/share/applications/hippocompass.desktop`
 - `~/.local/share/icons/hicolor/scalable/apps/hippocompass.svg`
 
 ```sh
-cargo build -p hippocompass-client
+cargo build --release -p hippocompass-client
 ./packaging/install.sh
 ```
+
+The Rune client self-updates **the same way OpenCode Desktop does**: it embeds
+the `rune-update` background service (the crate OpenCode ships), which checks
+the update feed shortly after launch and every 10 minutes, streams and verifies
+a `.tar.zst` (`size` + SHA-256) into a staging folder, validates the staged
+binary with `--version`, and installs via an out-of-process `--apply-update`
+helper that atomically swaps the install folder and relaunches.
+
+- **Feed:** GitHub Releases `latest.json`
+  (`https://github.com/aotomzda/hippocompass/releases/latest/download/latest.json`,
+  Rune `schema: 1`; artifact URL is relative to the manifest).
+- **UI:** the top bar shows the running version (`v0.1.0`) as a manual
+  **Check updates** control; a verified staged update appears as an amber
+  **Update `<version>` · Restart** pill, and downloading/installing show
+  progress. Install failures and manual check results appear as transcript
+  notices.
+- **Install layout:** self-update only runs from an installed copy
+  (`~/.local/lib/hippocompass`); `cargo run` from the repo and headless `--snap`
+  runs intentionally keep the updater disabled.
+- **Release:** `packaging/build-client-release.sh <version> dist` builds the
+  versioned release binary, emits `hippocompass-<version>-linux-<arch>.tar.zst`
+  and `latest.json`; publish both as assets of the latest GitHub Release with
+  `gh release create "v<version>" dist/* --title "Hippocompass v<version>" --notes "…" --latest`
+  (or upload them to an existing release with `gh release upload`).
+- **Dev feed override:** `HIPPOCOMPASS_UPDATE_FEED=http://127.0.0.1:<port>/latest.json`
+  works in debug builds (loopback HTTP); `HIPPOCOMPASS_DISABLE_AUTOUPDATE=1`
+  disables checks.
 
 ## HTTP API (scaffold)
 
@@ -191,6 +221,11 @@ cargo build -p hippocompass-client
 | `HIPPOCOMPASS_NO_DEMO` | unset | Set to `1` to skip seeding the demo graph |
 | `HIPPOCOMPASS_KOKORO_URL` | `http://127.0.0.1:8880/v1` | Kokoro TTS endpoint (planned) |
 | `HIPPOCOMPASS_EMBEDDING_URL` | `http://127.0.0.1:8890/v1` | EmbeddingGemma endpoint (planned) |
+| `HIPPOCOMPASS_DISABLE_AUTOUPDATE` | unset | Set to `1`/`true` to disable client update checks |
+| `HIPPOCOMPASS_UPDATE_FEED` | GitHub Releases `latest.json` | Override the client update manifest URL (debug loopback HTTP allowed) |
+| `HIPPOCOMPASS_UPDATE_INITIAL_DELAY_MS` | `10000` | Delay before the first background update check |
+| `HIPPOCOMPASS_UPDATE_AUTO_INSTALL_ON_READY` | unset | Set to `1` to install a staged update automatically (testing) |
+| `HIPPOCOMPASS_VERSION` / `HIPPOCOMPASS_BUILD_CHANNEL` | crate version / `stable` | Compile-time identity embedded in release builds |
 
 ## Pinned dependencies
 

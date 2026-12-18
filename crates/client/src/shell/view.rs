@@ -10,6 +10,7 @@ use rune::{
 
 use crate::core::plex;
 use crate::core::state::{ActionCard, Activity, ActivityStatus, Item, Message, MicState, Role};
+use crate::core::update::{self, UpdateAction, UpdateTone};
 use crate::shell::app::AppState;
 
 const TOP_H: f32 = 50.0;
@@ -162,7 +163,32 @@ fn top_bar(state: &AppState, width: f32) -> El {
                 .color(TEXT_FAINT),
         );
     }
-    bar = bar.child(el().grow(1.0)).child(
+    bar = bar.child(el().grow(1.0));
+    if let Some(chip) = update::update_chip(&state.core.update, state.core.manual_check_pending) {
+        let accent = chip.tone == UpdateTone::Accent;
+        let chip_color = match chip.tone {
+            UpdateTone::Faint => TEXT_FAINT,
+            UpdateTone::Accent => ACCENT,
+        };
+        let mut pill = el()
+            .key("update-chip")
+            .h(26.0)
+            .px(10.0)
+            .center()
+            .radius(999.0)
+            .fill(if accent { SURFACE2 } else { SURFACE })
+            .border(1.0, if accent { ACCENT_DIM } else { BORDER })
+            .child(
+                text(chip.label)
+                    .font(TextStyle::new(11.0, 600.0))
+                    .color(chip_color),
+            );
+        if chip.action != UpdateAction::None {
+            pill = pill.on_press(|state: &mut AppState| crate::shell::app::update_clicked(state));
+        }
+        bar = bar.child(pill);
+    }
+    bar = bar.child(
         text(status)
             .font(TextStyle::new(12.0, 550.0))
             .color(status_color),

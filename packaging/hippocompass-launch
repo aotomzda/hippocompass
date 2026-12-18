@@ -14,8 +14,14 @@ if [[ ! -d "$ROOT/crates/client" ]]; then
   fi
 fi
 
-CLIENT="$ROOT/target/release/hippocompass"
-[[ -x "$CLIENT" ]] || CLIENT="$ROOT/target/debug/hippocompass"
+# Prefer the unpacked user install (the self-updating copy installed by
+# packaging/install.sh via `hippocompass --install-linux`), falling back to a
+# source-checkout build for development.
+CLIENT="${HIPPOCOMPASS_CLIENT_BIN:-$HOME/.local/lib/hippocompass/bin/hippocompass}"
+if [[ ! -x "$CLIENT" ]]; then
+  CLIENT="$ROOT/target/release/hippocompass"
+  [[ -x "$CLIENT" ]] || CLIENT="$ROOT/target/debug/hippocompass"
+fi
 SERVER="$ROOT/target/release/hippocompass-server"
 [[ -x "$SERVER" ]] || SERVER="$ROOT/target/debug/hippocompass-server"
 

@@ -10,6 +10,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::core::state::{self, CoreState, Effect, ServerMsg, UiEvent};
 use crate::shell::backend::{self, BackendCommand};
+use crate::shell::updater::UpdaterHandle;
 use crate::shell::view;
 
 const WINDOW: (f32, f32) = (1280.0, 820.0);
@@ -23,6 +24,7 @@ pub struct AppState {
     msg_tx: Option<std::sync::mpsc::Sender<ServerMsg>>,
     waker_slot: Arc<Mutex<Option<Waker>>>,
     runtime_started: bool,
+    updater: Option<UpdaterHandle>,
 }
 
 fn init() -> AppState {
@@ -36,6 +38,7 @@ fn init() -> AppState {
         msg_tx: Some(msg_tx),
         waker_slot: Arc::new(Mutex::new(None)),
         runtime_started: false,
+        updater: None,
     }
 }
 
@@ -48,8 +51,11 @@ fn setup(state: &mut AppState, waker: Waker) {
         *slot = Some(waker.clone());
     }
     if let (Some(cmd_rx), Some(msg_tx)) = (state.cmd_rx.take(), state.msg_tx.take()) {
-        backend::spawn_runtime(cmd_rx, state.cmd_tx.clone(), msg_tx, waker);
+        backend::spawn_runtime(cmd_rx, state.cmd_tx.clone(), msg_tx, waker.clone());
     }
+    // Mirrors OpenCode Desktop: start the background self-updater off the UI
+    // path (headless snapshots and source/disabled builds get no updater).
+    state.updater = UpdaterHandle::start(waker);
 }
 
 fn poll(state: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
@@ -61,6 +67,20 @@ fn poll(state: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
                 changed = true;
             }
             Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+        }
+    }
+    let update_poll = state.updater.as_mut().map(|updater| updater.poll(tx));
+    if let Some(polled) = update_poll {
+        if let Some(update) = polled.state {
+            dispatch(state, UiEvent::Server(ServerMsg::Update(update)));
+            changed = true;
+        }
+        if let Some(error) = polled.apply_error {
+            dispatch(state, UiEvent::Server(ServerMsg::UpdateError(error)));
+            changed = true;
+        }
+        if polled.handoff_quit {
+            changed = true;
         }
     }
     if changed {
@@ -99,6 +119,16 @@ fn apply_effects(state: &mut AppState, effects: Vec<Effect>) {
                 let next = state::append_draft(&state.draft.text, &text);
                 state.draft = TextEdit::new(next);
             }
+            Effect::CheckUpdate => {
+                if let Some(updater) = state.updater.as_mut() {
+                    updater.check();
+                }
+            }
+            Effect::InstallUpdate => {
+                if let Some(updater) = state.updater.as_mut() {
+                    updater.install();
+                }
+            }
         }
     }
 }
@@ -118,6 +148,10 @@ pub fn toggle_mic(state: &mut AppState) {
 
 pub fn focus_thought(state: &mut AppState, id: ThoughtId) {
     dispatch(state, UiEvent::FocusThought(id));
+}
+
+pub fn update_clicked(state: &mut AppState) {
+    dispatch(state, UiEvent::UpdateChipClicked);
 }
 
 pub fn run() {

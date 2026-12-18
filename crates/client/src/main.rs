@@ -12,5 +12,11 @@ mod core;
 mod shell;
 
 fn main() {
+    if shell::updater::handle_cli() {
+        return;
+    }
+    // Rune update handoff: tell a waiting `--apply-update` supervisor this new
+    // process entered main (the first visible frame signals full readiness).
+    rune::handoff::enter_if_not_yet_with_legacy(Some("HIPPOCOMPASS_UPDATE"));
     shell::app::run();
 }
