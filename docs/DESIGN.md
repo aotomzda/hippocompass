@@ -246,9 +246,9 @@ Both runtime crates are split into `src/core/` (pure) and `src/shell/`
 - **Client core (`crates/client/src/core/`):** `update(CoreState, UiEvent) ->
   (CoreState, Vec<Effect>)` reducer for transcript/activity/action-card/mic/
   update state, transcript formatting helpers, chat presentation rules
-  (`chat.rs`: centered column width, user-bubble cap, role formats, composer
-  hints), update-chip rules, and deterministic Plex layout geometry. No Rune
-  widgets, networking, threads, or filesystem.
+  (`chat.rs`: centered column width, user-bubble cap, role formats), update-chip
+  rules, and deterministic Plex layout geometry. No Rune widgets, networking,
+  threads, or filesystem.
 - **Client shell (`crates/client/src/shell/`):** Rune view rendering, shared
   theme tokens, a thin Markdown adapter around Rune's reusable
   `rune-kit::Markdown` component (no hand-written Markdown parser/renderer),

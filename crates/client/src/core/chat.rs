@@ -5,7 +5,7 @@
 //! `rune-kit`'s reusable `Markdown` component (the same renderer OpenCode uses)
 //! instead of implementing Markdown in this repo.
 
-use crate::core::state::{Message, MicState, Role};
+use crate::core::state::{Message, Role};
 
 /// Readable maximum width of the centered transcript/composer column.
 pub const TRANSCRIPT_MAX_WIDTH: f32 = 780.0;
@@ -56,37 +56,6 @@ pub fn assistant_text(message: &Message) -> Option<&str> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HintTone {
-    Faint,
-    Accent,
-    Dim,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ComposerHint {
-    pub text: &'static str,
-    pub tone: HintTone,
-}
-
-/// Voice guidance shown under the composer, keyed by microphone state.
-pub fn composer_hint(mic: MicState) -> ComposerHint {
-    match mic {
-        MicState::Idle => ComposerHint {
-            text: "Mic records a voice clip; click again to stop. The transcript lands here — Send stays separate.",
-            tone: HintTone::Faint,
-        },
-        MicState::Recording => ComposerHint {
-            text: "Recording… click the mic to stop and transcribe.",
-            tone: HintTone::Accent,
-        },
-        MicState::Transcribing => ComposerHint {
-            text: "Transcribing with Voxtype…",
-            tone: HintTone::Dim,
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,17 +98,5 @@ mod tests {
             ..streaming
         };
         assert_eq!(assistant_text(&filled), Some("Hello"));
-    }
-
-    #[test]
-    fn composer_hint_tracks_mic_state() {
-        assert_eq!(composer_hint(MicState::Idle).tone, HintTone::Faint);
-        assert_eq!(composer_hint(MicState::Recording).tone, HintTone::Accent);
-        assert_eq!(composer_hint(MicState::Transcribing).tone, HintTone::Dim);
-        assert!(
-            composer_hint(MicState::Recording)
-                .text
-                .contains("Recording")
-        );
     }
 }

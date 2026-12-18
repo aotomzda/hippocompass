@@ -8,7 +8,7 @@ use rune::{
     Color, Cx, El, LineCap, ScrollSpec, Shape, TextStyle, canvas, col, el, row, text, text_input,
 };
 
-use crate::core::chat::{self, HintTone, MessageFormat};
+use crate::core::chat::{self, MessageFormat};
 use crate::core::plex;
 use crate::core::state::{ActionCard, Activity, ActivityStatus, Item, Message, MicState};
 use crate::core::update::{self, UpdateAction, UpdateTone};
@@ -173,27 +173,6 @@ fn plex_panel(state: &AppState, panel_w: f32, panel_h: f32, portrait: bool) -> E
     };
     let mut panel = panel.fill(BG).border(1.0, BORDER);
 
-    panel = panel.child(
-        row()
-            .key("plex-header")
-            .absolute(18.0, 14.0)
-            .gap(8.0)
-            .child(
-                text("PLEX")
-                    .font(TextStyle::new(11.0, 700.0))
-                    .color(TEXT_FAINT),
-            )
-            .child(
-                text(if panel_w >= 520.0 {
-                    "focus-centered graph"
-                } else {
-                    "focus graph"
-                })
-                .font(TextStyle::new(11.0, 450.0))
-                .color(TEXT_FAINT),
-            ),
-    );
-
     if layout.active_id.is_none() {
         return panel.child(
             col()
@@ -286,19 +265,6 @@ fn plex_panel(state: &AppState, panel_w: f32, panel_h: f32, portrait: bool) -> E
             node.jump_related,
         ));
     }
-
-    let legend = if panel_w >= 540.0 {
-        "parents top · children bottom · amber = parallel jump · click a thought to focus"
-    } else {
-        "parents top · children bottom · amber = jump"
-    };
-    panel = panel.child(
-        text(legend)
-            .key("plex-legend")
-            .absolute(18.0, (panel_h - 28.0).max(0.0))
-            .font(TextStyle::new(10.5, 450.0))
-            .color(TEXT_FAINT),
-    );
 
     panel
 }
@@ -674,13 +640,6 @@ fn composer(state: &AppState, column_w: f32) -> El {
         .child(text("Send").font(TextStyle::new(12.5, 700.0)).color(BG))
         .on_press(|state: &mut AppState| crate::shell::app::submit(state));
 
-    let hint = chat::composer_hint(state.core.mic);
-    let hint_color = match hint.tone {
-        HintTone::Faint => TEXT_FAINT,
-        HintTone::Accent => ACCENT,
-        HintTone::Dim => TEXT_DIM,
-    };
-
     row()
         .key("composer-shell")
         .w_full()
@@ -690,40 +649,29 @@ fn composer(state: &AppState, column_w: f32) -> El {
         .pb(12.0)
         .fill(BG)
         .child(
-            col()
-                .key("composer-column")
-                .w(column_w)
-                .gap(6.0)
-                .child(
-                    col()
-                        .key("composer-card")
-                        .w_full()
-                        .gap(8.0)
-                        .px(14.0)
-                        .pt(12.0)
-                        .pb(10.0)
-                        .radius(18.0)
-                        .fill(SURFACE)
-                        .border(1.0, BORDER)
-                        .child(input)
-                        .child(
-                            row()
-                                .key("composer-row")
-                                .w_full()
-                                .gap(8.0)
-                                .items_center()
-                                .child(mic_button)
-                                .child(el().grow(1.0))
-                                .child(send_button),
-                        ),
-                )
-                .child(
-                    text(hint.text)
-                        .key("composer-hint")
-                        .font(TextStyle::new(10.5, 450.0))
-                        .color(hint_color)
-                        .wrap(),
-                ),
+            col().key("composer-column").w(column_w).child(
+                col()
+                    .key("composer-card")
+                    .w_full()
+                    .gap(8.0)
+                    .px(14.0)
+                    .pt(12.0)
+                    .pb(10.0)
+                    .radius(18.0)
+                    .fill(SURFACE)
+                    .border(1.0, BORDER)
+                    .child(input)
+                    .child(
+                        row()
+                            .key("composer-row")
+                            .w_full()
+                            .gap(8.0)
+                            .items_center()
+                            .child(mic_button)
+                            .child(el().grow(1.0))
+                            .child(send_button),
+                    ),
+            ),
         )
 }
 
