@@ -291,12 +291,13 @@ mod imp {
                 Some(quit_requester),
                 Some(waker),
             );
-            let last_state = map_snapshot(service.snapshot());
+            // Start from our default (`Disabled`) so the first poll publishes
+            // the service's initial `Idle`/`Disabled` snapshot to the UI.
             Some(Self {
                 service,
                 pending_check: None,
                 pending_install: None,
-                last_state,
+                last_state: UpdateState::default(),
             })
         }
 

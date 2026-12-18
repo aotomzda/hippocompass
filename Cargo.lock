@@ -386,6 +386,7 @@ dependencies = [
  "hippocompass-services",
  "reqwest",
  "rune",
+ "rune-kit",
  "rune-update",
  "serde_json",
  "tokio",
@@ -1604,6 +1605,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-headless"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488#8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488"
+dependencies = [
+ "rune",
+]
+
+[[package]]
 name = "rune-host"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488#8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488"
@@ -1687,8 +1696,34 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488#8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488"
 
 [[package]]
+name = "rune-kit"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488#8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488"
+dependencies = [
+ "rune-kit-core",
+]
+
+[[package]]
+name = "rune-kit-core"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488#8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488"
+dependencies = [
+ "procwatch",
+ "rune",
+ "rune-headless",
+ "rune-markdown",
+ "rune-motion",
+ "rune-unicode",
+]
+
+[[package]]
 name = "rune-layout"
 version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488#8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488"
+
+[[package]]
+name = "rune-markdown"
+version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488#8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488"
 
 [[package]]

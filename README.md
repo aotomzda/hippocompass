@@ -36,7 +36,8 @@ Both the server and the Rune client follow **functional core, imperative shell**
   rendering types. This covers thought/link validation, graph traversal and
   classification, undo mapping, action-card construction, auth token/cookie
   decisions, OpenCode event translation, Voxtype output parsing, the demo graph
-  spec, and (in the client) the reducer, transcript state, and Plex geometry.
+  spec, and (in the client) the reducer, transcript state, update presentation,
+  chat layout rules, and Plex geometry.
 - **Imperative shell (`shell/`)** — adapters that gather input, call the pure
   core, and execute returned decisions/effects: axum HTTP/SSE handlers, SQLite
   repository and migrations, filesystem secrets, OpenCode/Voxtype HTTP and
@@ -53,7 +54,7 @@ core modules have no runtime dependencies and are unit-tested directly.
 | `crates/core` (`hippocompass-core`) | Shared domain types, chat events, API DTOs, pure thought and graph rules |
 | `crates/server` (`hippocompass-server`) | Local daemon + pairing CLI: `core/` pure rules → `shell/` axum, SQLite/FTS5/sqlite-vec, event journal, OpenCode proxy, Voxtype transcription, web UI |
 | `crates/services` (`hippocompass-services`) | Endpoint config and launch specs for local services |
-| `crates/client` (`hippocompass-client`) | Rune desktop app: `core/` reducer + Plex geometry → `shell/` rendering, networking, recording, updater |
+| `crates/client` (`hippocompass-client`) | Rune desktop app: `core/` reducer + chat/Plex layout → `shell/` rendering (reusing `rune-kit::Markdown`), networking, recording, updater |
 | `packaging/` | `.desktop` launcher, icon, install script, Linux client release/update-manifest builder |
 | `.opencode/` | Project-local OpenCode agent (`hippocompass`), subagents (`curator`, `librarian`, `tutor`, `sparring`, `researcher`), `hippocompass_*` tools plugin, and `hippocompass` skill |
 
@@ -94,13 +95,18 @@ cargo run -p hippocompass-client -- --snap /tmp/hippocompass-ui.png
   above the focused thought, children below it (grey hierarchy links), and
   parallel jumps stay horizontal beside it (subtle amber links). Click any
   neighbor to refocus.
-- **Right — Conversation:** OpenCode-style transcript streaming through the
-  Hippocompass server proxy; inline activity blocks for subagent/tool work and
-  inline action cards with **Undo** for graph mutations.
-- **Composer:** text input + Send + mic button. Click the mic to start a voice
-  clip, click again to stop; the clip is sent to Hippocompass → Voxtype and the
-  transcript lands in the composer. Send stays separate, so you can stage
-  several clips before sending.
+- **Right — Conversation:** OpenCode-style Markdown chat (reusing Rune's
+  `rune-kit::Markdown` renderer — the same component OpenCode Desktop uses;
+  no custom Markdown implementation here). Assistant replies render Markdown
+  directly on the canvas with no name label; user messages are compact,
+  right-aligned bubbles. The transcript and composer sit in a centered,
+  readable-width column. Inline activity blocks cover subagent/tool work and
+  inline action cards offer **Undo** for graph mutations.
+- **Composer:** rounded composer card with the text input on top and controls
+  below: mic button + Send. Click the mic to start a voice clip, click again to
+  stop; the clip is sent to Hippocompass → Voxtype and the transcript lands in
+  the composer. Send stays separate, so you can stage several clips before
+  sending.
 - **Demo graph:** `Language → English / Japanese`, `Vocabulary → apple`,
   `語彙 → りんご`, jump links `apple ↔ りんご` and `Vocabulary ↔ 語彙`. Disable
   auto-seeding with `HIPPOCOMPASS_NO_DEMO=1`.
@@ -234,3 +240,48 @@ Rune is pre-release; it is pinned to a `dev` revision in the workspace
 workspace pins so both sides share one version. Bump them together and verify
 with `cargo check --workspace` (and Rune's `scripts/check_rune_pins.py` if
 patches change).
+
+## Credits & tools
+
+Hippocompass stands on these projects and local tools:
+
+- **[Rune](https://github.com/anomalyco/rune)** — native GPU-rendered Rust UI
+  framework and runtime. We reuse Rune's **`rune-kit::Markdown`** component for
+  conversation Markdown rendering (the same renderer OpenCode Desktop uses)
+  and Rune's **`rune-update`** crate for verified client self-updates.
+- **[OpenCode](https://github.com/anomalyco/opencode)** — local LLM server and
+  agent runtime used as the chat backend, through project-local agents,
+  subagents, tools, and skills (model: `opencode-go/beam-contributor`). Its
+  chat UI and `rune-update`-based desktop updater were the reference for our
+  chat layout, Markdown presentation, and client-update architecture.
+- **[PsychoScript](https://github.com/anomalyco/psychoscript)** — confined,
+  resumable JavaScript interpreter embedded for future card templates,
+  automation, study rules, and hooks.
+- **[Voxtype](https://github.com/peteonrails/voxtype)** — local push-to-talk
+  speech-to-text; the server runs `voxtype transcribe` for voice clips.
+- **[PipeWire](https://pipewire.org/) (`pw-record`)** — microphone capture for
+  in-app voice clips.
+- **[SQLite](https://sqlite.org/)**, **FTS5**, and
+  **[sqlite-vec](https://github.com/asg017/sqlite-vec)** — authoritative
+  storage, full-text search, append-only event journal, and vector index.
+- **[OpenTunnel](https://github.com/anomalyco/opentunnel)** — encrypted remote
+  route used by `hippocompass-server pair --remote` for phone testing.
+- **Kokoro TTS** ([hexgrad/kokoro](https://github.com/hexgrad/kokoro)) —
+  planned/configured OpenAI-compatible local read-aloud service
+  (`/v1/audio/speech`).
+- **EmbeddingGemma** — planned/configured local embeddings service
+  (`/v1/embeddings`, 768-d vectors) for semantic search and suggested grading.
+- **Product inspiration:** [TheBrain](https://thebrain.com/) (associative
+  focus-centered Plex) and [Anki](https://apps.ankiweb.net/) (spaced
+  repetition).
+- **Rust crates:** [axum](https://github.com/tokio-rs/axum),
+  [Tokio](https://tokio.rs/) / [tokio-stream](https://docs.rs/tokio-stream/),
+  [reqwest](https://github.com/seanmonstar/reqwest),
+  [Serde](https://serde.rs/), [rusqlite](https://github.com/rusqlite/rusqlite),
+  [thiserror](https://github.com/dtolnay/thiserror),
+  [base64](https://github.com/marshallpierce/rust-base64),
+  [RustCrypto HMAC](https://github.com/RustCrypto/MACs) /
+  [SHA-2](https://github.com/RustCrypto/hashes),
+  [uuid](https://github.com/uuid-rs/uuid), and Rune's workspace crates.
+- **Build & release tools:** Rust/Cargo, `tar`, `zstd`, Git, GitHub Releases,
+  and the GitHub CLI (`gh`).

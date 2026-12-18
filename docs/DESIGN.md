@@ -244,12 +244,17 @@ Both runtime crates are split into `src/core/` (pure) and `src/shell/`
   OpenCode HTTP/SSE client and background bridge, Voxtype subprocess wrapper,
   and event broadcast channels.
 - **Client core (`crates/client/src/core/`):** `update(CoreState, UiEvent) ->
-  (CoreState, Vec<Effect>)` reducer for transcript/activity/action-card/mic
-  state, transcript formatting helpers, and deterministic Plex layout geometry.
-  No Rune widgets, networking, threads, or filesystem.
-- **Client shell (`crates/client/src/shell/`):** Rune view rendering, runtime
-  state and `TextEdit`, effect execution, background Tokio HTTP/SSE runtime,
-  `pw-record` recording, and audio upload to the Hippocompass server.
+  (CoreState, Vec<Effect>)` reducer for transcript/activity/action-card/mic/
+  update state, transcript formatting helpers, chat presentation rules
+  (`chat.rs`: centered column width, user-bubble cap, role formats, composer
+  hints), update-chip rules, and deterministic Plex layout geometry. No Rune
+  widgets, networking, threads, or filesystem.
+- **Client shell (`crates/client/src/shell/`):** Rune view rendering, shared
+  theme tokens, a thin Markdown adapter around Rune's reusable
+  `rune-kit::Markdown` component (no hand-written Markdown parser/renderer),
+  runtime state and `TextEdit`, effect execution, background Tokio HTTP/SSE
+  runtime, `pw-record` recording, audio upload to the Hippocompass server, and
+  the `rune-update` self-update integration.
 
 Shared DTOs and pure thought/graph rules live in `crates/core` and are reused by
 both cores. The server remains the only process that talks to OpenCode, Voxtype,
@@ -529,9 +534,24 @@ the clients talk to and fans out to OpenCode, Voxtype, and future services.
   **parallel jumps horizontal beside the active thought** (muted amber links).
   Neighbors are laid out in rows within the panel dimensions; clicking a
   neighbor refocuses. Data from `/api/graph`.
-- **Conversation** (OpenCode-style transcript): streaming assistant text,
-  inline activity blocks for tool/subagent calls, inline action cards with Undo,
-  composer with Send and a mic button.
+- **Conversation** (OpenCode-aligned transcript):
+  - Markdown is rendered with **`rune-kit::Markdown`**, the same reusable Rune
+    component OpenCode Desktop uses; Hippocompass does not reimplement
+    Markdown parsing or layout. `shell/markdown.rs` only maps the OLED palette
+    to `MarkdownStyle` and builds the element.
+  - Assistant replies render as Markdown directly on the black canvas with no
+    name label; user messages are compact, right-aligned rounded bubbles with
+    compact Markdown (matching OpenCode's chat layout).
+  - Transcript and composer share a centered, readable-width column
+    (`core/chat.rs` pure geometry), instead of full-width lines.
+  - Inline activity blocks cover tool/subagent calls and inline action cards
+    offer Undo for graph mutations.
+  - The composer is a rounded card with the input above a controls row (mic +
+    **Send**). Mic and Send remain separate by product requirement: click mic
+    to record, click again to stop; the Voxtype transcript lands in the
+    composer, and Send submits when ready. OpenCode's `/` command and `@`
+    context pickers, mode/model selectors in the composer, and attach button
+    are intentionally not faked; the active model is shown in the top bar.
 - **Voice interaction**: click mic to record, click again to stop; clip uploads
   through Hippocompass to Voxtype; transcript is appended to the composer;
   Send stays separate so several voice clips can be staged.

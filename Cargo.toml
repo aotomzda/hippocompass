@@ -33,3 +33,5 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "8e9ef575167a56fb6a1b7
 psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "8e22e3f360341c831c7483b6fa3589da310fd180" }
 # Self-updater runtime used by the desktop client (same crate OpenCode Desktop uses).
 rune-update = { git = "https://github.com/anomalyco/rune", rev = "8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488", default-features = false, features = ["in-app", "tar-zst", "net"] }
+# Reuse Rune's Markdown component (the same `rune-kit::Markdown` OpenCode renders chats with).
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "8e9ef575167a56fb6a1b794a4e3fa7e7a3b65488", default-features = false, features = ["markdown"] }

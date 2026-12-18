@@ -8,89 +8,13 @@ use rune::{
     Color, Cx, El, LineCap, ScrollSpec, Shape, TextStyle, canvas, col, el, row, text, text_input,
 };
 
+use crate::core::chat::{self, HintTone, MessageFormat};
 use crate::core::plex;
-use crate::core::state::{ActionCard, Activity, ActivityStatus, Item, Message, MicState, Role};
+use crate::core::state::{ActionCard, Activity, ActivityStatus, Item, Message, MicState};
 use crate::core::update::{self, UpdateAction, UpdateTone};
 use crate::shell::app::AppState;
-
-const TOP_H: f32 = 50.0;
-const MODEL_LABEL: &str = "beam-contributor · free";
-
-// Rune colors are linear; these values target OLED-friendly sRGB tones:
-// pure black canvas, very dark lifted surfaces, light-grey (never white) text,
-// and a restrained warm-amber accent.
-const BG: Color = Color {
-    r: 0.0,
-    g: 0.0,
-    b: 0.0,
-    a: 1.0,
-}; // pure black #000
-const SURFACE: Color = Color {
-    r: 0.0035,
-    g: 0.0035,
-    b: 0.0048,
-    a: 1.0,
-}; // ~#0C0C10
-const SURFACE2: Color = Color {
-    r: 0.0065,
-    g: 0.0062,
-    b: 0.0088,
-    a: 1.0,
-}; // ~#14141A
-const BORDER: Color = Color {
-    r: 0.016,
-    g: 0.015,
-    b: 0.021,
-    a: 1.0,
-}; // ~#24232B
-const TEXT: Color = Color {
-    r: 0.58,
-    g: 0.57,
-    b: 0.64,
-    a: 1.0,
-}; // light grey, not white
-const TEXT_DIM: Color = Color {
-    r: 0.31,
-    g: 0.30,
-    b: 0.36,
-    a: 1.0,
-};
-const TEXT_FAINT: Color = Color {
-    r: 0.15,
-    g: 0.14,
-    b: 0.185,
-    a: 1.0,
-};
-const ACCENT: Color = Color {
-    r: 0.456,
-    g: 0.283,
-    b: 0.078,
-    a: 1.0,
-}; // muted amber/gold
-const ACCENT_DIM: Color = Color {
-    r: 0.14,
-    g: 0.09,
-    b: 0.035,
-    a: 1.0,
-};
-const LINK_CHILD: Color = Color {
-    r: 0.024,
-    g: 0.023,
-    b: 0.034,
-    a: 1.0,
-};
-const ERROR: Color = Color {
-    r: 0.48,
-    g: 0.15,
-    b: 0.15,
-    a: 1.0,
-};
-const OK: Color = Color {
-    r: 0.21,
-    g: 0.34,
-    b: 0.25,
-    a: 1.0,
-};
+use crate::shell::markdown;
+use crate::shell::theme::*;
 
 pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let (win_w, win_h) = cx.window_size();
@@ -107,7 +31,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             .min_h(0.0)
             .gap(0.0)
             .child(plex_panel(state, win_w, main_h / 2.0, true))
-            .child(chat_panel(state, true))
+            .child(chat_panel(state, win_w, true))
     } else {
         row()
             .key("main")
@@ -117,7 +41,7 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             .min_h(0.0)
             .gap(0.0)
             .child(plex_panel(state, win_w / 2.0, main_h, false))
-            .child(chat_panel(state, false))
+            .child(chat_panel(state, win_w / 2.0, false))
     };
     col()
         .key("root")
@@ -372,42 +296,22 @@ fn thought_node(thought: &Thought, cx: f32, cy: f32, active: bool, jump_related:
     node
 }
 
-fn chat_panel(state: &AppState, portrait: bool) -> El {
-    let header = row()
-        .key("chat-header")
-        .w_full()
-        .h(44.0)
-        .px(18.0)
-        .gap(8.0)
-        .fill(BG)
-        .child(
-            text("CONVERSATION")
-                .font(TextStyle::new(11.0, 700.0))
-                .color(TEXT_FAINT),
-        )
-        .child(el().grow(1.0))
-        .child(
-            text(if state.core.busy {
-                "thinking…"
-            } else {
-                "OpenCode proxy · live"
-            })
-            .font(TextStyle::new(11.0, 500.0))
-            .color(if state.core.busy { ACCENT } else { TEXT_FAINT }),
-        );
+fn chat_panel(state: &AppState, panel_w: f32, portrait: bool) -> El {
+    let column_w = chat::column_width(panel_w);
+    let bubble_max = chat::bubble_max_width(column_w);
+    let assistant_style = markdown::assistant_style(column_w);
+    // Markdown wraps inside the bubble's padded content box.
+    let user_style = markdown::user_style((bubble_max - 28.0).max(120.0));
 
-    let mut transcript = col()
-        .key("transcript")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(14.0)
-        .px(18.0)
-        .py(14.0)
-        .scroll(ScrollSpec::stick_bottom());
+    let mut content = col()
+        .key("transcript-content")
+        .w(column_w)
+        .gap(16.0)
+        .pt(18.0)
+        .pb(10.0);
 
     if state.core.items.is_empty() {
-        transcript = transcript.child(
+        content = content.child(
             col()
                 .key("transcript-intro")
                 .gap(6.0)
@@ -426,10 +330,30 @@ fn chat_panel(state: &AppState, portrait: bool) -> El {
     }
 
     for (index, item) in state.core.items.iter().enumerate() {
-        transcript = transcript.child(render_item(index, item));
+        content = content.child(render_item(
+            index,
+            item,
+            &assistant_style,
+            &user_style,
+            bubble_max,
+        ));
     }
 
-    let composer = composer(state);
+    let transcript = col()
+        .key("transcript")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::stick_bottom())
+        .child(
+            row()
+                .key("transcript-center")
+                .w_full()
+                .justify_center()
+                .child(content),
+        );
+
+    let composer = composer(state, column_w);
 
     let panel = if portrait {
         col().key("chat").w_full().h(0.0).grow(1.0).min_h(0.0)
@@ -440,14 +364,21 @@ fn chat_panel(state: &AppState, portrait: bool) -> El {
         .gap(0.0)
         .fill(BG)
         .border(1.0, BORDER)
-        .child(header)
         .child(transcript)
         .child(composer)
 }
 
-fn render_item(index: usize, item: &Item) -> El {
+fn render_item(
+    index: usize,
+    item: &Item,
+    assistant_style: &rune_kit::MarkdownStyle,
+    user_style: &rune_kit::MarkdownStyle,
+    bubble_max: f32,
+) -> El {
     match item {
-        Item::Message(message) => render_message(index, message),
+        Item::Message(message) => {
+            render_message(index, message, assistant_style, user_style, bubble_max)
+        }
         Item::Activity(activity) => render_activity(index, activity),
         Item::Action(card) => render_action(index, card),
         Item::Notice {
@@ -461,53 +392,47 @@ fn render_item(index: usize, item: &Item) -> El {
     }
 }
 
-fn render_message(index: usize, message: &Message) -> El {
-    match message.role {
-        Role::User => col()
-            .key(format!("msg-{index}"))
-            .w_full()
-            .gap(4.0)
-            .px(12.0)
-            .py(10.0)
-            .radius(10.0)
-            .fill(SURFACE)
-            .border(1.0, BORDER)
-            .child(
-                text("YOU")
-                    .font(TextStyle::new(10.0, 700.0))
-                    .color(TEXT_FAINT),
-            )
-            .child(
-                text(message.text.clone())
-                    .font(type_::BODY)
-                    .color(TEXT)
-                    .wrap(),
-            ),
-        Role::Assistant => {
-            if message.text.is_empty() && !message.streaming {
-                return el().key(format!("msg-{index}")).size(0.0, 0.0);
-            }
-            let mut block = col().key(format!("msg-{index}")).w_full().gap(4.0).child(
-                row().gap(6.0).child(
-                    text("HIPPOCOMPASS")
-                        .font(TextStyle::new(10.0, 700.0))
-                        .color(ACCENT_DIM),
-                ),
-            );
-            let body = if message.text.is_empty() {
-                "…".to_owned()
-            } else {
-                message.text.clone()
+fn render_message(
+    index: usize,
+    message: &Message,
+    assistant_style: &rune_kit::MarkdownStyle,
+    user_style: &rune_kit::MarkdownStyle,
+    bubble_max: f32,
+) -> El {
+    match chat::message_format(message.role) {
+        MessageFormat::UserBubble => {
+            let bubble = col()
+                .key(format!("msg-{index}"))
+                .max_w(bubble_max)
+                .shrink()
+                .px(14.0)
+                .py(10.0)
+                .radius(14.0)
+                .fill(SURFACE2)
+                .child(markdown::user_message(
+                    format!("md-{index}"),
+                    &message.text,
+                    user_style,
+                ));
+            row()
+                .key(format!("msg-row-{index}"))
+                .w_full()
+                .justify_end()
+                .child(bubble)
+        }
+        MessageFormat::AssistantPlain => {
+            let Some(body) = chat::assistant_text(message) else {
+                return el().key(format!("msg-row-{index}")).size(0.0, 0.0);
             };
-            block = block.child(text(body).font(type_::BODY).color(TEXT).wrap());
-            if message.streaming {
-                block = block.child(
-                    text("streaming…")
-                        .font(TextStyle::new(10.0, 450.0))
-                        .color(TEXT_FAINT),
-                );
-            }
-            block
+            col()
+                .key(format!("msg-row-{index}"))
+                .w_full()
+                .child(markdown::assistant_message(
+                    format!("md-{index}"),
+                    body,
+                    assistant_style,
+                    message.streaming,
+                ))
         }
     }
 }
@@ -638,45 +563,44 @@ fn render_action(index: usize, card: &ActionCard) -> El {
     block
 }
 
-fn composer(state: &AppState) -> El {
-    let input = text_input(&state.draft, type_::BODY)
+fn composer(state: &AppState, column_w: f32) -> El {
+    let input = text_input(&state.draft, TextStyle::new(13.5, 430.0))
         .key("composer")
         .label("Message Hippocompass")
-        .placeholder("Message Hippocompass…", TEXT_FAINT)
+        .placeholder("Ask Hippocompass anything…", TEXT_FAINT)
         .color(TEXT)
-        .grow(1.0)
-        .h(44.0)
-        .padding(12.0)
-        .radius(10.0)
+        .w_full()
+        .h(28.0)
+        .padding(2.0)
         .fill(SURFACE)
-        .border(1.0, BORDER)
+        .border(0.0, SURFACE)
         .on_edit(|state: &mut AppState| &mut state.draft)
         .on_submit(|state: &mut AppState, _| crate::shell::app::submit(state));
 
     let mic_button = match state.core.mic {
         MicState::Idle => el()
             .key("mic")
-            .size(44.0, 44.0)
+            .size(36.0, 36.0)
             .center()
-            .radius(10.0)
-            .fill(SURFACE)
+            .radius(18.0)
+            .fill(SURFACE2)
             .border(1.0, BORDER)
             .child(mic_icon(MicState::Idle, TEXT_DIM))
             .on_press(|state: &mut AppState| crate::shell::app::toggle_mic(state)),
         MicState::Recording => el()
             .key("mic")
-            .size(44.0, 44.0)
+            .size(36.0, 36.0)
             .center()
-            .radius(10.0)
+            .radius(18.0)
             .fill(SURFACE2)
             .border(1.0, ACCENT)
             .child(mic_icon(MicState::Recording, ACCENT))
             .on_press(|state: &mut AppState| crate::shell::app::toggle_mic(state)),
         MicState::Transcribing => el()
             .key("mic")
-            .size(44.0, 44.0)
+            .size(36.0, 36.0)
             .center()
-            .radius(10.0)
+            .radius(18.0)
             .fill(SURFACE)
             .border(1.0, BORDER)
             .child(mic_icon(MicState::Transcribing, TEXT_FAINT)),
@@ -684,50 +608,64 @@ fn composer(state: &AppState) -> El {
 
     let send_button = el()
         .key("send")
-        .h(44.0)
-        .px(16.0)
+        .h(36.0)
+        .px(15.0)
         .center()
         .radius(10.0)
         .fill(ACCENT)
-        .child(text("Send").font(TextStyle::new(13.0, 700.0)).color(BG))
+        .child(text("Send").font(TextStyle::new(12.5, 700.0)).color(BG))
         .on_press(|state: &mut AppState| crate::shell::app::submit(state));
 
-    let (hint, hint_color) = match state.core.mic {
-        MicState::Idle => (
-            "Click the mic to start a voice clip; click it again to stop. The Voxtype transcript lands in the composer — Send is separate, and you can stage several clips.",
-            TEXT_FAINT,
-        ),
-        MicState::Recording => (
-            "Recording… click the stop button in the composer to finish this clip.",
-            ACCENT,
-        ),
-        MicState::Transcribing => ("Transcribing with Voxtype…", TEXT_DIM),
+    let hint = chat::composer_hint(state.core.mic);
+    let hint_color = match hint.tone {
+        HintTone::Faint => TEXT_FAINT,
+        HintTone::Accent => ACCENT,
+        HintTone::Dim => TEXT_DIM,
     };
 
-    col()
+    row()
         .key("composer-shell")
         .w_full()
+        .justify_center()
         .px(16.0)
-        .pt(8.0)
-        .pb(14.0)
-        .gap(7.0)
+        .pt(6.0)
+        .pb(12.0)
         .fill(BG)
-        .border(1.0, BORDER)
         .child(
-            row()
-                .key("composer-row")
-                .w_full()
-                .gap(8.0)
-                .child(input)
-                .child(mic_button)
-                .child(send_button),
-        )
-        .child(
-            text(hint)
-                .key("composer-hint")
-                .font(TextStyle::new(11.0, 450.0))
-                .color(hint_color)
-                .wrap(),
+            col()
+                .key("composer-column")
+                .w(column_w)
+                .gap(6.0)
+                .child(
+                    col()
+                        .key("composer-card")
+                        .w_full()
+                        .gap(8.0)
+                        .px(14.0)
+                        .pt(12.0)
+                        .pb(10.0)
+                        .radius(18.0)
+                        .fill(SURFACE)
+                        .border(1.0, BORDER)
+                        .child(input)
+                        .child(
+                            row()
+                                .key("composer-row")
+                                .w_full()
+                                .gap(8.0)
+                                .items_center()
+                                .child(mic_button)
+                                .child(el().grow(1.0))
+                                .child(send_button),
+                        ),
+                )
+                .child(
+                    text(hint.text)
+                        .key("composer-hint")
+                        .font(TextStyle::new(10.5, 450.0))
+                        .color(hint_color)
+                        .wrap(),
+                ),
         )
 }
 

@@ -3,5 +3,7 @@
 
 pub mod app;
 pub mod backend;
+pub mod markdown;
+pub mod theme;
 pub mod updater;
 pub mod view;
