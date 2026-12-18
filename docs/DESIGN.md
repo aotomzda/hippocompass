@@ -295,8 +295,17 @@ The Rune client uses the same self-update mechanism as OpenCode Desktop
 
 - **Background service:** on launch (after a 10 s delay) and every 10 minutes
   the client checks its release feed. Source checkouts, headless runs, package
-  managers, and `HIPPOCOMPASS_DISABLE_AUTOUPDATE=1` disable it. The service runs
-  off the UI thread and wakes the Rune loop through its waker.
+  managers, non-`stable` channels without an explicit feed override, and
+  `HIPPOCOMPASS_DISABLE_AUTOUPDATE=1` disable it. The service runs off the UI
+  thread and wakes the Rune loop through its waker.
+- **Channels:** local builds default to `HIPPOCOMPASS_BUILD_CHANNEL=dev`
+  (`hippocompass 0.1.0 (dev)`, `v0.1.0 · dev` top-bar badge); only
+  `packaging/build-client-release.sh` builds `stable` releases
+  (`hippocompass <version> (stable)`). The feed enforces expected identity
+  (`app: hippocompass`, `artifact: client`, `channel: <build channel>`), so
+  stable releases cannot overwrite dev builds and vice versa. The install
+  receipt (`install.json`) records the channel; `packaging/install.sh` migrates
+  between channels by replacing only the client prefix and symlink.
 - **Feed:** GitHub Releases `latest.json` (`releases/latest/download/latest.json`)
   following Rune `schema: 1` (`app: hippocompass`, `artifact: client`,
   `channel: stable`, `release.targets["linux-x64-zst"]` with relative `.tar.zst`

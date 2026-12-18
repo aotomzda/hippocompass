@@ -168,6 +168,20 @@ pub fn update_chip(
     }
 }
 
+/// Small non-clickable build badge for local non-stable builds when the updater
+/// is intentionally disabled (`v0.1.0 · dev`), so dev and release builds are
+/// visibly distinguishable.
+pub fn build_badge(channel: &str, version: &str) -> Option<UpdateChip> {
+    if version.is_empty() || channel.is_empty() || channel == "stable" {
+        return None;
+    }
+    Some(UpdateChip {
+        label: format!("v{version} · {channel}"),
+        tone: UpdateTone::Faint,
+        action: UpdateAction::None,
+    })
+}
+
 /// Prominent floating update button shown in the corner only after the
 /// updater actually detects/stages a newer version (or is downloading/installing
 /// it). Idle/checking/error states stay out of the way in the top bar.
@@ -301,6 +315,15 @@ mod tests {
         let apply = update_chip(&state(Idle), false, UpdateProblem::ApplyFailed).unwrap();
         assert_eq!(apply.label, "Update failed · Retry");
         assert_eq!(apply.action, UpdateAction::Check);
+    }
+
+    #[test]
+    fn local_dev_builds_get_a_non_clickable_badge() {
+        let badge = build_badge("dev", "0.1.0").unwrap();
+        assert_eq!(badge.label, "v0.1.0 · dev");
+        assert_eq!(badge.action, UpdateAction::None);
+        assert_eq!(build_badge("stable", "0.1.1"), None);
+        assert_eq!(build_badge("", "0.1.0"), None);
     }
 
     #[test]

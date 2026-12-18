@@ -25,8 +25,23 @@ if [[ -z "$CLIENT" ]]; then
   done
 fi
 if [[ -z "$CLIENT" || ! -x "$CLIENT" ]]; then
-  echo "Hippocompass client not built. Run: (cd \"$ROOT\" && cargo build --release -p hippocompass-client)" >&2
+  echo "Hippocompass client not built. Run: (cd \"$ROOT\" && cargo build -p hippocompass-client)" >&2
   exit 1
+fi
+
+# `--install-linux` refuses to replace an install receipt from another
+# channel (e.g. stable release -> local dev build). Remove only the installed
+# client prefix and its symlink when switching channels; server data, DB,
+# media, password and chat session live in ~/.local/share and are untouched.
+CLIENT_CHANNEL="$("$CLIENT" --version 2>/dev/null | sed -n 's/.*(\([^()]*\))$/\1/p' | head -n1)"
+INSTALL_PREFIX="$HOME/.local/lib/hippocompass"
+if [[ -n "$CLIENT_CHANNEL" && -f "$INSTALL_PREFIX/install.json" ]]; then
+  EXISTING_CHANNEL="$(sed -n 's/.*"channel"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$INSTALL_PREFIX/install.json" | head -n1)"
+  if [[ -n "$EXISTING_CHANNEL" && "$EXISTING_CHANNEL" != "$CLIENT_CHANNEL" ]]; then
+    echo "Switching client channel: $EXISTING_CHANNEL -> $CLIENT_CHANNEL"
+    rm -rf "$INSTALL_PREFIX"
+    rm -f "$HOME/.local/bin/hippocompass"
+  fi
 fi
 
 "$CLIENT" --install-linux --no-xdg
@@ -50,5 +65,5 @@ fi
 
 echo "Installed: $APP_DIR/hippocompass.desktop"
 echo "Command:   $BIN_DIR/hippocompass-launch"
-echo "Client:    $HOME/.local/lib/hippocompass/bin/hippocompass"
+echo "Client:    $HOME/.local/lib/hippocompass/bin/hippocompass (${CLIENT_CHANNEL:-unknown})"
 echo "Icon:      $ICON_DIR/hippocompass.svg"

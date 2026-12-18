@@ -15,6 +15,7 @@ use crate::core::update::{self, UpdateAction, UpdateTone};
 use crate::shell::app::AppState;
 use crate::shell::markdown;
 use crate::shell::theme::*;
+use crate::shell::updater;
 
 pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
     let (win_w, win_h) = cx.window_size();
@@ -115,7 +116,9 @@ fn top_bar(state: &AppState, width: f32) -> El {
         &state.core.update,
         state.core.manual_check_pending,
         state.core.update_problem,
-    ) {
+    )
+    .or_else(|| update::build_badge(updater::build_channel(), updater::version()))
+    {
         let emphasis = chip.tone != UpdateTone::Faint;
         let chip_color = match chip.tone {
             UpdateTone::Faint => TEXT_FAINT,

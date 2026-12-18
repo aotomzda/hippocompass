@@ -24,11 +24,13 @@ pub fn version() -> &'static str {
     }
 }
 
-/// Build channel injected at release build time; GitHub releases track `stable`.
+/// Build channel: official release builds get `HIPPOCOMPASS_BUILD_CHANNEL=stable`
+/// from `packaging/build-client-release.sh`; every local build defaults to `dev`
+/// and is not eligible for stable GitHub auto-updates.
 pub fn build_channel() -> &'static str {
     match option_env!("HIPPOCOMPASS_BUILD_CHANNEL") {
         Some(channel) if !channel.is_empty() => channel,
-        _ => "stable",
+        _ => "dev",
     }
 }
 
@@ -108,7 +110,7 @@ mod imp {
     use rune::{Tx, Waker};
     use rune_update::config::UpdaterConfig;
     use rune_update::engine::UpdateEngine;
-    use rune_update::feed::{Feed, GitHubReleasesFeed, StaticJsonFeed};
+    use rune_update::feed::{Feed, StaticJsonFeed};
     use rune_update::hooks::UpdateHooks;
     use rune_update::linux::{Linux, LinuxUpdateConfig};
     use rune_update::machine::View;
@@ -190,18 +192,31 @@ mod imp {
         linux
     }
 
+    fn feed_override() -> Option<String> {
+        std::env::var(FEED_ENV)
+            .ok()
+            .map(|url| url.trim().to_owned())
+            .filter(|url| !url.is_empty())
+    }
+
     fn build_feed() -> Arc<dyn Feed> {
-        if let Ok(url) = std::env::var(FEED_ENV)
-            && !url.trim().is_empty()
-        {
-            return Arc::new(
-                StaticJsonFeed::new(url.trim().to_owned()).with_id("hippocompass-manifest"),
-            );
-        }
-        Arc::new(GitHubReleasesFeed::latest_download(
-            RELEASE_OWNER,
-            RELEASE_REPO,
-        ))
+        let channel = build_channel();
+        let (url, id) = match feed_override() {
+            Some(url) => (url, "hippocompass-manifest"),
+            None => (
+                format!(
+                    "https://github.com/{RELEASE_OWNER}/{RELEASE_REPO}/releases/latest/download/latest.json"
+                ),
+                "github-releases",
+            ),
+        };
+        // Reject cross-channel manifests (for example a stable release offered
+        // to a local dev build).
+        Arc::new(
+            StaticJsonFeed::new(url)
+                .with_id(id)
+                .with_expected_identity(APP_SLUG, "client", channel),
+        )
     }
 
     fn make_platform() -> Option<Arc<dyn Platform>> {
@@ -272,7 +287,10 @@ mod imp {
 
     impl UpdaterHandle {
         pub fn start(waker: Waker) -> Option<Self> {
-            if rune::is_headless() || autoupdate_disabled() {
+            if rune::is_headless()
+                || autoupdate_disabled()
+                || (build_channel() != "stable" && feed_override().is_none())
+            {
                 return None;
             }
             let cfg = build_config();

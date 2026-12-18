@@ -183,6 +183,17 @@ helper that atomically swaps the install folder and relaunches.
   progress. Manual check failures become a compact top-bar
   `Update check failed · Retry` state (repeated clicks replace it; update
   status never spams the conversation transcript).
+- **Release vs dev channel:** official release builds are compiled by
+  `packaging/build-client-release.sh` with `HIPPOCOMPASS_BUILD_CHANNEL=stable`
+  (`hippocompass 0.1.1 (stable)`). Local `cargo build`/`cargo run` builds
+  default to the `dev` channel (`hippocompass 0.1.0 (dev)`), show a
+  `v0.1.0 · dev` badge in the top bar, and do **not** run stable GitHub update
+  checks unless `HIPPOCOMPASS_UPDATE_FEED` is explicitly set. Feed manifests
+  must match the build channel (`stable` vs `dev`), so a local dev build can
+  never be replaced by a GitHub stable release. `packaging/install.sh` switches
+  the installed channel cleanly by replacing only the client prefix
+  (`~/.local/lib/hippocompass`) and symlink; server data/DB/media/password/chat
+  session in `~/.local/share/hippocompass` are untouched.
 - **Install layout:** self-update only runs from an installed copy
   (`~/.local/lib/hippocompass`); `cargo run` from the repo and headless `--snap`
   runs intentionally keep the updater disabled.
@@ -198,7 +209,8 @@ helper that atomically swaps the install folder and relaunches.
   restarts into the staged update. The top-bar version chip remains the manual
   check control.
 - **Dev feed override:** `HIPPOCOMPASS_UPDATE_FEED=http://127.0.0.1:<port>/latest.json`
-  works in debug builds (loopback HTTP); `HIPPOCOMPASS_DISABLE_AUTOUPDATE=1`
+  works in debug builds (loopback HTTP) when the manifest's `channel` matches
+  the build channel (`dev` for local builds); `HIPPOCOMPASS_DISABLE_AUTOUPDATE=1`
   disables checks.
 
 ## HTTP API (scaffold)
@@ -239,7 +251,7 @@ helper that atomically swaps the install folder and relaunches.
 | `HIPPOCOMPASS_UPDATE_FEED` | GitHub Releases `latest.json` | Override the client update manifest URL (debug loopback HTTP allowed) |
 | `HIPPOCOMPASS_UPDATE_INITIAL_DELAY_MS` | `10000` | Delay before the first background update check |
 | `HIPPOCOMPASS_UPDATE_AUTO_INSTALL_ON_READY` | unset | Set to `1` to install a staged update automatically (testing) |
-| `HIPPOCOMPASS_VERSION` / `HIPPOCOMPASS_BUILD_CHANNEL` | crate version / `stable` | Compile-time identity embedded in release builds |
+| `HIPPOCOMPASS_VERSION` / `HIPPOCOMPASS_BUILD_CHANNEL` | crate version / `dev` (release script sets `stable`) | Compile-time identity embedded in builds; release workflow/script sets both for official releases |
 
 ## Pinned dependencies
 
