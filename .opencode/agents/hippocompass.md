@@ -1,7 +1,7 @@
 ---
 description: Hippocompass conversational companion — capture, connect, and remember
 mode: primary
-model: opencode-go/deepseek-v4.1-flash#max
+model: opencode-go/beam-contributor
 color: "#d8b05c"
 ---
 

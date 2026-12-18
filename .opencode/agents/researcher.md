@@ -1,7 +1,7 @@
 ---
 description: External web research with websearch/webfetch when the brain isn't enough
 mode: subagent
-model: opencode-go/deepseek-v4.1-flash#max
+model: opencode-go/beam-contributor
 color: "#5ca7a8"
 ---
 

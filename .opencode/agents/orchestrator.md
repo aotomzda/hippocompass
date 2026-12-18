@@ -1,7 +1,7 @@
 ---
 description: Researches requests, fans out parallel build/explore workers, and assigns independent explore reviewers as workers finish
 mode: subagent
-model: opencode-go/beam-contributor
+model: opencode-go/deepseek-v4.1-flash#max
 color: "#5ca7a8"
 ---
 

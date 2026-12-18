@@ -1,7 +1,7 @@
 ---
 description: Writes to the Hippocompass brain — creates/edits thoughts, tags, and links via hippocompass_* tools
 mode: subagent
-model: opencode-go/deepseek-v4.1-flash#max
+model: opencode-go/beam-contributor
 color: "#c9a227"
 ---
 

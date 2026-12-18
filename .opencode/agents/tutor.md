@@ -1,7 +1,7 @@
 ---
 description: Runs conversational quiz/review sessions from the person's notes and cards when asked
 mode: subagent
-model: opencode-go/deepseek-v4.1-flash#max
+model: opencode-go/beam-contributor
 color: "#9a8cf2"
 ---
 

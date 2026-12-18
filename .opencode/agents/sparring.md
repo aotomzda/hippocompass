@@ -1,7 +1,7 @@
 ---
 description: Explores ideas with the person and suggests connections or missing thoughts in the graph
 mode: subagent
-model: opencode-go/deepseek-v4.1-flash#max
+model: opencode-go/beam-contributor
 color: "#d97757"
 ---
 

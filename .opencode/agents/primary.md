@@ -1,7 +1,7 @@
 ---
 description: Fast intake agent — recites and organizes the request, then hands it to orchestrator
 mode: primary
-model: opencode-go/beam-contributor
+model: opencode-go/deepseek-v4.1-flash#max
 color: "#d8b05c"
 permissions:
   - action: "*"
