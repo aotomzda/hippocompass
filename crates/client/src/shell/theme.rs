@@ -1,9 +1,12 @@
 //! Shared OLED palette and layout constants for the Rune view shell.
 
-use rune::Color;
+use rune::{Color, Spring};
 
 pub const TOP_H: f32 = 50.0;
 pub const MODEL_LABEL: &str = "beam-contributor · free";
+/// Shared Plex spring: plaques and halo frames, colours, and connectors (via
+/// presented node frames) all move together.
+pub const PLEX_SPRING: Spring = Spring::new(0.36, 0.0);
 
 // Rune colors are linear; these values target OLED-friendly sRGB tones:
 // pure black canvas, very dark lifted surfaces, light-grey (never white) text,

@@ -189,6 +189,7 @@ fn plex_panel(state: &AppState, panel_w: f32, panel_h: f32, portrait: bool) -> E
             .absolute(center[0] - halo, center[1] - halo)
             .size(halo * 2.0, halo * 2.0)
             .radius(halo)
+            .motion(PLEX_SPRING)
             .border(
                 1.0,
                 Color {
@@ -200,7 +201,9 @@ fn plex_panel(state: &AppState, panel_w: f32, panel_h: f32, portrait: bool) -> E
             ),
     );
 
-    let mut shape = Shape::new();
+    // Links are connector shapes built from the nodes' *presented* frames
+    // (`shape_between`), so they stay attached while Rune springs the plaques
+    // from their old positions to the new focus layout.
     for link in &layout.links {
         let color = match link.relation {
             Relation::Jump => ACCENT_DIM,
@@ -211,15 +214,30 @@ fn plex_panel(state: &AppState, panel_w: f32, panel_h: f32, portrait: bool) -> E
         } else {
             1.3
         };
-        shape = shape.line(link.from, link.to, width, LineCap::Round, color);
-    }
-    if !layout.links.is_empty() {
-        shape = shape.view_box(panel_w, panel_h);
+        let from_key = format!("node-{}", link.from_id.0);
+        let to_key = format!("node-{}", link.to_id.0);
         panel = panel.child(
-            canvas(shape)
-                .key("plex-links")
-                .absolute(0.0, 0.0)
-                .size(panel_w, panel_h),
+            el().key(format!(
+                "plex-link-{}-{}-{:?}",
+                link.from_id.0, link.to_id.0, link.relation
+            ))
+            .absolute(0.0, 0.0)
+            .size(panel_w, panel_h)
+            .shape_between([from_key, to_key], move |frames, shape| {
+                let Some([from_rect, to_rect]) = frames else {
+                    return shape;
+                };
+                let center = |rect: [f32; 4]| [rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0];
+                shape
+                    .line(
+                        center(from_rect),
+                        center(to_rect),
+                        width,
+                        LineCap::Round,
+                        color,
+                    )
+                    .view_box(panel_w, panel_h)
+            }),
         );
     }
 
@@ -277,6 +295,7 @@ fn thought_node(thought: &Thought, cx: f32, cy: f32, active: bool, jump_related:
         .absolute(cx - width / 2.0, cy - height / 2.0)
         .size(width, height)
         .radius(height / 2.0)
+        .motion(PLEX_SPRING)
         .fill(fill)
         .border(if active { 1.5 } else { 1.0 }, border_color)
         .child(

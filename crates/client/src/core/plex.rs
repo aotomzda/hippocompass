@@ -15,9 +15,14 @@ pub struct PlexNode {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlexLink {
-    pub from: [f32; 2],
-    pub to: [f32; 2],
+    /// Focused thought at the center of the Plex.
+    pub from_id: ThoughtId,
+    /// Neighbor thought the link reaches.
+    pub to_id: ThoughtId,
     pub relation: Relation,
+    /// Final target center (used for pure geometry tests; rendering follows
+    /// the animated plaques via `shape_between`).
+    pub target_position: [f32; 2],
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -116,9 +121,10 @@ pub fn layout(
             jump_related: false,
         });
         links.push(PlexLink {
-            from: center,
-            to: position,
+            from_id: active.id,
+            to_id: thought.id,
             relation: *relation,
+            target_position: position,
         });
     }
 
@@ -134,9 +140,10 @@ pub fn layout(
             jump_related: false,
         });
         links.push(PlexLink {
-            from: center,
-            to: position,
+            from_id: active.id,
+            to_id: thought.id,
             relation: *relation,
+            target_position: position,
         });
     }
 
@@ -163,9 +170,10 @@ pub fn layout(
             jump_related: true,
         });
         links.push(PlexLink {
-            from: center,
-            to: position,
+            from_id: active.id,
+            to_id: thought.id,
             relation: Relation::Jump,
+            target_position: position,
         });
     }
 
@@ -287,6 +295,14 @@ mod tests {
         assert!(child.relation == Some(Relation::Child));
         assert!(jump.jump_related);
         assert_eq!(result.links.len(), 3);
+        let jump_link = result
+            .links
+            .iter()
+            .find(|link| link.relation == Relation::Jump)
+            .unwrap();
+        assert_eq!(jump_link.from_id, ThoughtId(4));
+        assert_eq!(jump_link.to_id, ThoughtId(5));
+        assert_eq!(jump_link.target_position, jump.position);
     }
 
     #[test]

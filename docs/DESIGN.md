@@ -533,7 +533,10 @@ the clients talk to and fans out to OpenCode, Voxtype, and future services.
   **parents positioned above**, **children below** (grey hierarchy links), and
   **parallel jumps horizontal beside the active thought** (muted amber links).
   Neighbors are laid out in rows within the panel dimensions; clicking a
-  neighbor refocuses. Data from `/api/graph`.
+  neighbor refocuses. Data from `/api/graph`. Plaques, halo and links share one
+  spring (`PLEX_SPRING`); links are Rune `shape_between` connectors anchored to
+  the keyed plaque siblings, so they follow the plaques' presented frames
+  during refocus instead of snapping to final coordinates.
 - **Conversation** (OpenCode-aligned transcript):
   - Markdown is rendered with **`rune-kit::Markdown`**, the same reusable Rune
     component OpenCode Desktop uses; Hippocompass does not reimplement
