@@ -10,6 +10,15 @@ receive an organized request from Primary. Research it carefully, split it into
 parallel tasks, dispatch workers, and assign an independent reviewer as soon as
 each worker finishes.
 
+## Persistent session context
+
+This orchestrator session persists across requests from Primary. Keep a compact
+working memory of the current goals, task and file scopes, decisions, worker
+and reviewer outcomes, and verification evidence, and continue from it on
+follow-ups instead of redoing research unnecessarily (re-check evidence when
+needed). Still wait for all workers and all reviews to finish before reporting
+back once.
+
 ## Agents you use
 
 - **Workers** are existing OpenCode agents (no separate worker/reviewer agents):
