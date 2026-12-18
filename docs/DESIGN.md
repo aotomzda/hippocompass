@@ -301,9 +301,15 @@ The Rune client uses the same self-update mechanism as OpenCode Desktop
   following Rune `schema: 1` (`app: hippocompass`, `artifact: client`,
   `channel: stable`, `release.targets["linux-x64-zst"]` with relative `.tar.zst`
   URL, size, and SHA-256). `packaging/build-client-release.sh <version> dist`
-  builds the versioned archive + `latest.json`; publishing both on a GitHub
-  Release (`gh release create "v<version>" dist/* --latest`) immediately makes
-  them the updater's feed (`releases/latest/download/latest.json`).
+  builds the versioned archive + `latest.json`; the `Release client` GitHub
+  Actions workflow publishes both on a `v<version>` tag push or manual
+  dispatch (`gh release create "v<version>" dist/* --latest` works manually
+  too), immediately making them the updater's feed
+  (`releases/latest/download/latest.json`).
+- **Corner button:** `core/update.rs::corner_update_button` shows a floating
+  amber button pinned to the top-right corner below the top bar only when an
+  update is detected (`Ready`/`DownloadRequired`/`Downloading`/`Installing`);
+  clicking it runs the same install action (restart into the staged build).
 - **Staging:** `rune-update` streams the `.tar.zst` into
   `<data_dir>/updates`, enforces exact declared size + SHA-256, unpacks into a
   private staging tree, runs the staged binary's `--version`

@@ -43,14 +43,37 @@ pub fn view(state: &AppState, cx: &mut Cx<AppState>) -> El {
             .child(plex_panel(state, win_w / 2.0, main_h, false))
             .child(chat_panel(state, win_w / 2.0, false))
     };
-    col()
+    let mut root = col()
         .key("root")
         .w_full()
         .h_full()
         .gap(0.0)
         .fill(BG)
         .child(top_bar(state, win_w))
-        .child(main)
+        .child(main);
+    if let Some(cta) = update::corner_update_button(&state.core.update) {
+        let actionable = cta.action != UpdateAction::None;
+        let mut button = el()
+            .key("update-corner-button")
+            .pin(None, Some(TOP_H + 12.0), Some(18.0), None)
+            .h(38.0)
+            .px(16.0)
+            .center()
+            .radius(19.0)
+            .fill(if actionable { ACCENT } else { SURFACE2 })
+            .border(1.0, if actionable { ACCENT } else { ACCENT_DIM })
+            .child(
+                text(cta.label)
+                    .font(TextStyle::new(12.0, 650.0))
+                    .color(if actionable { BG } else { ACCENT }),
+            );
+        if actionable {
+            button =
+                button.on_press(|state: &mut AppState| crate::shell::app::update_clicked(state));
+        }
+        root = root.child(button);
+    }
+    root
 }
 
 fn top_bar(state: &AppState, width: f32) -> El {

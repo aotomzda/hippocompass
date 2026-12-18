@@ -56,6 +56,7 @@ core modules have no runtime dependencies and are unit-tested directly.
 | `crates/services` (`hippocompass-services`) | Endpoint config and launch specs for local services |
 | `crates/client` (`hippocompass-client`) | Rune desktop app: `core/` reducer + chat/Plex layout → `shell/` rendering (reusing `rune-kit::Markdown`), networking, recording, updater |
 | `packaging/` | `.desktop` launcher, icon, install script, Linux client release/update-manifest builder |
+| `.github/workflows/release-client.yml` | Tag/dispatch release workflow that builds and publishes the client archive + `latest.json` |
 | `.opencode/` | Project-local OpenCode agent (`hippocompass`), subagents (`curator`, `librarian`, `tutor`, `sparring`, `researcher`), `hippocompass_*` tools plugin, and `hippocompass` skill |
 
 ## Quick start
@@ -186,9 +187,15 @@ helper that atomically swaps the install folder and relaunches.
   runs intentionally keep the updater disabled.
 - **Release:** `packaging/build-client-release.sh <version> dist` builds the
   versioned release binary, emits `hippocompass-<version>-linux-<arch>.tar.zst`
-  and `latest.json`; publish both as assets of the latest GitHub Release with
-  `gh release create "v<version>" dist/* --title "Hippocompass v<version>" --notes "…" --latest`
-  (or upload them to an existing release with `gh release upload`).
+  and `latest.json`. The `Release client` workflow publishes them on a `v*` tag
+  push (or manual workflow dispatch with `version`/`notes`), or publish
+  manually with
+  `gh release create "v<version>" dist/* --title "Hippocompass v<version>" --notes "…" --latest`.
+- **Corner update button:** once an update is actually detected (staged ready,
+  downloading, installing, or requiring a manual download), a floating amber
+  update button appears at the top-right corner below the top bar; clicking it
+  restarts into the staged update. The top-bar version chip remains the manual
+  check control.
 - **Dev feed override:** `HIPPOCOMPASS_UPDATE_FEED=http://127.0.0.1:<port>/latest.json`
   works in debug builds (loopback HTTP); `HIPPOCOMPASS_DISABLE_AUTOUPDATE=1`
   disables checks.

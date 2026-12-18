@@ -135,6 +135,39 @@ pub fn update_chip(state: &UpdateState, manual_check_pending: bool) -> Option<Up
     }
 }
 
+/// Prominent floating update button shown in the corner only after the
+/// updater actually detects/stages a newer version (or is downloading/installing
+/// it). Idle/checking/error states stay out of the way in the top bar.
+pub fn corner_update_button(state: &UpdateState) -> Option<UpdateChip> {
+    use UpdatePhase::*;
+    match &state.phase {
+        Ready(version) => Some(UpdateChip {
+            label: format!("Update to {version} · Restart"),
+            tone: UpdateTone::Accent,
+            action: UpdateAction::Install,
+        }),
+        DownloadRequired(version) => Some(UpdateChip {
+            label: format!("Download update {version}"),
+            tone: UpdateTone::Accent,
+            action: UpdateAction::Install,
+        }),
+        Downloading => {
+            let percent = state.progress_percent.unwrap_or(0);
+            Some(UpdateChip {
+                label: format!("Downloading update · {percent}%"),
+                tone: UpdateTone::Accent,
+                action: UpdateAction::None,
+            })
+        }
+        Installing(version) => Some(UpdateChip {
+            label: format!("Installing {version}…"),
+            tone: UpdateTone::Accent,
+            action: UpdateAction::None,
+        }),
+        Disabled | Idle | Checking | UpToDate | Installed(_) | Error(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,5 +232,28 @@ mod tests {
         let chip = update_chip(&state(Error("offline".into())), false).unwrap();
         assert_eq!(chip.label, "v0.1.0");
         assert_eq!(chip.action, UpdateAction::Check);
+    }
+
+    #[test]
+    fn corner_button_appears_only_when_an_update_is_detected() {
+        for phase in [Disabled, Idle, Checking, UpToDate, Error("x".into())] {
+            assert_eq!(corner_update_button(&state(phase)), None);
+        }
+        let ready = corner_update_button(&state(Ready("0.2.0".into()))).unwrap();
+        assert_eq!(ready.label, "Update to 0.2.0 · Restart");
+        assert_eq!(ready.action, UpdateAction::Install);
+
+        let download = corner_update_button(&state(DownloadRequired("0.2.0".into()))).unwrap();
+        assert_eq!(download.action, UpdateAction::Install);
+
+        let mut downloading = state(Downloading);
+        downloading.progress_percent = Some(37);
+        let progress = corner_update_button(&downloading).unwrap();
+        assert_eq!(progress.label, "Downloading update · 37%");
+        assert_eq!(progress.action, UpdateAction::None);
+
+        let installing = corner_update_button(&state(Installing("0.2.0".into()))).unwrap();
+        assert_eq!(installing.label, "Installing 0.2.0…");
+        assert_eq!(installing.action, UpdateAction::None);
     }
 }
