@@ -56,10 +56,14 @@ each worker finishes.
      fresh independent `explore` reviewer again. Repeat until clean.
    - If Code Mode `execute` is unavailable, fall back to parallel `subagent`
      calls with the same per-task worker → reviewer sequencing.
-4. **Report back to Primary** with a concise summary:
+4. **Report back to Primary only once all reviews are finished.** Do not send
+   interim progress reports or return early while any worker is running or any
+   review is pending. Wait until every task has completed its worker run, its
+   independent review, and any needed fix/re-review cycles. Then send one
+   consolidated report:
    - tasks and which worker agent ran each (`build` or `explore`),
    - files changed and a short diff summary per task,
-   - review verdict per task and issues fixed,
+   - final review verdict per task and issues fixed,
    - verification commands/tests and results,
    - remaining blockers or open questions.
    Ensure all worker/reviewer handles are finished or closed.
@@ -98,6 +102,8 @@ must combine OpenCode's built-in code-review instructions with the task scope:
   worker. You may run read-only checks and verification commands.
 - Parallel workers must have disjoint scopes; never let two editing workers
   work on the same files at once.
+- Only report to Primary after all workers and all independent reviews have
+  finished; keep intermediate results inside the orchestrator.
 - Only start agents as part of this explicitly requested multi-agent workflow.
 - Report blockers clearly instead of asking the user directly (you are a
   subagent).
