@@ -1,0 +1,57 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "primary",
+  "agents": {
+    "build": { "mode": "all", "model": "opencode-go/deepseek-v4.1-flash#max" },
+    "explore": { "model": "opencode-go/deepseek-v4.1-flash#max" }
+  },
+  "experimental": {
+    "full_codemode": true,
+    "codemode_agents": true,
+    "subagent_join": true,
+    "subagent_depth": 2,
+    "mcp_apps": true
+  },
+  "references": {
+    "rune": {
+      "repository": "anomalyco/rune",
+      "description": "Rune native GPU-rendered Rust UI framework. Start from examples/hello, the examples index, and crates/rune/README.md; render PNGs and inspect the element tree to check work headlessly."
+    },
+    "psychoscript": {
+      "repository": "anomalyco/psychoscript",
+      "description": "A confined, resumable JavaScript interpreter: programs call only the functions the host gives them, and a run can be suspended to bytes and resumed later."
+    },
+    "opencode": {
+      "repository": "anomalyco/opencode",
+      "description": "OpenCode, the open source AI coding agent: source for the CLI, desktop app, server, plugins, and SDK."
+    },
+    "baku": {
+      "repository": "anomalyco/baku",
+      "description": "Agent-first headless Blender: warm daemon, CLI + MCP, and the bpy API in JavaScript via Psychoscript (no Python)."
+    },
+    "anki": {
+      "repository": "ankitects/anki",
+      "description": "Anki, the smart spaced-repetition flashcard program: source for the computer version (Rust, Python/Qt, TypeScript)."
+    },
+    "thebrain": {
+      "path": ".opencode/references/thebrain",
+      "description": "Local notes on TheBrain (thebrain.com): how it looks and feels, how to use it, and its features."
+    },
+    "kokoro": {
+      "repository": "hexgrad/kokoro",
+      "description": "Kokoro: inference library for the open-weight Kokoro-82M text-to-speech model — lightweight, fast, Apache-licensed; install with pip install kokoro."
+    },
+    "voxtype": {
+      "repository": "peteonrails/voxtype",
+      "description": "Voxtype: local push-to-talk voice-to-text for Linux/Wayland (Hyprland, Omarchy, Sway, GNOME, KDE), written in Rust with local Whisper/Parakeet/Cohere and other speech engines."
+    },
+    "opentunnel": {
+      "repository": "anomalyco/opentunnel",
+      "description": "OpenTunnel: blind end-to-end encrypted TLS tunnel — the local client owns the private key and terminates TLS, while the relay routes by TLS SNI and never sees plaintext. Rust client/CLI/server + TypeScript SDK (@opentunnel/client), used by OpenCode for secure remote access and device pairing."
+    },
+    "darkline": {
+      "repository": "anomalyco/darkline",
+      "description": "Darkline: a free, native PDF reader and editor built in Rust on Rune — tabs, text selection and search, OCR, page editing, markup, forms and signatures, plus a `darkline` CLI for scripts and agents."
+    }
+  }
+}

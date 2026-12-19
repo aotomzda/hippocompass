@@ -454,7 +454,7 @@ mod tests {
 
     #[test]
     fn speech_normalizer_agent_frontmatter_uses_free_low_effort_model() {
-        let agent = include_str!("../../../../.opencode/agents/speech-normalizer.md");
+        let agent = include_str!("../../../../opencode-app/agents/speech-normalizer.md");
         assert!(agent.starts_with("---\n"));
         assert!(agent.contains("\nmode: subagent\n"));
         assert!(agent.contains("\nmodel: opencode-go/beam-contributor\n"));

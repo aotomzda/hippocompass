@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use hippocompass_server::shell::{db, opencode, preview::PreviewCache, repo};
+use hippocompass_server::shell::{db, opencode, opencode_app, preview::PreviewCache, repo};
 use hippocompass_server::{AppState, auth, router};
 use hippocompass_services::DEFAULT_SERVER_ADDR;
 use serde::Deserialize;
@@ -34,6 +34,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let addr =
         std::env::var("HIPPOCOMPASS_ADDR").unwrap_or_else(|_| DEFAULT_SERVER_ADDR.to_owned());
     let data_dir = auth::data_dir();
+    opencode_app::sync_app_config(&data_dir)?;
     let media_dir = data_dir.join("media");
     std::fs::create_dir_all(&media_dir)?;
     let password = auth::resolve_password(&data_dir)?;

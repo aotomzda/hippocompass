@@ -7,8 +7,8 @@ the local [OpenCode](https://github.com/anomalyco/opencode) server as the LLM
 backend.
 
 *Status: first conversational Rune UI slice is live — split Plex + chat
-transcript proxied through the Hippocompass server to OpenCode, project-local
-Hippocompass agent/tools, Voxtype voice clips, local Kokoro read-aloud TTS
+transcript proxied through the Hippocompass server to OpenCode, app OpenCode
+agents/tools (synced from `opencode-app/`), Voxtype voice clips, local Kokoro read-aloud TTS
 with an in-app voice picker, auth/pairing, and OpenTunnel phone testing.
 Cards/FSRS core loop is next.*
 
@@ -21,7 +21,7 @@ Rune desktop client / web UI       (talk ONLY to the Hippocompass server)
         │ HTTP + SSE
         ▼
 Hippocompass server (Rust)         owns graph data + auth + proxies
-        ├── OpenCode server        LLM chat via project-local agent/tools
+        ├── OpenCode server        LLM chat via app workspace (synced opencode-app/)
         ├── Voxtype                WAV → transcript via `voxtype transcribe`
         ├── Kokoro TTS             read-aloud via `packaging/kokoro-tts`
         └── EmbeddingGemma         planned (standalone service)
@@ -45,7 +45,8 @@ Both the server and the Rune client follow **functional core, imperative shell**
   fuzzy-search rules, device JSON config rules, and Plex geometry.
 - **Imperative shell (`shell/`)** — adapters that gather input, call the pure
   core, and execute returned decisions/effects: axum HTTP/SSE handlers, SQLite
-  repository and migrations, filesystem secrets, OpenCode/Voxtype HTTP and
+  repository and migrations, filesystem secrets, OpenCode app workspace sync
+  (embedded `opencode-app/` assets), OpenCode/Voxtype HTTP and
   subprocess clients, Rune rendering, window key capture, dev-reload helper
   spawning, server preview-cache storage, and the client's background
   networking, recording, speech playback, device JSON config, and device
@@ -61,12 +62,30 @@ unit-tested directly.
 | Crate | Role |
 | --- | --- |
 | `crates/core` (`hippocompass-core`) | Shared domain types, chat events, API DTOs, pure thought/graph rules, shared pure voice catalog/label/order/preview-sample rules (`voice`) |
-| `crates/server` (`hippocompass-server`) | Local daemon + pairing CLI: `core/` pure rules → `shell/` axum, SQLite/FTS5/sqlite-vec, event journal, OpenCode proxy, Voxtype transcription, stateless Kokoro voice/catalog/preview/speech proxy with persisted preview cache, web UI |
+| `crates/server` (`hippocompass-server`) | Local daemon + pairing CLI: `core/` pure rules → `shell/` axum, SQLite/FTS5/sqlite-vec, event journal, OpenCode proxy + app workspace sync, Voxtype transcription, stateless Kokoro voice/catalog/preview/speech proxy with persisted preview cache, web UI |
 | `crates/services` (`hippocompass-services`) | Endpoint config and launch specs for local services (app server, Kokoro TTS, EmbeddingGemma) |
 | `crates/client` (`hippocompass-client`) | Rune desktop app: `core/` reducer + chat/Plex layout + voice picker/fuzzy search → `shell/` rendering (reusing `rune-kit::Markdown`), networking, recording, speech playback, device JSON config + preview cache, updater |
 | `packaging/` | `.desktop` launcher, icon, install script, Linux client release/update-manifest builder, local Kokoro TTS service/setup (`kokoro-tts.py`, `kokoro-tts`, `kokoro-setup.sh`) with `/v1/audio/speech` + `/v1/audio/voices` |
 | `.github/workflows/release-client.yml` | Tag/dispatch release workflow that builds and publishes the client archive + `latest.json` |
-| `.opencode/` | Project-local OpenCode agents: conversational `hippocompass` agent + subagents (`curator`, `librarian`, `tutor`, `sparring`, `researcher`), plus `speech-normalizer` (used by the server read-aloud pipeline); `hippocompass_*` tools plugin and `hippocompass` skill |
+| `.opencode/` | Dev-only OpenCode config for working on this repo: repo-root `opencode.jsonc` (default agent `primary`), dev agents `primary`, `orchestrator`, and read-only `reviewer` in `agents/`, and dev reference notes at `.opencode/references/thebrain/NOTES.md`. No app agents/plugins/skills live here. |
+| `opencode-app/` | App-only OpenCode config/assets embedded at compile time and synced on server startup into `<data_dir>/opencode/.opencode/`: `opencode.json` (`default_agent` `hippocompass` only), app agents (`hippocompass` + subagents `curator`, `librarian`, `tutor`, `sparring`, `researcher`, and `speech-normalizer` for server read-aloud), `hippocompass_*` tools plugin, and `hippocompass` skill |
+
+## Development workflow
+
+- **Isolated configs:** `opencode.jsonc` and `.opencode/agents/` at the repo
+  root are dev-only config for working on this repo (default agent
+  `primary`, dev agents `primary`, `orchestrator`, and read-only
+  `reviewer`). The app's OpenCode config/assets live in `opencode-app/` and
+  are never loaded for dev sessions.
+- **Worktrees + review:** the Orchestrator uses OpenCode's built-in Git
+  worktree tools (`tools.opencode.worktree_create`/`session.move`/
+  `worktree_list`/`worktree_remove`) so build workers work and commit in
+  their own worktrees; the dedicated `reviewer` agent reviews each exact
+  commit/delta and returns `VERDICT: CLEAN` or `VERDICT: ISSUES`. Approved
+  commits are integrated one at a time into the main working branch linearly
+  (fast-forward/cherry-pick, no merge commits), then the worktree is removed
+  without force; a dirty main tree or conflict restores main, leaves the
+  worktree intact, and reports the blocker.
 
 ## Quick start
 
@@ -74,9 +93,15 @@ Requirements for the conversational backend:
 
 - An OpenCode background service running on this machine (discovered from
   `~/.local/state/opencode/service.json`).
-- The project-local `.opencode/` config is discovered automatically for
-  sessions created in this repo. The `hippocompass` agent and subagents use
-  the free `opencode-go/beam-contributor` model.
+- The server embeds `opencode-app/` at compile time (`include_str!`) and
+  syncs it on startup into the runtime app workspace at
+  `<data_dir>/opencode/.opencode/` (`opencode.json`, `agents/`,
+  `plugins/`, `skills/`), updating changed/missing files atomically without
+  touching unrelated data. The default OpenCode working directory is
+  `<data_dir>/opencode` (`HIPPOCOMPASS_WORKSPACE` overrides it). The app
+  `hippocompass` agent and subagents use the free
+  `opencode-go/beam-contributor` model; installed binaries carry the app
+  config without needing a repo checkout.
 - Voice uses `pw-record --raw` (PipeWire) in the client: it captures raw 16 kHz
   mono s16 PCM from stdout into an in-memory buffer (no recording temp file on
   disk; capped at 10 minutes / 19.2 MB, auto-stopping at the cap), builds a
@@ -87,8 +112,9 @@ Requirements for the conversational backend:
   `http://127.0.0.1:8880/v1`). The chosen voice lives in the client-owned
   device JSON config (default `bf_emma`) and is sent with every speech
   request; the server is stateless and has no settings store. Read-aloud also
-  uses the local OpenCode service: the server asks the
-  project-local `speech-normalizer` agent (`mode: subagent`, deny-all
+  uses the local OpenCode service: the server asks the app's
+  `speech-normalizer` agent (`opencode-app/agents/speech-normalizer.md`,
+  `mode: subagent`, deny-all
   permissions so no tools, free `opencode-go/beam-contributor` model with
   the lowest reasoning-effort variant `variant: low`, same free OpenCode Go
   model as the other Hippocompass agents) to rewrite text into natural
@@ -165,7 +191,8 @@ cargo run -p hippocompass-client -- --snap /tmp/hippocompass-ui.png
   appears and no audio request is sent. Before synthesis, the server
   normalizes the text into natural spoken words through a stateless
   per-request OpenCode session titled `Hippocompass speech` with the
-  project-local `speech-normalizer` agent (`mode: subagent`, deny-all
+  app's `speech-normalizer` agent
+  (`opencode-app/agents/speech-normalizer.md`, `mode: subagent`, deny-all
   permissions so no tools, free `opencode-go/beam-contributor` model (same
   model as the other Hippocompass agents) with the lowest reasoning-effort
   variant `variant: low`; the session omits model and variant fields so the
@@ -401,14 +428,17 @@ The read-aloud voice is a device-side setting owned by the client:
 
 ### How the conversational agent works
 
-- Project-local `.opencode/agents/hippocompass.md` is the primary agent; it is
+The app's OpenCode config/assets live in `opencode-app/` and are synced into
+`<data_dir>/opencode/.opencode/` on server startup.
+
+- `opencode-app/agents/hippocompass.md` is the primary agent; it is
   instructed to stay responsive and delegate work to subagents:
   - `curator` — all graph writes via `hippocompass_*` tools
   - `librarian` — searches/reads the graph
   - `tutor` — quizzes on request
   - `sparring` — explores ideas and suggests connections
   - `researcher` — web research
-- `.opencode/agents/speech-normalizer.md` defines the `speech-normalizer`
+- `opencode-app/agents/speech-normalizer.md` defines the `speech-normalizer`
   agent (`mode: subagent`, deny-all permissions so it has no tools, free
   `opencode-go/beam-contributor` model (same model as the other Hippocompass
   agents) with the lowest reasoning-effort variant `variant: low`). It is not
@@ -417,12 +447,12 @@ The read-aloud voice is a device-side setting owned by the client:
   before Kokoro synthesis. The agent prompt alone handles emoji and symbols
   (there are no code-side normalization rules), and agent failure surfaces as
   an error rather than raw-text playback.
-- `.opencode/plugins/hippocompass.ts` registers the project-local tools
+- `opencode-app/plugins/hippocompass.ts` registers the app tools
   (`hippocompass_graph`, `hippocompass_search`, `hippocompass_create_thought`,
   `hippocompass_update_thought`, `hippocompass_create_link`,
   `hippocompass_delete_link`, `hippocompass_delete_thought`) which call the
   authenticated Hippocompass HTTP API.
-- `.opencode/skills/hippocompass/SKILL.md` documents the graph modeling rules
+- `opencode-app/skills/hippocompass/SKILL.md` documents the graph modeling rules
   (children for hierarchy, jumps for parallel/translation, shared parents for
   cross-cutting categories).
 
@@ -545,13 +575,13 @@ helper that atomically swaps the install folder and relaunches.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `HIPPOCOMPASS_ADDR` | `127.0.0.1:4280` | App server bind address |
-| `HIPPOCOMPASS_DATA_DIR` | `$XDG_DATA_HOME/hippocompass` or `~/.local/share/hippocompass` | Database, password file, media, chat session id, and server preview cache (`cache/previews/`) |
+| `HIPPOCOMPASS_DATA_DIR` | `$XDG_DATA_HOME/hippocompass` or `~/.local/share/hippocompass` | Database, password file, media, chat session id, server preview cache (`cache/previews/`), and runtime OpenCode app workspace (`opencode/`, including synced app config at `opencode/.opencode/`) |
 | `HIPPOCOMPASS_CONFIG` | `$XDG_CONFIG_HOME/hippocompass/config.json` or `~/.config/hippocompass/config.json` | Full file path override for the client-owned device JSON config (voice selection) |
 | `HIPPOCOMPASS_CACHE_DIR` | `$XDG_CACHE_HOME/hippocompass/previews` or `~/.cache/hippocompass/previews` | Override the client-owned preview WAV cache directory |
 | `HIPPOCOMPASS_PASSWORD` | generated file | Override server password |
 | `HIPPOCOMPASS_SERVER_URL` | `http://127.0.0.1:4280` | Endpoint used by client/pair command |
 | `HIPPOCOMPASS_OPENCODE_URL` / `HIPPOCOMPASS_OPENCODE_PASSWORD` | from OpenCode `service.json` | OpenCode server override |
-| `HIPPOCOMPASS_WORKSPACE` | this repo | Working directory for the OpenCode session |
+| `HIPPOCOMPASS_WORKSPACE` | `<data_dir>/opencode` | Override the working directory for the OpenCode session/runtime app workspace |
 | `HIPPOCOMPASS_NO_DEMO` | unset | Set to `1` to skip seeding the demo graph |
 | `HIPPOCOMPASS_KOKORO_URL` | `http://127.0.0.1:8880/v1` | Kokoro TTS base URL for the local read-aloud service |
 | `HIPPOCOMPASS_KOKORO_BIN` | unset (`$ROOT/packaging/kokoro-tts` if executable) | Override the Kokoro service program auto-started by the launcher |
@@ -582,8 +612,9 @@ Hippocompass stands on these projects and local tools:
   conversation Markdown rendering (the same renderer OpenCode Desktop uses)
   and Rune's **`rune-update`** crate for verified client self-updates.
 - **[OpenCode](https://github.com/anomalyco/opencode)** — local LLM server and
-  agent runtime used as the chat backend, through project-local agents,
-  subagents, tools, and skills (chat and read-aloud normalization both use
+  agent runtime used as the chat backend, through app agents, subagents,
+  tools, and skills in `opencode-app/` synced into the runtime app workspace
+  (chat and read-aloud normalization both use
   the free `opencode-go/beam-contributor` model; read-aloud normalization
   uses the prompt-driven `speech-normalizer` agent with no tools and the
   lowest reasoning-effort variant, `variant: low`). Its chat UI and

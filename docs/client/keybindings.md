@@ -140,7 +140,8 @@ transcript.
   `400 unknown voice: "…"` with no normalizer or Kokoro synthesis call;
   voices unavailable → `502`. Then, before Kokoro synthesis, the
   Hippocompass server rewrites the text into natural spoken language with
-  the project-local `speech-normalizer` OpenCode agent (stateless
+  the app's `speech-normalizer` OpenCode agent
+  (`opencode-app/agents/speech-normalizer.md`; stateless
   per-request session titled
   `Hippocompass speech`, `mode: subagent`, deny-all permissions so no tools,
   free `opencode-go/beam-contributor` model with the lowest reasoning-effort

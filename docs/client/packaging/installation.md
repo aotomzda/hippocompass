@@ -20,7 +20,7 @@ Related: [Application icon](icon.md) ·
 | `~/.local/bin/hippocompass-launch` | `packaging/install.sh` | Symlink to the repo's `packaging/hippocompass-launch`. Ensures the server is running and execs the installed client. |
 | `~/.local/share/applications/hippocompass.desktop` | `packaging/install.sh` | Desktop entry with `Exec=<absolute path to hippocompass-launch>` and `Icon=hippocompass`. |
 | `~/.local/share/icons/hicolor/scalable/apps/hippocompass.svg` | `packaging/install.sh` | The app icon copied from `packaging/hippocompass.svg`. |
-| `~/.local/share/hippocompass/` (or `HIPPOCOMPASS_DATA_DIR` / `$XDG_DATA_HOME/hippocompass`) | server/client runtime | SQLite DB, media, password file, chat session, `<data_dir>/updates` staging/store, and the server preview cache `<data_dir>/cache/previews/` (fixed-sample preview WAVs, bounded 16 MiB / 64 entries; real speech is never cached). Not managed or deleted by the installer. |
+| `~/.local/share/hippocompass/` (or `HIPPOCOMPASS_DATA_DIR` / `$XDG_DATA_HOME/hippocompass`) | server/client runtime | SQLite DB, media, password file, chat session, `<data_dir>/updates` staging/store, the server preview cache `<data_dir>/cache/previews/` (fixed-sample preview WAVs, bounded 16 MiB / 64 entries; real speech is never cached), and the runtime OpenCode app workspace `<data_dir>/opencode/` with app config synced on server startup into `<data_dir>/opencode/.opencode/` from embedded `opencode-app/` assets. Not managed or deleted by the installer. |
 | `$XDG_CONFIG_HOME/hippocompass/config.json` (default `~/.config/hippocompass/config.json`, or the full path in `HIPPOCOMPASS_CONFIG`) | client runtime (auto-created) | Client-owned device JSON config; holds the read-aloud voice as `{"speech":{"voice":"bf_emma"}}` (extensible JSON, unknown keys preserved on atomic save, read per use; missing/invalid falls back to `bf_emma`). Created by the client on startup/first save; the installer and channel switch leave it untouched. |
 | `$XDG_CACHE_HOME/hippocompass/previews/` (default `~/.cache/hippocompass/previews/`, or `HIPPOCOMPASS_CACHE_DIR`) | client runtime | Client-owned persisted preview cache: `<voice>-<preview_version>.wav` plus `index.json`, bounded 16 MiB / 64 entries with atomic writes and RIFF/WAVE validation. Survives client restarts and is untouched by the installer and channel switch; an unwritable dir degrades to memory-only. |
 | `~/.local/share/hippocompass/kokoro/` (or `HIPPOCOMPASS_KOKORO_DATA_DIR` / `$XDG_DATA_HOME/hippocompass/kokoro`) | `packaging/kokoro-setup.sh` | Kokoro read-aloud runtime: Python 3.13 `uv` venv with `kokoro-onnx` plus `models/kokoro-v1.0.onnx` and `models/voices-v1.0.bin`. Not managed or deleted by the client installer. |
@@ -112,8 +112,11 @@ this before invoking `--install-linux`:
 
 This means installing a local dev build over the stable release (or the reverse)
 is supported and does not disturb the database, media, password, chat session,
-server preview cache, or update staging under `~/.local/share/hippocompass`,
-nor the client-owned device JSON config or device preview cache.
+server preview cache, runtime OpenCode app workspace `<data_dir>/opencode/`
+(its `opencode/.opencode/` app config is synced from the new binary's embedded
+`opencode-app/` assets on next server startup; unrelated workspace data is
+left untouched), or update staging under `~/.local/share/hippocompass`, nor
+the client-owned device JSON config or device preview cache.
 
 ## Launcher behavior (`packaging/hippocompass-launch`)
 

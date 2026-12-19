@@ -123,21 +123,12 @@ fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
         .map_err(|error| format!("HTTP client error: {error}"))
 }
 
+/// Runtime OpenCode workspace: `<data_dir>/opencode`, overridable via a
+/// non-blank `HIPPOCOMPASS_WORKSPACE`.
 pub(crate) fn workspace_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("HIPPOCOMPASS_WORKSPACE")
-        && !dir.trim().is_empty()
-    {
-        return PathBuf::from(dir);
-    }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .canonicalize()
-        .unwrap_or_else(|_| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("..")
-                .join("..")
-        })
+    let data_dir = auth::data_dir();
+    let override_dir = std::env::var("HIPPOCOMPASS_WORKSPACE").ok();
+    crate::shell::opencode_app::workspace_dir_with_override(&data_dir, override_dir.as_deref())
 }
 
 async fn get_session(
