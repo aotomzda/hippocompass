@@ -3,6 +3,11 @@
 //! clock, or side effects live here.
 
 pub mod chat;
+pub mod commands;
+pub mod config;
+pub mod keymap;
 pub mod plex;
+pub mod speech;
 pub mod state;
 pub mod update;
+pub mod voice;

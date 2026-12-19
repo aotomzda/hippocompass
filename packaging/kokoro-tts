@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Launch the local Kokoro TTS service from the installed runtime.
+# Install the runtime first with packaging/kokoro-setup.sh.
+set -euo pipefail
+
+SELF="$(readlink -f "$0")"
+ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
+if [[ ! -f "$ROOT/packaging/kokoro-tts.py" ]]; then
+  if [[ -n "${HIPPOCOMPASS_ROOT:-}" && -f "$HIPPOCOMPASS_ROOT/packaging/kokoro-tts.py" ]]; then
+    ROOT="$HIPPOCOMPASS_ROOT"
+  else
+    echo "kokoro-tts must run from the Hippocompass repo (or set HIPPOCOMPASS_ROOT)" >&2
+    exit 1
+  fi
+fi
+
+DATA="${HIPPOCOMPASS_KOKORO_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/hippocompass/kokoro}"
+PYTHON="$DATA/venv/bin/python"
+MODEL="$DATA/models/kokoro-v1.0.onnx"
+VOICES="$DATA/models/voices-v1.0.bin"
+
+missing=0
+if [[ ! -x "$PYTHON" ]]; then
+  echo "kokoro-tts: runtime venv missing: $PYTHON" >&2
+  missing=1
+fi
+if [[ ! -f "$MODEL" ]]; then
+  echo "kokoro-tts: model missing: $MODEL" >&2
+  missing=1
+fi
+if [[ ! -f "$VOICES" ]]; then
+  echo "kokoro-tts: voices missing: $VOICES" >&2
+  missing=1
+fi
+if (( missing )); then
+  echo "kokoro-tts: run setup first: $ROOT/packaging/kokoro-setup.sh" >&2
+  exit 1
+fi
+
+exec "$PYTHON" "$ROOT/packaging/kokoro-tts.py" \
+  --model "$MODEL" --voices "$VOICES" "$@"

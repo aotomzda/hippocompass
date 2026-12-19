@@ -6,6 +6,7 @@ pub mod auth;
 pub mod db;
 pub mod error;
 pub mod opencode;
+pub mod preview;
 pub mod repo;
 pub mod routes;
 pub mod scripting;

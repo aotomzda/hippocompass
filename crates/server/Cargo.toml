@@ -26,3 +26,6 @@ hmac = { workspace = true }
 sha2 = { workspace = true }
 uuid = { workspace = true }
 reqwest = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }

@@ -3,6 +3,12 @@
 Topic guides for the desktop client, its self-updater, packaging, and
 releases. For architecture and domain design see [`DESIGN.md`](DESIGN.md).
 
+## Client interaction
+
+- [Keyboard, modes, and commands](client/keybindings.md) — Vim-style Normal/
+  Insert modes, panel focus, Plex and transcript navigation, the Space leader,
+  the native command palette, mode indicator, and dev client reload.
+
 ## Client updates
 
 - [Self-update architecture](client/updates/architecture.md) — `rune-update`

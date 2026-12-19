@@ -69,6 +69,11 @@ impl Endpoints {
         format!("{}/audio/speech", self.kokoro_tts.trim_end_matches('/'))
     }
 
+    /// OpenAI-compatible voices endpoint (`GET` returning `{model, voices}`).
+    pub fn voices_url(&self) -> String {
+        format!("{}/audio/voices", self.kokoro_tts.trim_end_matches('/'))
+    }
+
     /// OpenAI-compatible embeddings endpoint.
     pub fn embeddings_url(&self) -> String {
         format!("{}/embeddings", self.embeddings.trim_end_matches('/'))
@@ -179,6 +184,15 @@ mod tests {
         assert_eq!(
             endpoints.speech_url(),
             "http://127.0.0.1:8880/v1/audio/speech"
+        );
+        assert_eq!(
+            endpoints.voices_url(),
+            "http://127.0.0.1:8880/v1/audio/voices"
+        );
+        let defaults = Endpoints::default();
+        assert_eq!(
+            defaults.voices_url(),
+            "http://127.0.0.1:8880/v1/audio/voices"
         );
         assert_eq!(
             endpoints.embeddings_url(),

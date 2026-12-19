@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use hippocompass_server::shell::{db, opencode, repo};
+use hippocompass_server::shell::{db, opencode, preview::PreviewCache, repo};
 use hippocompass_server::{AppState, auth, router};
 use hippocompass_services::DEFAULT_SERVER_ADDR;
 use serde::Deserialize;
@@ -44,7 +44,8 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     if seeded > 0 {
         eprintln!("Seeded demo graph with {seeded} thoughts");
     }
-    let state = AppState::new(conn, password);
+    let mut state = AppState::new(conn, password);
+    state.preview = PreviewCache::with_disk_dir(data_dir.join("cache/previews"));
     tokio::spawn(opencode::run_event_bridge(state.clone()));
     let app = router(state);
 

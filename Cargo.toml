@@ -18,10 +18,11 @@ base64 = "0.22"
 hmac = "0.12"
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
+libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 
 axum = "0.8"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "process", "io-util"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 sqlite-vec = "0.1"

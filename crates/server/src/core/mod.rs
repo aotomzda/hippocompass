@@ -9,4 +9,5 @@ pub mod auth;
 pub mod demo;
 pub mod graph;
 pub mod opencode;
+pub mod speech;
 pub mod voice;

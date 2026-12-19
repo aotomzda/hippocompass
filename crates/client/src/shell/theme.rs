@@ -89,3 +89,29 @@ pub const INLINE_CODE_BG: Color = Color {
     b: 0.018,
     a: 1.0,
 };
+
+/// Warm near-black panel behind the composer's voice dot-matrix waveform
+/// (~#1c1a17), matching the mic button's amber palette instead of green.
+pub const MATRIX_BG: Color = Color {
+    r: 0.010,
+    g: 0.0085,
+    b: 0.0065,
+    a: 1.0,
+};
+
+/// Dim amber dots for the unlit dot-matrix grid (~#393122); the waveform
+/// itself lights cells in `ACCENT`, the mic button's amber fill.
+pub const MATRIX_GRID: Color = Color {
+    r: 0.040,
+    g: 0.030,
+    b: 0.015,
+    a: 1.0,
+};
+
+/// Dimmed backdrop behind the command palette overlay.
+pub const PALETTE_SCRIM: Color = Color {
+    r: 0.0,
+    g: 0.0,
+    b: 0.0,
+    a: 0.55,
+};

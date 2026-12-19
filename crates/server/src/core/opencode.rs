@@ -11,6 +11,8 @@ pub const OPENCODE_AGENT: &str = "hippocompass";
 pub const OPENCODE_MODEL_PROVIDER: &str = "opencode-go";
 pub const OPENCODE_MODEL_ID: &str = "beam-contributor";
 pub const OPENCODE_USERNAME: &str = "opencode";
+pub const SPEECH_AGENT: &str = "speech-normalizer";
+pub const SPEECH_SESSION_TITLE: &str = "Hippocompass speech";
 
 /// Parse `<state>/opencode/service.json` into (url, password).
 pub fn parse_service_registration(raw: &str) -> Result<(String, String), String> {
@@ -41,6 +43,55 @@ pub fn parse_created_session_id(value: &Value) -> Option<String> {
         .pointer("/data/id")
         .and_then(Value::as_str)
         .map(str::to_owned)
+}
+
+/// Session-create body for a one-shot speech-normalization session. `model`
+/// and `variant` are intentionally omitted so the project-local agent
+/// frontmatter selects them (`opencode-go/beam-contributor` with
+/// `variant: low`, the free low-effort model used for read-aloud rewriting).
+pub fn speech_session_body(workspace: &Path) -> Value {
+    json!({
+        "title": SPEECH_SESSION_TITLE,
+        "agent": SPEECH_AGENT,
+        "location": { "directory": workspace.to_string_lossy() }
+    })
+}
+
+/// Extract the text of the last assistant message from an OpenCode
+/// `/api/session/{id}/message` response: join its `type == "text"` content
+/// parts, ignore `reasoning` parts, and trim. Malformed text parts (missing or
+/// non-string `text`) are skipped when a valid string part exists. Returns
+/// `None` when the response is malformed, there is no assistant message, or
+/// the last assistant message has no `type == "text"` part with a string
+/// `text` field. A valid string result that is empty/whitespace yields
+/// `Some("")` so callers can distinguish an empty rewrite (400) from a
+/// missing/malformed reply (upstream error).
+pub fn parse_last_assistant_text(raw: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let items = value.get("data")?.as_array()?;
+    let assistant = items
+        .iter()
+        .rev()
+        .find(|item| item.get("type").and_then(Value::as_str) == Some("assistant"))?;
+    let mut parts = Vec::new();
+    let mut saw_text = false;
+    for content in assistant
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if content.get("type").and_then(Value::as_str) == Some("text")
+            && let Some(text) = content.get("text").and_then(Value::as_str)
+        {
+            saw_text = true;
+            parts.push(text.trim().to_owned());
+        }
+    }
+    if !saw_text {
+        return None;
+    }
+    Some(parts.join("\n").trim().to_owned())
 }
 
 /// Adapt OpenCode's `/api/session/{id}/message` response into our history shape.
@@ -311,6 +362,119 @@ mod tests {
                     outcome: "failed".into()
                 }
             ]
+        );
+    }
+
+    #[test]
+    fn speech_session_body_uses_agent_and_omits_model() {
+        let body = speech_session_body(Path::new("/tmp/hippocompass"));
+        assert_eq!(body["title"], "Hippocompass speech");
+        assert_eq!(body["agent"], "speech-normalizer");
+        assert_eq!(body["location"]["directory"], "/tmp/hippocompass");
+        assert!(
+            body.get("model").is_none(),
+            "model must come from the agent frontmatter"
+        );
+        assert_eq!(body.as_object().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn extracts_last_assistant_text_and_ignores_reasoning() {
+        let raw = r#"{
+          "data": [
+            {"id":"m1","type":"user","text":"Great job! 🎉"},
+            {"id":"m2","type":"assistant","content":[
+              {"type":"reasoning","text":"Let me normalize this."},
+              {"type":"text","text":"  Great job! It's fifty percent done.  "}
+            ]},
+            {"id":"m3","type":"assistant","content":[
+              {"type":"reasoning","text":"still thinking"},
+              {"type":"text","text":"First part."},
+              {"type":"text","text":"Second part."}
+            ]},
+            {"id":"m4","type":"idle","outcome":"succeeded"}
+          ]
+        }"#;
+        assert_eq!(
+            parse_last_assistant_text(raw),
+            Some("First part.\nSecond part.".to_owned())
+        );
+    }
+
+    #[test]
+    fn empty_text_part_yields_empty_string_but_missing_assistant_text_is_none() {
+        let without_assistant =
+            r#"{"data":[{"id":"m1","type":"user","text":"hi"},{"id":"m2","type":"idle"}]}"#;
+        assert_eq!(parse_last_assistant_text(without_assistant), None);
+
+        let reasoning_only = r#"{"data":[{"id":"m1","type":"assistant","content":[{"type":"reasoning","text":"hmm"}]}]}"#;
+        assert_eq!(parse_last_assistant_text(reasoning_only), None);
+
+        // A present string that is empty/whitespace is an empty rewrite, not a
+        // missing assistant reply.
+        for raw in [
+            r#"{"data":[{"id":"m1","type":"assistant","content":[{"type":"text","text":""}]}]}"#,
+            r#"{"data":[{"id":"m1","type":"assistant","content":[{"type":"text","text":"  \n\t "}]}]}"#,
+        ] {
+            assert_eq!(parse_last_assistant_text(raw), Some(String::new()));
+        }
+
+        // Malformed text parts (missing or non-string `text`) are malformed
+        // responses, not empty rewrites.
+        let missing_text =
+            r#"{"data":[{"id":"m1","type":"assistant","content":[{"type":"text"}]}]}"#;
+        assert_eq!(parse_last_assistant_text(missing_text), None);
+        let non_string_text =
+            r#"{"data":[{"id":"m1","type":"assistant","content":[{"type":"text","text":123}]}]}"#;
+        assert_eq!(parse_last_assistant_text(non_string_text), None);
+        let mixed_malformed = r#"{"data":[{"id":"m1","type":"assistant","content":[{"type":"text"},{"type":"text","text":123}]}]}"#;
+        assert_eq!(parse_last_assistant_text(mixed_malformed), None);
+
+        // Malformed text parts are skipped when at least one valid string part
+        // exists.
+        let non_string_then_valid = r#"{"data":[{"id":"m1","type":"assistant","content":[{"type":"text","text":123},{"type":"text","text":"hello"}]}]}"#;
+        assert_eq!(
+            parse_last_assistant_text(non_string_then_valid),
+            Some("hello".to_owned())
+        );
+        let missing_then_valid = r#"{"data":[{"id":"m1","type":"assistant","content":[{"type":"text"},{"type":"text","text":"hello"}]}]}"#;
+        assert_eq!(
+            parse_last_assistant_text(missing_then_valid),
+            Some("hello".to_owned())
+        );
+        let valid_then_non_string = r#"{"data":[{"id":"m1","type":"assistant","content":[{"type":"text","text":"hello"},{"type":"text","text":123}]}]}"#;
+        assert_eq!(
+            parse_last_assistant_text(valid_then_non_string),
+            Some("hello".to_owned())
+        );
+
+        assert_eq!(parse_last_assistant_text("not json"), None);
+        assert_eq!(parse_last_assistant_text("{}"), None);
+    }
+
+    #[test]
+    fn speech_normalizer_agent_frontmatter_uses_free_low_effort_model() {
+        let agent = include_str!("../../../../.opencode/agents/speech-normalizer.md");
+        assert!(agent.starts_with("---\n"));
+        assert!(agent.contains("\nmode: subagent\n"));
+        assert!(agent.contains("\nmodel: opencode-go/beam-contributor\n"));
+        assert!(
+            agent.contains("\nvariant: low\n"),
+            "speech-normalizer must use the lowest-effort variant"
+        );
+        assert!(agent.contains("\ncolor: \"#d8b05c\"\n"));
+        assert!(agent.contains("\ndescription: Rewrites assistant text into natural spoken words"));
+        assert!(
+            agent.contains(
+                "\npermissions:\n  - action: \"*\"\n    resource: \"*\"\n    effect: deny\n"
+            ),
+            "speech-normalizer must deny all tools"
+        );
+        assert!(
+            agent.contains(
+                "The text you return is read aloud verbatim by a local TTS engine (Kokoro). Rewrite the input into natural spoken words"
+            ),
+            "speech-normalizer prompt must state that the returned text is read aloud verbatim"
         );
     }
 

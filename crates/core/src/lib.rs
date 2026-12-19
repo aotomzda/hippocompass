@@ -11,9 +11,15 @@ use serde::{Deserialize, Serialize};
 
 pub mod graph;
 pub mod thoughts;
+pub mod voice;
 
 pub use graph::{Neighbor, Relation, choose_initial_focus, degree, neighbors};
 pub use thoughts::{ThoughtInputError, apply_update, new_thought, normalize_tags};
+pub use voice::{DEFAULT_SPEECH_VOICE, preview_version};
+pub use voice::{
+    MAX_VOICE_ID_CHARS, PREVIEW_TEXT, VoiceCatalog, VoiceIdError, VoiceOption, build_voice_catalog,
+    normalize_voice_id, voice_option,
+};
 
 pub const APP_NAME: &str = "Hippocompass";
 pub const APP_SLUG: &str = "hippocompass";

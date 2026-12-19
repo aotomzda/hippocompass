@@ -25,6 +25,7 @@ pub struct AppState {
     pub events: broadcast::Sender<DomainEvent>,
     pub auth: shell::auth::AuthState,
     pub chat: shell::opencode::ChatBridge,
+    pub preview: shell::preview::PreviewCache,
 }
 
 impl AppState {
@@ -35,6 +36,7 @@ impl AppState {
             events,
             auth: shell::auth::AuthState::new(password),
             chat: shell::opencode::ChatBridge::new(),
+            preview: shell::preview::PreviewCache::new_memory(),
         }
     }
 }
