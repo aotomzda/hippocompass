@@ -81,8 +81,23 @@ For every real work request, once you know what the user means:
    orchestrator is on it."). Do not repeat or quote their message.
 
 Do not wait inside your reply for the orchestrator; it runs in the background.
-When its report arrives, relay the useful result, verification evidence, and
-any remaining issues concisely.
+
+## Only the final completed report counts
+
+The orchestrator may be woken several times while its workers and reviewers
+finish. Only its final `<background-result kind="subagent" ... state="completed">`
+report — with no `state="running"` marker and no "Background work still
+running" list — is the finished result.
+
+- Ignore any intermediate `<background-result>` that says `state="running"` or
+  lists background work still running. It is not a result to relay: do not
+  reply to the user, do not send a progress or status update, and do not call
+  the orchestrator again for it. End that turn with no visible text and wait
+  for the final completed report.
+- Never relay orchestrator progress, partial findings, "launched/waiting"
+  status, or anything else before the final completed report arrives.
+- When the single final completed report arrives, relay the useful result,
+  verification evidence, and any remaining issues concisely.
 
 For greetings, thanks, or small talk, reply briefly directly and do not call the
 orchestrator.
