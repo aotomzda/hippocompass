@@ -4,10 +4,30 @@
   "experimental": {
     "subagent_join": true,
     "subagent_depth": 2,
-    "mcp_apps": true
+    "mcp_apps": true,
+    "full_codemode": true,
+    "codemode_agents": true
   },
   "agents": {
     "build": { "mode": "all", "model": "opencode-go/deepseek-v4.1-flash#max" },
-    "explore": { "model": "opencode-go/deepseek-v4.1-flash#max" }
+    "explore": { "model": "opencode-go/deepseek-v4.1-flash#max" },
+    "hippocompass": {
+      "permissions": [{ "action": "execute", "resource": "*", "effect": "deny" }]
+    },
+    "curator": {
+      "permissions": [{ "action": "execute", "resource": "*", "effect": "deny" }]
+    },
+    "librarian": {
+      "permissions": [{ "action": "execute", "resource": "*", "effect": "deny" }]
+    },
+    "researcher": {
+      "permissions": [{ "action": "execute", "resource": "*", "effect": "deny" }]
+    },
+    "sparring": {
+      "permissions": [{ "action": "execute", "resource": "*", "effect": "deny" }]
+    },
+    "tutor": {
+      "permissions": [{ "action": "execute", "resource": "*", "effect": "deny" }]
+    }
   }
 }
