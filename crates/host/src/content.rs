@@ -53,9 +53,14 @@ pub struct ContentUnit {
     last_sources: RefCell<Sources>,
     last_scan_error: RefCell<Option<String>>,
     reloads: Cell<u64>,
+    /// Last `Script::metrics().reloads` value accounted for by the host (host-triggered or
+    /// framework error-card reloads).
+    observed_script_reloads: Cell<u64>,
     /// Whether the script currently has a running VM whose lifecycle exports are active.
     live: Cell<bool>,
     exited: Cell<bool>,
+    /// Whether the last rendered `Script::view` surface is Rune's built-in error card.
+    surface_error: Cell<bool>,
     logs: LogBuffer,
     suppress_log: Rc<RefCell<Option<String>>>,
 }
@@ -96,7 +101,9 @@ impl ContentUnit {
             }
         };
         let script = Script::with_options(CONTENT_NAME, sources.clone(), options);
+        let observed_script_reloads = script.metrics().reloads;
         let start_error = script.error();
+        let surface_error = start_error.is_some();
         if let Some(error) = &start_error {
             logs.borrow_mut().push(format!(
                 "hippocompass-host: content failed to start from {}: {}",
@@ -111,8 +118,10 @@ impl ContentUnit {
             last_sources: RefCell::new(sources),
             last_scan_error: RefCell::new(scan_error),
             reloads: Cell::new(0),
+            observed_script_reloads: Cell::new(observed_script_reloads),
             live: Cell::new(live),
             exited: Cell::new(false),
+            surface_error: Cell::new(surface_error),
             logs,
             suppress_log,
         };
@@ -143,14 +152,22 @@ impl ContentUnit {
         self.script.metrics().vm_calls
     }
 
-    /// Number of successful host-triggered reloads since mount (initial load excluded).
+    /// Number of successful reloads since mount (host-triggered or framework error-card
+    /// reloads; initial load excluded).
     pub fn reload_count(&self) -> u64 {
         self.reloads.get()
     }
 
-    /// The script's own retained log lines.
+    /// The script's own retained log lines, excluding internal no-op diagnostics for absent
+    /// optional lifecycle exports (`enter`/`ready`/`exit`).
     pub fn log(&self) -> Vec<LogLine> {
-        self.script.log()
+        self.script
+            .log()
+            .into_iter()
+            .filter(|line| {
+                !(line.level == LogLevel::Error && is_missing_optional_export(&line.message))
+            })
+            .collect()
     }
 
     /// Host-side log lines collected for this content (shared with `State::logs`).
@@ -172,9 +189,48 @@ impl ContentUnit {
         self.script.query(name, args)
     }
 
-    /// Render the script surface under the host camera transform.
+    /// Render the script surface. Tracks whether Rune returned its built-in error card so
+    /// the host view can render it in screen space instead of under the world camera transform.
     pub fn view<S: 'static>(&self, cx: &Cx<S>) -> El {
-        self.script.view(cx)
+        let failed = self.script.error().is_some();
+        if failed {
+            self.surface_error.set(true);
+            return self.script.view(cx);
+        }
+        let before_renders = self.script.metrics().renders;
+        let before_errors: Vec<String> = self
+            .script
+            .log()
+            .into_iter()
+            .filter(|line| {
+                line.level == LogLevel::Error && !is_missing_optional_export(&line.message)
+            })
+            .map(|line| line.message)
+            .collect();
+        let surface = self.script.view(cx);
+        if self.script.metrics().renders > before_renders {
+            let after_errors: Vec<String> = self
+                .script
+                .log()
+                .into_iter()
+                .filter(|line| {
+                    line.level == LogLevel::Error && !is_missing_optional_export(&line.message)
+                })
+                .map(|line| line.message)
+                .collect();
+            let new_error = after_errors.len() > before_errors.len()
+                || !after_errors.starts_with(&before_errors);
+            let failed_now = new_error || self.script.error().is_some();
+            self.surface_error.set(failed_now);
+        } else if self.script.error().is_some() {
+            self.surface_error.set(true);
+        }
+        surface
+    }
+
+    /// Whether the most recently rendered surface is Rune's built-in error card.
+    pub fn surface_is_error(&self) -> bool {
+        self.surface_error.get()
     }
 
     /// Attach the app waker used by async tasks / reload wakeups.
@@ -182,9 +238,13 @@ impl ContentUnit {
         self.script.set_waker(waker);
     }
 
-    /// Advance due script tasks/timers for this frame.
+    /// Advance due script tasks/timers for this frame and reconcile any framework-initiated
+    /// reload (for example the built-in error card's Reload button) so lifecycle state and
+    /// counters stay in sync.
     pub fn poll_script(&self, now: f64, tx: &mut Tx) -> bool {
-        self.script.poll(now, tx)
+        let changed = self.script.poll(now, tx);
+        let reconciled = self.reconcile_script_reloads();
+        changed || reconciled
     }
 
     /// Deliver a valid config snapshot to the mounted script's `config-changed` signal.
@@ -197,14 +257,17 @@ impl ContentUnit {
     /// snapshot, attempt a hot reload (which carries hot state and disposes the old VM).
     /// Returns true only when a reload succeeded and the rendered content may change.
     pub fn poll_sources(&self) -> bool {
+        let changed = self.reconcile_script_reloads();
         let Some(sources) = self.scan_sources() else {
-            return false;
+            return changed;
         };
         // Record the attempted snapshot before reloading so a failing snapshot is not
         // retried every poll; the next distinct file change can recover.
         *self.last_sources.borrow_mut() = sources.clone();
         match self.script.reload(sources) {
             Ok(_) => {
+                let after = self.script.metrics().reloads;
+                self.observed_script_reloads.set(after);
                 self.reloads.set(self.reloads.get().saturating_add(1));
                 self.live.set(true);
                 self.exited.set(false);
@@ -219,7 +282,7 @@ impl ContentUnit {
                     error.summary()
                 );
                 self.push_error(message);
-                false
+                changed
             }
         }
     }
@@ -232,6 +295,25 @@ impl ContentUnit {
         if self.live.replace(false) {
             self.call_optional("exit");
         }
+    }
+
+    /// Account for successful reloads initiated outside the host source watcher (the framework
+    /// error card's Reload button calls `Script::reload_from_card` directly). Runs the same
+    /// live/enter/ready transition as a host reload and keeps host reload count in sync.
+    fn reconcile_script_reloads(&self) -> bool {
+        let current = self.script.metrics().reloads;
+        let observed = self.observed_script_reloads.get();
+        if current <= observed {
+            return false;
+        }
+        self.observed_script_reloads.set(current);
+        self.reloads
+            .set(self.reloads.get().saturating_add(current - observed));
+        self.live.set(true);
+        self.exited.set(false);
+        self.call_optional("enter");
+        self.call_optional("ready");
+        true
     }
 
     fn scan_sources(&self) -> Option<Sources> {
@@ -285,6 +367,13 @@ impl ContentUnit {
             logs.push(message);
         }
     }
+}
+
+fn is_missing_optional_export(message: &str) -> bool {
+    matches!(
+        message,
+        "no function enter" | "no function ready" | "no function exit"
+    )
 }
 
 impl Drop for ContentUnit {

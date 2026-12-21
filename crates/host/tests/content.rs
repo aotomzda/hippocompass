@@ -9,7 +9,7 @@ use hippocompass_host::paths::{Paths, repo_root};
 use hippocompass_host::view::{BACKGROUND_KEY, CONTENT_KEY, GRID_KEY, VIEWPORT_KEY};
 use hippocompass_host::{State, poll, view};
 use rune::{Color, Env, Mods, Runtime, WheelEvent};
-use rune_psychoscript::Data;
+use rune_psychoscript::{Data, LogLevel};
 use serde_json::json;
 
 const PRESS_WORLD: [f32; 4] = [-48.0, 10.0, 140.0, 56.0];
@@ -127,6 +127,46 @@ fn click_press(rt: &mut Runtime<State>) {
     rt.frame(1.0 / 60.0);
 }
 
+fn click_key(rt: &mut Runtime<State>, key: &str) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("find {key}"));
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+}
+
+fn assert_error_surface_fits(rt: &Runtime<State>, viewport: [f32; 4], label: &str) {
+    assert_rect_close(presented(rt, CONTENT_KEY), viewport, 0.5);
+    let card = element(rt, "js-error");
+    let rect = card.rect;
+    assert!(
+        rect[2] > 0.0 && rect[3] > 0.0,
+        "{label}: error card has empty rect {rect:?}"
+    );
+    assert!(
+        rect[0] >= -0.5
+            && rect[1] >= -0.5
+            && rect[0] + rect[2] <= viewport[2] + 0.5
+            && rect[1] + rect[3] <= viewport[3] + 0.5,
+        "{label}: error card {rect:?} must fit within viewport {viewport:?}"
+    );
+    let reload = presented(rt, "js-reload");
+    assert!(
+        reload[0] >= -0.5
+            && reload[1] >= -0.5
+            && reload[0] + reload[2] <= viewport[2] + 0.5
+            && reload[1] + reload[3] <= viewport[3] + 0.5,
+        "{label}: Reload button {reload:?} must fit within viewport {viewport:?}"
+    );
+    assert!(
+        rt.elements().iter().any(|element| element
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("Stopped drawing"))),
+        "{label}: missing error-card message text"
+    );
+}
+
 fn replace_press_text(tool_dir: &Path, new_text: &str, base_source: &str) {
     let source = base_source.replace("ui.text(\"Press\",", &format!("ui.text(\"{new_text}\","));
     assert_ne!(source, base_source, "press replacement must change source");
@@ -137,7 +177,7 @@ fn replace_press_text(tool_dir: &Path, new_text: &str, base_source: &str) {
 fn empty_workspace_without_tool_has_no_vm_or_content() {
     let temp = TempDir::new("empty-no-tool");
     let paths = temp.paths();
-    let state = State::with_paths(paths.clone());
+    let mut state = State::with_paths(paths.clone());
     assert!(state.world.is_empty());
     assert!(!state.world.has_content());
     assert!(state.world.content().is_none());
@@ -148,6 +188,15 @@ fn empty_workspace_without_tool_has_no_vm_or_content() {
             .any(|line| line.contains("config missing or unreadable")),
         "missing initial config should log a warning: {:?}",
         state.logs()
+    );
+    let mut tx = rune::Tx::default();
+    assert!(!poll(&mut state, 0.0, &mut tx));
+    assert!(
+        tx.wakes
+            .iter()
+            .any(|wake| *wake == hippocompass_host::content::WATCH_INTERVAL),
+        "no-content poll must arm the periodic config watcher wake: {:?}",
+        tx.wakes
     );
 
     let mut rt = runtime(state, 960.0, 640.0);
@@ -177,11 +226,16 @@ fn empty_workspace_without_tool_has_no_vm_or_content() {
         "empty workspace must not emit text/controls"
     );
 
-    // File changes with no tool mounted never mount content; config scan stays harmless.
+    // File changes with no tool mounted never mount content; config snapshot stays live.
     write_config(&paths.config, &config_text("Ignored", "#ffffff", 1.0));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.elements().len(), 3);
     assert!(!rt.state.world.has_content());
+    assert_eq!(rt.state.config()["proof"]["label"], "Ignored");
+    assert!(
+        rt.next_wake().is_some(),
+        "no-content runtime should keep the periodic file-watch wake armed"
+    );
     write_config(&paths.config, "{bad");
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.elements().len(), 3);
@@ -1123,6 +1177,224 @@ fn camera_persists_with_content_and_survives_reload() {
             .iter()
             .any(|e| e.text.as_deref() == Some("Persisted"))
     );
+}
+
+#[test]
+fn missing_optional_lifecycle_exports_are_quiet_noops() {
+    let temp = TempDir::new("optional-lifecycle");
+    let tool = temp.path().join("tool");
+    fs::create_dir_all(&tool).unwrap();
+    fs::write(
+        tool.join("init.js"),
+        r#"
+const ui = require("@rune/ui");
+module.exports = {
+  render() {
+    return ui.box({ key: "probe.world", w: 1, h: 1 }, [
+      ui.text("plain", { key: "probe.plain" }),
+    ]);
+  },
+};
+"#,
+    )
+    .unwrap();
+    let paths = paths_with_tool(&temp, tool);
+    write_config(&paths.config, "{}\n");
+    let state = State::with_paths(paths);
+    let mut rt = runtime(state, 400.0, 200.0);
+    rt.frame(0.0);
+    assert_eq!(element_text(&rt, "probe.plain"), "plain");
+    {
+        let content = rt.state.world.content().unwrap();
+        assert!(
+            rt.state
+                .logs()
+                .iter()
+                .all(|line| !line.contains("no function")),
+            "host logs must not record missing optional exports: {:?}",
+            rt.state.logs()
+        );
+        let script_log = content.log();
+        assert!(
+            script_log.iter().all(|line| line.level != LogLevel::Error),
+            "missing optional exports must not remain as script errors: {script_log:?}"
+        );
+    }
+    // Explicit unmount queries optional `exit` (also missing); both log views stay clean.
+    let content = rt.state.world.content().unwrap();
+    content.unmount();
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .all(|line| !line.contains("no function")),
+        "host logs must stay quiet after missing exit: {:?}",
+        rt.state.logs()
+    );
+    let script_log = content.log();
+    assert!(
+        script_log.iter().all(|line| line.level != LogLevel::Error),
+        "missing optional exit must not remain as a script error: {script_log:?}"
+    );
+}
+
+#[test]
+fn error_card_fits_screen_space_at_default_and_panned_zoomed_camera() {
+    let temp = TempDir::new("error-card-geometry");
+    let tool = temp.path().join("tool");
+    fs::create_dir_all(&tool).unwrap();
+    fs::write(
+        tool.join("init.js"),
+        "module.exports = { render() { const = ; } };",
+    )
+    .unwrap();
+    let paths = paths_with_tool(&temp, tool);
+    write_config(&paths.config, "{}\n");
+    let state = State::with_paths(paths);
+    assert!(state.world.content().unwrap().error().is_some());
+    assert!(state.camera.focus_point([640.0, -420.0], Some(2.5)));
+    let mut rt = runtime(state, 960.0, 640.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.camera.zoom(), 2.5);
+    assert_error_surface_fits(&rt, [0.0, 0.0, 960.0, 640.0], "panned/zoomed");
+
+    assert!(rt.state.camera.reset());
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.camera.zoom(), 1.0);
+    assert_error_surface_fits(&rt, [0.0, 0.0, 960.0, 640.0], "default");
+}
+
+#[test]
+fn startup_error_card_reload_reconciles_lifecycle_and_reload_count() {
+    let temp = TempDir::new("startup-card-reload");
+    let tool = temp.path().join("tool");
+    fs::create_dir_all(&tool).unwrap();
+    fs::write(
+        tool.join("init.js"),
+        r#"
+const config = require("@app/config");
+if (!config.get() || config.get().allow !== true) {
+  throw new Error("top-level blocked by config");
+}
+const ui = require("@rune/ui");
+module.exports = {
+  render() {
+    return ui.box({ key: "probe.world", w: 1, h: 1 }, [
+      ui.text("Startup recovered", { key: "probe.startup" }),
+    ]);
+  },
+  enter() { console.log("card:enter"); },
+  ready() { console.log("card:ready"); },
+  exit() { console.log("card:exit"); },
+};
+"#,
+    )
+    .unwrap();
+    let paths = paths_with_tool(&temp, tool);
+    write_config(&paths.config, "{\"allow\":false}\n");
+    let state = State::with_paths(paths.clone());
+    assert!(state.world.content().unwrap().error().is_some());
+    assert_eq!(state.world.content().unwrap().reload_count(), 0);
+    assert!(state.camera.focus_point([500.0, -300.0], Some(2.0)));
+    let mut rt = runtime(state, 960.0, 640.0);
+    rt.frame(0.0);
+    assert_error_surface_fits(&rt, [0.0, 0.0, 960.0, 640.0], "startup error panned");
+    assert_eq!(log_count(&rt, "card:enter"), 0);
+    assert_eq!(log_count(&rt, "card:ready"), 0);
+
+    // Reset camera, fix config, then click the built-in error card Reload button.
+    assert!(rt.state.camera.reset());
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    write_config(&paths.config, "{\"allow\":true}\n");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.presented("js-reload").is_some());
+    click_key(&mut rt, "js-reload");
+    rt.frame(1.0 / 60.0);
+
+    let content = rt.state.world.content().unwrap();
+    assert!(content.error().is_none());
+    assert_eq!(content.metrics().reloads, 1);
+    assert_eq!(content.reload_count(), 1);
+    assert_eq!(content.vm_calls() > 0, true);
+    assert_eq!(log_count(&rt, "card:enter"), 1);
+    assert_eq!(log_count(&rt, "card:ready"), 1);
+    assert_eq!(log_count(&rt, "card:exit"), 0);
+    assert_eq!(element_text(&rt, "probe.startup"), "Startup recovered");
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("js-error") && !element.exiting),
+        "error card replaced by content"
+    );
+    assert!(
+        rt.state.logs().iter().position(|l| l == "card:enter")
+            < rt.state.logs().iter().position(|l| l == "card:ready")
+    );
+
+    // Further idle polls must not rerun lifecycle hooks.
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(log_count(&rt, "card:enter"), 1);
+    assert_eq!(log_count(&rt, "card:ready"), 1);
+    assert_eq!(rt.state.world.content().unwrap().reload_count(), 1);
+
+    rt.state.unmount_content();
+    assert_eq!(log_count(&rt, "card:exit"), 1);
+}
+
+#[test]
+fn runtime_render_error_card_fits_and_card_reload_reruns_lifecycle() {
+    let temp = TempDir::new("runtime-card-reload");
+    let tool = temp.path().join("tool");
+    fs::create_dir_all(&tool).unwrap();
+    fs::write(
+        tool.join("init.js"),
+        r#"
+const ui = require("@rune/ui");
+module.exports = {
+  render() {
+    throw new Error("render boom");
+  },
+  enter() { console.log("rerender:enter"); },
+  ready() { console.log("rerender:ready"); },
+  exit() { console.log("rerender:exit"); },
+};
+"#,
+    )
+    .unwrap();
+    let paths = paths_with_tool(&temp, tool);
+    write_config(&paths.config, "{}\n");
+    let state = State::with_paths(paths.clone());
+    assert!(state.world.content().unwrap().error().is_none());
+    assert!(state.camera.focus_point([-400.0, 250.0], Some(1.75)));
+    let mut rt = runtime(state, 960.0, 640.0);
+    rt.frame(0.0);
+    assert_error_surface_fits(&rt, [0.0, 0.0, 960.0, 640.0], "render-error panned");
+    assert_eq!(log_count(&rt, "rerender:enter"), 1);
+    assert_eq!(log_count(&rt, "rerender:ready"), 1);
+    assert_eq!(log_count(&rt, "rerender:exit"), 0);
+    assert_eq!(rt.state.world.content().unwrap().reload_count(), 0);
+    assert_eq!(rt.state.world.content().unwrap().error().is_some(), false);
+
+    // Reload from the render-error card swaps the VM (render still throws); the host
+    // reconciles the external reload on poll and reruns enter/ready with the same count.
+    click_key(&mut rt, "js-reload");
+    rt.frame(1.0 / 60.0);
+
+    let content = rt.state.world.content().unwrap();
+    assert!(content.error().is_none());
+    assert_eq!(content.metrics().reloads, 1);
+    assert_eq!(content.reload_count(), 1);
+    assert_eq!(log_count(&rt, "rerender:enter"), 2);
+    assert_eq!(log_count(&rt, "rerender:ready"), 2);
+    assert_eq!(log_count(&rt, "rerender:exit"), 0);
+    assert_error_surface_fits(&rt, [0.0, 0.0, 960.0, 640.0], "render-error after reload");
+
+    rt.state.unmount_content();
+    assert_eq!(log_count(&rt, "rerender:exit"), 1);
 }
 
 #[test]

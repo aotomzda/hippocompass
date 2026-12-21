@@ -189,10 +189,12 @@ impl State {
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         let mut changed = self.dirty.replace(false);
         let Some(content) = self.world.content() else {
-            // Keep the generic config snapshot current even with no content mounted.
+            // Keep the generic config snapshot current even with no content mounted, and
+            // request the same light periodic poll wake so a real window notices edits.
             if matches!(self.config.scan(), ConfigChange::Valid(_)) {
                 changed = true;
             }
+            tx.wake_after(crate::content::WATCH_INTERVAL);
             return changed;
         };
 

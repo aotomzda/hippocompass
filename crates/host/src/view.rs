@@ -11,7 +11,10 @@
 //! above the grid (and inside the clipped viewport) in a host-owned `editor.content` layer
 //! carrying the camera transform: origin `(0, 0)`, scale `zoom`, offset
 //! `viewport / 2 - center * zoom`. Camera-only changes update this wrapper immediately;
-//! `Script::view` hits its memo so no script VM is entered.
+//! `Script::view` hits its memo so no script VM is entered. Framework error surfaces (the
+//! built-in error card after a compile/start failure or a render-time throw) stay in screen
+//! space instead of receiving the world camera transform, so they remain fully visible at
+//! any camera center/zoom.
 
 use rune::tok;
 use rune::{
@@ -62,22 +65,25 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
 
     if let Some(content) = state.world.content() {
         let surface = content.view(&*cx);
-        let offset_x = camera.viewport_width * 0.5 - camera.center_x * camera.zoom;
-        let offset_y = camera.viewport_height * 0.5 - camera.center_y * camera.zoom;
-        let layer = el()
+        let error_surface = content.surface_is_error() || content.error().is_some();
+        let mut layer = el()
             .key(CONTENT_KEY)
             .role("none")
             .absolute(0.0, 0.0)
             .size(camera.viewport_width, camera.viewport_height)
-            .origin(0.0, 0.0)
-            .scale(camera.zoom)
-            .offset(offset_x, offset_y)
-            .motion(Spring::NONE)
-            .scale_motion(Anim::INSTANT)
-            .offset_motion(Anim::INSTANT)
-            .transition(Transition::none())
-            .child(surface);
-        viewport = viewport.child(layer);
+            .transition(Transition::none());
+        if !error_surface {
+            let offset_x = camera.viewport_width * 0.5 - camera.center_x * camera.zoom;
+            let offset_y = camera.viewport_height * 0.5 - camera.center_y * camera.zoom;
+            layer = layer
+                .origin(0.0, 0.0)
+                .scale(camera.zoom)
+                .offset(offset_x, offset_y)
+                .motion(Spring::NONE)
+                .scale_motion(Anim::INSTANT)
+                .offset_motion(Anim::INSTANT);
+        }
+        viewport = viewport.child(layer.child(surface));
     }
 
     // Continuous camera input marks view state dirty; flush coalesced changes at most once per
