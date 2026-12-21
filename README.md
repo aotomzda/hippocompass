@@ -56,6 +56,27 @@ Default location: `state/workspace-view.json` at the repository root (gitignored
 
 Discrete camera commands persist immediately; continuous input (wheel, magnify, drag) coalesces writes and flushes at frame/gesture end (drag Up flushes). Writes go through a sibling temp file and rename. A missing state file falls back silently to center `(0, 0)`, zoom `1`; unreadable or invalid state falls back to the same defaults with a stderr notice.
 
+## Launch from the desktop (dev)
+
+Install a per-user desktop entry and launcher symlink (no sudo or system-wide changes):
+
+```bash
+packaging/install-dev-desktop.sh
+```
+
+The installer validates the entry, symlinks `~/.local/bin/hippocompass-dev-launch` to `packaging/hippocompass-dev-launch`, writes `${XDG_DATA_HOME:-~/.local/share}/applications/hippocompass-dev.desktop` (menu name **Hippocompass Dev (Thin Host)**), copies the icon to `${XDG_DATA_HOME:-~/.local/share}/icons/hicolor/scalable/apps/hippocompass.svg`, and refreshes desktop/icon caches when available. It replaces a stale `hippocompass-dev.desktop` but leaves the stable `hippocompass.desktop` and `hippocompass-launch` untouched.
+
+`hippocompass-dev-launch` resolves its symlink back to the repo root, `cd`s there, and runs `cargo run --quiet -p hippocompass-host -- <args>` (or an executable `HIPPOCOMPASS_HOST_BIN` / `target/debug/hippocompass-host` when `cargo` is unavailable). When `scripts/proof/init.js` exists it appends `--tool <repo>/scripts/proof` unless a `--tool DIR`/`--tool=DIR` argument or non-empty `HIPPOCOMPASS_TOOL` is already set; all other arguments are forwarded unchanged. Desktop launches have no terminal, so their command and output go to `${XDG_STATE_HOME:-~/.local/state}/hippocompass/dev-launcher.log`; failures also print a diagnostic and send a `notify-send` notification when available.
+
+Headless check from any directory:
+
+```bash
+~/.local/bin/hippocompass-dev-launch --tree /tmp/hippocompass-dev-tree.json
+packaging/hippocompass-dev-launch --tree /tmp/hippocompass-dev-tree.json
+```
+
+Caveats: the wrapper needs a working Cargo/Rust toolchain and expects the checkout to stay at the path used by the installer (re-run the installer if you move it). It defaults to the proof content whenever `scripts/proof/init.js` exists, so use `--tool`/`HIPPOCOMPASS_TOOL` to select a different tool, or run `cargo run -p hippocompass-host` directly for an empty workspace. Rune's headless flags only verify output; there is no window scripting.
+
 ## Test and headless verification
 
 ```bash

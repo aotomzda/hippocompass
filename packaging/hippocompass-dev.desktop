@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Hippocompass Dev (Thin Host)
+Comment=Launch the exp/thin-host Hippocompass Rune host from source
+Exec=hippocompass-dev-launch
+Icon=hippocompass
+Terminal=false
+Categories=Development;
+Keywords=hippocompass;rune;psychoscript;canvas;dev;
+StartupNotify=true

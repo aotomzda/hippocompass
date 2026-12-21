@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# Launch the exp/thin-host Hippocompass Rune host from this source checkout.
+# Intended for a per-user desktop entry; install with
+# packaging/install-dev-desktop.sh.
+set -euo pipefail
+
+notify() {
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send "Hippocompass Dev" "$1" >/dev/null 2>&1 || true
+  fi
+}
+
+# Desktop-launched shells often lack user tool directories. Keep existing PATH
+# precedence and append these as fallbacks for cargo and user-local tools.
+for dir in "$HOME/.cargo/bin" "$HOME/.local/share/mise/shims" "$HOME/.local/bin"; do
+  if [[ -d "$dir" ]]; then
+    case ":$PATH:" in
+      *":$dir:"*) ;;
+      *) PATH="$PATH:$dir" ;;
+    esac
+  fi
+done
+export PATH
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/hippocompass"
+LOG_FILE="$STATE_DIR/dev-launcher.log"
+
+log_line() {
+  local stamp
+  stamp="$(date -Is 2>/dev/null || date)"
+  if mkdir -p "$STATE_DIR" 2>/dev/null; then
+    printf '[%s] %s\n' "$stamp" "$1" >>"$LOG_FILE" 2>/dev/null || true
+  fi
+}
+
+fail() {
+  local status="$1" message="$2"
+  echo "hippocompass-dev-launch: $message" >&2
+  log_line "error: $message"
+  notify "$message"
+  exit "$status"
+}
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
+
+valid_root() {
+  local dir="$1"
+  [[ -f "$dir/Cargo.toml" && -f "$dir/crates/host/Cargo.toml" ]]
+}
+
+if ! valid_root "$ROOT"; then
+  if [[ -n "${HIPPOCOMPASS_ROOT:-}" ]] && valid_root "$HIPPOCOMPASS_ROOT"; then
+    ROOT="$(cd "$HIPPOCOMPASS_ROOT" && pwd)"
+  else
+    fail 1 "cannot locate the Hippocompass source checkout from $SELF (set HIPPOCOMPASS_ROOT to a checkout with Cargo.toml and crates/host/Cargo.toml)"
+  fi
+fi
+
+cd "$ROOT"
+export HIPPOCOMPASS_ROOT="$ROOT"
+
+# Default to the proof content unit when present. Explicit --tool arguments
+# and a non-empty HIPPOCOMPASS_TOOL always win.
+args=()
+if (( $# > 0 )); then
+  args=("$@")
+fi
+has_tool_arg=0
+for arg in "${args[@]}"; do
+  case "$arg" in
+    --tool|--tool=*)
+      has_tool_arg=1
+      break
+      ;;
+  esac
+done
+if (( has_tool_arg == 0 )) && [[ -z "${HIPPOCOMPASS_TOOL:-}" && -f "$ROOT/scripts/proof/init.js" ]]; then
+  args+=(--tool "$ROOT/scripts/proof")
+fi
+
+# Keep output visible in a terminal. A desktop launch has no tty: log the
+# command and output, and notify on failure.
+if [[ -t 1 && -t 2 ]]; then
+  INTERACTIVE=1
+else
+  INTERACTIVE=0
+fi
+
+run_host() {
+  local label="$1"
+  shift
+  if (( INTERACTIVE )); then
+    "$@"
+    return $?
+  fi
+  local stamp
+  stamp="$(date -Is 2>/dev/null || date)"
+  if mkdir -p "$STATE_DIR" 2>/dev/null && : >>"$LOG_FILE" 2>/dev/null; then
+    printf '[%s] %s: %s\n' "$stamp" "$label" "$*" >>"$LOG_FILE" 2>/dev/null || true
+    "$@" >>"$LOG_FILE" 2>&1
+  else
+    "$@"
+  fi
+}
+
+if command -v cargo >/dev/null 2>&1; then
+  if run_host "run" cargo run --quiet -p hippocompass-host -- "${args[@]}"; then
+    status=0
+  else
+    status=$?
+  fi
+else
+  host_bin=""
+  if [[ -n "${HIPPOCOMPASS_HOST_BIN:-}" && -x "$HIPPOCOMPASS_HOST_BIN" ]]; then
+    host_bin="$HIPPOCOMPASS_HOST_BIN"
+  elif [[ -x "$ROOT/target/debug/hippocompass-host" ]]; then
+    host_bin="$ROOT/target/debug/hippocompass-host"
+  fi
+  if [[ -z "$host_bin" ]]; then
+    if [[ -n "${HIPPOCOMPASS_HOST_BIN:-}" ]]; then
+      fail 127 "cargo not found and HIPPOCOMPASS_HOST_BIN is not executable: $HIPPOCOMPASS_HOST_BIN"
+    fi
+    fail 127 "cargo not found and $ROOT/target/debug/hippocompass-host is not executable; build with: cargo build -p hippocompass-host"
+  fi
+  if run_host "run" "$host_bin" "${args[@]}"; then
+    status=0
+  else
+    status=$?
+  fi
+fi
+
+if (( status != 0 )); then
+  log_line "finished with status $status"
+  notify "Hippocompass host exited with status $status. See $LOG_FILE"
+  echo "hippocompass-dev-launch: hippocompass-host exited with status $status (log: $LOG_FILE)" >&2
+  exit "$status"
+fi
+if (( INTERACTIVE == 0 )); then
+  log_line "finished with status 0"
+fi
+exit 0
