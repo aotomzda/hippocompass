@@ -8,9 +8,11 @@ use hippocompass_host::camera::{
     Camera, CameraHandle, MAX_ZOOM, MIN_ZOOM, Rect, VIEW_STATE_SCHEMA_VERSION, ViewState, ViewStore,
 };
 use hippocompass_host::input::{
-    drag_begin, drag_end, drag_move, drag_pan_center, magnify_zoom_factor, wheel_zoom_factor,
+    drag_begin, drag_end, drag_move, drag_pan_center, magnify_zoom_factor, wheel_is_zoom,
+    wheel_zoom_factor,
 };
 use hippocompass_host::paths::Paths;
+use rune::Mods;
 
 #[test]
 fn world_screen_roundtrip_and_pan() {
@@ -380,10 +382,46 @@ fn persistence_roundtrip_and_fallbacks() {
     let broken = CameraHandle::from_store(Some(broken_store), 800.0, 600.0);
     assert!(broken.pan_by_screen_delta(16.0, 0.0));
     assert_eq!(broken.snapshot().center(), [-16.0, 0.0]);
+    assert!(broken.apply_wheel(0.0, 16.0, false, [0.0, 0.0]));
+    assert!(broken.has_pending_persist());
+    assert!(!broken.flush(), "failed flush reports failure");
+    assert!(
+        broken.has_pending_persist(),
+        "failed flush keeps pending changes"
+    );
 }
 
 #[test]
 fn input_math_and_handle_commands() {
+    // Wheel classification: Ctrl/Cmd zooms; Alt/Option or touch pans.
+    let ctrl = Mods {
+        ctrl: true,
+        ..Mods::NONE
+    };
+    let cmd_alt = Mods {
+        cmd: true,
+        alt: true,
+        ..Mods::NONE
+    };
+    let ctrl_alt = Mods {
+        ctrl: true,
+        alt: true,
+        ..Mods::NONE
+    };
+    assert!(wheel_is_zoom(&Mods::CMD, false));
+    assert!(wheel_is_zoom(&ctrl, false));
+    assert!(!wheel_is_zoom(&Mods::NONE, false));
+    assert!(!wheel_is_zoom(&Mods::SHIFT, false));
+    assert!(!wheel_is_zoom(&ctrl_alt, false), "Ctrl+Alt pans");
+    assert!(!wheel_is_zoom(&cmd_alt, false), "Cmd+Alt pans");
+    assert!(
+        !wheel_is_zoom(&Mods::CMD, true),
+        "touch pan with Cmd stays a pan"
+    );
+    assert!(
+        !wheel_is_zoom(&ctrl, true),
+        "touch pan with Ctrl stays a pan"
+    );
     assert_eq!(wheel_zoom_factor(0.0), 1.0);
     assert_eq!(wheel_zoom_factor(f32::NAN), 1.0);
     assert_eq!(wheel_zoom_factor(f32::INFINITY), 1.0);
@@ -464,6 +502,91 @@ fn input_math_and_handle_commands() {
     assert_eq!(state.camera.snapshot().center(), [33.0, -44.0]);
     assert_eq!(state.camera.snapshot().zoom, 1.5);
     assert!(state.camera.reset());
+    assert_eq!(store.load(), ViewState::default());
+}
+
+#[test]
+fn continuous_input_coalesces_persistence_and_flush_persists() {
+    let temp = TempDir::new("coalesce");
+    let paths = temp.paths();
+    let store = ViewStore::new(paths.state.clone());
+    let handle = CameraHandle::from_store(Some(store.clone()), 800.0, 600.0);
+
+    // Discrete command persists immediately.
+    assert!(handle.focus_point([10.0, 20.0], Some(2.0)));
+    let baseline = std::fs::read_to_string(&paths.state).unwrap();
+    assert!(!handle.has_pending_persist());
+
+    // Continuous wheel/magnify changes stay in memory until an explicit flush.
+    assert!(handle.apply_wheel(0.0, 40.0, false, [0.0, 0.0]));
+    assert_eq!(handle.center(), [10.0, 0.0]);
+    assert!(handle.has_pending_persist());
+    assert_eq!(std::fs::read_to_string(&paths.state).unwrap(), baseline);
+    assert!(handle.apply_wheel(0.0, 40.0, true, [650.0, 150.0]));
+    assert!(handle.has_pending_persist());
+    assert_eq!(std::fs::read_to_string(&paths.state).unwrap(), baseline);
+    assert!(handle.apply_magnify(0.25, [100.0, 100.0]));
+    assert!(handle.has_pending_persist());
+    assert_eq!(std::fs::read_to_string(&paths.state).unwrap(), baseline);
+    assert_close(handle.zoom(), 3.0, 1e-4, "deferred zoom in memory");
+
+    assert!(handle.flush(), "explicit flush writes pending state");
+    assert!(!handle.has_pending_persist());
+    let flushed = store.load();
+    assert_eq!(flushed.center_x, handle.center()[0]);
+    assert_eq!(flushed.center_y, handle.center()[1]);
+    assert_eq!(flushed.zoom, handle.zoom());
+    let after_flush = std::fs::read_to_string(&paths.state).unwrap();
+    assert!(!handle.flush(), "second flush has nothing to write");
+    assert_eq!(std::fs::read_to_string(&paths.state).unwrap(), after_flush);
+
+    // Drag movement is deferred; per-frame flushes wait for drag Up, which persists final state.
+    let start = drag_begin(&handle);
+    assert!(drag_move(&handle, start, 40.0, 30.0));
+    assert!(handle.has_pending_persist());
+    assert_eq!(std::fs::read_to_string(&paths.state).unwrap(), after_flush);
+    assert!(
+        !handle.flush_frame(),
+        "frame flush is suppressed during a drag"
+    );
+    assert_eq!(std::fs::read_to_string(&paths.state).unwrap(), after_flush);
+    let dragged_center = handle.center();
+    assert_eq!(
+        dragged_center,
+        [start[0] - 40.0 / 3.0, start[1] - 30.0 / 3.0]
+    );
+    // Move to same target on Up (no new camera change), but Up still flushes the final state.
+    assert!(!drag_end(&handle, start, 40.0, 30.0, false));
+    assert!(!handle.has_pending_persist());
+    let saved_drag = store.load();
+    assert_eq!(saved_drag.center_x, dragged_center[0]);
+    assert_eq!(saved_drag.center_y, dragged_center[1]);
+    assert_eq!(saved_drag.zoom, 3.0);
+
+    // Cancelled drag restores the start center and flushes that restored state on Up.
+    let before_cancel = std::fs::read_to_string(&paths.state).unwrap();
+    let start = drag_begin(&handle);
+    assert!(drag_move(&handle, start, 100.0, 100.0));
+    assert_eq!(
+        std::fs::read_to_string(&paths.state).unwrap(),
+        before_cancel
+    );
+    assert!(drag_end(&handle, start, 100.0, 100.0, true));
+    assert!(!handle.has_pending_persist());
+    assert_eq!(handle.center(), start);
+    let restored = store.load();
+    assert_eq!(restored.center_x, start[0]);
+    assert_eq!(restored.center_y, start[1]);
+
+    // A discrete command flushes pending deferred changes immediately as part of its write.
+    assert!(handle.apply_wheel(25.0, 0.0, false, [0.0, 0.0]));
+    assert!(handle.has_pending_persist());
+    let pending_center = handle.center();
+    let before_reset = std::fs::read_to_string(&paths.state).unwrap();
+    assert_ne!(store.load().center_x, pending_center[0]);
+    assert!(handle.reset());
+    assert!(!handle.has_pending_persist());
+    assert_ne!(std::fs::read_to_string(&paths.state).unwrap(), before_reset);
     assert_eq!(store.load(), ViewState::default());
 }
 

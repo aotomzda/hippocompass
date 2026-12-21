@@ -1,8 +1,11 @@
 //! Pure input math shared by the native Rune handlers and unit tests.
 //!
 //! Plain wheel deltas pan content (camera center moves opposite the delta divided by zoom);
-//! Ctrl/Cmd + wheel zooms at the pointer; magnify pinches zoom at the pointer. Drag pans from
-//! the camera center captured on drag Down minus pointer travel divided by zoom.
+//! Ctrl/Cmd + wheel zooms at the pointer (unless Alt/Option is held or the delta is a touch pan);
+//! magnify pinches zoom at the pointer. Drag pans from the camera center captured on drag Down
+//! minus pointer travel divided by zoom.
+
+use rune::Mods;
 
 use crate::camera::CameraHandle;
 use crate::camera::{DEFAULT_ZOOM, MIN_ZOOM};
@@ -13,6 +16,16 @@ pub const WHEEL_ZOOM_POINTS_PER_UNIT: f32 = 200.0;
 pub const WHEEL_ZOOM_FACTOR_MIN: f32 = 0.05;
 /// Largest multiplier accepted from a wheel delta.
 pub const WHEEL_ZOOM_FACTOR_MAX: f32 = 20.0;
+
+/// Whether a wheel event should zoom at the pointer rather than pan.
+///
+/// Matches Rune's canvas convention and native wheel routing: Ctrl/Cmd + wheel zooms only for
+/// non-touch wheel input with Alt/Option not held. Alt-modified Ctrl/Cmd wheel arrives as a
+/// plain `WheelEvent` on native hosts (Rune excludes Alt from synthetic pinch), and touchscreen
+/// two-finger pans stay pans even if Ctrl/Cmd happens to be held.
+pub fn wheel_is_zoom(mods: &Mods, touch: bool) -> bool {
+    !touch && (mods.cmd || mods.ctrl) && !mods.alt
+}
 
 /// Convert a Ctrl/Cmd + wheel vertical delta into a zoom multiplier.
 ///

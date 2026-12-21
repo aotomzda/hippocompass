@@ -10,10 +10,11 @@
 //! Content added in Task 2 mounts above the grid inside the viewport.
 
 use rune::tok;
-use rune::{Cx, Drag, El, MagnifyEvent, Phase, Tx, WheelEvent, canvas, col, el};
+use rune::{Cx, Drag, El, GesturePhase, MagnifyEvent, Phase, Tx, WheelEvent, canvas, col, el};
 
 use crate::State;
 use crate::grid::grid_shape;
+use crate::input::wheel_is_zoom;
 
 /// Stable key of the clipped full-window viewport.
 pub const VIEWPORT_KEY: &str = "editor.viewport";
@@ -39,7 +40,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .role("none")
         .absolute(0.0, 0.0)
         .size(camera.viewport_width, camera.viewport_height);
-    col()
+    let viewport = col()
         .key(VIEWPORT_KEY)
         .w_full()
         .h_full()
@@ -48,7 +49,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .on_wheel(on_wheel)
         .on_magnify(on_magnify)
         .child(background)
-        .child(grid)
+        .child(grid);
+    // Continuous camera input marks view state dirty; flush coalesced changes at most once per
+    // view build. Active drags are skipped here and flushed on drag Up in `CameraHandle`.
+    state.camera.flush_frame();
+    viewport
 }
 
 fn on_drag(state: &mut State, drag: &mut Drag, tx: &mut Tx) {
@@ -76,12 +81,15 @@ fn on_drag(state: &mut State, drag: &mut Drag, tx: &mut Tx) {
 }
 
 fn on_wheel(state: &mut State, event: WheelEvent, tx: &mut Tx) -> bool {
-    let zoom_modifier = event.mods.cmd || event.mods.ctrl;
+    let zoom_modifier = wheel_is_zoom(&event.mods, event.touch);
     let changed = state
         .camera
         .apply_wheel(event.dx, event.dy, zoom_modifier, [event.x, event.y]);
     if changed {
         tx.instant();
+    }
+    if event.phase == GesturePhase::Ended {
+        state.camera.flush();
     }
     true
 }
@@ -89,6 +97,9 @@ fn on_wheel(state: &mut State, event: WheelEvent, tx: &mut Tx) -> bool {
 fn on_magnify(state: &mut State, event: MagnifyEvent, tx: &mut Tx) -> bool {
     if state.camera.apply_magnify(event.delta, [event.x, event.y]) {
         tx.instant();
+    }
+    if event.phase == GesturePhase::Ended {
+        state.camera.flush();
     }
     true
 }

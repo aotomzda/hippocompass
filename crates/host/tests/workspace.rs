@@ -6,6 +6,7 @@ use hippocompass_host::grid::{
     LINE_WIDTH, MAX_LINES_PER_AXIS, MAX_SCREEN_SPACING, MIN_SCREEN_SPACING, grid_geometry,
     world_step,
 };
+use hippocompass_host::input::wheel_is_zoom;
 use hippocompass_host::view::{BACKGROUND_KEY, GRID_KEY, VIEWPORT_KEY};
 use hippocompass_host::world::World;
 use hippocompass_host::{State, view};
@@ -445,6 +446,234 @@ fn native_wheel_and_magnify_input_drive_camera_and_redraw() {
             .count(),
         0
     );
+}
+
+#[test]
+fn wheel_modifier_and_touch_classification_controls_zoom_vs_pan() {
+    let ctrl = Mods {
+        ctrl: true,
+        ..Mods::NONE
+    };
+    let ctrl_alt = Mods {
+        ctrl: true,
+        alt: true,
+        ..Mods::NONE
+    };
+    let cmd_alt = Mods {
+        cmd: true,
+        alt: true,
+        ..Mods::NONE
+    };
+    assert!(wheel_is_zoom(&Mods::CMD, false));
+    assert!(wheel_is_zoom(&ctrl, false));
+    assert!(!wheel_is_zoom(&ctrl_alt, false));
+    assert!(!wheel_is_zoom(&cmd_alt, false));
+    assert!(!wheel_is_zoom(&Mods::CMD, true));
+    assert!(!wheel_is_zoom(&ctrl, true));
+
+    let temp = TempDir::new("wheel-mods");
+    let paths = temp.paths();
+    let store = ViewStore::new(paths.state.clone());
+    let state = State::with_paths(paths);
+    let mut rt = Runtime::new(state, view, (960.0, 640.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Ctrl+Alt + wheel pans (Alt excludes synthetic pinch in Rune's native wheel routing).
+    rt.wheel_event(WheelEvent::new(30.0, -50.0).at(480.0, 320.0).mods(ctrl_alt));
+    rt.frame(1.0 / 60.0);
+    let snapshot = rt.state.camera.snapshot();
+    assert_eq!(snapshot.zoom, 1.0, "Ctrl+Alt wheel must not zoom");
+    assert_close(snapshot.center_x, -30.0, 1e-4, "Ctrl+Alt wheel pans x");
+    assert_close(snapshot.center_y, 50.0, 1e-4, "Ctrl+Alt wheel pans y");
+    assert_close(store.load().center_x, -30.0, 1e-4, "Ctrl+Alt pan persisted");
+
+    // Cmd+Alt + wheel pans as well.
+    rt.wheel_event(WheelEvent::new(0.0, 20.0).at(480.0, 320.0).mods(cmd_alt));
+    rt.frame(1.0 / 60.0);
+    let snapshot = rt.state.camera.snapshot();
+    assert_eq!(snapshot.zoom, 1.0, "Cmd+Alt wheel must not zoom");
+    assert_close(snapshot.center_x, -30.0, 1e-4, "Cmd+Alt wheel leaves x");
+    assert_close(snapshot.center_y, 30.0, 1e-4, "Cmd+Alt wheel pans y");
+
+    // Touchscreen two-finger pans stay pans even with Cmd or Ctrl held.
+    rt.wheel_event(
+        WheelEvent::new(10.0, -20.0)
+            .at(480.0, 320.0)
+            .mods(Mods::CMD)
+            .touch(true),
+    );
+    rt.frame(1.0 / 60.0);
+    let snapshot = rt.state.camera.snapshot();
+    assert_eq!(snapshot.zoom, 1.0, "touch pan with Cmd must not zoom");
+    assert_close(snapshot.center_x, -40.0, 1e-4, "Cmd+touch pan x");
+    assert_close(snapshot.center_y, 50.0, 1e-4, "Cmd+touch pan y");
+
+    rt.wheel_event(
+        WheelEvent::new(0.0, 10.0)
+            .at(480.0, 320.0)
+            .mods(ctrl)
+            .touch(true),
+    );
+    rt.frame(1.0 / 60.0);
+    let snapshot = rt.state.camera.snapshot();
+    assert_eq!(snapshot.zoom, 1.0, "touch pan with Ctrl must not zoom");
+    assert_close(snapshot.center_x, -40.0, 1e-4, "Ctrl+touch pan leaves x");
+    assert_close(snapshot.center_y, 40.0, 1e-4, "Ctrl+touch pan y");
+
+    // Ctrl/Cmd + non-touch wheel still zooms at the pointer.
+    let cursor = [600.0, 240.0];
+    let before = rt.state.camera.snapshot();
+    let world_before = before.screen_to_world(cursor);
+    rt.wheel_event(
+        WheelEvent::new(0.0, 40.0)
+            .at(cursor[0], cursor[1])
+            .mods(Mods::CMD),
+    );
+    rt.frame(1.0 / 60.0);
+    let after = rt.state.camera.snapshot();
+    assert_close(after.zoom, before.zoom * 1.2, 1e-4, "Cmd+wheel zooms");
+    let world_after = after.screen_to_world(cursor);
+    assert_close(world_after[0], world_before[0], 1e-2, "zoom anchor x");
+    assert_close(world_after[1], world_before[1], 1e-2, "zoom anchor y");
+
+    let before = rt.state.camera.snapshot();
+    rt.wheel_event(
+        WheelEvent::new(0.0, 40.0)
+            .at(cursor[0], cursor[1])
+            .mods(ctrl),
+    );
+    rt.frame(1.0 / 60.0);
+    let after = rt.state.camera.snapshot();
+    assert_close(after.zoom, before.zoom * 1.2, 1e-4, "Ctrl+wheel zooms");
+}
+
+#[test]
+fn continuous_input_coalesces_view_persistence_and_gesture_end_flushes() {
+    let temp = TempDir::new("coalesce-runtime");
+    let paths = temp.paths();
+    let store = ViewStore::new(paths.state.clone());
+    let state = State::with_paths(paths.clone());
+    let mut rt = Runtime::new(state, view, (960.0, 640.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Discrete host camera command persists immediately.
+    assert!(rt.state.camera.focus_point([10.0, 20.0], Some(2.0)));
+    let baseline = std::fs::read_to_string(&paths.state).unwrap();
+    let baseline_state = store.load();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(std::fs::read_to_string(&paths.state).unwrap(), baseline);
+
+    // During a drag, frame commits update memory but do not write the view file.
+    rt.pointer_move(480.0, 320.0);
+    rt.pointer_down(480.0, 320.0);
+    rt.pointer_move(520.0, 350.0);
+    rt.frame(1.0 / 60.0);
+    assert_close(
+        rt.state.camera.snapshot().center_x,
+        -10.0,
+        1e-3,
+        "drag midpoint x",
+    );
+    assert_close(
+        rt.state.camera.snapshot().center_y,
+        5.0,
+        1e-3,
+        "drag midpoint y",
+    );
+    assert!(rt.state.camera.has_pending_persist());
+    assert_eq!(
+        std::fs::read_to_string(&paths.state).unwrap(),
+        baseline,
+        "drag Move must not rewrite the state file while dragging"
+    );
+    assert_eq!(store.load(), baseline_state);
+
+    // Drag Up flushes the final center.
+    rt.pointer_up(520.0, 350.0);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.camera.has_pending_persist());
+    let after_drag = store.load();
+    assert_close(after_drag.center_x, -10.0, 1e-3, "drag end persists x");
+    assert_close(after_drag.center_y, 5.0, 1e-3, "drag end persists y");
+    assert_eq!(after_drag.zoom, 2.0);
+
+    // Several wheel events in one frame coalesce into one final persisted state after the frame.
+    let before_wheel_frame = std::fs::read_to_string(&paths.state).unwrap();
+    for _ in 0..3 {
+        rt.wheel_event(WheelEvent::new(0.0, -10.0).at(480.0, 320.0));
+    }
+    rt.frame(1.0 / 60.0);
+    assert_close(
+        rt.state.camera.snapshot().center_y,
+        20.0,
+        1e-3,
+        "three wheel pans in one frame",
+    );
+    assert_eq!(
+        store.load().center_y,
+        20.0,
+        "frame flush persists final wheel state"
+    );
+    assert_ne!(
+        std::fs::read_to_string(&paths.state).unwrap(),
+        before_wheel_frame
+    );
+    assert!(!rt.state.camera.has_pending_persist());
+
+    // Phased magnify events coalesce, and gesture end persists the final zoom.
+    let zoom_before = rt.state.camera.snapshot().zoom;
+    rt.magnify_event(
+        MagnifyEvent::new(0.25)
+            .at(640.0, 200.0)
+            .phase(GesturePhase::Began),
+    );
+    rt.magnify_event(
+        MagnifyEvent::new(0.25)
+            .at(640.0, 200.0)
+            .phase(GesturePhase::Moved),
+    );
+    assert!(
+        !paths.state.exists() || store.load().zoom == zoom_before,
+        "magnify events before Ended do not rewrite persisted zoom"
+    );
+    rt.magnify_event(
+        MagnifyEvent::new(0.0)
+            .at(640.0, 200.0)
+            .phase(GesturePhase::Ended),
+    );
+    rt.frame(1.0 / 60.0);
+    let final_zoom = rt.state.camera.snapshot().zoom;
+    assert_close(final_zoom, zoom_before * 1.25 * 1.25, 1e-4, "magnify zoom");
+    assert_close(
+        store.load().zoom,
+        final_zoom,
+        1e-4,
+        "magnify end persists zoom",
+    );
+    assert!(!rt.state.camera.has_pending_persist());
+
+    // A discrete host command after deferred input persists immediately, even before a frame.
+    assert!(
+        rt.state
+            .camera
+            .apply_wheel(0.0, -20.0, false, [480.0, 320.0])
+    );
+    assert!(rt.state.camera.has_pending_persist());
+    let deferred_file = std::fs::read_to_string(&paths.state).unwrap();
+    assert!(rt.state.camera.zoom_at_screen([300.0, 200.0], 2.0));
+    assert!(!rt.state.camera.has_pending_persist());
+    assert_ne!(
+        std::fs::read_to_string(&paths.state).unwrap(),
+        deferred_file
+    );
+    assert_close(
+        store.load().zoom,
+        rt.state.camera.snapshot().zoom.min(MAX_ZOOM),
+        1e-4,
+        "discrete command persists full current state",
+    );
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.elements().len(), 3);
 }
 
 #[test]

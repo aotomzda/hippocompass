@@ -9,7 +9,7 @@
 //! file; the viewport size is runtime state and is never persisted. All public operations
 //! tolerate non-finite or invalid input without panicking.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -558,6 +558,10 @@ impl Camera {
 pub struct CameraHandle {
     camera: RefCell<Camera>,
     store: Option<ViewStore>,
+    /// Deferred continuous-input changes not yet written to `store`.
+    dirty: Cell<bool>,
+    /// True between drag Down and drag Up; per-frame flushes wait for drag Up.
+    drag_active: Cell<bool>,
 }
 
 impl CameraHandle {
@@ -566,6 +570,8 @@ impl CameraHandle {
         Rc::new(Self {
             camera: RefCell::new(camera),
             store,
+            dirty: Cell::new(false),
+            drag_active: Cell::new(false),
         })
     }
 
@@ -627,17 +633,47 @@ impl CameraHandle {
     }
 
     /// Write the current view state to the store (no-op without a store). Returns I/O errors.
+    /// Clears the pending-persistence flag on success.
     pub fn persist(&self) -> io::Result<()> {
         let Some(store) = &self.store else {
+            self.dirty.set(false);
             return Ok(());
         };
-        store.save(&self.camera.borrow().view_state())
+        let state = self.camera.borrow().view_state();
+        store.save(&state)?;
+        self.dirty.set(false);
+        Ok(())
     }
 
-    fn persist_logged(&self) {
-        if let Err(error) = self.persist()
-            && let Some(store) = &self.store
-        {
+    /// Whether continuous-input camera changes are waiting to be written to the store.
+    pub fn has_pending_persist(&self) -> bool {
+        self.dirty.get()
+    }
+
+    /// Persist any deferred continuous-input camera changes now. Returns `true` when pending
+    /// changes were written successfully, `false` when nothing was pending or the write failed
+    /// (errors are logged; pending state stays dirty).
+    pub fn flush(&self) -> bool {
+        if !self.dirty.get() {
+            return false;
+        }
+        if let Err(error) = self.persist() {
+            self.log_save_error(&error);
+        }
+        !self.dirty.get()
+    }
+
+    /// Coalesced per-frame flush used by the native view: writes at most once per frame, and
+    /// leaves an active drag pending until drag Up flushes the final state.
+    pub fn flush_frame(&self) -> bool {
+        if self.drag_active.get() {
+            return false;
+        }
+        self.flush()
+    }
+
+    fn log_save_error(&self, error: &io::Error) {
+        if let Some(store) = &self.store {
             eprintln!(
                 "hippocompass-host: could not save view state at {}: {error}",
                 store.path().display()
@@ -645,15 +681,35 @@ impl CameraHandle {
         }
     }
 
-    fn apply(&self, change: impl FnOnce(&mut Camera) -> bool) -> bool {
+    fn persist_now_logged(&self) {
+        if let Err(error) = self.persist() {
+            self.log_save_error(&error);
+        }
+    }
+
+    fn apply_with(&self, change: impl FnOnce(&mut Camera) -> bool, immediate: bool) -> bool {
         let changed = {
             let mut camera = self.camera.borrow_mut();
             change(&mut camera)
         };
         if changed {
-            self.persist_logged();
+            if immediate {
+                self.persist_now_logged();
+            } else if self.store.is_some() {
+                self.dirty.set(true);
+            }
         }
         changed
+    }
+
+    /// Apply a discrete camera command and persist it immediately.
+    fn apply(&self, change: impl FnOnce(&mut Camera) -> bool) -> bool {
+        self.apply_with(change, true)
+    }
+
+    /// Apply a continuous input change and defer persistence until `flush`/`flush_frame`.
+    fn apply_deferred(&self, change: impl FnOnce(&mut Camera) -> bool) -> bool {
+        self.apply_with(change, false)
     }
 
     pub fn pan_by_screen_delta(&self, dx: f32, dy: f32) -> bool {
@@ -677,42 +733,52 @@ impl CameraHandle {
     }
 
     /// Plain wheel pans by `(dx, dy)`; Ctrl/Cmd + wheel zooms at `cursor` using
-    /// `input::wheel_zoom_factor(dy)`.
+    /// `input::wheel_zoom_factor(dy)`. Continuous-input changes are deferred until a
+    /// coalesced frame flush or gesture-end flush.
     pub fn apply_wheel(&self, dx: f32, dy: f32, zoom_modifier: bool, cursor: [f32; 2]) -> bool {
         if zoom_modifier {
-            self.zoom_at_screen(cursor, crate::input::wheel_zoom_factor(dy))
+            let factor = crate::input::wheel_zoom_factor(dy);
+            self.apply_deferred(|camera| camera.zoom_at_screen(cursor, factor))
         } else {
-            self.pan_by_screen_delta(dx, dy)
+            self.apply_deferred(|camera| camera.pan_by_screen_delta(dx, dy))
         }
     }
 
-    /// Magnify pinch delta at `cursor`: zooms by `1 + delta`.
+    /// Magnify pinch delta at `cursor`: zooms by `1 + delta`. Persistence is deferred like
+    /// wheel input until a coalesced flush or gesture end.
     pub fn apply_magnify(&self, delta: f32, cursor: [f32; 2]) -> bool {
         match crate::input::magnify_zoom_factor(delta) {
-            Some(factor) => self.zoom_at_screen(cursor, factor),
+            Some(factor) => self.apply_deferred(|camera| camera.zoom_at_screen(cursor, factor)),
             None => false,
         }
     }
 
-    /// Capture the camera center for the start of a drag.
+    /// Capture the camera center for the start of a drag and mark the drag active (per-frame
+    /// flushes are deferred until `end_drag`).
     pub fn begin_drag(&self) -> [f32; 2] {
+        self.drag_active.set(true);
         self.camera.borrow().center()
     }
 
-    /// Pan to `start_center - (dx, dy) / zoom` while dragging.
+    /// Pan to `start_center - (dx, dy) / zoom` while dragging. Persistence is deferred until
+    /// drag Up or an explicit flush.
     pub fn drag_to(&self, start_center: [f32; 2], dx: f32, dy: f32) -> bool {
-        self.apply(|camera| {
+        self.apply_deferred(|camera| {
             let target = crate::input::drag_pan_center(start_center, dx, dy, camera.zoom);
             camera.set_center(target)
         })
     }
 
     /// Finish a drag: cancelled drags restore `start_center`; otherwise apply the final pan.
+    /// Always ends the active drag and flushes the final view state if changes are pending.
     pub fn end_drag(&self, start_center: [f32; 2], dx: f32, dy: f32, cancelled: bool) -> bool {
-        if cancelled {
-            self.apply(|camera| camera.set_center(start_center))
+        let changed = if cancelled {
+            self.apply_deferred(|camera| camera.set_center(start_center))
         } else {
             self.drag_to(start_center, dx, dy)
-        }
+        };
+        self.drag_active.set(false);
+        self.flush();
+        changed
     }
 }
