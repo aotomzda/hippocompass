@@ -1,0 +1,93 @@
+# Hippocompass (Milestone 1 thin Rune host)
+
+Hippocompass M1 is a **thin, generic native Rune host** for a 2D world-space workspace with an optional mounted **PsychoScript content unit**. It proves:
+
+- an empty workspace renders only native infrastructure and creates no script VM;
+- a native camera service drives pan/zoom-at-cursor/fit/focus/reset, with view state persisted in a plain local JSON file;
+- a screen-space background and adaptive world-aligned grid work without scripts;
+- explicit content mounting, native UI rendering under the camera transform, hot reload with in-memory hot state, syntax-error retention/recovery, and framework error-card reload reconciliation;
+- generic live config reload and narrow host capabilities (`@app/camera`, `@app/config`).
+
+Only `scripts/proof` provides proof content; it is never loaded implicitly. Run commands from the repository root so relative paths such as `scripts/proof` resolve; default config/state paths are rooted at the repository root.
+
+## Quick start
+
+### Empty workspace
+
+```bash
+cargo run -p hippocompass-host
+```
+
+The tree is exactly `editor.viewport` containing `editor.background` and `editor.grid`; there is no script VM, content layer, panel, toolbar, HUD, or overlay.
+
+### Mount the proof content unit
+
+```bash
+cargo run -p hippocompass-host -- --tool scripts/proof
+# or
+HIPPOCOMPASS_TOOL=scripts/proof cargo run -p hippocompass-host
+```
+
+`--tool DIR` and `--tool=DIR` are accepted (explicit CLI wins over `HIPPOCOMPASS_TOOL=`; empty env values are ignored). Mounting is always explicit. Plain wheel pans, Ctrl/Cmd + wheel (without Alt/Option) zooms at the pointer, trackpad magnify/pinch zooms at the pointer, and primary drag pans. The proof card has a **Press proof** button that increments its counter, a native spinning accent tile, and a label configured by `config.json`.
+
+### Hot reload
+
+Edit `scripts/proof/init.js` while the host is running. The host polls the source directory on each frame (with a 200 ms periodic wake in a real window) and reloads when its source snapshot changes (script files and `.json` files under the tool directory, excluding `.d.ts`).
+
+- The new VM runs top-level code, then `loadHotState(saved)` if the old VM exported `saveHotState`; the host then reruns optional `enter` and `ready` in order. `exit` is not called on reload.
+- Hot state (in the proof, `{ presses }`) and the camera are preserved across successful reloads.
+- A syntax/compile error or failed swap keeps the old VM, rendered content, and state running and logs the failure. The bad snapshot is recorded, so idle frames do not retry or log repeatedly; the next distinct source edit reloads and recovers.
+- An initial compile failure shows Rune's error card; fix the source to recover. The error card's **Reload** button is also reconciled into the same lifecycle/reload accounting. Error cards render in screen space, not under the camera transform.
+- Optional lifecycle exports (`enter`, `ready`, `exit`, `saveHotState`, `loadHotState`) that are absent are quiet no-ops.
+
+### Live config changes
+
+Edit `config.json` at the repository root (outside the script directory) while running. The host treats it as generic JSON and watches it live. The proof script reads:
+
+- `proof.label`: non-empty string (truncated to 80 characters), default `"Hippocompass"`;
+- `proof.accent`: `#RRGGBB` or `#RRGGBBAA`, default `"#4ade80"`;
+- `proof.spinSeconds`: positive finite number clamped to `0.25..=60`, default `4`.
+
+A valid change updates the label, accent color, and native spin loop immediately without reloading the script (press count and lifecycle state are preserved). Invalid or unreadable JSON keeps the last good config and logs once per distinct bad file text; a later valid edit recovers. A missing or invalid file at startup logs a warning and starts from `{}`. Override the config path with `HIPPOCOMPASS_CONFIG`.
+
+### Persisted workspace view state
+
+Default location: `state/workspace-view.json` at the repository root (gitignored). It stores only the schema version, camera center, and zoom (`{"schema_version":1,"center":[x,y],"zoom":z}`); viewport size is runtime-only and never persisted. Override with `HIPPOCOMPASS_STATE`.
+
+Discrete camera commands persist immediately; continuous input (wheel, magnify, drag) coalesces writes and flushes at frame/gesture end (drag Up flushes). Writes go through a sibling temp file and rename. Missing or invalid state falls back to center `(0, 0)`, zoom `1` with a stderr notice.
+
+## Test and headless verification
+
+```bash
+cargo test -p hippocompass-host
+```
+
+Rune's headless tooling flags work with the host; combine them with `--tool scripts/proof` (or `HIPPOCOMPASS_TOOL`) for proof content:
+
+```bash
+# Element tree JSON, rendered headlessly
+cargo run -p hippocompass-host -- --tool scripts/proof --tree /tmp/hippocompass-tree.json
+
+# Offscreen PNG (optional --at SECONDS, --scale N)
+cargo run -p hippocompass-host -- --tool scripts/proof --snap /tmp/hippocompass.png
+
+# Replay timestamped input events headlessly; can be paired with --tree/--snap
+cargo run -p hippocompass-host -- --tool scripts/proof --script /tmp/hippocompass-events.json --tree /tmp/hippocompass-after.json
+
+# Empty workspace check: only the three native layers
+cargo run -p hippocompass-host -- --tree /tmp/empty-tree.json
+```
+
+Notes:
+
+- `--tree OUT.json` writes the element tree with animated values as JSON; `--snap OUT.png` renders offscreen to a PNG; `--script FILE.json` replays Rune's timestamped input-event script without opening a window. These are Rune tooling flags, not host-defined flags.
+- `--tool DIR`/`--tool=DIR` is passed through as a host extra arg and can appear alongside Rune flags; CLI `--tool` takes precedence over `HIPPOCOMPASS_TOOL`. Run `cargo run -p hippocompass-host -- --help` for Rune's flag list.
+- Default config/state paths resolve from the repository root (via the crate manifest location); the relative `--tool scripts/proof` path resolves from your current working directory, so run from the repo root as shown.
+
+## Documentation
+
+- [Documentation map](docs/index.md)
+- [Architecture](docs/architecture.md)
+- [Scripting boundary and proof contract](docs/scripting.md)
+- [Roadmap and deferred ideas](docs/roadmap.md)
+- [Agent guide](AGENTS.md)
