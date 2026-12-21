@@ -1,16 +1,23 @@
-//! Native Rune view for the empty Hippocompass workspace.
+//! Native Rune view for the Hippocompass workspace.
 //!
-//! The tree contains exactly three structural layers, with no text, panels, toolbars, HUD,
-//! overlays, menus, or placeholder widgets:
+//! With no tool mounted, the tree contains exactly three structural layers, with no text,
+//! panels, toolbars, HUD, overlays, menus, or placeholder widgets:
 //!
 //! - `editor.viewport`: clipped full-window viewport and native camera input target
 //! - `editor.background`: screen-space, camera-independent background fill
 //! - `editor.grid`: host-native adaptive world-space grid drawn in screen-space primitives
 //!
-//! Content added in Task 2 mounts above the grid inside the viewport.
+//! When a content unit is mounted in `World`, its cached `Script::view` surface is added
+//! above the grid (and inside the clipped viewport) in a host-owned `editor.content` layer
+//! carrying the camera transform: origin `(0, 0)`, scale `zoom`, offset
+//! `viewport / 2 - center * zoom`. Camera-only changes update this wrapper immediately;
+//! `Script::view` hits its memo so no script VM is entered.
 
 use rune::tok;
-use rune::{Cx, Drag, El, GesturePhase, MagnifyEvent, Phase, Tx, WheelEvent, canvas, col, el};
+use rune::{
+    Anim, Cx, Drag, El, GesturePhase, MagnifyEvent, Phase, Spring, Transition, Tx, WheelEvent,
+    canvas, col, el,
+};
 
 use crate::State;
 use crate::grid::grid_shape;
@@ -22,6 +29,8 @@ pub const VIEWPORT_KEY: &str = "editor.viewport";
 pub const BACKGROUND_KEY: &str = "editor.background";
 /// Stable key of the adaptive world-space grid layer.
 pub const GRID_KEY: &str = "editor.grid";
+/// Stable key of the optional camera-transformed mounted content layer.
+pub const CONTENT_KEY: &str = "editor.content";
 
 /// Build the native view from host state and the current window size.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
@@ -40,7 +49,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .role("none")
         .absolute(0.0, 0.0)
         .size(camera.viewport_width, camera.viewport_height);
-    let viewport = col()
+    let mut viewport = col()
         .key(VIEWPORT_KEY)
         .w_full()
         .h_full()
@@ -50,6 +59,27 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .on_magnify(on_magnify)
         .child(background)
         .child(grid);
+
+    if let Some(content) = state.world.content() {
+        let surface = content.view(&*cx);
+        let offset_x = camera.viewport_width * 0.5 - camera.center_x * camera.zoom;
+        let offset_y = camera.viewport_height * 0.5 - camera.center_y * camera.zoom;
+        let layer = el()
+            .key(CONTENT_KEY)
+            .role("none")
+            .absolute(0.0, 0.0)
+            .size(camera.viewport_width, camera.viewport_height)
+            .origin(0.0, 0.0)
+            .scale(camera.zoom)
+            .offset(offset_x, offset_y)
+            .motion(Spring::NONE)
+            .scale_motion(Anim::INSTANT)
+            .offset_motion(Anim::INSTANT)
+            .transition(Transition::none())
+            .child(surface);
+        viewport = viewport.child(layer);
+    }
+
     // Continuous camera input marks view state dirty; flush coalesced changes at most once per
     // view build. Active drags are skipped here and flushed on drag Up in `CameraHandle`.
     state.camera.flush_frame();

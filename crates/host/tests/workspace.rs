@@ -788,12 +788,18 @@ fn host_camera_commands_persist_and_reload_without_script() {
     assert_eq!(reloaded.camera.snapshot().viewport(), [960.0, 640.0]);
 }
 #[test]
-fn app_spec_is_wired_without_script_callbacks() {
+fn app_spec_is_wired_with_setup_and_poll() {
     let spec = hippocompass_host::spec();
     assert_eq!(spec.title, "Hippocompass");
     assert_eq!(spec.size, (960.0, 640.0));
-    assert!(spec.setup.is_none(), "no script waker/setup mounted in M1");
-    assert!(spec.poll.is_none(), "no script poll mounted in M1");
+    assert!(
+        spec.setup.is_some(),
+        "setup attaches the waker to mounted content"
+    );
+    assert!(
+        spec.poll.is_some(),
+        "poll drives content, camera redraw, and file watchers"
+    );
     assert!(spec.scenes.is_empty());
 }
 

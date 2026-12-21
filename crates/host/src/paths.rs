@@ -3,14 +3,19 @@
 //! Defaults are resolved relative to the repository root (the directory two levels above
 //! `crates/host`, located through `CARGO_MANIFEST_DIR`):
 //!
-//! - `config.json`: future host configuration (not read yet in M1)
+//! - `config.json`: generic host configuration JSON (read tolerantly and watched live)
 //! - `state/workspace-view.json`: persisted camera view state
 //!
 //! Environment overrides (non-empty values):
 //!
 //! - `HIPPOCOMPASS_CONFIG`: path to the config JSON file
 //! - `HIPPOCOMPASS_STATE`: path to the workspace view-state JSON file
-//! - `HIPPOCOMPASS_TOOL`: path to an explicit content/tool directory (stored for Task 2)
+//! - `HIPPOCOMPASS_TOOL`: path to an explicit content/tool directory
+//!
+//! Command-line extra arguments (unrecognized Rune flags, via `rune::extra_args()`) may also
+//! select the tool directory with `--tool DIR` or `--tool=DIR`; an explicit CLI value takes
+//! precedence over `HIPPOCOMPASS_TOOL`. With no tool selected the host mounts no content VM
+//! and renders the empty native workspace.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -59,12 +64,12 @@ impl Paths {
         paths
     }
 
-    /// Resolve from the repository root and process environment.
+    /// Resolve from the repository root, process environment, and `--tool` CLI extra args.
     pub fn from_env() -> Self {
-        Self::from_env_at(&repo_root())
+        Self::from_env_at_and_args(&repo_root(), rune::extra_args())
     }
 
-    /// Resolve from `root` and process environment overrides.
+    /// Resolve from `root` and process environment overrides (no CLI parsing).
     pub fn from_env_at(root: &Path) -> Self {
         Self::resolve(
             root,
@@ -73,6 +78,36 @@ impl Paths {
             env_path(ENV_TOOL),
         )
     }
+
+    /// Resolve from `root`, environment overrides, and an explicit extra-argument slice.
+    /// `--tool DIR` / `--tool=DIR` takes precedence over `HIPPOCOMPASS_TOOL`.
+    pub fn from_env_at_and_args(root: &Path, args: &[String]) -> Self {
+        let tool = parse_tool_arg(args).or_else(|| env_path(ENV_TOOL));
+        Self::resolve(root, env_path(ENV_CONFIG), env_path(ENV_STATE), tool)
+    }
+}
+
+/// Parse `--tool DIR` / `--tool=DIR` from unrecognized Rune CLI extra args.
+pub fn parse_tool_arg(args: &[String]) -> Option<PathBuf> {
+    let mut tool = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if let Some(value) = arg.strip_prefix("--tool=") {
+            if !value.is_empty() {
+                tool = Some(PathBuf::from(value));
+            }
+        } else if arg == "--tool" {
+            if let Some(value) = args.get(index + 1)
+                && !value.is_empty()
+            {
+                tool = Some(PathBuf::from(value));
+                index += 1;
+            }
+        }
+        index += 1;
+    }
+    tool
 }
 
 /// Repository root derived from this crate's manifest directory (`crates/host` -> root).

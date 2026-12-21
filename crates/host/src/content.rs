@@ -1,0 +1,294 @@
+//! Optional mounted content unit: one host-owned PsychoScript VM plus hot reload,
+//! config signal delivery, and the M1 lifecycle subset.
+//!
+//! M1 lifecycle subset (deliberately small; the host does not use `ScriptOptions::start`):
+//!
+//! 1. `Script::with_options("content", sources, options)` compiles/starts the entry module.
+//!    `ScriptOptions::setup` runs on every VM boot (initial load and every reload) and only
+//!    registers host capabilities/signals/functions; it never runs user lifecycle code or
+//!    timers.
+//! 2. After a successful initial construct, and after every successful reload, the host
+//!    synchronously invokes optional exports `enter` then `ready` via `Script::query`.
+//!    `ErrorKind::Missing` is a no-op; other errors are logged without panicking.
+//! 3. File changes are detected by the host (`Script::watch` is not enabled): each poll
+//!    reads `Sources::from_dir` and compares it with the last attempted snapshot. On a
+//!    change `Script::reload` swaps the VM; `Script::reload` itself carries
+//!    `saveHotState()` into `loadHotState(saved)` and disposes the old VM. A failed reload
+//!    logs the error and leaves the old VM and sources running; the bad snapshot is not
+//!    retried until the directory contents change again.
+//! 4. On explicit unmount/shutdown only (never on reload), the host invokes optional `exit`.
+//! 5. `State::poll` advances due script tasks and timers through `Script::poll` each frame
+//!    (no separate user tick export in M1); an idle script never enters its VM.
+//!
+//! Deferred from M1 (not implemented here): pause/resume, fixed-step ticking, children
+//! worlds, and `Script::watch` watchers. Native content UI is rendered under the host
+//! camera transform; the host view calls `Script::view` so camera-only changes hit the
+//! script surface memo without entering the VM.
+
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use rune::{Cx, El, Tx, Waker};
+use rune_psychoscript::{
+    Data, ErrorKind, LogLevel, LogLine, Metrics, Script, ScriptError, ScriptOptions, Sources,
+};
+
+use crate::camera::CameraHandle;
+use crate::capabilities::{self, CONFIG_CHANGED_SIGNAL};
+use crate::config::{ConfigStore, LogBuffer};
+
+/// Script name used for the mounted content VM.
+pub const CONTENT_NAME: &str = "content";
+
+/// Host-side source polling interval requested through `Tx::wake_after` while content is
+/// mounted, so a real window notices file edits while idle. Headless tests drive frames/poll
+/// directly and the poll never enters the VM when nothing changed.
+pub const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// One mounted content unit owned by `World`.
+pub struct ContentUnit {
+    source_dir: PathBuf,
+    script: Script,
+    last_sources: RefCell<Sources>,
+    last_scan_error: RefCell<Option<String>>,
+    reloads: Cell<u64>,
+    /// Whether the script currently has a running VM whose lifecycle exports are active.
+    live: Cell<bool>,
+    exited: Cell<bool>,
+    logs: LogBuffer,
+    suppress_log: Rc<RefCell<Option<String>>>,
+}
+
+impl ContentUnit {
+    /// Construct and start a content unit from `source_dir`. On compile failure the unit
+    /// still exists and renders the script error card; a later fixed source reloads it.
+    pub fn load(
+        source_dir: impl Into<PathBuf>,
+        camera: Rc<CameraHandle>,
+        config: Rc<ConfigStore>,
+        logs: LogBuffer,
+    ) -> Self {
+        let source_dir = source_dir.into();
+        let suppress_log = Rc::new(RefCell::new(None::<String>));
+        let on_log_suppress = Rc::clone(&suppress_log);
+        let on_log_logs = Rc::clone(&logs);
+        let setup_camera = Rc::clone(&camera);
+        let setup_config = Rc::clone(&config);
+        let options = ScriptOptions::new()
+            .setup(move |host| capabilities::register(host, &setup_camera, &setup_config))
+            .on_log(move |_level: LogLevel, message: &str| {
+                if on_log_suppress.borrow().as_deref() == Some(message) {
+                    return;
+                }
+                on_log_logs.borrow_mut().push(message.to_owned());
+            });
+
+        let (sources, scan_error) = match Sources::from_dir(&source_dir) {
+            Ok(sources) => (sources, None),
+            Err(error) => {
+                let message = format!(
+                    "hippocompass-host: could not read content directory {}: {error}",
+                    source_dir.display()
+                );
+                logs.borrow_mut().push(message.clone());
+                (Sources::new(), Some(message))
+            }
+        };
+        let script = Script::with_options(CONTENT_NAME, sources.clone(), options);
+        let start_error = script.error();
+        if let Some(error) = &start_error {
+            logs.borrow_mut().push(format!(
+                "hippocompass-host: content failed to start from {}: {}",
+                source_dir.display(),
+                error.summary()
+            ));
+        }
+        let live = start_error.is_none();
+        let unit = Self {
+            source_dir,
+            script,
+            last_sources: RefCell::new(sources),
+            last_scan_error: RefCell::new(scan_error),
+            reloads: Cell::new(0),
+            live: Cell::new(live),
+            exited: Cell::new(false),
+            logs,
+            suppress_log,
+        };
+        if live {
+            unit.call_optional("enter");
+            unit.call_optional("ready");
+        }
+        unit
+    }
+
+    /// Source directory watched for hot reload.
+    pub fn source_dir(&self) -> &Path {
+        &self.source_dir
+    }
+
+    /// Current compile/start error, if the VM is in the error-card state.
+    pub fn error(&self) -> Option<ScriptError> {
+        self.script.error()
+    }
+
+    /// Script execution metrics (VM entries, renders, reloads, last reload timing).
+    pub fn metrics(&self) -> Metrics {
+        self.script.metrics()
+    }
+
+    /// Number of VM entries made by this content script.
+    pub fn vm_calls(&self) -> u64 {
+        self.script.metrics().vm_calls
+    }
+
+    /// Number of successful host-triggered reloads since mount (initial load excluded).
+    pub fn reload_count(&self) -> u64 {
+        self.reloads.get()
+    }
+
+    /// The script's own retained log lines.
+    pub fn log(&self) -> Vec<LogLine> {
+        self.script.log()
+    }
+
+    /// Host-side log lines collected for this content (shared with `State::logs`).
+    pub fn logs(&self) -> Vec<String> {
+        self.logs.borrow().clone()
+    }
+
+    /// Last-attempted/current source snapshot.
+    pub fn sources(&self) -> Sources {
+        self.script.sources()
+    }
+
+    /// Invoke a script export synchronously (test/helper access).
+    pub fn query(
+        &self,
+        name: &str,
+        args: impl IntoIterator<Item = Data>,
+    ) -> Result<Data, ScriptError> {
+        self.script.query(name, args)
+    }
+
+    /// Render the script surface under the host camera transform.
+    pub fn view<S: 'static>(&self, cx: &Cx<S>) -> El {
+        self.script.view(cx)
+    }
+
+    /// Attach the app waker used by async tasks / reload wakeups.
+    pub fn set_waker(&self, waker: Waker) {
+        self.script.set_waker(waker);
+    }
+
+    /// Advance due script tasks/timers for this frame.
+    pub fn poll_script(&self, now: f64, tx: &mut Tx) -> bool {
+        self.script.poll(now, tx)
+    }
+
+    /// Deliver a valid config snapshot to the mounted script's `config-changed` signal.
+    pub fn fire_config_changed(&self, value: &serde_json::Value) -> bool {
+        self.script
+            .fire(CONFIG_CHANGED_SIGNAL, [Data::from_json(value)])
+    }
+
+    /// Re-read the script directory once. When its files differ from the last attempted
+    /// snapshot, attempt a hot reload (which carries hot state and disposes the old VM).
+    /// Returns true only when a reload succeeded and the rendered content may change.
+    pub fn poll_sources(&self) -> bool {
+        let Some(sources) = self.scan_sources() else {
+            return false;
+        };
+        // Record the attempted snapshot before reloading so a failing snapshot is not
+        // retried every poll; the next distinct file change can recover.
+        *self.last_sources.borrow_mut() = sources.clone();
+        match self.script.reload(sources) {
+            Ok(_) => {
+                self.reloads.set(self.reloads.get().saturating_add(1));
+                self.live.set(true);
+                self.exited.set(false);
+                self.call_optional("enter");
+                self.call_optional("ready");
+                true
+            }
+            Err(error) => {
+                let message = format!(
+                    "hippocompass-host: content reload failed for {}: {}",
+                    self.source_dir.display(),
+                    error.summary()
+                );
+                self.push_error(message);
+                false
+            }
+        }
+    }
+
+    /// Explicit unmount/shutdown: invoke optional `exit` once. Never called on reload.
+    pub fn unmount(&self) {
+        if self.exited.replace(true) {
+            return;
+        }
+        if self.live.replace(false) {
+            self.call_optional("exit");
+        }
+    }
+
+    fn scan_sources(&self) -> Option<Sources> {
+        match Sources::from_dir(&self.source_dir) {
+            Ok(sources) => {
+                *self.last_scan_error.borrow_mut() = None;
+                if *self.last_sources.borrow() != sources {
+                    Some(sources)
+                } else {
+                    None
+                }
+            }
+            Err(error) => {
+                let message = format!(
+                    "hippocompass-host: could not read content directory {}: {error}",
+                    self.source_dir.display()
+                );
+                let mut last = self.last_scan_error.borrow_mut();
+                if last.as_deref() != Some(message.as_str()) {
+                    *last = Some(message.clone());
+                    drop(last);
+                    self.logs.borrow_mut().push(message);
+                }
+                None
+            }
+        }
+    }
+
+    fn call_optional(&self, export: &str) -> bool {
+        let expected_missing = format!("no function {export}");
+        *self.suppress_log.borrow_mut() = Some(expected_missing);
+        let result = self.script.query(export, []);
+        *self.suppress_log.borrow_mut() = None;
+        match result {
+            Ok(_) => true,
+            Err(error) if error.kind == ErrorKind::Missing => false,
+            Err(error) => {
+                let message = format!(
+                    "hippocompass-host: content {export} failed: {}",
+                    error.summary()
+                );
+                self.push_error(message);
+                false
+            }
+        }
+    }
+
+    fn push_error(&self, message: String) {
+        let mut logs = self.logs.borrow_mut();
+        if logs.last().map(String::as_str) != Some(message.as_str()) {
+            logs.push(message);
+        }
+    }
+}
+
+impl Drop for ContentUnit {
+    fn drop(&mut self) {
+        self.unmount();
+    }
+}

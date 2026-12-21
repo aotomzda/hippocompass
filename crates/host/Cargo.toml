@@ -14,4 +14,5 @@ path = "src/main.rs"
 
 [dependencies]
 rune = { workspace = true }
+rune-psychoscript = { workspace = true }
 serde_json = { workspace = true }
