@@ -7,11 +7,11 @@
 //! - `editor.background`: screen-space, camera-independent background fill
 //! - `editor.grid`: host-native adaptive world-space grid drawn in screen-space primitives
 //!
-//! When a content unit is mounted in `World`, its cached `Script::view` surface is added
+//! When a content unit is mounted in `World`, its cached script surface is added
 //! above the grid (and inside the clipped viewport) in a host-owned `editor.content` layer
 //! carrying the camera transform: origin `(0, 0)`, scale `zoom`, offset
 //! `viewport / 2 - center * zoom`. Camera-only changes update this wrapper immediately;
-//! `Script::view` hits its memo so no script VM is entered. Framework error surfaces (the
+//! the script surface memo hits so no script VM is entered. Framework error surfaces (the
 //! built-in error card after a compile/start failure or a render-time throw) stay in screen
 //! space instead of receiving the world camera transform, so they remain fully visible at
 //! any camera center/zoom.

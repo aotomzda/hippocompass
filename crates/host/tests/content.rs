@@ -1307,6 +1307,7 @@ module.exports = {
     assert!(rt.state.camera.reset());
     rt.invalidate();
     rt.frame(1.0 / 60.0);
+    assert_error_surface_fits(&rt, [0.0, 0.0, 960.0, 640.0], "startup error default");
     write_config(&paths.config, "{\"allow\":true}\n");
     rt.frame(1.0 / 60.0);
     assert!(rt.presented("js-reload").is_some());
@@ -1379,6 +1380,11 @@ module.exports = {
     assert_eq!(rt.state.world.content().unwrap().reload_count(), 0);
     assert_eq!(rt.state.world.content().unwrap().error().is_some(), false);
 
+    assert!(rt.state.camera.reset());
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_error_surface_fits(&rt, [0.0, 0.0, 960.0, 640.0], "render-error default");
+
     // Reload from the render-error card swaps the VM (render still throws); the host
     // reconciles the external reload on poll and reruns enter/ready with the same count.
     click_key(&mut rt, "js-reload");
@@ -1395,6 +1401,221 @@ module.exports = {
 
     rt.state.unmount_content();
     assert_eq!(log_count(&rt, "rerender:exit"), 1);
+}
+
+#[test]
+fn healthy_console_error_render_and_camera_memo_hits_stay_world_transformed() {
+    let temp = TempDir::new("console-error-healthy");
+    let tool = temp.path().join("tool");
+    fs::create_dir_all(&tool).unwrap();
+    fs::write(
+        tool.join("init.js"),
+        r##"
+const ui = require("@rune/ui");
+module.exports = {
+  render() {
+    console.error("healthy render noise");
+    return ui.box({ w: 1, h: 1 }, [
+      ui.box({ key: "probe.console", pin: { left: 10, top: 20 }, w: 40, h: 20, fill: ui.hex("#60a5fa") }),
+    ]);
+  },
+};
+"##,
+    )
+    .unwrap();
+    let paths = paths_with_tool(&temp, tool);
+    write_config(&paths.config, "{}\n");
+    let state = State::with_paths(paths);
+    assert!(state.camera.focus_point([120.0, -40.0], Some(2.0)));
+    let mut rt = runtime(state, 960.0, 640.0);
+    rt.frame(0.0);
+
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("healthy render noise"))
+    );
+    assert!(!rt.state.world.content().unwrap().surface_is_error());
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|el| el.key.as_deref() == Some("js-error"))
+    );
+    let expected = expected_screen_rect(&rt, [10.0, 20.0, 40.0, 20.0]);
+    assert_rect_close(presented(&rt, "probe.console"), expected, 0.5);
+    assert!(
+        presented(&rt, CONTENT_KEY) != [0.0, 0.0, 960.0, 640.0],
+        "healthy content wrapper must keep camera transform"
+    );
+
+    // Camera-only frames hit the script surface memo; error classification must stay false
+    // and the content must follow the camera rather than sticking in screen space.
+    let calls_before = rt.state.world.content().unwrap().vm_calls();
+    rt.wheel_event(WheelEvent::new(0.0, -30.0).at(480.0, 320.0));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.world.content().unwrap().vm_calls(), calls_before);
+    assert!(!rt.state.world.content().unwrap().surface_is_error());
+    let expected = expected_screen_rect(&rt, [10.0, 20.0, 40.0, 20.0]);
+    assert_rect_close(presented(&rt, "probe.console"), expected, 0.5);
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|el| el.key.as_deref() == Some("js-error"))
+    );
+}
+
+#[test]
+fn virtual_list_row_error_keeps_world_transform() {
+    let temp = TempDir::new("row-error-healthy");
+    let tool = temp.path().join("tool");
+    fs::create_dir_all(&tool).unwrap();
+    fs::write(
+        tool.join("init.js"),
+        r#"
+const ui = require("@rune/ui");
+module.exports = {
+  render() {
+    return ui.virtualList({
+      key: "probe.list",
+      w: 200,
+      h: 120,
+      count: 3,
+      estimatedRowHeight: 40,
+      version: 1,
+      renderRow(i) {
+        if (i === 1) throw new Error("row boom");
+        return ui.box({ w: 200, h: 40 }, [ui.text("row " + i)]);
+      },
+    });
+  },
+};
+"#,
+    )
+    .unwrap();
+    let paths = paths_with_tool(&temp, tool);
+    write_config(&paths.config, "{}\n");
+    let state = State::with_paths(paths);
+    assert!(state.camera.focus_point([60.0, -20.0], Some(1.5)));
+    let mut rt = runtime(state, 960.0, 640.0);
+    rt.frame(0.0);
+
+    assert!(rt.state.logs().iter().any(|line| line.contains("row boom")));
+    assert!(!rt.state.world.content().unwrap().surface_is_error());
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|el| el.key.as_deref() == Some("js-error"))
+    );
+    let expected = expected_screen_rect(&rt, [0.0, 0.0, 200.0, 120.0]);
+    assert_rect_close(presented(&rt, "js:content:render"), expected, 1.0);
+    assert!(
+        presented(&rt, CONTENT_KEY) != [0.0, 0.0, 960.0, 640.0],
+        "row-error content wrapper must keep camera transform"
+    );
+}
+
+#[test]
+fn repeated_render_errors_stay_screen_space_past_log_ring_capacity() {
+    let temp = TempDir::new("repeated-render-error");
+    let tool = temp.path().join("tool");
+    fs::create_dir_all(&tool).unwrap();
+    fs::write(
+        tool.join("init.js"),
+        r#"
+const ui = require("@rune/ui");
+module.exports = {
+  render() {
+    throw new Error("repeat boom");
+  },
+};
+"#,
+    )
+    .unwrap();
+    let paths = paths_with_tool(&temp, tool);
+    write_config(&paths.config, "{}\n");
+    let state = State::with_paths(paths);
+    assert!(state.camera.focus_point([300.0, -200.0], Some(1.5)));
+    let mut rt = runtime(state, 960.0, 640.0);
+    rt.frame(0.0);
+    assert_error_surface_fits(&rt, [0.0, 0.0, 960.0, 640.0], "repeat error initial");
+    for _ in 0..270 {
+        rt.invalidate();
+        rt.frame(0.0);
+    }
+    let content = rt.state.world.content().unwrap();
+    assert!(
+        content.surface_is_error(),
+        "repeated errors must remain classified"
+    );
+    assert!(content.metrics().renders >= 270);
+    assert_error_surface_fits(&rt, [0.0, 0.0, 960.0, 640.0], "repeat error saturated log");
+}
+
+#[test]
+fn framework_reload_reconciles_before_script_poll_timer() {
+    let temp = TempDir::new("reload-order");
+    let tool = temp.path().join("tool");
+    fs::create_dir_all(&tool).unwrap();
+    fs::write(
+        tool.join("init.js"),
+        r#"
+const config = require("@app/config");
+if (!config.get() || config.get().allow !== true) {
+  throw new Error("blocked until config");
+}
+setTimeout(() => { console.log("order:timer"); }, 0);
+const ui = require("@rune/ui");
+module.exports = {
+  render() {
+    return ui.box({ key: "probe.world", w: 1, h: 1 }, [
+      ui.text("ordered", { key: "probe.ordered" }),
+    ]);
+  },
+  enter() { console.log("order:enter"); },
+  ready() { console.log("order:ready"); },
+  exit() { console.log("order:exit"); },
+};
+"#,
+    )
+    .unwrap();
+    let paths = paths_with_tool(&temp, tool);
+    write_config(&paths.config, "{\"allow\":false}\n");
+    let state = State::with_paths(paths.clone());
+    let mut rt = runtime(state, 960.0, 640.0);
+    rt.frame(0.0);
+    assert!(rt.presented("js-reload").is_some());
+    assert_eq!(log_count(&rt, "order:enter"), 0);
+    assert_eq!(log_count(&rt, "order:ready"), 0);
+
+    write_config(&paths.config, "{\"allow\":true}\n");
+    rt.frame(1.0 / 60.0);
+    click_key(&mut rt, "js-reload");
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let logs = rt.state.logs();
+    let enter = logs
+        .iter()
+        .position(|line| line == "order:enter")
+        .unwrap_or_else(|| panic!("missing enter log: {logs:?}"));
+    let ready = logs
+        .iter()
+        .position(|line| line == "order:ready")
+        .unwrap_or_else(|| panic!("missing ready log: {logs:?}"));
+    let timer = logs
+        .iter()
+        .position(|line| line == "order:timer")
+        .unwrap_or_else(|| panic!("missing timer log: {logs:?}"));
+    assert!(enter < ready, "enter before ready: {logs:?}");
+    assert!(
+        ready < timer,
+        "enter/ready must precede reloaded-VM timers: {logs:?}"
+    );
+    assert_eq!(log_count(&rt, "order:enter"), 1);
+    assert_eq!(log_count(&rt, "order:ready"), 1);
+    assert_eq!(rt.state.world.content().unwrap().reload_count(), 1);
+    assert_eq!(element_text(&rt, "probe.ordered"), "ordered");
 }
 
 #[test]

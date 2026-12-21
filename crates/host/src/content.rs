@@ -22,8 +22,8 @@
 //!
 //! Deferred from M1 (not implemented here): pause/resume, fixed-step ticking, children
 //! worlds, and `Script::watch` watchers. Native content UI is rendered under the host
-//! camera transform; the host view calls `Script::view` so camera-only changes hit the
-//! script surface memo without entering the VM.
+//! camera transform; the host view renders via `Script::render_fn` so camera-only changes
+//! hit the script surface memo without entering the VM.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -31,7 +31,7 @@ use std::rc::Rc;
 
 use rune::{Cx, El, Tx, Waker};
 use rune_psychoscript::{
-    Data, ErrorKind, LogLevel, LogLine, Metrics, Script, ScriptError, ScriptOptions, Sources,
+    Data, ErrorKind, JsFn, LogLevel, LogLine, Metrics, Script, ScriptError, ScriptOptions, Sources,
 };
 
 use crate::camera::CameraHandle;
@@ -59,8 +59,11 @@ pub struct ContentUnit {
     /// Whether the script currently has a running VM whose lifecycle exports are active.
     live: Cell<bool>,
     exited: Cell<bool>,
-    /// Whether the last rendered `Script::view` surface is Rune's built-in error card.
+    /// Whether the last rendered surface is Rune's built-in error card.
     surface_error: Cell<bool>,
+    /// Cached entry-module `render` function for the current VM id (avoids pinning a new
+    /// root on every memo-hit camera frame while still refreshing after a reload).
+    render_fn: RefCell<Option<(u64, JsFn)>>,
     logs: LogBuffer,
     suppress_log: Rc<RefCell<Option<String>>>,
 }
@@ -122,6 +125,7 @@ impl ContentUnit {
             live: Cell::new(live),
             exited: Cell::new(false),
             surface_error: Cell::new(surface_error),
+            render_fn: RefCell::new(None),
             logs,
             suppress_log,
         };
@@ -189,43 +193,82 @@ impl ContentUnit {
         self.script.query(name, args)
     }
 
-    /// Render the script surface. Tracks whether Rune returned its built-in error card so
-    /// the host view can render it in screen space instead of under the world camera transform.
+    /// Render the entry module's `render(view)` surface, returning Rune's built-in error
+    /// card and recording that status from the actual `Script::render_fn` result. Healthy
+    /// renders that merely log errors (for example `console.error`, or a `virtualList` row
+    /// that renders an inline row error) still return `Ok(Some(el))` and remain world-space
+    /// content; no log-delta heuristics are used, and memo-hit frames always refresh the
+    /// recorded status.
     pub fn view<S: 'static>(&self, cx: &Cx<S>) -> El {
-        let failed = self.script.error().is_some();
-        if failed {
+        let dark = cx.system_dark();
+        let reduced = cx.is_reduced_motion();
+        self.script.set_reduced_motion(reduced);
+        let root_key = format!("{}render", self.script.memo_prefix());
+
+        if let Some(error) = self.script.error() {
             self.surface_error.set(true);
-            return self.script.view(cx);
-        }
-        let before_renders = self.script.metrics().renders;
-        let before_errors: Vec<String> = self
-            .script
-            .log()
-            .into_iter()
-            .filter(|line| {
-                line.level == LogLevel::Error && !is_missing_optional_export(&line.message)
-            })
-            .map(|line| line.message)
-            .collect();
-        let surface = self.script.view(cx);
-        if self.script.metrics().renders > before_renders {
-            let after_errors: Vec<String> = self
+            return self
                 .script
-                .log()
-                .into_iter()
-                .filter(|line| {
-                    line.level == LogLevel::Error && !is_missing_optional_export(&line.message)
-                })
-                .map(|line| line.message)
-                .collect();
-            let new_error = after_errors.len() > before_errors.len()
-                || !after_errors.starts_with(&before_errors);
-            let failed_now = new_error || self.script.error().is_some();
-            self.surface_error.set(failed_now);
-        } else if self.script.error().is_some() {
-            self.surface_error.set(true);
+                .error_card::<S>(&error, dark)
+                .key(root_key.as_str());
         }
-        surface
+        let Some(vm_id) = self.script.vm_id() else {
+            let error = ScriptError::new(ErrorKind::Missing, "the script isn't running");
+            self.surface_error.set(true);
+            return self
+                .script
+                .error_card::<S>(&error, dark)
+                .key(root_key.as_str());
+        };
+        let cached = {
+            let slot = self.render_fn.borrow();
+            match slot.as_ref() {
+                Some((id, function)) if *id == vm_id => Some(function.clone()),
+                _ => None,
+            }
+        };
+        let render_fn = if let Some(function) = cached {
+            function
+        } else {
+            let fetched = self.script.module().and_then(|module| {
+                self.script
+                    .with_ctx(|ctx| module.get_fn(ctx, "render"))
+                    .flatten()
+            });
+            let Some(function) = fetched else {
+                let entry = self.script.sources().entry_path().to_owned();
+                let error = ScriptError::new(
+                    ErrorKind::Missing,
+                    format!("{entry} exports no render function"),
+                );
+                self.surface_error.set(true);
+                return self
+                    .script
+                    .error_card::<S>(&error, dark)
+                    .key(root_key.as_str());
+            };
+            *self.render_fn.borrow_mut() = Some((vm_id, function.clone()));
+            function
+        };
+        match self
+            .script
+            .render_fn::<S>("render", self.script.version(), dark, &render_fn, &[])
+        {
+            Ok(Some(el)) => {
+                self.surface_error.set(false);
+                el
+            }
+            Ok(None) => {
+                self.surface_error.set(false);
+                rune::el().key(root_key.as_str())
+            }
+            Err(error) => {
+                self.surface_error.set(true);
+                self.script
+                    .error_card::<S>(&error, dark)
+                    .key(root_key.as_str())
+            }
+        }
     }
 
     /// Whether the most recently rendered surface is Rune's built-in error card.
@@ -242,9 +285,12 @@ impl ContentUnit {
     /// reload (for example the built-in error card's Reload button) so lifecycle state and
     /// counters stay in sync.
     pub fn poll_script(&self, now: f64, tx: &mut Tx) -> bool {
-        let changed = self.script.poll(now, tx);
+        // Reconcile framework error-card reloads before advancing timers/tasks so a reloaded
+        // module's enter/ready run before timers or microtasks scheduled during its top-level
+        // evaluation are polled.
         let reconciled = self.reconcile_script_reloads();
-        changed || reconciled
+        let changed = self.script.poll(now, tx);
+        reconciled || changed
     }
 
     /// Deliver a valid config snapshot to the mounted script's `config-changed` signal.
