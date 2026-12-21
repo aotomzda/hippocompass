@@ -8,7 +8,7 @@ Hippocompass M1 is a **thin, generic native Rune host** for a 2D world-space wor
 - explicit content mounting, native UI rendering under the camera transform, hot reload with in-memory hot state, syntax-error retention/recovery, and framework error-card reload reconciliation;
 - generic live config reload and narrow host capabilities (`@app/camera`, `@app/config`).
 
-Only `scripts/proof` provides proof content; it is never loaded implicitly. Run commands from the repository root so relative paths such as `scripts/proof` resolve; default config/state paths are rooted at the repository root.
+Only `scripts/proof` provides proof content. The host and CLI never load a tool implicitly; mounting is always explicit via `--tool`/`HIPPOCOMPASS_TOOL`. (The opt-in dev launcher `packaging/hippocompass-dev-launch` is the one exception: it defaults to `--tool scripts/proof` when that entry exists; see [Launch from the desktop (dev)](#launch-from-the-desktop-dev).) Run commands from the repository root so relative paths such as `scripts/proof` resolve; default config/state paths are rooted at the repository root.
 
 ## Quick start
 
@@ -28,7 +28,7 @@ cargo run -p hippocompass-host -- --tool scripts/proof
 HIPPOCOMPASS_TOOL=scripts/proof cargo run -p hippocompass-host
 ```
 
-`--tool DIR` and `--tool=DIR` are accepted (explicit CLI wins over `HIPPOCOMPASS_TOOL=`; empty env values are ignored). Mounting is always explicit. Plain wheel pans, Ctrl/Cmd + wheel (without Alt/Option) zooms at the pointer, trackpad magnify/pinch zooms at the pointer, and primary drag pans. The proof card has a **Press proof** button that increments its counter, a native spinning accent tile, and a label configured by `config.json`.
+`--tool DIR` and `--tool=DIR` are accepted (explicit CLI wins over `HIPPOCOMPASS_TOOL=`; empty env values are ignored). Host/CLI mounting is always explicit; only the opt-in dev desktop wrapper below defaults to proof content when present. Plain wheel pans, Ctrl/Cmd + wheel (without Alt/Option) zooms at the pointer, trackpad magnify/pinch zooms at the pointer, and primary drag pans. The proof card has a **Press proof** button that increments its counter, a native spinning accent tile, and a label configured by `config.json`.
 
 ### Hot reload
 
@@ -75,7 +75,7 @@ Headless check from any directory:
 packaging/hippocompass-dev-launch --tree /tmp/hippocompass-dev-tree.json
 ```
 
-Caveats: the wrapper needs a working Cargo/Rust toolchain and expects the checkout to stay at the path used by the installer (re-run the installer if you move it). It defaults to the proof content whenever `scripts/proof/init.js` exists, so use `--tool`/`HIPPOCOMPASS_TOOL` to select a different tool, or run `cargo run -p hippocompass-host` directly for an empty workspace. Rune's headless flags only verify output; there is no window scripting.
+Caveats: the wrapper needs a working Cargo/Rust toolchain and expects the checkout to stay at the path used by the installer (re-run the installer if you move it). The installer rejects a launcher path containing `%` (for example a `HOME` with `%`) because GLib-based desktop launchers cannot load `%` in `Exec`, even escaped. It defaults to the proof content whenever `scripts/proof/init.js` exists, so use `--tool`/`HIPPOCOMPASS_TOOL` to select a different tool, or run `cargo run -p hippocompass-host` directly for an empty workspace. Rune's headless flags only verify output; there is no window scripting.
 
 ## Test and headless verification
 

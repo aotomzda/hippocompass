@@ -35,6 +35,12 @@ if [[ "$BIN_DIR" == *$'\n'* || "$BIN_DIR" == *$'\r'* || "$LAUNCH_LINK" == *$'\n'
   die "refusing to write a desktop entry with a newline in the launcher path"
 fi
 
+# GLib-based launchers reject '%' in Exec paths (even escaped as '%%'), so
+# refuse such a launcher path instead of installing an unusable entry.
+if [[ "$BIN_DIR" == *%* || "$LAUNCH_LINK" == *%* ]]; then
+  die "launcher path contains '%', which GLib-based desktop launchers cannot load from Exec: $LAUNCH_LINK (use a HOME path without '%', or run packaging/hippocompass-dev-launch directly)"
+fi
+
 VALIDATOR=""
 if command -v desktop-file-validate >/dev/null 2>&1; then
   VALIDATOR="$(command -v desktop-file-validate)"
@@ -56,11 +62,10 @@ exec_line_value() {
   for ((i = 0; i < ${#value}; i++)); do
     ch="${value:i:1}"
     case "$ch" in
-      '\\') out+='\\\\' ;;
+      '\') out+='\\\\' ;;
       '"') out+='\\"' ;;
       '`') out+='\\`' ;;
       '$') out+='\\$' ;;
-      '%') out+='%%' ;;
       *) out+="$ch" ;;
     esac
   done
