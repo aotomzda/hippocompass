@@ -54,7 +54,7 @@ A valid change updates the label, accent color, and native spin loop immediately
 
 Default location: `state/workspace-view.json` at the repository root (gitignored). It stores only the schema version, camera center, and zoom (`{"schema_version":1,"center":[x,y],"zoom":z}`); viewport size is runtime-only and never persisted. Override with `HIPPOCOMPASS_STATE`.
 
-Discrete camera commands persist immediately; continuous input (wheel, magnify, drag) coalesces writes and flushes at frame/gesture end (drag Up flushes). Writes go through a sibling temp file and rename. Missing or invalid state falls back to center `(0, 0)`, zoom `1` with a stderr notice.
+Discrete camera commands persist immediately; continuous input (wheel, magnify, drag) coalesces writes and flushes at frame/gesture end (drag Up flushes). Writes go through a sibling temp file and rename. A missing state file falls back silently to center `(0, 0)`, zoom `1`; unreadable or invalid state falls back to the same defaults with a stderr notice.
 
 ## Test and headless verification
 
