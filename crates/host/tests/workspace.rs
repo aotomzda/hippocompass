@@ -1,0 +1,594 @@
+mod common;
+
+use common::{TempDir, assert_close, assert_rect_close};
+use hippocompass_host::camera::{CameraSnapshot, MAX_ZOOM, Rect, ViewStore};
+use hippocompass_host::grid::{
+    LINE_WIDTH, MAX_LINES_PER_AXIS, MAX_SCREEN_SPACING, MIN_SCREEN_SPACING, grid_geometry,
+    world_step,
+};
+use hippocompass_host::view::{BACKGROUND_KEY, GRID_KEY, VIEWPORT_KEY};
+use hippocompass_host::world::World;
+use hippocompass_host::{State, view};
+use rune::{Env, GesturePhase, MagnifyEvent, Mods, Runtime, WheelEvent};
+
+fn rect_of(rt: &Runtime<State>, key: &str) -> [f32; 4] {
+    rt.elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing element {key}"))
+        .rect
+}
+
+#[test]
+fn empty_workspace_renders_only_native_infrastructure() {
+    let temp = TempDir::new("invariant");
+    let paths = temp.paths();
+    let state_file = paths.state.clone();
+    let state = State::with_paths(paths);
+    let mut rt = Runtime::new(state, view, (960.0, 640.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let elements = rt.elements();
+    let keys: Vec<&str> = elements
+        .iter()
+        .filter_map(|element| element.key.as_deref())
+        .collect();
+    for expected in [VIEWPORT_KEY, BACKGROUND_KEY, GRID_KEY] {
+        assert!(
+            keys.contains(&expected),
+            "missing structural key {expected}; keys={keys:?}"
+        );
+    }
+    assert_eq!(
+        keys.len(),
+        3,
+        "empty workspace must emit only viewport/background/grid; keys={keys:?}"
+    );
+
+    for element in &elements {
+        let key = element
+            .key
+            .as_deref()
+            .unwrap_or_else(|| panic!("unexpected unkeyed element at {}", element.path));
+        assert!(
+            matches!(key, VIEWPORT_KEY | BACKGROUND_KEY | GRID_KEY),
+            "unexpected element key {key}"
+        );
+        assert!(element.text.is_none(), "no text allowed on {key}");
+        assert!(element.label.is_none(), "no label allowed on {key}");
+        assert!(
+            element.accessible_name.is_none(),
+            "no accessible name allowed on {key}"
+        );
+        assert!(element.help.is_none() && element.description.is_none());
+        assert!(!element.focusable, "no focusable control allowed on {key}");
+        assert!(
+            matches!(element.role, "group" | "none"),
+            "unexpected role {} on {key}",
+            element.role
+        );
+        assert!(!matches!(
+            element.role,
+            "button" | "textbox" | "link" | "menuitem" | "heading" | "switch" | "slider"
+        ));
+        let lower = key.to_lowercase();
+        for forbidden in [
+            "content",
+            "overlay",
+            "panel",
+            "toolbar",
+            "hud",
+            "minimap",
+            "inspector",
+            "menu",
+            "placeholder",
+        ] {
+            assert!(!lower.contains(forbidden), "forbidden key {key}");
+        }
+    }
+
+    let find = |key: &str| {
+        elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key}"))
+    };
+
+    let viewport = find(VIEWPORT_KEY);
+    assert!(viewport.clips, "viewport clips its children");
+    assert_rect_close(viewport.rect, [0.0, 0.0, 960.0, 640.0], 0.01);
+
+    let background = find(BACKGROUND_KEY);
+    assert_rect_close(background.rect, [0.0, 0.0, 960.0, 640.0], 0.01);
+    assert!(background.fill.a > 0.0, "background fills the viewport");
+    assert_eq!(background.role, "none");
+
+    let grid = find(GRID_KEY);
+    assert_rect_close(grid.rect, [0.0, 0.0, 960.0, 640.0], 0.01);
+    assert_eq!(
+        grid.role, "none",
+        "grid is decorative/native infrastructure"
+    );
+
+    // Logical records: empty host World referenced by EditorScene.
+    let state = &rt.state;
+    assert!(!state.world.has_content(), "M1 world has no content");
+    assert!(state.world.is_empty());
+    assert_eq!(state.world.id(), World::FIRST_ID);
+    assert_eq!(state.scene.world(), state.world.id());
+    assert!(state.paths.tool.is_none());
+
+    // Viewport size comes from Cx::window_size(); resizing does not persist view state.
+    assert_eq!(rt.state.camera.snapshot().viewport(), [960.0, 640.0]);
+    assert!(!state_file.exists());
+    rt.set_viewport((800.0, 500.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.camera.snapshot().viewport(), [800.0, 500.0]);
+    assert_rect_close(rect_of(&rt, VIEWPORT_KEY), [0.0, 0.0, 800.0, 500.0], 0.01);
+    assert_rect_close(rect_of(&rt, BACKGROUND_KEY), [0.0, 0.0, 800.0, 500.0], 0.01);
+    assert_rect_close(rect_of(&rt, GRID_KEY), [0.0, 0.0, 800.0, 500.0], 0.01);
+    assert!(
+        !state_file.exists(),
+        "viewport resize must not persist view state"
+    );
+    assert_eq!(rt.elements().len(), 3);
+}
+
+#[test]
+fn grid_is_adaptive_world_aligned_and_bounded() {
+    for zoom in [0.1_f32, 0.17, 0.25, 0.5, 1.0, 1.37, 2.0, 4.0, 8.0] {
+        let step = world_step(zoom);
+        let spacing = step * zoom;
+        assert!(
+            spacing >= MIN_SCREEN_SPACING - 1e-3 && spacing <= MAX_SCREEN_SPACING + 1e-3,
+            "spacing {spacing} at zoom {zoom} outside [{MIN_SCREEN_SPACING}, {MAX_SCREEN_SPACING}]"
+        );
+
+        let mut camera = hippocompass_host::camera::Camera::new(960.0, 640.0);
+        camera.focus_point([37.25, -18.5], Some(zoom));
+        let snapshot = camera.snapshot();
+        let geometry = grid_geometry(&snapshot);
+        assert_eq!(geometry.line_width, LINE_WIDTH);
+        assert_close(geometry.screen_spacing, step * zoom, 1e-3, "screen spacing");
+        assert!(geometry.vertical.len() <= MAX_LINES_PER_AXIS);
+        assert!(geometry.horizontal.len() <= MAX_LINES_PER_AXIS);
+        let bound = (960.0 / MIN_SCREEN_SPACING).ceil() as usize + 2;
+        assert!(
+            geometry.vertical.len() <= bound,
+            "vertical line count {} exceeds {bound} at zoom {zoom}",
+            geometry.vertical.len()
+        );
+        let bound = (640.0 / MIN_SCREEN_SPACING).ceil() as usize + 2;
+        assert!(
+            geometry.horizontal.len() <= bound,
+            "horizontal line count {} exceeds {bound} at zoom {zoom}",
+            geometry.horizontal.len()
+        );
+
+        for line in &geometry.vertical {
+            let ratio = line.world / step;
+            assert!(
+                (ratio - ratio.round()).abs() < 1e-3,
+                "line world {} is not a multiple of step {step}",
+                line.world
+            );
+            let expected = snapshot.world_to_screen([line.world, 0.0])[0];
+            assert_close(line.screen, expected, 1e-2, "vertical line screen position");
+            assert!(
+                line.screen >= -1e-2 && line.screen <= 960.0 + 1e-2,
+                "vertical line {} outside viewport",
+                line.screen
+            );
+        }
+        for line in &geometry.horizontal {
+            let ratio = line.world / step;
+            assert!((ratio - ratio.round()).abs() < 1e-3);
+            let expected = snapshot.world_to_screen([0.0, line.world])[1];
+            assert_close(
+                line.screen,
+                expected,
+                1e-2,
+                "horizontal line screen position",
+            );
+            assert!(
+                line.screen >= -1e-2 && line.screen <= 640.0 + 1e-2,
+                "horizontal line {} outside viewport",
+                line.screen
+            );
+        }
+        if let Some(origin) = geometry
+            .vertical
+            .iter()
+            .find(|line| line.world.abs() < 1e-6)
+        {
+            assert!(origin.major, "world axis is a major line");
+        }
+        if let Some(origin) = geometry
+            .horizontal
+            .iter()
+            .find(|line| line.world.abs() < 1e-6)
+        {
+            assert!(origin.major, "world axis is a major line");
+        }
+    }
+
+    // Pathologically large viewports are capped per axis.
+    let huge = grid_geometry(&CameraSnapshot {
+        center_x: 0.0,
+        center_y: 0.0,
+        zoom: 1.0,
+        viewport_width: 100_000.0,
+        viewport_height: 100_000.0,
+    });
+    assert!(huge.vertical.len() <= MAX_LINES_PER_AXIS);
+    assert!(huge.horizontal.len() <= MAX_LINES_PER_AXIS);
+
+    // Zero or invalid viewports produce no lines and do not panic.
+    let zero = grid_geometry(&CameraSnapshot {
+        center_x: 0.0,
+        center_y: 0.0,
+        zoom: 1.0,
+        viewport_width: 0.0,
+        viewport_height: 0.0,
+    });
+    assert_eq!(zero.line_count(), 0);
+    let invalid = grid_geometry(&CameraSnapshot {
+        center_x: f32::NAN,
+        center_y: f32::INFINITY,
+        zoom: f32::NAN,
+        viewport_width: f32::NAN,
+        viewport_height: 400.0,
+    });
+    assert_eq!(invalid.line_count(), 0);
+}
+
+#[test]
+fn grid_pans_and_zooms_with_camera_and_background_stays_screen_space() {
+    let temp = TempDir::new("grid");
+    let paths = temp.paths();
+    let state = State::with_paths(paths.clone());
+
+    let base = state.camera.snapshot();
+    let base_geom = grid_geometry(&base);
+    assert!(base_geom.line_count() > 0);
+
+    // Pan by screen delta: world step stays, lines shift by the exact screen delta.
+    assert!(state.camera.pan_by_screen_delta(37.0, -19.0));
+    let panned = state.camera.snapshot();
+    let panned_geom = grid_geometry(&panned);
+    assert_eq!(panned_geom.world_step, base_geom.world_step);
+    for line in &base_geom.vertical {
+        if let Some(moved) = panned_geom
+            .vertical
+            .iter()
+            .find(|candidate| (candidate.world - line.world).abs() < 1e-3)
+        {
+            assert_close(moved.screen, line.screen + 37.0, 1e-2, "vertical grid pan");
+        }
+    }
+    for line in &base_geom.horizontal {
+        if let Some(moved) = panned_geom
+            .horizontal
+            .iter()
+            .find(|candidate| (candidate.world - line.world).abs() < 1e-3)
+        {
+            assert_close(
+                moved.screen,
+                line.screen - 19.0,
+                1e-2,
+                "horizontal grid pan",
+            );
+        }
+    }
+    assert_ne!(
+        panned_geom
+            .vertical
+            .iter()
+            .map(|line| line.screen.to_bits())
+            .collect::<Vec<_>>(),
+        base_geom
+            .vertical
+            .iter()
+            .map(|line| line.screen.to_bits())
+            .collect::<Vec<_>>()
+    );
+
+    // Zooming at the cursor keeps anchor world position fixed and keeps spacing/width bounded.
+    let cursor = [700.0, 200.0];
+    let anchor_world = panned.screen_to_world(cursor);
+    assert!(state.camera.zoom_at_screen(cursor, 2.5));
+    let zoomed = state.camera.snapshot();
+    let zoomed_geom = grid_geometry(&zoomed);
+    let anchor_after = zoomed.screen_to_world(cursor);
+    assert_close(anchor_after[0], anchor_world[0], 1e-2, "grid zoom anchor x");
+    assert_close(anchor_after[1], anchor_world[1], 1e-2, "grid zoom anchor y");
+    assert!(zoomed_geom.screen_spacing >= MIN_SCREEN_SPACING - 1e-3);
+    assert!(zoomed_geom.screen_spacing <= MAX_SCREEN_SPACING + 1e-3);
+    assert_eq!(zoomed_geom.line_width, LINE_WIDTH);
+    assert!(zoomed_geom.vertical.len() <= (960.0 / MIN_SCREEN_SPACING).ceil() as usize + 2);
+    assert_ne!(zoomed.zoom, panned.zoom);
+
+    // Headless: background stays screen-space while grid geometry responds to camera state.
+    let fresh = State::with_paths(paths);
+    assert!(fresh.camera.reset());
+    let mut rt = Runtime::new(fresh, view, (960.0, 640.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let background_before = rect_of(&rt, BACKGROUND_KEY);
+    assert_rect_close(background_before, [0.0, 0.0, 960.0, 640.0], 0.01);
+    let before_geom = grid_geometry(&rt.state.camera.snapshot());
+    assert!(rt.state.camera.pan_by_screen_delta(48.0, -24.0));
+    rt.frame(1.0 / 60.0);
+    let after_geom = grid_geometry(&rt.state.camera.snapshot());
+    assert_ne!(
+        after_geom
+            .vertical
+            .iter()
+            .map(|line| line.screen.to_bits())
+            .collect::<Vec<_>>(),
+        before_geom
+            .vertical
+            .iter()
+            .map(|line| line.screen.to_bits())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        rect_of(&rt, BACKGROUND_KEY),
+        background_before,
+        "background is screen-space and camera-independent"
+    );
+    assert_rect_close(rect_of(&rt, GRID_KEY), [0.0, 0.0, 960.0, 640.0], 0.01);
+    assert_eq!(rt.elements().len(), 3);
+}
+
+#[test]
+fn native_wheel_and_magnify_input_drive_camera_and_redraw() {
+    let temp = TempDir::new("wheel");
+    let paths = temp.paths();
+    let store = ViewStore::new(paths.state.clone());
+    let state = State::with_paths(paths);
+    let mut rt = Runtime::new(state, view, (960.0, 640.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Plain wheel pans: event delta (0, -40) moves content up, so camera center y increases.
+    let commits = rt.stats.commits;
+    rt.wheel_event(WheelEvent::new(0.0, -40.0).at(480.0, 320.0));
+    rt.frame(1.0 / 60.0);
+    let snapshot = rt.state.camera.snapshot();
+    assert_close(snapshot.center_x, 0.0, 1e-4, "plain wheel leaves x");
+    assert_close(snapshot.center_y, 40.0, 1e-4, "plain wheel pans y");
+    assert_eq!(snapshot.zoom, 1.0);
+    assert!(rt.stats.commits > commits, "wheel pan commits/redraws");
+    assert_close(store.load().center_y, 40.0, 1e-4, "wheel pan persisted");
+
+    // Horizontal wheel pans horizontally.
+    rt.wheel_event(WheelEvent::new(24.0, 0.0).at(480.0, 320.0));
+    rt.frame(1.0 / 60.0);
+    assert_close(
+        rt.state.camera.snapshot().center_x,
+        -24.0,
+        1e-4,
+        "plain wheel pans x",
+    );
+
+    // Cmd/Ctrl + wheel zooms at the cursor with anchor invariance.
+    let before = rt.state.camera.snapshot();
+    let cursor = [640.0, 220.0];
+    let world_before = before.screen_to_world(cursor);
+    rt.wheel_event(
+        WheelEvent::new(0.0, 40.0)
+            .at(cursor[0], cursor[1])
+            .mods(Mods::CMD),
+    );
+    rt.frame(1.0 / 60.0);
+    let after = rt.state.camera.snapshot();
+    assert_close(after.zoom, before.zoom * 1.2, 1e-4, "cmd-wheel zoom factor");
+    let world_after = after.screen_to_world(cursor);
+    assert_close(world_after[0], world_before[0], 1e-2, "cmd-wheel anchor x");
+    assert_close(world_after[1], world_before[1], 1e-2, "cmd-wheel anchor y");
+
+    // Ctrl + wheel (Mods::ctrl) behaves the same.
+    let before = rt.state.camera.snapshot();
+    let world_before = before.screen_to_world(cursor);
+    let ctrl = Mods {
+        ctrl: true,
+        ..Mods::NONE
+    };
+    rt.wheel_event(
+        WheelEvent::new(0.0, 40.0)
+            .at(cursor[0], cursor[1])
+            .mods(ctrl),
+    );
+    rt.frame(1.0 / 60.0);
+    let after = rt.state.camera.snapshot();
+    assert_close(
+        after.zoom,
+        before.zoom * 1.2,
+        1e-4,
+        "ctrl-wheel zoom factor",
+    );
+    let world_after = after.screen_to_world(cursor);
+    assert_close(world_after[0], world_before[0], 1e-2, "ctrl-wheel anchor x");
+    assert_close(world_after[1], world_before[1], 1e-2, "ctrl-wheel anchor y");
+
+    // Trackpad/touch pinch reaches on_magnify and zooms at the pointer.
+    let before = rt.state.camera.snapshot();
+    let cursor = [300.0, 420.0];
+    let world_before = before.screen_to_world(cursor);
+    rt.magnify_event(
+        MagnifyEvent::new(0.25)
+            .at(cursor[0], cursor[1])
+            .phase(GesturePhase::Began),
+    );
+    rt.magnify_event(
+        MagnifyEvent::new(0.0)
+            .at(cursor[0], cursor[1])
+            .phase(GesturePhase::Moved),
+    );
+    rt.magnify_event(
+        MagnifyEvent::new(0.0)
+            .at(cursor[0], cursor[1])
+            .phase(GesturePhase::Ended),
+    );
+    rt.frame(1.0 / 60.0);
+    let after = rt.state.camera.snapshot();
+    assert_close(after.zoom, before.zoom * 1.25, 1e-4, "magnify zoom factor");
+    let world_after = after.screen_to_world(cursor);
+    assert_close(world_after[0], world_before[0], 1e-2, "magnify anchor x");
+    assert_close(world_after[1], world_before[1], 1e-2, "magnify anchor y");
+
+    // Native input never adds visible UI elements.
+    assert_eq!(rt.elements().len(), 3);
+    assert_eq!(
+        rt.elements()
+            .iter()
+            .filter(|element| element.text.is_some() || element.label.is_some())
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn native_drag_pans_camera_cancels_and_redraws() {
+    let temp = TempDir::new("drag");
+    let paths = temp.paths();
+    let store = ViewStore::new(paths.state.clone());
+    let state = State::with_paths(paths);
+    let mut rt = Runtime::new(state, view, (960.0, 640.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Zoom to 2 via host camera command before dragging: travel divides by zoom.
+    assert!(rt.state.camera.focus_point([0.0, 0.0], Some(2.0)));
+    rt.frame(1.0 / 60.0);
+
+    let commits = rt.stats.commits;
+    rt.pointer_move(480.0, 320.0);
+    rt.pointer_down(480.0, 320.0);
+    rt.pointer_move(520.0, 350.0);
+    rt.pointer_up(520.0, 350.0);
+    rt.frame(1.0 / 60.0);
+    let after = rt.state.camera.snapshot();
+    assert_close(after.center_x, -20.0, 1e-3, "drag pan x = -40 / zoom");
+    assert_close(after.center_y, -15.0, 1e-3, "drag pan y = -30 / zoom");
+    assert_eq!(after.zoom, 2.0);
+    assert!(rt.stats.commits > commits, "drag pan commits/redraws");
+    assert_close(store.load().center_x, -20.0, 1e-3, "drag pan x persisted");
+    assert_close(store.load().center_y, -15.0, 1e-3, "drag pan y persisted");
+
+    // A cancelled drag restores the center captured on Down.
+    let start = rt.state.camera.snapshot().center();
+    rt.pointer_move(480.0, 320.0);
+    rt.pointer_down(480.0, 320.0);
+    rt.pointer_move(580.0, 420.0);
+    rt.frame(1.0 / 60.0);
+    assert_ne!(rt.state.camera.snapshot().center(), start);
+    rt.cancel_pointer();
+    rt.frame(1.0 / 60.0);
+    let restored = rt.state.camera.snapshot().center();
+    assert_close(restored[0], start[0], 1e-3, "cancelled drag restores x");
+    assert_close(restored[1], start[1], 1e-3, "cancelled drag restores y");
+    assert_close(
+        store.load().center_x,
+        start[0],
+        1e-3,
+        "restored x persisted",
+    );
+    assert_close(
+        store.load().center_y,
+        start[1],
+        1e-3,
+        "restored y persisted",
+    );
+    assert_eq!(rt.elements().len(), 3);
+}
+
+#[test]
+fn host_camera_commands_persist_and_reload_without_script() {
+    let temp = TempDir::new("commands");
+    let paths = temp.paths();
+    let store = ViewStore::new(paths.state.clone());
+    let state = State::with_paths(paths.clone());
+    assert_eq!(state.camera.snapshot().center(), [0.0, 0.0]);
+    assert_eq!(state.camera.snapshot().zoom, 1.0);
+
+    let cursor = [700.0, 200.0];
+    let anchor_before = state.camera.snapshot().screen_to_world(cursor);
+    assert!(state.camera.zoom_at_screen(cursor, 2.0));
+    assert!(paths.state.exists());
+    let after_zoom = state.camera.snapshot();
+    assert_eq!(after_zoom.zoom, 2.0);
+    let anchor_after = after_zoom.screen_to_world(cursor);
+    assert_close(
+        anchor_after[0],
+        anchor_before[0],
+        1e-3,
+        "host zoom anchor x",
+    );
+    assert_close(
+        anchor_after[1],
+        anchor_before[1],
+        1e-3,
+        "host zoom anchor y",
+    );
+
+    assert!(state.camera.focus_point([250.0, -125.0], Some(1.5)));
+    let saved = store.load();
+    assert_eq!(saved.center_x, 250.0);
+    assert_eq!(saved.center_y, -125.0);
+    assert_eq!(saved.zoom, 1.5);
+
+    // A new State (as init would build on next launch) restores the saved view.
+    let reloaded = State::with_paths(paths.clone());
+    assert_eq!(reloaded.camera.snapshot().center(), [250.0, -125.0]);
+    assert_eq!(reloaded.camera.snapshot().zoom, 1.5);
+
+    // fit_bounds and reset are host commands too, and each persists.
+    assert!(
+        state
+            .camera
+            .fit_bounds(Rect::new(-50.0, -25.0, 100.0, 50.0), 10.0)
+    );
+    assert_eq!(state.camera.snapshot().center(), [0.0, 0.0]);
+    assert_eq!(state.camera.snapshot().zoom, MAX_ZOOM);
+    assert_eq!(store.load().center_x, 0.0);
+    assert_eq!(store.load().zoom, MAX_ZOOM);
+
+    assert!(state.camera.reset());
+    let reloaded = State::with_paths(paths);
+    assert_eq!(reloaded.camera.snapshot().center(), [0.0, 0.0]);
+    assert_eq!(reloaded.camera.snapshot().zoom, 1.0);
+    assert_eq!(reloaded.camera.snapshot().viewport(), [960.0, 640.0]);
+}
+#[test]
+fn app_spec_is_wired_without_script_callbacks() {
+    let spec = hippocompass_host::spec();
+    assert_eq!(spec.title, "Hippocompass");
+    assert_eq!(spec.size, (960.0, 640.0));
+    assert!(spec.setup.is_none(), "no script waker/setup mounted in M1");
+    assert!(spec.poll.is_none(), "no script poll mounted in M1");
+    assert!(spec.scenes.is_empty());
+}
+
+#[test]
+fn zero_size_viewport_does_not_panic_and_recovers_on_resize() {
+    let temp = TempDir::new("zero");
+    let state = State::with_paths(temp.paths());
+    let mut rt = Runtime::new(state, view, (0.0, 0.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.state.camera.snapshot().viewport(), [0.0, 0.0]);
+    assert_eq!(rt.elements().len(), 3);
+    assert_eq!(grid_geometry(&rt.state.camera.snapshot()).line_count(), 0);
+
+    rt.set_viewport((640.0, 480.0), 1.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.camera.snapshot().viewport(), [640.0, 480.0]);
+    assert!(grid_geometry(&rt.state.camera.snapshot()).line_count() > 0);
+
+    rt.wheel_event(WheelEvent::new(0.0, -20.0).at(320.0, 240.0));
+    rt.frame(1.0 / 60.0);
+    assert_close(
+        rt.state.camera.snapshot().center_y,
+        20.0,
+        1e-4,
+        "wheel after zero viewport",
+    );
+}
