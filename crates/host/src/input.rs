@@ -1,9 +1,10 @@
 //! Native default wheel policy, pure zoom-factor math, and drag facades over the camera
 //! service.
 //!
-//! Workspace wheel input is handled natively and authoritatively by [`apply_wheel_default`]
-//! through the camera service. Camera pan/zoom and viewport-delta math live in the camera
-//! service/controller (`camera.rs`) using the canonical `ViewTransform`.
+//! Direct input hooks (`input_hooks`) run first when a hooks root is mounted; when no hook
+//! consumes a wheel event, [`apply_wheel_default`] is the native default policy over the camera
+//! service. Camera pan/zoom and viewport-delta math live in the camera service (`camera.rs`)
+//! using the canonical `ViewTransform`.
 
 use rune::WheelEvent;
 
@@ -37,8 +38,8 @@ pub fn wheel_zoom_factor(dy: f32) -> f32 {
 /// Cancelled and zero-delta events are ignored. Touch/precise input, Shift/Alt-held input, and
 /// horizontal-dominant deltas pan through the camera service; other wheel input zooms at the
 /// cursor with [`wheel_zoom_factor`]. Non-finite numbers are sanitized to zero. Returns whether
-/// the camera pose changed. Callers run this inside `CameraHandle::with_continuous_input` and
-/// flush pending view state on gesture end.
+/// the camera pose changed. `InputPipeline::dispatch_wheel` runs this inside
+/// `CameraHandle::with_continuous_input` and the view flushes pending view state on gesture end.
 pub fn apply_wheel_default(camera: &CameraHandle, event: &WheelEvent) -> bool {
     if event.cancelled {
         return false;

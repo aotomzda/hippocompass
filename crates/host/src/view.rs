@@ -11,11 +11,13 @@
 //! build; the camera service supplies a canonical `ViewTransform` over that viewport, which
 //! grid generation, visible bounds, input, and content placement all share.
 //!
-//! Wheel input is handled natively and authoritatively by `input::apply_wheel_default` under a
-//! camera continuous-input scope (so camera changes are coalesced for persistence); the render
-//! is invalidated when the camera pose changes, and `GesturePhase::Ended` flushes pending view
-//! state. Wheel input never loads or enters a script VM. Drag and magnify are native handlers
-//! too.
+//! Wheel input goes through `State::input.dispatch_wheel`: optional direct input hook units
+//! (invisible, never in `World` or layers) run first in priority/id order inside a camera
+//! continuous-input scope (so camera changes are coalesced for persistence); if no hook consumes
+//! the event, the native default `input::apply_wheel_default` runs once. The render is
+//! invalidated when the camera pose changes, and `GesturePhase::Ended` flushes pending view
+//! state. With no hooks root configured no hook VM exists and wheel input is native. Drag and
+//! magnify are native handlers.
 //!
 //! When a content unit is mounted in `World`, its cached script surface is added
 //! above the grid (and inside the clipped viewport) in a host-owned `editor.content` layer
@@ -34,7 +36,6 @@ use rune::{
 
 use crate::State;
 use crate::grid::grid_shape;
-use crate::input::apply_wheel_default;
 
 /// Stable key of the clipped full-window viewport.
 pub const VIEWPORT_KEY: &str = "editor.viewport";
@@ -127,14 +128,13 @@ fn on_drag(state: &mut State, drag: &mut Drag, tx: &mut Tx) {
 }
 
 fn on_wheel(state: &mut State, event: WheelEvent, tx: &mut Tx) -> bool {
-    let camera = &state.camera;
-    let before = camera.view_state();
-    camera.with_continuous_input(|| apply_wheel_default(camera, &event));
-    if camera.view_state() != before {
+    let before = state.camera.view_state();
+    state.input.dispatch_wheel(&state.camera, &event);
+    if state.camera.view_state() != before {
         tx.instant();
     }
     if event.phase == GesturePhase::Ended {
-        camera.flush();
+        state.camera.flush();
     }
     true
 }

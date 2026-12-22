@@ -31,6 +31,7 @@ impl TempDir {
             config: self.path.join("config.json"),
             state: self.path.join("state").join("workspace-view.json"),
             tool: None,
+            hooks: None,
         }
     }
 }

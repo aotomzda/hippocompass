@@ -4,7 +4,7 @@
 //! runs user lifecycle code or schedules timers. Every VM boot/reload gets fresh bindings
 //! over the shared host camera and config store.
 //!
-//! Content units receive only:
+//! Mounted content units and direct input hook units receive only:
 //! - `@app/camera`: `get()` (narrow plain snapshot from the canonical view transform),
 //!   `panBy(dx, dy)` (screen-point delta), `zoomAt(screenX, screenY, factor)`,
 //!   `focusBounds(x, y, w, h, padding?)`, `focusPoint(x, y, zoom?)`, `reset()`.
@@ -12,8 +12,10 @@
 //! - `@app/config`: `get()` (current JSON snapshot) and the `changed` host signal fired by
 //!   the host on valid config edits. No setters.
 //!
-//! Content units never receive raw viewport input; workspace wheel input is native host code
-//! (see `input::apply_wheel_default`).
+//! `@app/input` is retired and never registered. Content units never receive raw viewport input;
+//! input hook units receive raw input through the host's direct `handleInput` envelope
+//! (`input_hooks`), and wheel input with no hook consumption runs the native host default
+//! (`input::apply_wheel_default`). No UI capabilities are exposed.
 
 use std::rc::Rc;
 
@@ -26,10 +28,12 @@ use crate::config::ConfigStore;
 pub const CAMERA_MODULE: &str = "@app/camera";
 /// Capability module name for the generic host config.
 pub const CONFIG_MODULE: &str = "@app/config";
-/// Host signal fired into mounted content when config.json changes to valid JSON.
+/// Host signal fired into mounted content and input hooks when config.json changes to valid
+/// JSON.
 pub const CONFIG_CHANGED_SIGNAL: &str = "config-changed";
 
-/// Register `@app/camera` and `@app/config` for one mounted content VM boot.
+/// Register `@app/camera` and `@app/config` for one mounted content or input-hook VM boot.
+/// `@app/input` is retired and never registered.
 pub(crate) fn register(
     host: &mut Host<'_>,
     camera: &Rc<CameraHandle>,
