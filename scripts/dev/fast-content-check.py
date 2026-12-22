@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast isolated headless checks for Hippocompass content, native input, and direct input hooks.
+"""Fast isolated headless checks for Hippocompass content, native input, host tool menu, and direct input hooks.
 
 Uses an already built host binary plus Rune's headless tooling flags. It never
 invokes Cargo, builds Rust, or touches the repository or user config/state: each
@@ -8,9 +8,11 @@ copied proof content, isolated temp config and state, and (for hook scenarios) a
 temp hooks root selected via HIPPOCOMPASS_HOOKS.
 
 Content scenarios mount proof content; native scenarios (wheel default and mouse
-middle-button drag pan) mount no tool or hooks; hook scenarios write temp hook
-units and can edit the temp hook source to prove live source reload without
-rebuilding the host.
+middle-button drag pan) mount no tool or hooks; the hold-left-menu scenario mounts
+proof content and drives a timed mouse hold / release / menu item tap to prove the
+host-owned menu, press suppression, and menu-item closing; hook scenarios write
+temp hook units and can edit the temp hook source to prove live source reload
+without rebuilding the host.
 """
 
 from __future__ import annotations
@@ -87,6 +89,13 @@ REQUIRED_PROOF_KEYS = (
     "proof.press",
     "proof.label",
 )
+
+MENU_KEYS = ("editor.menu", "editor.menu.item1", "editor.menu.item2")
+MENU_ITEM_LABELS = ("Placeholder item 1", "Placeholder item 2")
+RETIRED_PROOF_MENU_KEYS = ("proof.surface", "proof.menu")
+# Default 960x640 viewport at camera center (0, 0), zoom 1: proof.press world rect
+# [-48, 10, 140, 56] centers at screen (502, 358).
+PROOF_PRESS_SCREEN = (502.0, 358.0)
 
 PRESS_LABEL_SNIPPET = 'label: "Press proof"'
 RELOADED_PRESS_LABEL_SNIPPET = 'label: "Press proof (reloaded)"'
@@ -587,6 +596,98 @@ class TreeChecker:
             self.failures.append(
                 f"{self.name}: expected no elements with key prefix 'js-error', "
                 f"actual keys {error_keys}"
+            )
+
+    def expect_no_host_menu(self) -> None:
+        menu_keys = sorted(
+            key
+            for key in self.by_key
+            if key == "editor.menu" or key.startswith("editor.menu.")
+        )
+        if menu_keys:
+            self.failures.append(
+                f"{self.name}: expected no host menu keys, actual {menu_keys}"
+            )
+        for retired in RETIRED_PROOF_MENU_KEYS:
+            if retired in self.by_key:
+                self.failures.append(
+                    f"{self.name}: retired proof workaround key {retired} must be absent"
+                )
+
+    def expect_host_menu(self) -> None:
+        self.require_keys(MENU_KEYS)
+        self.expect("editor.menu", "role", "menu")
+        self.expect("editor.menu", "label", "Tool menu")
+        for key, label in zip(MENU_KEYS[1:], MENU_ITEM_LABELS):
+            self.expect(key, "role", "menuitem")
+            self.expect(key, "label", label)
+        for label in MENU_ITEM_LABELS:
+            if not any(
+                isinstance(element, dict) and element.get("text") == label
+                for element in self.elements
+            ):
+                self.failures.append(
+                    f"{self.name}: expected a menu text element {label!r}"
+                )
+        for retired in RETIRED_PROOF_MENU_KEYS:
+            if retired in self.by_key:
+                self.failures.append(
+                    f"{self.name}: retired proof workaround key {retired} must be absent"
+                )
+        menu_rect = (self.by_key.get("editor.menu") or {}).get("rect")
+        if (
+            not isinstance(menu_rect, list)
+            or len(menu_rect) != 4
+            or not all(is_finite_number(value) for value in menu_rect)
+        ):
+            self.failures.append(
+                f"{self.name}: editor.menu rect expected 4 finite numbers, "
+                f"actual {menu_rect!r}"
+            )
+        else:
+            for key in MENU_KEYS[1:]:
+                item_rect = (self.by_key.get(key) or {}).get("rect")
+                if (
+                    not isinstance(item_rect, list)
+                    or len(item_rect) != 4
+                    or not all(is_finite_number(value) for value in item_rect)
+                ):
+                    self.failures.append(
+                        f"{self.name}: {key} rect expected 4 finite numbers, "
+                        f"actual {item_rect!r}"
+                    )
+                    continue
+                if (
+                    item_rect[0] < menu_rect[0] - 0.5
+                    or item_rect[1] < menu_rect[1] - 0.5
+                    or item_rect[0] + item_rect[2] > menu_rect[0] + menu_rect[2] + 0.5
+                    or item_rect[1] + item_rect[3] > menu_rect[1] + menu_rect[3] + 0.5
+                ):
+                    self.failures.append(
+                        f"{self.name}: {key} rect {item_rect!r} must fit inside "
+                        f"editor.menu rect {menu_rect!r}"
+                    )
+
+    def expect_key_after(self, earlier: str, later: str) -> None:
+        def index_of(key: str):
+            for index, element in enumerate(self.elements):
+                if isinstance(element, dict) and element.get("key") == key:
+                    return index
+            return None
+
+        earlier_index = index_of(earlier)
+        later_index = index_of(later)
+        if earlier_index is None:
+            self.failures.append(
+                f"{self.name}: missing element {earlier} for order check"
+            )
+            return
+        if later_index is None:
+            return
+        if later_index <= earlier_index:
+            self.failures.append(
+                f"{self.name}: expected {later} after {earlier} (UI/menus first), "
+                f"actual indices {later_index} <= {earlier_index}"
             )
 
     def rect_width(self, key: str, expected: float, tolerance: float) -> None:
@@ -1094,6 +1195,80 @@ def scenario_hook_error_consumes(host_bin: Path, ws_root: Path) -> None:
     )
 
 
+def scenario_hold_left_menu(host_bin: Path, ws_root: Path) -> None:
+    label, accent, spin = "Hold menu", "#38bdf8", 7
+    ws = create_workspace(ws_root, label=label, accent=accent, spin_seconds=spin)
+    press_x, press_y = PROOF_PRESS_SCREEN
+    write_json_file(
+        ws.events,
+        [
+            # Short click on the proof button: no menu and presses == 1.
+            {"t": 0.05, "type": "tap", "key": "proof.press"},
+            {"t": 0.25, "type": "mark", "name": "short"},
+            # Stationary mouse hold over the proof button > 350 ms opens the host menu.
+            {"t": 0.30, "type": "down", "button": "primary", "x": press_x, "y": press_y},
+            {"t": 0.85, "type": "mark", "name": "opened"},
+            # Release keeps the menu open and suppresses the held proof press.
+            {"t": 0.90, "type": "up", "button": "primary", "x": press_x, "y": press_y},
+            {"t": 1.00, "type": "mark", "name": "released"},
+            # Clicking a host menu item closes the menu without pressing the proof button.
+            {"t": 1.10, "type": "tap", "key": "editor.menu.item1"},
+            {"t": 1.35, "type": "mark", "name": "closed"},
+        ],
+        ws.root,
+    )
+    run_static(
+        host_bin,
+        ws,
+        [
+            "--tool",
+            str(ws.tool),
+            "--script",
+            str(ws.events),
+            "--tree",
+            str(ws.tree),
+            "--tree-at",
+            "mark:short,mark:opened,mark:released,mark:closed",
+        ],
+        "hold-left-menu",
+    )
+    short_checker = load_tree(
+        tree_checkpoint_path(ws.tree, 0), "hold-left-menu checkpoint (mark:short)"
+    )
+    check_proof_core(short_checker, label_text(label, 1), accent)
+    short_checker.expect_no_host_menu()
+
+    opened_checker = load_tree(
+        tree_checkpoint_path(ws.tree, 1), "hold-left-menu checkpoint (mark:opened)"
+    )
+    check_proof_core(opened_checker, label_text(label, 1), accent)
+    opened_checker.expect_host_menu()
+    opened_checker.expect_key_after("proof.label", "editor.menu")
+
+    released_checker = load_tree(
+        tree_checkpoint_path(ws.tree, 2), "hold-left-menu checkpoint (mark:released)"
+    )
+    check_proof_core(released_checker, label_text(label, 1), accent)
+    released_checker.expect_host_menu()
+
+    closed_checker = load_tree(
+        tree_checkpoint_path(ws.tree, 3), "hold-left-menu checkpoint (mark:closed)"
+    )
+    check_proof_core(closed_checker, label_text(label, 1), accent)
+    closed_checker.expect_no_host_menu()
+
+    final_checker = load_tree(ws.tree, "hold-left-menu final")
+    check_proof_core(final_checker, label_text(label, 1), accent)
+    final_checker.expect_no_host_menu()
+    raise_if_failures([
+        short_checker,
+        opened_checker,
+        released_checker,
+        closed_checker,
+        final_checker,
+    ])
+
+
 def scenario_hook_reload(host_bin: Path, ws_root: Path) -> None:
     label, accent, spin = "Hook reload", "#38bdf8", 7
     ws = create_workspace(
@@ -1204,6 +1379,11 @@ SCENARIOS = [
         scenario_native_middle_drag_pan,
     ),
     (
+        "hold-left-menu",
+        "host hold-left menu opens on mouse hold, stays after release, suppresses the held press, and closes on item click",
+        scenario_hold_left_menu,
+    ),
+    (
         "hook-pass-through",
         "pass-through wheel hook lets native default run once and persists state",
         scenario_hook_pass_through,
@@ -1236,8 +1416,8 @@ def parse_args(argv=None):
         prog="fast-content-check.py",
         description=(
             "Fast isolated headless checks for Hippocompass content, native wheel default, "
-            "native middle-button drag pan, and direct input hooks using a prebuilt host "
-            "binary. Never invokes Cargo or builds Rust."
+            "native middle-button drag pan, host hold-left menu, and direct input hooks "
+            "using a prebuilt host binary. Never invokes Cargo or builds Rust."
         ),
         epilog=(
             "Host binary resolution: non-empty HIPPOCOMPASS_HOST_BIN (relative paths "

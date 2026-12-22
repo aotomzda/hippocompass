@@ -578,6 +578,20 @@ impl InputPipeline {
         )
     }
 
+    /// Dispatch one raw wheel event through active wheel hooks only, with no native default
+    /// fallback (used by the navigation tool when it is inactive so no duplicate policy runs).
+    /// Always stamps the event and runs inside the camera continuous-input scope; returns
+    /// whether the camera pose changed.
+    pub fn dispatch_wheel_hooks_only(&self, camera: &Rc<CameraHandle>, event: &WheelEvent) -> bool {
+        self.dispatch_point(
+            camera,
+            INPUT_POINT_WHEEL,
+            event.time,
+            |stamp, camera| build_wheel_envelope(stamp, event, camera),
+            || {},
+        )
+    }
+
     /// Generic point dispatch: shared monotonic sequence/time stamp, active-hook filtering and
     /// priority/id ordering, optional envelope construction only when hooks are active, and a
     /// native-default fallback callback run once when no hook consumes the event. Every raw event

@@ -4,7 +4,8 @@
 //! order (pre-order flatten: parents before children, siblings in order). There is no fixed
 //! background/grid/content layer order in view code:
 //!
-//! - `editor.viewport`: clipped full-window viewport and native camera input target
+//! - `editor.viewport`: clipped full-window viewport and native input target (tool-layer input
+//!   handlers plus the host menu when open)
 //! - `RootScene`, `Camera`, and `Controller` nodes produce no rendered element
 //! - `Background` renders a screen-space, camera-independent full-viewport fill using the
 //!   node's optional color override (theme background otherwise)
@@ -19,38 +20,42 @@
 //!   render-time throw) stay in screen space instead of receiving the world camera transform,
 //!   so they remain fully visible at any camera center/zoom.
 //!
-//! Default node keys are `editor.background`, `editor.grid`, and `editor.content`; nodes
-//! attached without an explicit key use unique `editor.node.{id}` keys. With no content node
-//! mounted the view emits only the viewport plus the default background and grid elements (no
-//! content VM, placeholder, text, panels, toolbars, HUD, overlays, menus, or controls).
+//! After all scene-node children, the host editor menu is rendered topmost when open (UI/menus
+//! first precedence): `editor.menu` (role `menu`) with `editor.menu.item1`/`editor.menu.item2`
+//! (role `menuitem`), laid out in screen space from the tool layer's world-space menu rect and
+//! the current camera so it stays world-anchored across pan/zoom. The menu is host editor UI,
+//! not a scene node. With no menu open and no content node mounted, the view emits only the
+//! viewport plus the default background and grid elements (no content VM, placeholder, text,
+//! panels, toolbars, HUD, overlays, menus, or controls).
 //!
 //! The viewport surface geometry (`Rc<Viewport>`) is set from the window size on every view
 //! build; the camera service supplies a canonical `ViewTransform` over that viewport, which
-//! grid generation, visible bounds, input, and content placement all share.
+//! grid generation, visible bounds, input, menu placement, and content placement all share.
 //!
-//! Wheel input goes through `State::input.dispatch_wheel`: optional direct input hook units
-//! (invisible, never in the scene tree or rendered layers) run first in priority/id order inside
-//! a camera continuous-input scope (so camera changes are coalesced for persistence); if no
-//! hook consumes the event, the native default `input::apply_wheel_default` runs once. The
-//! render is invalidated when the camera pose changes, and `GesturePhase::Ended` flushes pending
-//! view state. With no hooks root configured no hook VM exists and wheel input is native.
-//!
-//! Native drag handling pans only on a mouse middle-button hold-drag: the viewport opts into
-//! `PointerButton::Middle`, Rune captures the held button through release/cancel, and drag Up
-//! flushes pending view state. Primary drags are reserved for content/interaction and do not
-//! pan; right/secondary and other buttons do not pan; touch and stylus/pen drags do not pan.
-//! Pinch magnify and the wheel/native policy are unchanged. These handlers stay in the view for
-//! this increment; the later host input/tool layer owns them.
+//! Input precedence: UI/menus first (Rune hit testing puts the host menu above the scene), then
+//! the host tool layer, then content/local node handlers if the event passes through. The
+//! viewport routes wheel/magnify through the active navigation tool (optional direct input hook
+//! units first, native default only when no hook consumes), middle drag through the middle-pan
+//! tool/captured-tool dispatch, long mouse hold through the hold-menu tool, and a passive
+//! `on_any_press` observer closes the open menu on a primary mouse press outside it without
+//! consuming the press. Short clicks pass through to content controls; a stationary primary
+//! mouse hold (350 ms, 6 pt click slop) is captured by the viewport and drops the held press.
+//! Handlers invalidate the render with `tx.instant()` when camera/menu state changes and
+//! flush coalesced view state on gesture end or drag Up.
+
+use std::time::Duration;
 
 use rune::tok;
 use rune::{
-    Anim, Color, Cx, Drag, El, GesturePhase, MagnifyEvent, Phase, PointerButton, PointerKind,
-    Spring, Transition, Tx, WheelEvent, canvas, col, el,
+    Anim, Color, Cx, Drag, El, MagnifyEvent, PointerButton, PointerEvent, PointerKind, Spring,
+    TextStyle, Transition, Tx, WheelEvent, canvas, col, el, text,
 };
 
 use crate::State;
 use crate::grid::grid_shape;
 use crate::scene::{GridState, RenderNode};
+use crate::tools::{MENU_CONTAINER_LABEL, MENU_ITEM_LABELS, MenuScreenLayout};
+pub use crate::tools::{MENU_ITEM1_KEY, MENU_ITEM2_KEY, MENU_KEY};
 
 /// Stable key of the clipped full-window viewport.
 pub const VIEWPORT_KEY: &str = "editor.viewport";
@@ -60,6 +65,11 @@ pub const BACKGROUND_KEY: &str = crate::scene::BACKGROUND_NODE_KEY;
 pub const GRID_KEY: &str = crate::scene::GRID_NODE_KEY;
 /// Stable key of the mounted camera-transformed content wrapper.
 pub const CONTENT_KEY: &str = crate::scene::CONTENT_NODE_KEY;
+
+/// Long-press hold delay for the viewport's hold-menu trigger.
+pub const LONG_PRESS_DELAY_MS: u64 = 350;
+/// Movement slop (points) before a stationary hold cancels and becomes an ordinary drag.
+pub const LONG_PRESS_CLICK_SLOP: f32 = 6.0;
 
 /// Resolve grid line colors against the current theme (node overrides take precedence).
 pub fn grid_colors(state: &GridState, theme: &tok::Theme) -> (Color, Color) {
@@ -82,6 +92,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .clip_rounded(0.0)
         .pointer_buttons([PointerButton::Middle])
+        .on_long_press(on_long_press)
+        .long_press_delay(Duration::from_millis(LONG_PRESS_DELAY_MS))
+        .long_press_pointer_kinds([PointerKind::Mouse])
+        .click_slop(LONG_PRESS_CLICK_SLOP)
+        .on_any_press(on_any_press)
         .on_drag(on_drag)
         .on_wheel(on_wheel)
         .on_magnify(on_magnify);
@@ -150,64 +165,141 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         }
     }
 
+    // Host editor UI is topmost, above every scene-node child (UI/menus first precedence).
+    if let Some(menu) = menu_view(state, &theme) {
+        viewport = viewport.child(menu);
+    }
+
     // Continuous camera input marks view state dirty; flush coalesced changes at most once per
     // view build. Active middle-button pan drags are skipped here and flushed on drag Up in
-    // `CameraHandle`.
+    // the middle-pan tool / `CameraHandle`.
     state.camera.flush_frame();
     viewport
 }
 
+fn menu_view(state: &State, theme: &tok::Theme) -> Option<El> {
+    let menu = state.tools.menu()?;
+    let transform = state.camera.view_transform();
+    let layout = menu.screen_layout(&transform);
+    let rect = layout.rect;
+    let item_rect = |index: usize| {
+        let item = layout.items[index];
+        (
+            [item.x - rect.x, item.y - rect.y],
+            [item.width, item.height],
+        )
+    };
+    let (offset1, size1) = item_rect(0);
+    let (offset2, size2) = item_rect(1);
+    let item1 = menu_item(
+        0,
+        MENU_ITEM1_KEY,
+        MENU_ITEM_LABELS[0],
+        offset1,
+        size1,
+        &layout,
+        theme,
+    );
+    let item2 = menu_item(
+        1,
+        MENU_ITEM2_KEY,
+        MENU_ITEM_LABELS[1],
+        offset2,
+        size2,
+        &layout,
+        theme,
+    );
+    Some(
+        el().key(MENU_KEY)
+            .role("menu")
+            .label(MENU_CONTAINER_LABEL)
+            .absolute(rect.x, rect.y)
+            .size(rect.width, rect.height)
+            .fill(theme.card)
+            .radius(layout.radius)
+            .border(layout.border_width, theme.control_off)
+            .transition(Transition::none())
+            .motion(Spring::NONE)
+            .on_press(menu_padding_press)
+            .child(item1)
+            .child(item2),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn menu_item(
+    index: usize,
+    key: &'static str,
+    label: &'static str,
+    offset: [f32; 2],
+    size: [f32; 2],
+    layout: &MenuScreenLayout,
+    theme: &tok::Theme,
+) -> El {
+    let font = TextStyle::new(layout.text_size, 600.0);
+    el().key(key)
+        .role("menuitem")
+        .label(label)
+        .absolute(offset[0], offset[1])
+        .size(size[0], size[1])
+        .fill(theme.control_track)
+        .radius(layout.item_radius)
+        .border(layout.border_width, theme.control_off)
+        .items_center()
+        .justify_center()
+        .transition(Transition::none())
+        .motion(Spring::NONE)
+        .on_press(move |state: &mut State, tx: &mut Tx| {
+            if state.handle_menu_item(index) {
+                tx.instant();
+            }
+        })
+        .child(
+            text(label)
+                .font(font)
+                .color(theme.text)
+                .transition(Transition::none()),
+        )
+}
+
+fn menu_padding_press(_state: &mut State, _tx: &mut Tx) {}
+
 fn on_drag(state: &mut State, drag: &mut Drag, tx: &mut Tx) {
-    // Only a mouse middle-button hold-drag pans the camera. Primary drags belong to
-    // content/interaction, right/secondary and other buttons are not opted in, and
-    // touch/stylus/pen drags never pan.
-    if tx.button() != PointerButton::Middle
-        || drag.touch()
-        || drag.pointer_kind() != PointerKind::Mouse
-    {
-        return;
-    }
-    match drag.phase {
-        Phase::Down => {
-            let start = state.camera.begin_drag();
-            drag.set_data_xy(start);
-        }
-        Phase::Move => {
-            let start = drag.data_xy();
-            if state.camera.drag_to(start, drag.dx, drag.dy) {
-                tx.instant();
-            }
-        }
-        Phase::Up => {
-            let start = drag.data_xy();
-            if state
-                .camera
-                .end_drag(start, drag.dx, drag.dy, drag.cancelled())
-            {
-                tx.instant();
-            }
-        }
+    if state.handle_drag(
+        tx.button(),
+        drag.touch(),
+        drag.pointer_kind(),
+        drag.phase,
+        drag.dx,
+        drag.dy,
+        drag.cancelled(),
+    ) {
+        tx.instant();
     }
 }
 
 fn on_wheel(state: &mut State, event: WheelEvent, tx: &mut Tx) -> bool {
-    let before = state.camera.view_state();
-    state.input.dispatch_wheel(&state.camera, &event);
-    if state.camera.view_state() != before {
+    if state.handle_wheel(&event) {
         tx.instant();
-    }
-    if event.phase == GesturePhase::Ended {
-        state.camera.flush();
     }
     true
 }
 
 fn on_magnify(state: &mut State, event: MagnifyEvent, tx: &mut Tx) -> bool {
-    if state.camera.apply_magnify(event.delta, [event.x, event.y]) {
+    if state.handle_magnify(&event) {
         tx.instant();
     }
-    if event.phase == GesturePhase::Ended {
-        state.camera.flush();
-    }
     true
+}
+
+fn on_long_press(state: &mut State, event: PointerEvent, tx: &mut Tx) {
+    if state.handle_long_press([event.x, event.y], event.pointer_kind()) {
+        tx.instant();
+    }
+}
+
+fn on_any_press(state: &mut State, button: PointerButton, event: PointerEvent, tx: &mut Tx) {
+    if state.handle_any_press(button, event.pointer_kind(), [event.x, event.y]) {
+        tx.instant();
+    }
 }

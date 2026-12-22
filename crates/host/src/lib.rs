@@ -1,4 +1,5 @@
-//! Hippocompass thin Rune host (Milestone 1 + Milestone 2 increment 1 scene/nodes).
+//! Hippocompass thin Rune host (Milestone 1 + Milestone 2 increments 1/2A scene/nodes and
+//! host input/tool layer).
 //!
 //! Native infrastructure: the runtime viewport surface geometry and canonical world<->viewport
 //! transform (`viewport`), a host-owned camera service (`camera`), an id-only host `World`
@@ -8,17 +9,21 @@
 //! watching (`config`), narrow host capabilities (`capabilities`), an optional mounted
 //! PsychoScript content unit with hot reload and the M1 lifecycle subset (`content`), an
 //! optional direct input hook pipeline (`input_hooks`) with invisible hook VMs that run before
-//! the native wheel default, and a Rune view (`view`) that renders viewport children in
-//! `RootScene` tree order with wheel/middle-drag/magnify input.
+//! the native wheel default, a host-owned input/tool layer with editor session state and the
+//! built-in native tools plus host placeholder menu (`tools`), and a Rune view (`view`) that
+//! renders viewport children in `RootScene` tree order followed by the host menu when open,
+//! and routes input through the tool layer.
 //!
 //! Ownership boundaries: the viewport owns runtime surface geometry, the camera service
 //! contributes only a view transform and editor commands, the `RootScene` always exists with
 //! the default native tree (`Camera`, `Background`, `Grid` in root order) and owns the
-//! generic host-driven node tree, and mounted content is a `Content` node in that tree. With no
-//! tool mounted (`Paths::tool == None`) there is no content node/VM and the view emits only the
-//! viewport/background/grid elements. With no hooks root (`Paths::hooks == None`) no hook unit
-//! or hook VM exists and no hook directory is scanned. With neither tool nor hooks no script VM
-//! exists at all, and native wheel input drives the camera directly.
+//! generic host-driven node tree, the tool layer is a host-owned controller above the scene
+//! (not a node) owning editor session state and the host menu, and mounted content is a
+//! `Content` node in the tree. With no tool mounted (`Paths::tool == None`) there is no
+//! content node/VM and the view emits only viewport/background/grid elements (plus the host
+//! menu while open). With no hooks root (`Paths::hooks == None`) no hook unit or hook VM
+//! exists and no hook directory is scanned. With neither tool nor hooks no script VM exists at
+//! all, and native wheel input drives the camera directly through the navigation tool.
 
 #![forbid(unsafe_code)]
 
@@ -31,6 +36,7 @@ pub mod input;
 pub mod input_hooks;
 pub mod paths;
 pub mod scene;
+pub mod tools;
 pub mod view;
 pub mod viewport;
 pub mod world;
@@ -39,14 +45,21 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use rune::{AppSpec, Cx, El, Tx, Waker};
+use rune::{
+    AppSpec, Cx, El, GesturePhase, MagnifyEvent, Phase, PointerButton, PointerKind, Tx, Waker,
+    WheelEvent,
+};
 
 use crate::camera::{CameraHandle, ViewStore};
 use crate::config::{ConfigChange, ConfigStore, LogBuffer, new_log_buffer};
 use crate::content::ContentUnit;
 use crate::input_hooks::InputPipeline;
 use crate::paths::Paths;
-use crate::scene::{CONTENT_NODE_KEY, ContentState, NodeSpec, NodeState, SceneHandle};
+use crate::scene::{CONTENT_NODE_KEY, ContentState, NodeId, NodeSpec, NodeState, SceneHandle};
+use crate::tools::{
+    CaptureKind, EditorSession, InputCapture, MIDDLE_PAN_TOOL, NativeTool, ToolDescriptor,
+    ToolError, ToolId, ToolLayer,
+};
 use crate::viewport::Viewport;
 use crate::world::World;
 
@@ -58,12 +71,13 @@ pub const DEFAULT_SIZE: (f32, f32) = (960.0, 640.0);
 /// Host state for the thin Rune host.
 ///
 /// `config` is loaded before any script VM. The always-present `root_scene` starts with the
-/// default native nodes (`RootScene` root with `Camera`, `Background`, `Grid` in order).
-/// When `paths.tool` is set, one content unit is mounted as a `Content` node under the root
-/// after the defaults; its node lifecycle drives script `enter`/`ready`/`exit`. When
-/// `paths.hooks` is set, immediate hook subdirectories mount invisible input hook units in
-/// `input` (never in the scene tree or rendered layers). With neither tool nor hooks no script
-/// VM exists.
+/// default native nodes (`RootScene` root with `Camera`, `Background`, `Grid` in order). The
+/// host-owned `tools` controller layer (not a scene node) owns the built-in native tools,
+/// editor session state, and the host placeholder menu. When `paths.tool` is set, one content
+/// unit is mounted as a `Content` node under the root after the defaults; its node lifecycle
+/// drives script `enter`/`ready`/`exit`. When `paths.hooks` is set, immediate hook
+/// subdirectories mount invisible input hook units in `input` (never in the scene tree or
+/// rendered layers). With neither tool nor hooks no script VM exists.
 pub struct State {
     /// Host-local config, state, explicit tool, and optional hooks-root paths.
     pub paths: Paths,
@@ -76,6 +90,9 @@ pub struct State {
     /// Always-present host-owned RootScene/node tree (default native nodes plus optional
     /// content/controller nodes).
     pub root_scene: SceneHandle,
+    /// Host-owned input/tool layer, editor session state, and host placeholder menu (not a
+    /// scene node).
+    pub tools: ToolLayer,
     /// Direct input hook pipeline (invisible hook VMs before the native default policy).
     pub input: InputPipeline,
     config: Rc<ConfigStore>,
@@ -83,6 +100,7 @@ pub struct State {
     waker: Option<Waker>,
     last_camera: Cell<[f32; 3]>,
     last_scene_revision: Cell<u64>,
+    last_tool_revision: Cell<u64>,
     dirty: Cell<bool>,
 }
 
@@ -148,6 +166,7 @@ impl State {
         let camera = CameraHandle::from_store(Some(store), Rc::clone(&viewport));
         let world = World::empty();
         let root_scene = SceneHandle::new(world.id());
+        let tools = ToolLayer::new(Rc::clone(&logs));
         if let Some(tool) = paths.tool.clone() {
             mount_content_unit(&root_scene, &camera, &config, &logs, tool);
         }
@@ -159,18 +178,21 @@ impl State {
         );
         let last_camera = Cell::new(camera_pose(&camera));
         let last_scene_revision = Cell::new(root_scene.revision());
+        let last_tool_revision = Cell::new(tools.revision());
         Self {
             paths,
             viewport,
             camera,
             world,
             root_scene,
+            tools,
             input,
             config,
             logs,
             waker: None,
             last_camera,
             last_scene_revision,
+            last_tool_revision,
             dirty: Cell::new(false),
         }
     }
@@ -257,9 +279,9 @@ impl State {
     }
 
     /// Per-frame poll for tree-order node polling (content due tasks/timers and error-card
-    /// reconciliation, controller poll events), direct input hooks, camera changes, and file
-    /// watchers. `now` is the frame clock in seconds. Returns true when rendered state may have
-    /// changed.
+    /// reconciliation, controller poll events), direct input hooks, camera changes, scene and
+    /// tool-layer revisions, and file watchers. `now` is the frame clock in seconds. Returns
+    /// true when rendered state may have changed.
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         let mut changed = self.dirty.replace(false);
 
@@ -317,10 +339,204 @@ impl State {
             changed = true;
         }
 
+        // 8. Tool-layer revision: host/session/menu mutations invalidate the view (input
+        // handlers also request an immediate commit through Tx).
+        let tool_revision = self.tools.revision();
+        if tool_revision != self.last_tool_revision.get() {
+            self.last_tool_revision.set(tool_revision);
+            changed = true;
+        }
+
         // Light periodic wake so a real window notices file edits while idle. This schedules
         // frames, never a view commit; poll still returns false when nothing changed.
         tx.wake_after(crate::content::WATCH_INTERVAL);
         changed
+    }
+}
+
+impl State {
+    /// Current editor session snapshot (active tool, selected/focused node ids, capture).
+    pub fn session(&self) -> EditorSession {
+        self.tools.session()
+    }
+
+    /// Set (or clear) the session active-tool selection. Unknown tool ids are rejected.
+    pub fn set_active_tool(&mut self, id: Option<ToolId>) -> Result<(), ToolError> {
+        self.tools.set_active_tool(id)
+    }
+
+    /// Select a registered tool by name as the session's active tool.
+    pub fn select_tool(&mut self, name: &str) -> Result<ToolDescriptor, ToolError> {
+        self.tools.select_tool(name)
+    }
+
+    /// Enable a tool by id.
+    pub fn activate_tool(&mut self, id: ToolId) -> Result<bool, ToolError> {
+        self.tools.activate_tool(id)
+    }
+
+    /// Disable a tool by id.
+    pub fn deactivate_tool(&mut self, id: ToolId) -> Result<bool, ToolError> {
+        self.tools.deactivate_tool(id)
+    }
+
+    /// Select a node id (validated against the `RootScene`), or clear with `None`.
+    pub fn select_node(&mut self, id: Option<NodeId>) -> Result<(), ToolError> {
+        self.tools.select_node(&self.root_scene, id)
+    }
+
+    /// Focus a node id (validated against the `RootScene`), or clear with `None`.
+    pub fn focus_node(&mut self, id: Option<NodeId>) -> Result<(), ToolError> {
+        self.tools.focus_node(&self.root_scene, id)
+    }
+
+    /// Release any active input capture and return it. Releasing a native pan capture also
+    /// ends the camera drag (cancelling back to the captured start center) so frame flushes
+    /// are not left deferred.
+    pub fn release_capture(&mut self) -> Option<InputCapture> {
+        let capture = self.tools.release_capture();
+        if let Some(capture) = capture
+            && capture.kind == CaptureKind::Pan
+        {
+            let start = capture.start_center.unwrap_or_else(|| self.camera.center());
+            self.camera.end_drag(start, 0.0, 0.0, true);
+        }
+        capture
+    }
+
+    /// Navigation tool wheel dispatch: optional direct input hooks first, then the native
+    /// default policy only when the navigation tool is active and no hook consumed the event.
+    /// When navigation is inactive, hooks still run but there is no native fallback and no
+    /// duplicate policy. Persisted view state flushes on `GesturePhase::Ended`. Returns
+    /// whether the camera pose changed (for redraw).
+    pub fn handle_wheel(&mut self, event: &WheelEvent) -> bool {
+        let before = self.camera.view_state();
+        if self.tools.native_active(NativeTool::Navigation) {
+            self.input.dispatch_wheel(&self.camera, event);
+        } else {
+            self.input.dispatch_wheel_hooks_only(&self.camera, event);
+        }
+        if event.phase == GesturePhase::Ended {
+            self.camera.flush();
+        }
+        self.camera.view_state() != before
+    }
+
+    /// Navigation tool magnify dispatch: native magnify zoom factor, coalesced persistence
+    /// flushed on `GesturePhase::Ended`. Inactive navigation does nothing (no fallback).
+    /// Returns whether the camera pose changed (for redraw).
+    pub fn handle_magnify(&mut self, event: &MagnifyEvent) -> bool {
+        let changed = if self.tools.native_active(NativeTool::Navigation) {
+            self.camera.apply_magnify(event.delta, [event.x, event.y])
+        } else {
+            false
+        };
+        if event.phase == GesturePhase::Ended {
+            self.camera.flush();
+        }
+        changed
+    }
+
+    /// Tool-layer drag dispatch. On Down, active tools handle first (later scripted tool
+    /// captures hook in here); the native middle-pan tool starts only for mouse middle-button
+    /// non-touch drags and stores the start camera center in `session.capture`. Move/Up route
+    /// to the captured tool even if tool/session state changes; Up releases the capture,
+    /// restores the start center when cancelled, and flushes persistence. Primary/right/other
+    /// buttons and touch/stylus/pen drags do not pan. Returns whether the camera pose changed.
+    pub fn handle_drag(
+        &mut self,
+        button: PointerButton,
+        touch: bool,
+        pointer_kind: PointerKind,
+        phase: Phase,
+        dx: f32,
+        dy: f32,
+        cancelled: bool,
+    ) -> bool {
+        if let Some(capture) = self.tools.capture() {
+            match capture.kind {
+                crate::tools::CaptureKind::Pan => {
+                    let start = capture.start_center.unwrap_or_else(|| self.camera.center());
+                    match phase {
+                        Phase::Down => false,
+                        Phase::Move => self.camera.drag_to(start, dx, dy),
+                        Phase::Up => {
+                            let changed = self.camera.end_drag(start, dx, dy, cancelled);
+                            self.tools.release_capture();
+                            changed
+                        }
+                    }
+                }
+                crate::tools::CaptureKind::ToolDrag => {
+                    if phase == Phase::Up {
+                        self.tools.release_capture();
+                    }
+                    false
+                }
+            }
+        } else if phase == Phase::Down
+            && button == PointerButton::Middle
+            && !touch
+            && pointer_kind == PointerKind::Mouse
+            && self.tools.native_active(NativeTool::MiddlePan)
+        {
+            let start = self.camera.begin_drag();
+            self.tools
+                .set_capture(Some(InputCapture::pan(MIDDLE_PAN_TOOL, start)));
+            false
+        } else {
+            false
+        }
+    }
+
+    /// Hold-menu tool long-press dispatch: a stationary primary mouse hold opens/repositions
+    /// the host menu at the pointer world point (`pointer` is viewport-local screen points).
+    /// Non-mouse pointer kinds and an inactive hold-menu tool open no menu. Returns whether
+    /// the menu changed (for redraw).
+    pub fn handle_long_press(&mut self, pointer: [f32; 2], pointer_kind: PointerKind) -> bool {
+        if pointer_kind != PointerKind::Mouse
+            || !pointer[0].is_finite()
+            || !pointer[1].is_finite()
+            || !self.tools.native_active(NativeTool::HoldMenu)
+        {
+            return false;
+        }
+        let anchor_world = self.camera.viewport_to_world(pointer);
+        self.tools.open_menu(&self.camera, anchor_world)
+    }
+
+    /// Passive `on_any_press` observer dispatch: when the host menu is open and a primary
+    /// mouse press lands outside the menu screen rect, close the menu (redraw). Inside the
+    /// menu (including padding) leaves the press for menu controls. Never consumes the press.
+    /// Returns whether the menu changed.
+    pub fn handle_any_press(
+        &mut self,
+        button: PointerButton,
+        pointer_kind: PointerKind,
+        pointer: [f32; 2],
+    ) -> bool {
+        if button != PointerButton::Primary || pointer_kind != PointerKind::Mouse {
+            return false;
+        }
+        let Some(rect) = self.tools.menu_screen_rect(&self.camera) else {
+            return false;
+        };
+        let inside = pointer[0].is_finite()
+            && pointer[1].is_finite()
+            && pointer[0] >= rect.x
+            && pointer[0] <= rect.x + rect.width
+            && pointer[1] >= rect.y
+            && pointer[1] <= rect.y + rect.height;
+        if inside {
+            return false;
+        }
+        self.tools.close_menu()
+    }
+
+    /// Handle a click on host menu item `index` (0 or 1): logs the generic host action and
+    /// closes the menu. Returns whether the menu changed.
+    pub fn handle_menu_item(&mut self, index: usize) -> bool {
+        self.tools.handle_menu_item(index)
     }
 }
 

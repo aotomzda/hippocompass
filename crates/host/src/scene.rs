@@ -26,8 +26,8 @@
 //!   `Camera`, and `Controller` produce no rendered element; `Background`, `Grid` (omitted
 //!   from the view while `visible == false`), and `Content` carry their stable keys.
 //!
-//! Not implemented here (later task): host input/tool layer, scripted node/tool capabilities,
-//! script-facing controller dispatch, and proof-script migration.
+//! Not implemented here (later increments): scripted node/tool capabilities and script-facing
+//! controller dispatch. The host input/tool layer lives in `tools` and is not a scene node.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
