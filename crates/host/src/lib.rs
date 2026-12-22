@@ -1,23 +1,24 @@
-//! Hippocompass thin Rune host (Milestone 1).
+//! Hippocompass thin Rune host (Milestone 1 + Milestone 2 increment 1 scene/nodes).
 //!
 //! Native infrastructure: the runtime viewport surface geometry and canonical world<->viewport
-//! transform (`viewport`), a host-owned camera service (`camera`), an empty-or-mounted host
-//! `World` content record referenced by `EditorScene` (`world`), path resolution (`paths`),
-//! native default wheel policy and zoom-factor math plus drag facades (`input`), adaptive
-//! world-aligned grid geometry (`grid`), a generic JSON config store with live file watching
-//! (`config`), narrow host capabilities (`capabilities`), an optional mounted PsychoScript
-//! content unit with hot reload and the M1 lifecycle subset (`content`), an optional direct
-//! input hook pipeline (`input_hooks`) with invisible hook VMs that run before the native wheel
-//! default, and a Rune view (`view`) with a clipped viewport, screen-space background,
-//! host-native grid, wheel/middle-drag/magnify input, and camera-transformed content above the
-//! grid.
+//! transform (`viewport`), a host-owned camera service (`camera`), an id-only host `World`
+//! record referenced by the always-present `RootScene` (`world`, `scene`), path resolution
+//! (`paths`), native default wheel policy and zoom-factor math plus drag facades (`input`),
+//! adaptive world-aligned grid geometry (`grid`), a generic JSON config store with live file
+//! watching (`config`), narrow host capabilities (`capabilities`), an optional mounted
+//! PsychoScript content unit with hot reload and the M1 lifecycle subset (`content`), an
+//! optional direct input hook pipeline (`input_hooks`) with invisible hook VMs that run before
+//! the native wheel default, and a Rune view (`view`) that renders viewport children in
+//! `RootScene` tree order with wheel/middle-drag/magnify input.
 //!
-//! Ownership boundaries: the viewport owns runtime surface geometry, the view and `World` own
-//! layers and content, and the camera service contributes only a view transform and editor
-//! commands. With no tool mounted (`Paths::tool == None`) `World` is empty and no content VM is
-//! created. With no hooks root (`Paths::hooks == None`) no hook unit or hook VM exists and no
-//! hook directory is scanned. With neither tool nor hooks the view emits only the
-//! viewport/background/grid layers, and native wheel input drives the camera directly.
+//! Ownership boundaries: the viewport owns runtime surface geometry, the camera service
+//! contributes only a view transform and editor commands, the `RootScene` always exists with
+//! the default native tree (`Camera`, `Background`, `Grid` in root order) and owns the
+//! generic host-driven node tree, and mounted content is a `Content` node in that tree. With no
+//! tool mounted (`Paths::tool == None`) there is no content node/VM and the view emits only the
+//! viewport/background/grid elements. With no hooks root (`Paths::hooks == None`) no hook unit
+//! or hook VM exists and no hook directory is scanned. With neither tool nor hooks no script VM
+//! exists at all, and native wheel input drives the camera directly.
 
 #![forbid(unsafe_code)]
 
@@ -29,6 +30,7 @@ pub mod grid;
 pub mod input;
 pub mod input_hooks;
 pub mod paths;
+pub mod scene;
 pub mod view;
 pub mod viewport;
 pub mod world;
@@ -44,8 +46,9 @@ use crate::config::{ConfigChange, ConfigStore, LogBuffer, new_log_buffer};
 use crate::content::ContentUnit;
 use crate::input_hooks::InputPipeline;
 use crate::paths::Paths;
+use crate::scene::{CONTENT_NODE_KEY, ContentState, NodeSpec, NodeState, SceneHandle};
 use crate::viewport::Viewport;
-use crate::world::{EditorScene, World};
+use crate::world::World;
 
 /// Application title used by the root `AppSpec`.
 pub const APP_TITLE: &str = "Hippocompass";
@@ -54,11 +57,13 @@ pub const DEFAULT_SIZE: (f32, f32) = (960.0, 640.0);
 
 /// Host state for the thin Rune host.
 ///
-/// `config` is loaded before any script VM. When `paths.tool` is set, one content unit is
-/// mounted into `world` (constructed, then `enter`, then `ready`). When `paths.hooks` is set,
-/// immediate hook subdirectories mount invisible input hook units in `input` (never in
-/// `world` or rendered layers). With neither tool nor hooks no script VM exists. The world
-/// record stays independent from the logical `EditorScene` reference.
+/// `config` is loaded before any script VM. The always-present `root_scene` starts with the
+/// default native nodes (`RootScene` root with `Camera`, `Background`, `Grid` in order).
+/// When `paths.tool` is set, one content unit is mounted as a `Content` node under the root
+/// after the defaults; its node lifecycle drives script `enter`/`ready`/`exit`. When
+/// `paths.hooks` is set, immediate hook subdirectories mount invisible input hook units in
+/// `input` (never in the scene tree or rendered layers). With neither tool nor hooks no script
+/// VM exists.
 pub struct State {
     /// Host-local config, state, explicit tool, and optional hooks-root paths.
     pub paths: Paths,
@@ -66,16 +71,18 @@ pub struct State {
     pub viewport: Rc<Viewport>,
     /// Shared native camera service (transform + editor commands).
     pub camera: Rc<CameraHandle>,
-    /// Host-owned world runtime record and content (empty or holding one content unit).
+    /// Host-owned id-only world runtime record referenced by `root_scene`.
     pub world: World,
-    /// Logical editor scene referencing the world record by id.
-    pub scene: EditorScene,
+    /// Always-present host-owned RootScene/node tree (default native nodes plus optional
+    /// content/controller nodes).
+    pub root_scene: SceneHandle,
     /// Direct input hook pipeline (invisible hook VMs before the native default policy).
     pub input: InputPipeline,
     config: Rc<ConfigStore>,
     logs: LogBuffer,
     waker: Option<Waker>,
     last_camera: Cell<[f32; 3]>,
+    last_scene_revision: Cell<u64>,
     dirty: Cell<bool>,
 }
 
@@ -85,16 +92,49 @@ fn camera_pose(camera: &CameraHandle) -> [f32; 3] {
     [center[0], center[1], transform.zoom()]
 }
 
+/// Mount a content unit as the scene's Content node. The content node id is reserved before
+/// `ContentUnit::load` so the VM/capabilities know their owner content node id immediately;
+/// attaching the node runs the Content node enter/ready lifecycle (which invokes script
+/// `enter` then `ready`).
+fn mount_content_unit(
+    root_scene: &SceneHandle,
+    camera: &Rc<CameraHandle>,
+    config: &Rc<ConfigStore>,
+    logs: &LogBuffer,
+    dir: PathBuf,
+) -> Rc<ContentUnit> {
+    let node_id = root_scene.reserve_node_id();
+    let unit = Rc::new(ContentUnit::load(
+        dir,
+        node_id,
+        root_scene.downgrade_weak(),
+        Rc::clone(camera),
+        Rc::clone(config),
+        Rc::clone(logs),
+    ));
+    let spec = NodeSpec::new(NodeState::Content(ContentState {
+        unit: Rc::clone(&unit),
+    }))
+    .with_key(CONTENT_NODE_KEY);
+    if let Err(error) = root_scene.attach_with_id(root_scene.root_id(), node_id, spec) {
+        logs.borrow_mut().push(format!(
+            "hippocompass-host: could not attach content node: {error}"
+        ));
+    }
+    unit
+}
+
 impl State {
     /// Build state with explicit paths and the default viewport size.
     pub fn with_paths(paths: Paths) -> Self {
         Self::with_paths_and_viewport(paths, DEFAULT_SIZE.0, DEFAULT_SIZE.1)
     }
 
-    /// Build state with explicit paths and initial viewport size. Loads persisted view state
-    /// (missing or invalid files fall back to camera defaults), loads generic config
-    /// tolerantly from `paths.config`, and, when `paths.tool` is set, mounts the content
-    /// unit (construct -> `enter` -> `ready`). When `paths.hooks` is set, the explicit hooks
+    /// Build state with explicit paths and initial viewport size. Creates the always-present
+    /// RootScene with its default native nodes first, loads persisted view state (missing or
+    /// invalid files fall back to camera defaults), loads generic config tolerantly from
+    /// `paths.config`, and, when `paths.tool` is set, mounts the content unit as a Content node
+    /// (construct -> node enter -> node ready). When `paths.hooks` is set, the explicit hooks
     /// root is scanned once and its valid input hook units are mounted in `input`.
     pub fn with_paths_and_viewport(
         paths: Paths,
@@ -106,15 +146,10 @@ impl State {
         let store = ViewStore::new(paths.state.clone());
         let viewport = Rc::new(Viewport::new(viewport_width, viewport_height));
         let camera = CameraHandle::from_store(Some(store), Rc::clone(&viewport));
-        let mut world = World::empty();
+        let world = World::empty();
+        let root_scene = SceneHandle::new(world.id());
         if let Some(tool) = paths.tool.clone() {
-            let content = ContentUnit::load(
-                tool,
-                Rc::clone(&camera),
-                Rc::clone(&config),
-                Rc::clone(&logs),
-            );
-            world.mount_content(content);
+            mount_content_unit(&root_scene, &camera, &config, &logs, tool);
         }
         let input = InputPipeline::new(
             paths.hooks.clone(),
@@ -122,19 +157,20 @@ impl State {
             Rc::clone(&config),
             Rc::clone(&logs),
         );
-        let scene = EditorScene::new(world.id());
         let last_camera = Cell::new(camera_pose(&camera));
+        let last_scene_revision = Cell::new(root_scene.revision());
         Self {
             paths,
             viewport,
             camera,
             world,
-            scene,
+            root_scene,
             input,
             config,
             logs,
             waker: None,
             last_camera,
+            last_scene_revision,
             dirty: Cell::new(false),
         }
     }
@@ -165,44 +201,48 @@ impl State {
         Rc::clone(&self.config)
     }
 
-    /// Mounted content unit, if any.
-    pub fn content(&self) -> Option<&ContentUnit> {
-        self.world.content()
+    /// Mounted content unit (the Content node's unit), if any.
+    pub fn content(&self) -> Option<Rc<ContentUnit>> {
+        self.root_scene.content_unit()
     }
 
     /// Attach the app waker to mounted content and hook scripts; units mounted later receive
     /// it too.
     pub fn attach_waker(&mut self, waker: Waker) {
-        if let Some(content) = self.world.content() {
+        if let Some(content) = self.content() {
             content.set_waker(waker.clone());
         }
         self.input.set_waker(waker.clone());
         self.waker = Some(waker);
     }
 
-    /// Mount a content unit from `dir`, replacing any existing content (which unmounts and
-    /// invokes `exit`). Updates `paths.tool` and applies any attached waker.
+    /// Mount a content unit from `dir`, replacing any existing content (which detaches/exits
+    /// and cleans up owned controllers). The content node id is reserved before VM construction
+    /// and replaced on remount. Updates `paths.tool` and applies any attached waker.
     pub fn mount_content(&mut self, dir: impl Into<PathBuf>) -> bool {
         let dir = dir.into();
-        let content = ContentUnit::load(
+        self.root_scene.detach_content();
+        let content = mount_content_unit(
+            &self.root_scene,
+            &self.camera,
+            &self.config,
+            &self.logs,
             dir.clone(),
-            Rc::clone(&self.camera),
-            Rc::clone(&self.config),
-            Rc::clone(&self.logs),
         );
         if let Some(waker) = &self.waker {
             content.set_waker(waker.clone());
         }
         self.paths.tool = Some(dir);
-        self.world.mount_content(content);
         self.last_camera.set(camera_pose(&self.camera));
         self.dirty.set(true);
         true
     }
 
-    /// Explicitly unmount content (invoking optional `exit`); returns whether any was mounted.
+    /// Explicitly unmount content (detaches the Content node, cleans up owned controllers, and
+    /// invokes optional `exit`); leaves the default RootScene intact. Returns whether any
+    /// content node was mounted.
     pub fn unmount_content(&mut self) -> bool {
-        let had = self.world.unmount_content().is_some();
+        let had = self.root_scene.detach_content().is_some();
         if had {
             self.paths.tool = None;
             self.dirty.set(true);
@@ -216,15 +256,17 @@ impl State {
         self.camera.flush();
     }
 
-    /// Per-frame poll for mounted content, direct input hooks, and file watchers. `now` is
-    /// the frame clock in seconds. Returns true when rendered state may have changed.
+    /// Per-frame poll for tree-order node polling (content due tasks/timers and error-card
+    /// reconciliation, controller poll events), direct input hooks, camera changes, and file
+    /// watchers. `now` is the frame clock in seconds. Returns true when rendered state may have
+    /// changed.
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         let mut changed = self.dirty.replace(false);
 
-        // 1. Mounted content due tasks/timers and external error-card reload reconciliation.
-        if let Some(content) = self.world.content()
-            && content.poll_script(now, tx)
-        {
+        // 1. Tree-order node poll: Content nodes advance due script tasks/timers and reconcile
+        // error-card reloads; Controller nodes queue poll events; native nodes are no-ops. Idle
+        // content scripts never enter their VM.
+        if self.root_scene.poll(now, tx) {
             changed = true;
         }
 
@@ -245,7 +287,7 @@ impl State {
         // mounted content and hook scripts with a `config.changed` listener (no listener = no VM
         // entry).
         if let ConfigChange::Valid(value) = self.config.scan() {
-            if let Some(content) = self.world.content() {
+            if let Some(content) = self.content() {
                 content.fire_config_changed(&value);
             }
             self.input.fire_config_changed(&value);
@@ -253,8 +295,9 @@ impl State {
         }
 
         // 5. Host-owned script source watcher for mounted content (reload only when Sources
-        // actually changed).
-        if let Some(content) = self.world.content()
+        // actually changed). A successful reload may detach owned controllers and rerun
+        // enter/ready; a failed reload leaves the last-good VM and controllers alive.
+        if let Some(content) = self.content()
             && content.poll_sources()
         {
             changed = true;
@@ -263,6 +306,14 @@ impl State {
         // 6. Host-owned hooks root and unit source watcher (no scanning when `paths.hooks` is
         // `None`).
         if self.input.poll_sources() {
+            changed = true;
+        }
+
+        // 7. Scene revision: tree/node state mutations (including controller cleanup during
+        // content reload/unmount) invalidate the view.
+        let revision = self.root_scene.revision();
+        if revision != self.last_scene_revision.get() {
+            self.last_scene_revision.set(revision);
             changed = true;
         }
 
@@ -277,7 +328,7 @@ fn init() -> State {
     State::with_paths(Paths::from_env())
 }
 
-/// Root Rune view function: native layers plus optional camera-transformed content.
+/// Root Rune view function: tree-order scene rendering plus optional camera-transformed content.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     view::view(state, cx)
 }

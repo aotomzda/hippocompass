@@ -111,12 +111,24 @@ fn empty_workspace_renders_only_native_infrastructure() {
         "grid is decorative/native infrastructure"
     );
 
-    // Logical records: empty host World referenced by EditorScene.
+    // Always-present RootScene defaults plus the id-only World record referenced by it.
     let state = &rt.state;
-    assert!(!state.world.has_content(), "M1 world has no content");
-    assert!(state.world.is_empty());
+    assert!(
+        state.content().is_none(),
+        "empty workspace has no content node"
+    );
+    assert!(state.root_scene.content_id().is_none());
     assert_eq!(state.world.id(), World::FIRST_ID);
-    assert_eq!(state.scene.world(), state.world.id());
+    assert_eq!(state.root_scene.world(), state.world.id());
+    assert_eq!(
+        state.root_scene.order(),
+        vec![
+            state.root_scene.root_id(),
+            state.root_scene.camera_id(),
+            state.root_scene.background_id(),
+            state.root_scene.grid_id(),
+        ]
+    );
     assert!(state.paths.tool.is_none());
 
     // Viewport size comes from Cx::window_size() and is owned by the runtime Viewport;
@@ -375,7 +387,7 @@ fn native_wheel_default_and_magnify_drive_camera_and_redraw() {
     );
     assert!(rt.stats.commits > commits, "wheel zoom commits/redraws");
     assert!(
-        rt.state.world.is_empty(),
+        rt.state.content().is_none(),
         "native wheel input creates no content VM"
     );
     assert_close(
@@ -532,7 +544,7 @@ fn native_wheel_default_and_magnify_drive_camera_and_redraw() {
     assert_close(world_after[0], world_before[0], 1e-2, "magnify anchor x");
     assert_close(world_after[1], world_before[1], 1e-2, "magnify anchor y");
     assert!(
-        rt.state.world.is_empty(),
+        rt.state.content().is_none(),
         "native magnify input creates no content VM"
     );
 

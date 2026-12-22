@@ -1,24 +1,31 @@
 //! Optional mounted content unit: one host-owned PsychoScript VM plus hot reload,
-//! config signal delivery, and the M1 lifecycle subset.
+//! config signal delivery, and the M1 lifecycle subset (driven by its host Content node).
 //!
-//! M1 lifecycle subset (deliberately small; the host does not use `ScriptOptions::start`):
+//! Lifecycle (deliberately small; the host does not use `ScriptOptions::start`):
 //!
 //! 1. `Script::with_options("content", sources, options)` compiles/starts the entry module.
 //!    `ScriptOptions::setup` runs on every VM boot (initial load and every reload) and only
 //!    registers host capabilities/signals/functions; it never runs user lifecycle code or
 //!    timers.
-//! 2. After a successful initial construct, and after every successful reload, the host
-//!    synchronously invokes optional exports `enter` then `ready` via `Script::query`.
-//!    `ErrorKind::Missing` is a no-op; other errors are logged without panicking.
+//! 2. `ContentUnit::load` constructs the VM without auto-running `enter`/`ready`. The owning
+//!    `Content` node in `RootScene` drives lifecycle: node enter invokes optional script
+//!    `enter`, node ready invokes optional script `ready`, and node exit/detach/unmount
+//!    invokes optional script `exit` once. `ErrorKind::Missing` is a no-op; other errors are
+//!    logged without panicking.
 //! 3. File changes are detected by the host (`Script::watch` is not enabled): each poll
 //!    reads `Sources::from_dir` and compares it with the last attempted snapshot. On a
 //!    change `Script::reload` swaps the VM; `Script::reload` itself carries
-//!    `saveHotState()` into `loadHotState(saved)` and disposes the old VM. A failed reload
-//!    logs the error and leaves the old VM and sources running; the bad snapshot is not
-//!    retried until the directory contents change again.
-//! 4. On explicit unmount/shutdown only (never on reload), the host invokes optional `exit`.
-//! 5. `State::poll` advances due script tasks and timers through `Script::poll` each frame
-//!    (no separate user tick export in M1); an idle script never enters its VM.
+//!    `saveHotState()` into `loadHotState(saved)` and disposes the old VM. A successful
+//!    reload removes controller nodes owned by this content node (bottom-up exit) before
+//!    rerunning `enter` then `ready`. A failed reload logs the error and leaves the old VM,
+//!    sources, and owned controllers alive; the bad snapshot is not retried until the
+//!    directory contents change again.
+//! 4. On explicit unmount/shutdown (and content node detach, never on reload), owned
+//!    controller nodes across the tree are removed before the host invokes optional `exit`
+//!    once.
+//! 5. The RootScene per-frame node poll advances due script tasks and timers through
+//!    `Script::poll` each frame (no separate user tick export in M1); an idle script never
+//!    enters its VM.
 //!
 //! Deferred from M1 (not implemented here): pause/resume, fixed-step ticking, children
 //! worlds, and `Script::watch` watchers. Native content UI is rendered under the host
@@ -27,7 +34,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use rune::{Cx, El, Tx, Waker};
 use rune_psychoscript::{
@@ -37,6 +44,7 @@ use rune_psychoscript::{
 use crate::camera::CameraHandle;
 use crate::capabilities::{self, CONFIG_CHANGED_SIGNAL};
 use crate::config::{ConfigStore, LogBuffer};
+use crate::scene::{NodeId, RootScene, SceneHandle};
 
 /// Script name used for the mounted content VM.
 pub const CONTENT_NAME: &str = "content";
@@ -46,9 +54,13 @@ pub const CONTENT_NAME: &str = "content";
 /// directly and the poll never enters the VM when nothing changed.
 pub const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// One mounted content unit owned by `World`.
+/// One mounted content unit held by a `Content` node in `RootScene`.
 pub struct ContentUnit {
     source_dir: PathBuf,
+    /// Owner `Content` node id in `RootScene` (preassigned before load).
+    owner_node: NodeId,
+    /// Weak scene handle for controller cleanup on successful reload/unmount.
+    weak_scene: Weak<RefCell<RootScene>>,
     script: Script,
     last_sources: RefCell<Sources>,
     last_scan_error: RefCell<Option<String>>,
@@ -57,7 +69,7 @@ pub struct ContentUnit {
     /// framework error-card reloads).
     observed_script_reloads: Cell<u64>,
     /// Whether the script currently has a running VM whose lifecycle exports are active.
-    live: Cell<bool>,
+    script_live: Cell<bool>,
     exited: Cell<bool>,
     /// Whether the last rendered surface is Rune's built-in error card.
     surface_error: Cell<bool>,
@@ -69,10 +81,15 @@ pub struct ContentUnit {
 }
 
 impl ContentUnit {
-    /// Construct and start a content unit from `source_dir`. On compile failure the unit
-    /// still exists and renders the script error card; a later fixed source reloads it.
+    /// Construct and start a content unit from `source_dir` without auto-running `enter`/
+    /// `ready` (the owning Content node lifecycle drives those). `owner_node` is the
+    /// preassigned Content node id and `weak_scene` lets successful reloads/unmount remove
+    /// controller nodes owned by this content. On compile failure the unit still exists and
+    /// renders the script error card; a later fixed source reloads it.
     pub fn load(
         source_dir: impl Into<PathBuf>,
+        owner_node: NodeId,
+        weak_scene: Weak<RefCell<RootScene>>,
         camera: Rc<CameraHandle>,
         config: Rc<ConfigStore>,
         logs: LogBuffer,
@@ -114,26 +131,52 @@ impl ContentUnit {
                 error.summary()
             ));
         }
-        let live = start_error.is_none();
-        let unit = Self {
+        Self {
             source_dir,
+            owner_node,
+            weak_scene,
             script,
             last_sources: RefCell::new(sources),
             last_scan_error: RefCell::new(scan_error),
             reloads: Cell::new(0),
             observed_script_reloads: Cell::new(observed_script_reloads),
-            live: Cell::new(live),
+            script_live: Cell::new(start_error.is_none()),
             exited: Cell::new(false),
             surface_error: Cell::new(surface_error),
             render_fn: RefCell::new(None),
             logs,
             suppress_log,
-        };
-        if live {
-            unit.call_optional("enter");
-            unit.call_optional("ready");
         }
-        unit
+    }
+
+    /// Owner `Content` node id in `RootScene`.
+    pub fn owner_node_id(&self) -> NodeId {
+        self.owner_node
+    }
+
+    /// Node enter lifecycle: run script `enter` if the VM is live.
+    pub(crate) fn enter_node(&self) {
+        self.exited.set(false);
+        if self.script_live.get() {
+            self.call_optional("enter");
+        }
+    }
+
+    /// Node ready lifecycle: run script `ready` if the VM is live.
+    pub(crate) fn ready_node(&self) {
+        if self.script_live.get() {
+            self.call_optional("ready");
+        }
+    }
+
+    /// Node exit lifecycle: run script `exit` once per mount if the VM is live.
+    pub(crate) fn exit_node(&self) {
+        if self.exited.replace(true) {
+            return;
+        }
+        if self.script_live.get() {
+            self.call_optional("exit");
+        }
     }
 
     /// Source directory watched for hot reload.
@@ -315,8 +358,9 @@ impl ContentUnit {
                 let after = self.script.metrics().reloads;
                 self.observed_script_reloads.set(after);
                 self.reloads.set(self.reloads.get().saturating_add(1));
-                self.live.set(true);
+                self.script_live.set(true);
                 self.exited.set(false);
+                self.cleanup_owned_controllers();
                 self.call_optional("enter");
                 self.call_optional("ready");
                 true
@@ -335,17 +379,21 @@ impl ContentUnit {
 
     /// Explicit unmount/shutdown: invoke optional `exit` once. Never called on reload.
     pub fn unmount(&self) {
-        if self.exited.replace(true) {
-            return;
-        }
-        if self.live.replace(false) {
-            self.call_optional("exit");
+        self.exit_node();
+    }
+
+    /// Remove controller nodes owned by this content across the scene and controller
+    /// descendants under its Content node (bottom-up exit).
+    fn cleanup_owned_controllers(&self) {
+        if let Some(scene) = SceneHandle::from_weak(&self.weak_scene) {
+            scene.remove_controllers_for_content(self.owner_node);
         }
     }
 
     /// Account for successful reloads initiated outside the host source watcher (the framework
     /// error card's Reload button calls `Script::reload_from_card` directly). Runs the same
-    /// live/enter/ready transition as a host reload and keeps host reload count in sync.
+    /// VM-live/cleanup/enter/ready transition as a host reload and keeps host reload count in
+    /// sync.
     fn reconcile_script_reloads(&self) -> bool {
         let current = self.script.metrics().reloads;
         let observed = self.observed_script_reloads.get();
@@ -355,8 +403,9 @@ impl ContentUnit {
         self.observed_script_reloads.set(current);
         self.reloads
             .set(self.reloads.get().saturating_add(current - observed));
-        self.live.set(true);
+        self.script_live.set(true);
         self.exited.set(false);
+        self.cleanup_owned_controllers();
         self.call_optional("enter");
         self.call_optional("ready");
         true

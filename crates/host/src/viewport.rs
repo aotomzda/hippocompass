@@ -2,7 +2,7 @@
 //!
 //! The viewport owns only runtime surface geometry (size in logical points). It never owns
 //! content, layers, camera pose, or persisted state. The camera service contributes a view
-//! transform and editor commands over that viewport; the view/world own layers and content.
+//! transform and editor commands over that viewport; the RootScene/view own layers and content.
 //!
 //! `ViewTransform` is the single implementation of the world<->viewport mapping and its exact
 //! inverse. Rendering/content placement (via `LayerTransform`), grid generation, visible-world

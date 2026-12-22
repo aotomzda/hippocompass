@@ -42,6 +42,7 @@ impl Drop for TempDir {
     }
 }
 
+#[allow(dead_code)]
 #[track_caller]
 pub fn assert_close(actual: f32, expected: f32, tolerance: f32, label: &str) {
     assert!(

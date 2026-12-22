@@ -322,8 +322,8 @@ fn native_wheel_default_on_empty_workspace_handles_zoom_pan_clamp_drag_and_magni
     let paths = temp.paths();
     fs::write(&paths.config, "{}\n").unwrap();
     let state = State::with_paths(paths.clone());
-    assert!(state.world.is_empty());
-    assert!(state.world.content().is_none());
+    assert!(state.content().is_none());
+    assert!(state.root_scene.content_id().is_none());
     assert!(
         state.logs().is_empty(),
         "empty workspace with no content has no script VM logs: {:?}",
@@ -472,8 +472,8 @@ fn native_wheel_default_on_empty_workspace_handles_zoom_pan_clamp_drag_and_magni
     );
 
     assert_native_empty_view(&rt, "after native input");
-    assert!(rt.state.world.is_empty());
-    assert!(rt.state.world.content().is_none());
+    assert!(rt.state.content().is_none());
+    assert!(rt.state.root_scene.content_id().is_none());
     assert!(
         rt.state.logs().is_empty(),
         "native wheel input never creates or logs a script VM: {:?}",

@@ -1,0 +1,1764 @@
+//! Host-owned `RootScene` and generic node tree for the 2D workspace.
+//!
+//! The host always has one default `RootScene` whose root node holds the default native
+//! children in order: `Camera`, `Background`, `Grid` (camera is non-rendering and first so
+//! the visual order is background then grid). A mounted content unit is a real `Content` node
+//! attached after the defaults; `Controller` nodes are host-driven behavior nodes with a
+//! pending lifecycle/poll event queue for the later script capability layer.
+//!
+//! This module implements the Milestone 2 increment 1 subset:
+//!
+//! - Stable monotonic `NodeId`s (never reused), node envelope (id, kind, key, parent, ordered
+//!   children, optional world-space bounds, lifecycle state, node state), and snapshots/JSON.
+//! - Host-driven tree operations only: attach (new node or subtree), detach, reparent, reorder
+//!   siblings, set bounds, and narrow controller-to-parent commands. Scripts have no direct
+//!   node mutation API yet.
+//! - Godot-style lifecycle on the host tree: top-down `enter` (pre-order), then bottom-up
+//!   `ready` (reverse pre-order; readiness once per mount), per-frame top-down `poll`, and
+//!   bottom-up `exit` on detach (reverse pre-order). Reparenting to a different parent exits
+//!   the moved subtree, moves the same node ids/state/key/bounds, then enters/readies it under
+//!   the new parent. Reordering siblings changes order without lifecycle transitions. Attaching
+//!   children under an already-ready parent enters/readies only the new subtree.
+//! - Content nodes own the mounted `ContentUnit` and drive its `enter`/`ready`/`exit` script
+//!   exports; reload cleanup removes owned `Controller` nodes across the tree (bottom-up exit)
+//!   before the content lifecycle reruns. Failed reloads leave controllers and the VM alive.
+//! - Tree-order rendering state (`RenderNode`) is derived in pre-order: `RootScene`,
+//!   `Camera`, and `Controller` produce no rendered element; `Background`, `Grid` (omitted
+//!   from the view while `visible == false`), and `Content` carry their stable keys.
+//!
+//! Not implemented here (later task): host input/tool layer, scripted node/tool capabilities,
+//! script-facing controller dispatch, and proof-script migration.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::path::PathBuf;
+use std::rc::{Rc, Weak};
+
+use rune::{Color, Tx};
+
+use crate::content::ContentUnit;
+use crate::viewport::Rect;
+use crate::world::WorldId;
+
+/// Stable key of the default root node (non-rendering).
+pub const ROOT_NODE_KEY: &str = "editor.root";
+/// Stable key of the default camera node (non-rendering).
+pub const CAMERA_NODE_KEY: &str = "editor.camera";
+/// Stable key of the default background node and rendered background element.
+pub const BACKGROUND_NODE_KEY: &str = "editor.background";
+/// Stable key of the default grid node and rendered grid element.
+pub const GRID_NODE_KEY: &str = "editor.grid";
+/// Stable key of the mounted content node and rendered content wrapper.
+pub const CONTENT_NODE_KEY: &str = "editor.content";
+/// Prefix for auto-generated stable keys of nodes attached without an explicit key.
+pub const GENERATED_NODE_KEY_PREFIX: &str = "editor.node.";
+
+/// Monotonic, never-reused node id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NodeId(pub u64);
+
+impl NodeId {
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "node#{}", self.0)
+    }
+}
+
+/// Node kinds currently needed by the 2D workspace (no node catalog / no 3D kinds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NodeKind {
+    RootScene,
+    Camera,
+    Background,
+    Grid,
+    Content,
+    Controller,
+}
+
+impl NodeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RootScene => "root_scene",
+            Self::Camera => "camera",
+            Self::Background => "background",
+            Self::Grid => "grid",
+            Self::Content => "content",
+            Self::Controller => "controller",
+        }
+    }
+}
+
+impl fmt::Display for NodeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Background node state: optional fill color override (theme background when `None`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BackgroundState {
+    pub color: Option<Color>,
+}
+
+/// Grid node state: visibility (default true) and optional minor/major line color overrides
+/// (theme separator/control_off when `None`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridState {
+    pub visible: bool,
+    pub minor_color: Option<Color>,
+    pub major_color: Option<Color>,
+}
+
+impl Default for GridState {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            minor_color: None,
+            major_color: None,
+        }
+    }
+}
+
+/// Camera node state placeholder mapping to the existing host camera service (no new camera
+/// API in this increment).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CameraState;
+
+/// Content node state holding the mounted content unit.
+#[derive(Clone)]
+pub struct ContentState {
+    pub unit: Rc<ContentUnit>,
+}
+
+impl fmt::Debug for ContentState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContentState")
+            .field("source_dir", &self.unit.source_dir())
+            .field("owner_node", &self.unit.owner_node_id())
+            .finish()
+    }
+}
+
+/// Controller node state: optional owning content node id and optional label. No controller
+/// behavior is scripted yet (lifecycle affects only the host tree and event queue).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ControllerState {
+    pub owner_content: Option<NodeId>,
+    pub label: Option<String>,
+}
+
+/// Node-specific state. The variant determines the node kind.
+#[derive(Clone, Debug)]
+pub enum NodeState {
+    RootScene,
+    Camera(CameraState),
+    Background(BackgroundState),
+    Grid(GridState),
+    Content(ContentState),
+    Controller(ControllerState),
+}
+
+impl NodeState {
+    pub fn kind(&self) -> NodeKind {
+        match self {
+            Self::RootScene => NodeKind::RootScene,
+            Self::Camera(_) => NodeKind::Camera,
+            Self::Background(_) => NodeKind::Background,
+            Self::Grid(_) => NodeKind::Grid,
+            Self::Content(_) => NodeKind::Content,
+            Self::Controller(_) => NodeKind::Controller,
+        }
+    }
+
+    /// Default camera placeholder state.
+    pub fn camera() -> Self {
+        Self::Camera(CameraState)
+    }
+
+    /// Default background state (theme background, no override).
+    pub fn background() -> Self {
+        Self::Background(BackgroundState::default())
+    }
+
+    /// Default grid state (visible, theme colors, no overrides).
+    pub fn grid() -> Self {
+        Self::Grid(GridState::default())
+    }
+
+    /// Controller state with an optional owning content node.
+    pub fn controller(owner_content: Option<NodeId>) -> Self {
+        Self::Controller(ControllerState {
+            owner_content,
+            label: None,
+        })
+    }
+}
+
+/// Spec for attaching a new node (and optional descendant subtree) to the host tree.
+#[derive(Clone, Debug)]
+pub struct NodeSpec {
+    pub key: Option<String>,
+    pub bounds: Option<Rect>,
+    pub state: NodeState,
+    pub children: Vec<NodeSpec>,
+}
+
+impl NodeSpec {
+    pub fn new(state: NodeState) -> Self {
+        Self {
+            key: None,
+            bounds: None,
+            state,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn with_key(mut self, key: impl Into<String>) -> Self {
+        self.key = Some(key.into());
+        self
+    }
+
+    pub fn with_bounds(mut self, bounds: Rect) -> Self {
+        self.bounds = Some(bounds);
+        self
+    }
+
+    pub fn with_child(mut self, child: NodeSpec) -> Self {
+        self.children.push(child);
+        self
+    }
+
+    pub fn with_children(mut self, children: impl IntoIterator<Item = NodeSpec>) -> Self {
+        self.children.extend(children);
+        self
+    }
+}
+
+/// Auto-generated stable key for a node attached without an explicit key.
+pub fn generated_node_key(id: NodeId) -> String {
+    format!("{GENERATED_NODE_KEY_PREFIX}{}", id.0)
+}
+
+/// Per-mount lifecycle state of one node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lifecycle {
+    pub entered: bool,
+    pub ready: bool,
+}
+
+/// Lifecycle phase for trace/controller events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LifecyclePhase {
+    Enter,
+    Ready,
+    Poll,
+    Exit,
+}
+
+impl LifecyclePhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Enter => "enter",
+            Self::Ready => "ready",
+            Self::Poll => "poll",
+            Self::Exit => "exit",
+        }
+    }
+}
+
+impl fmt::Display for LifecyclePhase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Observable lifecycle transition recorded on the RootScene (enter/ready/exit only; poll
+/// events are queued separately for controllers so the trace stays bounded).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LifecycleEvent {
+    pub node: NodeId,
+    pub kind: NodeKind,
+    pub phase: LifecyclePhase,
+}
+
+/// Pending controller lifecycle/poll event for the later script dispatch layer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ControllerEvent {
+    pub phase: LifecyclePhase,
+    pub owner_content: Option<NodeId>,
+    pub controller: NodeId,
+    pub snapshot: NodeSnapshot,
+}
+
+/// Narrow parent-node commands a controller child may issue to its direct parent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ControllerCommand {
+    /// Background child command: set fill color from finite RGBA components.
+    SetColor([f32; 4]),
+    /// Background child command: clear the fill color override.
+    ClearColor,
+    /// Grid child command: show or hide the grid element.
+    SetVisible(bool),
+    /// Grid child command: set minor and major line colors from finite RGBA components.
+    SetColors { minor: [f32; 4], major: [f32; 4] },
+    /// Grid child command: clear line color overrides.
+    ClearColors,
+}
+
+impl ControllerCommand {
+    fn expected_parent(self) -> NodeKind {
+        match self {
+            Self::SetColor(_) | Self::ClearColor => NodeKind::Background,
+            Self::SetVisible(_) | Self::SetColors { .. } | Self::ClearColors => NodeKind::Grid,
+        }
+    }
+}
+
+/// Error returned by host-driven tree/state operations. Rejected operations never mutate the
+/// scene or bump its revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SceneError {
+    MissingNode(NodeId),
+    DuplicateNodeId(NodeId),
+    DuplicateKey(String),
+    InvalidKey,
+    CannotDetachRoot,
+    CannotReparentRoot,
+    Cycle {
+        node: NodeId,
+        parent: NodeId,
+    },
+    NotChild {
+        parent: NodeId,
+        child: NodeId,
+    },
+    InvalidBounds,
+    InvalidColor,
+    ContentAlreadyMounted,
+    NotController(NodeId),
+    WrongParentKind {
+        controller: NodeId,
+        parent: Option<NodeId>,
+        actual: Option<NodeKind>,
+        expected: NodeKind,
+    },
+}
+
+impl fmt::Display for SceneError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingNode(id) => write!(f, "missing node {id}"),
+            Self::DuplicateNodeId(id) => write!(f, "duplicate node id {id}"),
+            Self::DuplicateKey(key) => write!(f, "duplicate node key {key}"),
+            Self::InvalidKey => f.write_str("node key must be non-empty"),
+            Self::CannotDetachRoot => f.write_str("the root node cannot be detached"),
+            Self::CannotReparentRoot => f.write_str("the root node cannot be reparented"),
+            Self::Cycle { node, parent } => {
+                write!(f, "reparenting {node} under {parent} would create a cycle")
+            }
+            Self::NotChild { parent, child } => {
+                write!(f, "{child} is not a child of {parent}")
+            }
+            Self::InvalidBounds => {
+                f.write_str("node bounds must be finite with non-negative extents")
+            }
+            Self::InvalidColor => f.write_str("controller color components must be finite"),
+            Self::ContentAlreadyMounted => f.write_str("a content node is already mounted"),
+            Self::NotController(id) => write!(f, "{id} is not a controller node"),
+            Self::WrongParentKind {
+                controller,
+                parent,
+                actual,
+                expected,
+            } => write!(
+                f,
+                "controller {controller} under {parent:?} ({actual:?}) cannot issue a {expected} command"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SceneError {}
+
+/// Snapshot of node state (plain data, no handles) for tools and tests.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NodeStateSnapshot {
+    RootScene,
+    Camera,
+    Background {
+        color: Option<Color>,
+    },
+    Grid {
+        visible: bool,
+        minor_color: Option<Color>,
+        major_color: Option<Color>,
+    },
+    Content {
+        source_dir: PathBuf,
+        owner_node: NodeId,
+    },
+    Controller {
+        owner_content: Option<NodeId>,
+        label: Option<String>,
+    },
+}
+
+fn color_json(color: Color) -> serde_json::Value {
+    serde_json::json!([color.r, color.g, color.b, color.a])
+}
+
+fn rect_json(rect: Rect) -> serde_json::Value {
+    serde_json::json!({
+        "x": rect.x,
+        "y": rect.y,
+        "width": rect.width,
+        "height": rect.height,
+    })
+}
+
+impl NodeStateSnapshot {
+    pub fn kind(&self) -> NodeKind {
+        match self {
+            Self::RootScene => NodeKind::RootScene,
+            Self::Camera => NodeKind::Camera,
+            Self::Background { .. } => NodeKind::Background,
+            Self::Grid { .. } => NodeKind::Grid,
+            Self::Content { .. } => NodeKind::Content,
+            Self::Controller { .. } => NodeKind::Controller,
+        }
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::RootScene => serde_json::json!({"kind": "root_scene"}),
+            Self::Camera => serde_json::json!({"kind": "camera"}),
+            Self::Background { color } => serde_json::json!({
+                "kind": "background",
+                "color": color.map(color_json),
+            }),
+            Self::Grid {
+                visible,
+                minor_color,
+                major_color,
+            } => serde_json::json!({
+                "kind": "grid",
+                "visible": visible,
+                "minorColor": minor_color.map(color_json),
+                "majorColor": major_color.map(color_json),
+            }),
+            Self::Content {
+                source_dir,
+                owner_node,
+            } => serde_json::json!({
+                "kind": "content",
+                "sourceDir": source_dir.to_string_lossy(),
+                "ownerNode": owner_node.0,
+            }),
+            Self::Controller {
+                owner_content,
+                label,
+            } => serde_json::json!({
+                "kind": "controller",
+                "ownerContent": owner_content.map(|id| id.0),
+                "label": label,
+            }),
+        }
+    }
+}
+
+/// Plain snapshot of one node envelope (id, kind, key, parent, ordered children, bounds,
+/// lifecycle, state).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NodeSnapshot {
+    pub id: NodeId,
+    pub kind: NodeKind,
+    pub key: String,
+    pub parent: Option<NodeId>,
+    pub children: Vec<NodeId>,
+    pub bounds: Option<Rect>,
+    pub lifecycle: Lifecycle,
+    pub state: NodeStateSnapshot,
+}
+
+impl NodeSnapshot {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id.0,
+            "kind": self.kind.as_str(),
+            "key": self.key,
+            "parent": self.parent.map(|id| id.0),
+            "children": self.children.iter().map(|id| id.0).collect::<Vec<_>>(),
+            "bounds": self.bounds.map(rect_json),
+            "lifecycle": {
+                "entered": self.lifecycle.entered,
+                "ready": self.lifecycle.ready,
+            },
+            "state": self.state.to_json(),
+        })
+    }
+}
+
+/// Plain snapshot of the whole RootScene in pre-order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneSnapshot {
+    pub world: WorldId,
+    pub root: NodeId,
+    pub revision: u64,
+    pub nodes: Vec<NodeSnapshot>,
+}
+
+impl SceneSnapshot {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "world": self.world.0,
+            "root": self.root.0,
+            "revision": self.revision,
+            "nodes": self.nodes.iter().map(NodeSnapshot::to_json).collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// Renderable node data derived from the tree in pre-order; the view renders these in order
+/// without any hardcoded layer ordering.
+#[derive(Clone)]
+pub enum RenderNode {
+    Background {
+        id: NodeId,
+        key: String,
+        color: Option<Color>,
+    },
+    Grid {
+        id: NodeId,
+        key: String,
+        visible: bool,
+        minor_color: Option<Color>,
+        major_color: Option<Color>,
+    },
+    Content {
+        id: NodeId,
+        key: String,
+        unit: Rc<ContentUnit>,
+    },
+}
+
+impl fmt::Debug for RenderNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Background { id, key, color } => f
+                .debug_struct("Background")
+                .field("id", id)
+                .field("key", key)
+                .field("color", color)
+                .finish(),
+            Self::Grid {
+                id,
+                key,
+                visible,
+                minor_color,
+                major_color,
+            } => f
+                .debug_struct("Grid")
+                .field("id", id)
+                .field("key", key)
+                .field("visible", visible)
+                .field("minor_color", minor_color)
+                .field("major_color", major_color)
+                .finish(),
+            Self::Content { id, key, unit } => f
+                .debug_struct("Content")
+                .field("id", id)
+                .field("key", key)
+                .field("source_dir", &unit.source_dir())
+                .finish(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Node {
+    id: NodeId,
+    key: String,
+    parent: Option<NodeId>,
+    children: Vec<NodeId>,
+    bounds: Option<Rect>,
+    lifecycle: Lifecycle,
+    state: NodeState,
+}
+
+impl Node {
+    fn kind(&self) -> NodeKind {
+        self.state.kind()
+    }
+
+    fn snapshot(&self) -> NodeSnapshot {
+        NodeSnapshot {
+            id: self.id,
+            kind: self.kind(),
+            key: self.key.clone(),
+            parent: self.parent,
+            children: self.children.clone(),
+            bounds: self.bounds,
+            lifecycle: self.lifecycle,
+            state: match &self.state {
+                NodeState::RootScene => NodeStateSnapshot::RootScene,
+                NodeState::Camera(_) => NodeStateSnapshot::Camera,
+                NodeState::Background(state) => {
+                    NodeStateSnapshot::Background { color: state.color }
+                }
+                NodeState::Grid(state) => NodeStateSnapshot::Grid {
+                    visible: state.visible,
+                    minor_color: state.minor_color,
+                    major_color: state.major_color,
+                },
+                NodeState::Content(state) => NodeStateSnapshot::Content {
+                    source_dir: state.unit.source_dir().to_path_buf(),
+                    owner_node: state.unit.owner_node_id(),
+                },
+                NodeState::Controller(state) => NodeStateSnapshot::Controller {
+                    owner_content: state.owner_content,
+                    label: state.label.clone(),
+                },
+            },
+        }
+    }
+}
+
+struct PendingNode {
+    id: NodeId,
+    key: String,
+    parent: NodeId,
+    children: Vec<NodeId>,
+    bounds: Option<Rect>,
+    state: NodeState,
+}
+
+/// Host-owned RootScene tree data (without interior mutability; shared through `SceneHandle`).
+pub struct RootScene {
+    world: WorldId,
+    next_id: u64,
+    revision: u64,
+    root_id: NodeId,
+    camera_id: NodeId,
+    background_id: NodeId,
+    grid_id: NodeId,
+    content_id: Option<NodeId>,
+    nodes: HashMap<NodeId, Node>,
+    lifecycle_trace: Vec<LifecycleEvent>,
+    controller_events: Vec<ControllerEvent>,
+}
+
+impl fmt::Debug for RootScene {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RootScene")
+            .field("world", &self.world)
+            .field("root_id", &self.root_id)
+            .field("revision", &self.revision)
+            .field("node_count", &self.nodes.len())
+            .field("content_id", &self.content_id)
+            .finish()
+    }
+}
+
+impl RootScene {
+    fn new(world: WorldId) -> Self {
+        let root_id = NodeId(1);
+        let camera_id = NodeId(2);
+        let background_id = NodeId(3);
+        let grid_id = NodeId(4);
+        let mut nodes = HashMap::new();
+        nodes.insert(
+            root_id,
+            Node {
+                id: root_id,
+                key: ROOT_NODE_KEY.to_owned(),
+                parent: None,
+                children: vec![camera_id, background_id, grid_id],
+                bounds: None,
+                lifecycle: Lifecycle::default(),
+                state: NodeState::RootScene,
+            },
+        );
+        nodes.insert(
+            camera_id,
+            Node {
+                id: camera_id,
+                key: CAMERA_NODE_KEY.to_owned(),
+                parent: Some(root_id),
+                children: Vec::new(),
+                bounds: None,
+                lifecycle: Lifecycle::default(),
+                state: NodeState::Camera(CameraState),
+            },
+        );
+        nodes.insert(
+            background_id,
+            Node {
+                id: background_id,
+                key: BACKGROUND_NODE_KEY.to_owned(),
+                parent: Some(root_id),
+                children: Vec::new(),
+                bounds: None,
+                lifecycle: Lifecycle::default(),
+                state: NodeState::Background(BackgroundState::default()),
+            },
+        );
+        nodes.insert(
+            grid_id,
+            Node {
+                id: grid_id,
+                key: GRID_NODE_KEY.to_owned(),
+                parent: Some(root_id),
+                children: Vec::new(),
+                bounds: None,
+                lifecycle: Lifecycle::default(),
+                state: NodeState::Grid(GridState::default()),
+            },
+        );
+        Self {
+            world,
+            next_id: 5,
+            revision: 1,
+            root_id,
+            camera_id,
+            background_id,
+            grid_id,
+            content_id: None,
+            nodes,
+            lifecycle_trace: Vec::new(),
+            controller_events: Vec::new(),
+        }
+    }
+
+    fn alloc_id(&mut self) -> NodeId {
+        let id = NodeId(self.next_id);
+        self.next_id = self.next_id.saturating_add(1);
+        id
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    fn preorder_from(&self, start: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut stack = vec![start];
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.nodes.get(&id) else {
+                continue;
+            };
+            out.push(id);
+            for child in node.children.iter().rev() {
+                stack.push(*child);
+            }
+        }
+        out
+    }
+
+    fn preorder_all(&self) -> Vec<NodeId> {
+        self.preorder_from(self.root_id)
+    }
+
+    /// The active runtime world record referenced by this scene.
+    pub fn world(&self) -> WorldId {
+        self.world
+    }
+
+    pub fn root_id(&self) -> NodeId {
+        self.root_id
+    }
+
+    pub fn camera_id(&self) -> NodeId {
+        self.camera_id
+    }
+
+    pub fn background_id(&self) -> NodeId {
+        self.background_id
+    }
+
+    pub fn grid_id(&self) -> NodeId {
+        self.grid_id
+    }
+
+    pub fn content_id(&self) -> Option<NodeId> {
+        self.content_id
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn node(&self, id: NodeId) -> Option<NodeSnapshot> {
+        self.nodes.get(&id).map(Node::snapshot)
+    }
+
+    /// Pre-order snapshots of every node in the tree.
+    pub fn nodes(&self) -> Vec<NodeSnapshot> {
+        self.preorder_all()
+            .into_iter()
+            .filter_map(|id| self.nodes.get(&id).map(Node::snapshot))
+            .collect()
+    }
+
+    /// Pre-order node ids (parents before children, siblings in order).
+    pub fn order(&self) -> Vec<NodeId> {
+        self.preorder_all()
+    }
+
+    pub fn children(&self, id: NodeId) -> Option<Vec<NodeId>> {
+        self.nodes.get(&id).map(|node| node.children.clone())
+    }
+
+    pub fn parent(&self, id: NodeId) -> Option<NodeId> {
+        self.nodes.get(&id).and_then(|node| node.parent)
+    }
+
+    pub fn bounds(&self, id: NodeId) -> Result<Option<Rect>, SceneError> {
+        self.nodes
+            .get(&id)
+            .map(|node| node.bounds)
+            .ok_or(SceneError::MissingNode(id))
+    }
+
+    pub fn content_unit(&self) -> Option<Rc<ContentUnit>> {
+        let id = self.content_id?;
+        match self.nodes.get(&id)?.state {
+            NodeState::Content(ref state) => Some(Rc::clone(&state.unit)),
+            _ => None,
+        }
+    }
+
+    pub fn lifecycle_trace(&self) -> Vec<LifecycleEvent> {
+        self.lifecycle_trace.clone()
+    }
+
+    pub fn clear_lifecycle_trace(&mut self) {
+        self.lifecycle_trace.clear();
+    }
+
+    pub fn controller_events(&self) -> Vec<ControllerEvent> {
+        self.controller_events.clone()
+    }
+
+    pub fn take_controller_events(&mut self) -> Vec<ControllerEvent> {
+        std::mem::take(&mut self.controller_events)
+    }
+
+    pub fn snapshot(&self) -> SceneSnapshot {
+        SceneSnapshot {
+            world: self.world,
+            root: self.root_id,
+            revision: self.revision,
+            nodes: self.nodes(),
+        }
+    }
+
+    /// Renderable nodes in tree (pre-order) order, skipping non-rendering kinds.
+    pub fn render_nodes(&self) -> Vec<RenderNode> {
+        let mut out = Vec::new();
+        for id in self.preorder_all() {
+            let Some(node) = self.nodes.get(&id) else {
+                continue;
+            };
+            match &node.state {
+                NodeState::Background(state) => out.push(RenderNode::Background {
+                    id,
+                    key: node.key.clone(),
+                    color: state.color,
+                }),
+                NodeState::Grid(state) => out.push(RenderNode::Grid {
+                    id,
+                    key: node.key.clone(),
+                    visible: state.visible,
+                    minor_color: state.minor_color,
+                    major_color: state.major_color,
+                }),
+                NodeState::Content(state) => out.push(RenderNode::Content {
+                    id,
+                    key: node.key.clone(),
+                    unit: Rc::clone(&state.unit),
+                }),
+                NodeState::RootScene | NodeState::Camera(_) | NodeState::Controller(_) => {}
+            }
+        }
+        out
+    }
+
+    fn attach_plan(
+        &mut self,
+        parent: NodeId,
+        reserved_id: Option<NodeId>,
+        spec: NodeSpec,
+    ) -> Result<Vec<NodeId>, SceneError> {
+        if !self.nodes.contains_key(&parent) {
+            return Err(SceneError::MissingNode(parent));
+        }
+        if let Some(id) = reserved_id
+            && self.nodes.contains_key(&id)
+        {
+            return Err(SceneError::DuplicateNodeId(id));
+        }
+        let existing_keys: HashSet<String> =
+            self.nodes.values().map(|node| node.key.clone()).collect();
+        let mut keys = existing_keys;
+        let mut new_content = false;
+        let mut pending = Vec::new();
+        let mut preorder = Vec::new();
+        let root_id = build_pending(
+            self,
+            parent,
+            spec,
+            reserved_id,
+            &mut keys,
+            &mut new_content,
+            &mut pending,
+            &mut preorder,
+        )?;
+        // Insert the complete subtree before lifecycle transitions; keys/bounds were validated.
+        let mut content_node = None;
+        for pending_node in pending {
+            let is_content = matches!(pending_node.state, NodeState::Content(_));
+            let id = pending_node.id;
+            self.nodes.insert(
+                id,
+                Node {
+                    id,
+                    key: pending_node.key,
+                    parent: Some(pending_node.parent),
+                    children: pending_node.children,
+                    bounds: pending_node.bounds,
+                    lifecycle: Lifecycle::default(),
+                    state: pending_node.state,
+                },
+            );
+            if is_content {
+                content_node = Some(id);
+            }
+        }
+        if let Some(parent_node) = self.nodes.get_mut(&parent) {
+            parent_node.children.push(root_id);
+        }
+        if let Some(content_node) = content_node {
+            self.content_id = Some(content_node);
+        }
+        self.bump_revision();
+        Ok(preorder)
+    }
+
+    fn remove_subtree_nodes(&mut self, preorder: &[NodeId]) -> Option<Rc<ContentUnit>> {
+        let target = *preorder.first()?;
+        if let Some(node) = self.nodes.get(&target)
+            && let Some(parent_id) = node.parent
+            && let Some(parent) = self.nodes.get_mut(&parent_id)
+        {
+            parent.children.retain(|child| *child != target);
+        }
+        let mut content_unit = None;
+        for &id in preorder {
+            if let Some(node) = self.nodes.remove(&id) {
+                if let NodeState::Content(state) = node.state {
+                    if self.content_id == Some(id) {
+                        self.content_id = None;
+                    }
+                    if content_unit.is_none() {
+                        content_unit = Some(state.unit);
+                    }
+                }
+            }
+        }
+        if self
+            .content_id
+            .is_some_and(|id| !self.nodes.contains_key(&id))
+        {
+            self.content_id = None;
+        }
+        self.bump_revision();
+        content_unit
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pending(
+    scene: &mut RootScene,
+    parent: NodeId,
+    spec: NodeSpec,
+    reserved_id: Option<NodeId>,
+    keys: &mut HashSet<String>,
+    new_content: &mut bool,
+    pending: &mut Vec<PendingNode>,
+    preorder: &mut Vec<NodeId>,
+) -> Result<NodeId, SceneError> {
+    if let Some(bounds) = spec.bounds
+        && !bounds.is_valid()
+    {
+        return Err(SceneError::InvalidBounds);
+    }
+    let id = match reserved_id {
+        Some(id) => {
+            if scene.nodes.contains_key(&id) {
+                return Err(SceneError::DuplicateNodeId(id));
+            }
+            if id.0 >= scene.next_id {
+                scene.next_id = id.0.saturating_add(1);
+            }
+            id
+        }
+        None => scene.alloc_id(),
+    };
+    let key = match spec.key {
+        Some(key) => {
+            if key.is_empty() {
+                return Err(SceneError::InvalidKey);
+            }
+            key
+        }
+        None => generated_node_key(id),
+    };
+    if !keys.insert(key.clone()) {
+        return Err(SceneError::DuplicateKey(key));
+    }
+    if matches!(spec.state, NodeState::Content(_)) {
+        if scene.content_id.is_some() || *new_content {
+            return Err(SceneError::ContentAlreadyMounted);
+        }
+        *new_content = true;
+    }
+    preorder.push(id);
+    let mut child_ids = Vec::new();
+    for child in spec.children {
+        let child_id = build_pending(scene, id, child, None, keys, new_content, pending, preorder)?;
+        child_ids.push(child_id);
+    }
+    pending.push(PendingNode {
+        id,
+        key,
+        parent,
+        children: child_ids,
+        bounds: spec.bounds,
+        state: spec.state,
+    });
+    Ok(id)
+}
+
+fn rgba_is_finite(rgba: [f32; 4]) -> bool {
+    rgba.iter().all(|component| component.is_finite())
+}
+
+fn color_from_rgba(rgba: [f32; 4]) -> Color {
+    Color {
+        r: rgba[0],
+        g: rgba[1],
+        b: rgba[2],
+        a: rgba[3],
+    }
+}
+
+/// Shareable handle to the always-present `RootScene` tree.
+///
+/// `State`, the view, host tree operations, and (later) content node capabilities share this
+/// handle. All mutating operations are host-driven; there is no direct script mutation API yet.
+#[derive(Clone)]
+pub struct SceneHandle(Rc<RefCell<RootScene>>);
+
+/// Weak reference to the shared RootScene, passed to mounted content units for reload/unmount
+/// controller cleanup without keeping the scene alive.
+pub type WeakScene = Weak<RefCell<RootScene>>;
+
+impl SceneHandle {
+    /// Create the always-present RootScene with its default native tree
+    /// (`RootScene` root -> `Camera`, `Background`, `Grid`) and run its initial
+    /// enter/ready lifecycle.
+    pub fn new(world: WorldId) -> Self {
+        let handle = Self(Rc::new(RefCell::new(RootScene::new(world))));
+        let preorder = handle.borrow().order();
+        handle.enter_subtree(&preorder);
+        handle.ready_subtree(&preorder);
+        handle
+    }
+
+    /// Shared read-only borrow of the RootScene data.
+    pub fn borrow(&self) -> std::cell::Ref<'_, RootScene> {
+        self.0.borrow()
+    }
+
+    pub(crate) fn from_weak(weak: &WeakScene) -> Option<Self> {
+        weak.upgrade().map(Self)
+    }
+
+    pub(crate) fn downgrade_weak(&self) -> WeakScene {
+        Rc::downgrade(&self.0)
+    }
+
+    pub fn world(&self) -> WorldId {
+        self.borrow().world()
+    }
+
+    pub fn root_id(&self) -> NodeId {
+        self.borrow().root_id()
+    }
+
+    pub fn camera_id(&self) -> NodeId {
+        self.borrow().camera_id()
+    }
+
+    pub fn background_id(&self) -> NodeId {
+        self.borrow().background_id()
+    }
+
+    pub fn grid_id(&self) -> NodeId {
+        self.borrow().grid_id()
+    }
+
+    pub fn content_id(&self) -> Option<NodeId> {
+        self.borrow().content_id()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.borrow().revision()
+    }
+
+    pub fn len(&self) -> usize {
+        self.borrow().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.borrow().is_empty()
+    }
+
+    pub fn node(&self, id: NodeId) -> Option<NodeSnapshot> {
+        self.borrow().node(id)
+    }
+
+    pub fn nodes(&self) -> Vec<NodeSnapshot> {
+        self.borrow().nodes()
+    }
+
+    pub fn order(&self) -> Vec<NodeId> {
+        self.borrow().order()
+    }
+
+    pub fn children(&self, id: NodeId) -> Option<Vec<NodeId>> {
+        self.borrow().children(id)
+    }
+
+    pub fn parent(&self, id: NodeId) -> Option<NodeId> {
+        self.borrow().parent(id)
+    }
+
+    pub fn bounds(&self, id: NodeId) -> Result<Option<Rect>, SceneError> {
+        self.borrow().bounds(id)
+    }
+
+    pub fn snapshot(&self) -> SceneSnapshot {
+        self.borrow().snapshot()
+    }
+
+    pub fn lifecycle_trace(&self) -> Vec<LifecycleEvent> {
+        self.borrow().lifecycle_trace()
+    }
+
+    pub fn clear_lifecycle_trace(&self) {
+        self.0.borrow_mut().clear_lifecycle_trace();
+    }
+
+    pub fn controller_events(&self) -> Vec<ControllerEvent> {
+        self.borrow().controller_events()
+    }
+
+    pub fn take_controller_events(&self) -> Vec<ControllerEvent> {
+        self.0.borrow_mut().take_controller_events()
+    }
+
+    pub fn content_unit(&self) -> Option<Rc<ContentUnit>> {
+        self.borrow().content_unit()
+    }
+
+    pub fn render_nodes(&self) -> Vec<RenderNode> {
+        self.borrow().render_nodes()
+    }
+
+    /// Reserve a monotonic node id for a node that will be attached later (used to preassign
+    /// the content node id before the content VM is constructed). The id is never reused even
+    /// if it is not attached.
+    pub fn reserve_node_id(&self) -> NodeId {
+        self.0.borrow_mut().alloc_id()
+    }
+
+    /// Attach a new node (and its `NodeSpec` child subtree) under `parent`. Enters the new
+    /// subtree top-down (pre-order), then readies it bottom-up (reverse pre-order). Attaching
+    /// under an already-ready parent enters/readies only the new subtree. Returns the new root
+    /// node id.
+    pub fn attach(&self, parent: NodeId, spec: NodeSpec) -> Result<NodeId, SceneError> {
+        let preorder = self.0.borrow_mut().attach_plan(parent, None, spec)?;
+        let root = preorder[0];
+        self.enter_subtree(&preorder);
+        self.ready_subtree(&preorder);
+        Ok(root)
+    }
+
+    /// Attach a node using a previously reserved id (the content mount path preassigns the
+    /// content node id before constructing the content VM).
+    pub fn attach_with_id(
+        &self,
+        parent: NodeId,
+        id: NodeId,
+        spec: NodeSpec,
+    ) -> Result<NodeId, SceneError> {
+        let preorder = self.0.borrow_mut().attach_plan(parent, Some(id), spec)?;
+        self.enter_subtree(&preorder);
+        self.ready_subtree(&preorder);
+        Ok(preorder[0])
+    }
+
+    /// Detach a node and its subtree, exiting bottom-up (reverse pre-order) then removing the
+    /// nodes. Rejects detaching the root or a missing node.
+    pub fn detach(&self, id: NodeId) -> Result<(), SceneError> {
+        self.detach_core(id, None).map(|_| ())
+    }
+
+    /// Detach the mounted content node (if any), cleaning up controllers owned by it across the
+    /// tree before its exit, and return the removed content unit.
+    pub fn detach_content(&self) -> Option<Rc<ContentUnit>> {
+        let id = self.content_id()?;
+        self.detach_core(id, None).ok().flatten()
+    }
+
+    /// Reparent `node` to `new_parent` (appended as the last child). A different parent exits
+    /// the moved subtree bottom-up, moves the same node ids/state/key/bounds, then enters/readies
+    /// it under the new parent. Same-parent reparent is a no-op; the root and cycles are
+    /// rejected.
+    pub fn reparent(&self, node: NodeId, new_parent: NodeId) -> Result<(), SceneError> {
+        let preorder = {
+            let scene = self.0.borrow();
+            if node == scene.root_id() {
+                return Err(SceneError::CannotReparentRoot);
+            }
+            let Some(entry) = scene.nodes.get(&node) else {
+                return Err(SceneError::MissingNode(node));
+            };
+            if !scene.nodes.contains_key(&new_parent) {
+                return Err(SceneError::MissingNode(new_parent));
+            }
+            let Some(current_parent) = entry.parent else {
+                return Err(SceneError::CannotReparentRoot);
+            };
+            if current_parent == new_parent {
+                return Ok(());
+            }
+            let mut cursor = Some(new_parent);
+            while let Some(candidate) = cursor {
+                if candidate == node {
+                    return Err(SceneError::Cycle {
+                        node,
+                        parent: new_parent,
+                    });
+                }
+                cursor = scene.nodes.get(&candidate).and_then(|n| n.parent);
+            }
+            scene.preorder_from(node)
+        };
+        self.exit_subtree(&preorder);
+        {
+            let mut guard = self.0.borrow_mut();
+            let scene = &mut *guard;
+            if let Some(current_parent) = scene.nodes.get(&node).and_then(|n| n.parent)
+                && let Some(parent) = scene.nodes.get_mut(&current_parent)
+            {
+                parent.children.retain(|child| *child != node);
+            }
+            if let Some(entry) = scene.nodes.get_mut(&node) {
+                entry.parent = Some(new_parent);
+            }
+            if let Some(parent) = scene.nodes.get_mut(&new_parent) {
+                parent.children.push(node);
+            }
+            scene.bump_revision();
+        }
+        self.enter_subtree(&preorder);
+        self.ready_subtree(&preorder);
+        Ok(())
+    }
+
+    /// Reorder `child` within `parent`'s children. `index` is the insertion position in the
+    /// sibling list after removing `child`; values past the remaining sibling count clamp to
+    /// the end. Reordering changes sibling order without lifecycle transitions. The root and
+    /// non-child/reparented relationships are rejected.
+    pub fn reorder(&self, parent: NodeId, child: NodeId, index: usize) -> Result<(), SceneError> {
+        let mut guard = self.0.borrow_mut();
+        let scene = &mut *guard;
+        if !scene.nodes.contains_key(&parent) {
+            return Err(SceneError::MissingNode(parent));
+        }
+        if !scene.nodes.contains_key(&child) {
+            return Err(SceneError::MissingNode(child));
+        }
+        let Some(parent_node) = scene.nodes.get_mut(&parent) else {
+            return Err(SceneError::MissingNode(parent));
+        };
+        let Some(current) = parent_node.children.iter().position(|id| *id == child) else {
+            return Err(SceneError::NotChild { parent, child });
+        };
+        parent_node.children.remove(current);
+        let clamped = index.min(parent_node.children.len());
+        parent_node.children.insert(clamped, child);
+        scene.bump_revision();
+        Ok(())
+    }
+
+    /// Set or clear optional world-space bounds for `id`. Valid bounds must be finite with
+    /// non-negative extents; invalid bounds and missing nodes are rejected without mutation.
+    pub fn set_bounds(&self, id: NodeId, bounds: Option<Rect>) -> Result<(), SceneError> {
+        if let Some(rect) = bounds
+            && !rect.is_valid()
+        {
+            return Err(SceneError::InvalidBounds);
+        }
+        let mut guard = self.0.borrow_mut();
+        let scene = &mut *guard;
+        let Some(node) = scene.nodes.get_mut(&id) else {
+            return Err(SceneError::MissingNode(id));
+        };
+        node.bounds = bounds;
+        scene.bump_revision();
+        Ok(())
+    }
+
+    /// Issue a narrow parent command from `controller` to its direct parent. Only a controller
+    /// child directly under the matching parent kind is accepted: `Background` commands from a
+    /// controller under `Background`, `Grid` commands from a controller under `Grid`.
+    /// Invalid controllers, parent relations, payloads (non-finite colors), or missing nodes are
+    /// rejected without mutating state or bumping the revision. Returns whether state changed.
+    pub fn apply_controller_command(
+        &self,
+        controller: NodeId,
+        command: ControllerCommand,
+    ) -> Result<bool, SceneError> {
+        let mut guard = self.0.borrow_mut();
+        let scene = &mut *guard;
+        let Some(node) = scene.nodes.get(&controller) else {
+            return Err(SceneError::MissingNode(controller));
+        };
+        if !matches!(node.state, NodeState::Controller(_)) {
+            return Err(SceneError::NotController(controller));
+        }
+        let parent_id = node.parent;
+        let expected = command.expected_parent();
+        let actual = parent_id
+            .and_then(|pid| scene.nodes.get(&pid))
+            .map(Node::kind);
+        if actual != Some(expected) {
+            return Err(SceneError::WrongParentKind {
+                controller,
+                parent: parent_id,
+                actual,
+                expected,
+            });
+        }
+        let Some(parent_id) = parent_id else {
+            return Err(SceneError::WrongParentKind {
+                controller,
+                parent: None,
+                actual: None,
+                expected,
+            });
+        };
+        // Validate typed/finite payloads before mutating anything.
+        match command {
+            ControllerCommand::SetColor(rgba) => {
+                if !rgba_is_finite(rgba) {
+                    return Err(SceneError::InvalidColor);
+                }
+            }
+            ControllerCommand::SetColors { minor, major } => {
+                if !rgba_is_finite(minor) || !rgba_is_finite(major) {
+                    return Err(SceneError::InvalidColor);
+                }
+            }
+            ControllerCommand::ClearColor
+            | ControllerCommand::SetVisible(_)
+            | ControllerCommand::ClearColors => {}
+        }
+        let Some(parent) = scene.nodes.get_mut(&parent_id) else {
+            return Err(SceneError::MissingNode(parent_id));
+        };
+        let changed = match (&mut parent.state, command) {
+            (NodeState::Background(state), ControllerCommand::SetColor(rgba)) => {
+                let color = color_from_rgba(rgba);
+                if state.color == Some(color) {
+                    false
+                } else {
+                    state.color = Some(color);
+                    true
+                }
+            }
+            (NodeState::Background(state), ControllerCommand::ClearColor) => {
+                if state.color.is_none() {
+                    false
+                } else {
+                    state.color = None;
+                    true
+                }
+            }
+            (NodeState::Grid(state), ControllerCommand::SetVisible(visible)) => {
+                if state.visible == visible {
+                    false
+                } else {
+                    state.visible = visible;
+                    true
+                }
+            }
+            (NodeState::Grid(state), ControllerCommand::SetColors { minor, major }) => {
+                let minor = color_from_rgba(minor);
+                let major = color_from_rgba(major);
+                if state.minor_color == Some(minor) && state.major_color == Some(major) {
+                    false
+                } else {
+                    state.minor_color = Some(minor);
+                    state.major_color = Some(major);
+                    true
+                }
+            }
+            (NodeState::Grid(state), ControllerCommand::ClearColors) => {
+                if state.minor_color.is_none() && state.major_color.is_none() {
+                    false
+                } else {
+                    state.minor_color = None;
+                    state.major_color = None;
+                    true
+                }
+            }
+            _ => {
+                // Parent kind was validated above; keep a defensive rejection without mutation.
+                return Err(SceneError::WrongParentKind {
+                    controller,
+                    parent: Some(parent_id),
+                    actual: Some(parent.kind()),
+                    expected,
+                });
+            }
+        };
+        if changed {
+            scene.bump_revision();
+        }
+        Ok(changed)
+    }
+
+    /// Remove all `Controller` nodes owned by `owner_content` across the tree, exiting each
+    /// bottom-up first (reverse pre-order, deepest/last first). Returns how many controller
+    /// nodes were removed.
+    pub fn remove_controllers_owned_by(&self, owner_content: NodeId) -> usize {
+        self.remove_controllers_owned_by_inner(owner_content, None)
+    }
+
+    /// Remove `Controller` nodes associated with a content node: every controller owned by
+    /// `owner_content` across the tree (for example under Background/Grid) plus any controller
+    /// descendants under the content node itself. Each removed subtree exits bottom-up first.
+    /// Used on successful content reload before the script lifecycle reruns.
+    pub fn remove_controllers_for_content(&self, owner_content: NodeId) -> usize {
+        let mut removed = self.remove_controllers_owned_by_inner(owner_content, None);
+        loop {
+            let next = {
+                let scene = self.0.borrow();
+                if !scene.nodes.contains_key(&owner_content) {
+                    None
+                } else {
+                    scene
+                        .preorder_from(owner_content)
+                        .into_iter()
+                        .rev()
+                        .find(|&id| {
+                            id != owner_content
+                                && scene.nodes.get(&id).is_some_and(|node| {
+                                    matches!(node.state, NodeState::Controller(_))
+                                })
+                        })
+                }
+            };
+            let Some(controller) = next else {
+                break;
+            };
+            match self.detach_core(controller, Some(controller)) {
+                Ok(_) => removed += 1,
+                Err(SceneError::MissingNode(_)) => continue,
+                Err(_) => break,
+            }
+        }
+        removed
+    }
+
+    fn remove_controllers_owned_by_inner(
+        &self,
+        owner_content: NodeId,
+        exclude: Option<NodeId>,
+    ) -> usize {
+        let mut removed = 0;
+        loop {
+            let next = {
+                let scene = self.0.borrow();
+                let mut found = None;
+                for id in scene.preorder_all().into_iter().rev() {
+                    if Some(id) == exclude {
+                        continue;
+                    }
+                    let owned = scene.nodes.get(&id).is_some_and(|node| {
+                        matches!(&node.state, NodeState::Controller(state) if state.owner_content == Some(owner_content))
+                    });
+                    if owned {
+                        found = Some(id);
+                        break;
+                    }
+                }
+                found
+            };
+            let Some(controller) = next else {
+                break;
+            };
+            match self.detach_core(controller, Some(controller)) {
+                Ok(_) => removed += 1,
+                Err(SceneError::MissingNode(_)) => continue,
+                Err(_) => break,
+            }
+        }
+        removed
+    }
+
+    fn detach_core(
+        &self,
+        id: NodeId,
+        exclude: Option<NodeId>,
+    ) -> Result<Option<Rc<ContentUnit>>, SceneError> {
+        let initial_preorder = {
+            let scene = self.0.borrow();
+            if id == scene.root_id() {
+                return Err(SceneError::CannotDetachRoot);
+            }
+            if !scene.nodes.contains_key(&id) {
+                return Err(SceneError::MissingNode(id));
+            }
+            scene.preorder_from(id)
+        };
+        let content_ids: Vec<NodeId> = {
+            let scene = self.0.borrow();
+            initial_preorder
+                .iter()
+                .copied()
+                .filter(|node_id| {
+                    scene
+                        .nodes
+                        .get(node_id)
+                        .is_some_and(|node| matches!(node.state, NodeState::Content(_)))
+                })
+                .collect()
+        };
+        for content_id in content_ids {
+            self.remove_controllers_owned_by_inner(content_id, exclude.or(Some(id)));
+        }
+        let preorder = {
+            let scene = self.0.borrow();
+            if !scene.nodes.contains_key(&id) {
+                return Ok(None);
+            }
+            scene.preorder_from(id)
+        };
+        self.exit_subtree(&preorder);
+        let removed = {
+            let mut guard = self.0.borrow_mut();
+            let scene = &mut *guard;
+            scene.remove_subtree_nodes(&preorder)
+        };
+        Ok(removed)
+    }
+
+    /// Per-frame top-down (pre-order) node poll. `Content` nodes advance due script tasks/
+    /// timers and reconcile framework error-card reloads; `Controller` nodes queue `poll`
+    /// events (with their owner content id and snapshot) for the later script dispatch layer;
+    /// native nodes are no-ops. Idle content scripts never enter their VM. Returns whether a
+    /// content script changed rendered state.
+    pub fn poll(&self, now: f64, tx: &mut Tx) -> bool {
+        let order = {
+            let scene = self.0.borrow();
+            scene.preorder_all()
+        };
+        let mut changed = false;
+        for id in order {
+            let content = {
+                let mut guard = self.0.borrow_mut();
+                let scene = &mut *guard;
+                let Some(node) = scene.nodes.get(&id) else {
+                    continue;
+                };
+                match &node.state {
+                    NodeState::Content(state) => Some(Rc::clone(&state.unit)),
+                    NodeState::Controller(controller) => {
+                        let owner_content = controller.owner_content;
+                        let snapshot = node.snapshot();
+                        scene.controller_events.push(ControllerEvent {
+                            phase: LifecyclePhase::Poll,
+                            owner_content,
+                            controller: id,
+                            snapshot,
+                        });
+                        None
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(unit) = content
+                && unit.poll_script(now, tx)
+            {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn enter_subtree(&self, preorder: &[NodeId]) {
+        for &id in preorder {
+            self.enter_phase(id);
+        }
+    }
+
+    fn ready_subtree(&self, preorder: &[NodeId]) {
+        for &id in preorder.iter().rev() {
+            self.ready_phase(id);
+        }
+    }
+
+    fn exit_subtree(&self, preorder: &[NodeId]) {
+        for &id in preorder.iter().rev() {
+            self.exit_phase(id);
+        }
+    }
+
+    fn enter_phase(&self, id: NodeId) {
+        let mut content: Option<Rc<ContentUnit>> = None;
+        {
+            let mut guard = self.0.borrow_mut();
+            let scene = &mut *guard;
+            let Some(node) = scene.nodes.get_mut(&id) else {
+                return;
+            };
+            if node.lifecycle.entered {
+                return;
+            }
+            node.lifecycle.entered = true;
+            node.lifecycle.ready = false;
+            let kind = node.state.kind();
+            let controller = match &node.state {
+                NodeState::Controller(state) => Some((state.owner_content, node.snapshot())),
+                _ => None,
+            };
+            if let NodeState::Content(state) = &node.state {
+                content = Some(Rc::clone(&state.unit));
+            }
+            scene.lifecycle_trace.push(LifecycleEvent {
+                node: id,
+                kind,
+                phase: LifecyclePhase::Enter,
+            });
+            if let Some((owner_content, snapshot)) = controller {
+                scene.controller_events.push(ControllerEvent {
+                    phase: LifecyclePhase::Enter,
+                    owner_content,
+                    controller: id,
+                    snapshot,
+                });
+            }
+        }
+        if let Some(unit) = content {
+            unit.enter_node();
+        }
+    }
+
+    fn ready_phase(&self, id: NodeId) {
+        let mut content: Option<Rc<ContentUnit>> = None;
+        {
+            let mut guard = self.0.borrow_mut();
+            let scene = &mut *guard;
+            let Some(node) = scene.nodes.get_mut(&id) else {
+                return;
+            };
+            if !node.lifecycle.entered || node.lifecycle.ready {
+                return;
+            }
+            node.lifecycle.ready = true;
+            let kind = node.state.kind();
+            let controller = match &node.state {
+                NodeState::Controller(state) => Some((state.owner_content, node.snapshot())),
+                _ => None,
+            };
+            if let NodeState::Content(state) = &node.state {
+                content = Some(Rc::clone(&state.unit));
+            }
+            scene.lifecycle_trace.push(LifecycleEvent {
+                node: id,
+                kind,
+                phase: LifecyclePhase::Ready,
+            });
+            if let Some((owner_content, snapshot)) = controller {
+                scene.controller_events.push(ControllerEvent {
+                    phase: LifecyclePhase::Ready,
+                    owner_content,
+                    controller: id,
+                    snapshot,
+                });
+            }
+        }
+        if let Some(unit) = content {
+            unit.ready_node();
+        }
+    }
+
+    fn exit_phase(&self, id: NodeId) {
+        let mut content: Option<Rc<ContentUnit>> = None;
+        {
+            let mut guard = self.0.borrow_mut();
+            let scene = &mut *guard;
+            let Some(node) = scene.nodes.get_mut(&id) else {
+                return;
+            };
+            if !node.lifecycle.entered && !node.lifecycle.ready {
+                return;
+            }
+            node.lifecycle.entered = false;
+            node.lifecycle.ready = false;
+            let kind = node.state.kind();
+            let controller = match &node.state {
+                NodeState::Controller(state) => Some((state.owner_content, node.snapshot())),
+                _ => None,
+            };
+            if let NodeState::Content(state) = &node.state {
+                content = Some(Rc::clone(&state.unit));
+            }
+            scene.lifecycle_trace.push(LifecycleEvent {
+                node: id,
+                kind,
+                phase: LifecyclePhase::Exit,
+            });
+            if let Some((owner_content, snapshot)) = controller {
+                scene.controller_events.push(ControllerEvent {
+                    phase: LifecyclePhase::Exit,
+                    owner_content,
+                    controller: id,
+                    snapshot,
+                });
+            }
+        }
+        if let Some(unit) = content {
+            unit.exit_node();
+        }
+    }
+}

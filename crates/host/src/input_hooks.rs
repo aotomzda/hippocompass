@@ -37,7 +37,7 @@
 //! is logged. The duplicate Rune per-query error line is suppressed so repeated failures do not
 //! flood logs.
 //!
-//! Hook units are not in `World` and never render a layer or element; their scripts run with
+//! Hook units are not scene nodes (`RootScene`) and never render a layer or element; their scripts run with
 //! `ScriptOptions::with_ui(false)`, get only `@app/camera` + `@app/config` (never
 //! `@app/input`), have no render/lifecycle/hot-state exports, and are polled for due tasks/timers
 //! without entering the VM when idle. Source polling records the attempted snapshot before
@@ -201,7 +201,7 @@ struct EventStamp {
 }
 
 /// One mounted input hook unit: one invisible PsychoScript VM plus its last-good manifest and
-/// source-reload bookkeeping. Never owned by `World` and never rendered.
+/// source-reload bookkeeping. Never owned by `RootScene`/`World` content and never rendered.
 pub struct HookUnit {
     dir: PathBuf,
     manifest: RefCell<HookManifest>,

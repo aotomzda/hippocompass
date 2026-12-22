@@ -178,10 +178,9 @@ fn empty_workspace_without_tool_has_no_content_vm_or_ui() {
     let temp = TempDir::new("empty-no-tool");
     let paths = temp.paths();
     let mut state = State::with_paths(paths.clone());
-    // No content VM in World and no workspace/hook/other script VM exists without a tool.
-    assert!(state.world.is_empty());
-    assert!(!state.world.has_content());
-    assert!(state.world.content().is_none());
+    // No content VM/scene node and no workspace/hook/other script VM exists without a tool.
+    assert!(state.content().is_none());
+    assert!(state.root_scene.content_id().is_none());
     assert!(
         state
             .logs()
@@ -237,7 +236,7 @@ fn empty_workspace_without_tool_has_no_content_vm_or_ui() {
     write_config(&paths.config, &config_text("Ignored", "#ffffff", 1.0));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.elements().len(), 3);
-    assert!(!rt.state.world.has_content());
+    assert!(rt.state.content().is_none());
     assert_eq!(rt.state.config()["proof"]["label"], "Ignored");
     assert!(
         rt.next_wake().is_some(),
@@ -259,12 +258,12 @@ fn empty_workspace_without_tool_has_no_content_vm_or_ui() {
     // Public mounting helper can mount later without changing the empty invariants before it.
     let tool = proof_dir(&temp);
     assert!(rt.state.mount_content(&tool));
-    assert!(rt.state.world.has_content());
+    assert!(rt.state.content().is_some());
     assert_eq!(rt.state.paths.tool.as_deref(), Some(tool.as_path()));
     rt.frame(1.0 / 60.0);
     assert!(rt.presented("proof.spinner").is_some());
     assert!(rt.state.unmount_content());
-    assert!(rt.state.world.is_empty());
+    assert!(rt.state.content().is_none());
 }
 
 #[test]
@@ -275,9 +274,9 @@ fn proof_mount_lifecycle_render_click_and_exit() {
     write_config(&paths.config, &config_text("Milestone 1", "#4ade80", 4.0));
 
     let state = State::with_paths(paths);
-    assert!(state.world.has_content());
-    assert!(!state.world.is_empty());
-    let content = state.world.content().expect("mounted content");
+    assert!(state.content().is_some());
+    assert!(state.root_scene.content_id().is_some());
+    let content = state.content().expect("mounted content");
     assert_eq!(content.reload_count(), 0);
     assert!(content.error().is_none());
     let logs = state.logs();
@@ -352,7 +351,7 @@ fn proof_mount_lifecycle_render_click_and_exit() {
     // Explicit shutdown logs exit once and returns to the native-only tree.
     let log_handle = rt.state.log_buffer();
     rt.state.shutdown();
-    assert!(rt.state.world.is_empty());
+    assert!(rt.state.content().is_none());
     assert!(!rt.state.unmount_content());
     let logs = rt.state.logs();
     assert_eq!(logs.iter().filter(|l| *l == "proof:exit").count(), 1);
@@ -427,7 +426,6 @@ fn host_camera_moves_proof_content_without_entering_vm() {
     // @app/camera get() narrow snapshot shape.
     let info = rt
         .state
-        .world
         .content()
         .unwrap()
         .query("cameraInfo", [])
@@ -474,7 +472,7 @@ fn host_camera_moves_proof_content_without_entering_vm() {
     // cameraInfo query bumped the script version; consume that render before measuring.
     rt.invalidate();
     rt.frame(1.0 / 60.0);
-    let calls_before = rt.state.world.content().unwrap().vm_calls();
+    let calls_before = rt.state.content().unwrap().vm_calls();
 
     // Plain vertical wheel zooms through the native default policy while the content VM stays
     // out of the loop (camera-only changes hit the content script surface memo).
@@ -502,7 +500,7 @@ fn host_camera_moves_proof_content_without_entering_vm() {
         "press width scales with zoom",
     );
     assert_eq!(
-        rt.state.world.content().unwrap().vm_calls(),
+        rt.state.content().unwrap().vm_calls(),
         calls_before,
         "wheel zoom must hit content script view memo"
     );
@@ -529,7 +527,7 @@ fn host_camera_moves_proof_content_without_entering_vm() {
     let zoomed_rect = presented(&rt, "proof.press");
     assert_rect_close(zoomed_rect, expected_screen_rect(&rt, PRESS_WORLD), 1.0);
     assert_eq!(
-        rt.state.world.content().unwrap().vm_calls(),
+        rt.state.content().unwrap().vm_calls(),
         calls_before,
         "cmd wheel zoom must hit content script view memo"
     );
@@ -556,7 +554,7 @@ fn host_camera_moves_proof_content_without_entering_vm() {
         "pan moves content y",
     );
     assert_eq!(
-        rt.state.world.content().unwrap().vm_calls(),
+        rt.state.content().unwrap().vm_calls(),
         calls_before,
         "shift-wheel pan must hit content script view memo"
     );
@@ -585,7 +583,7 @@ fn host_camera_moves_proof_content_without_entering_vm() {
         "drag moves content y",
     );
     assert_eq!(
-        rt.state.world.content().unwrap().vm_calls(),
+        rt.state.content().unwrap().vm_calls(),
         calls_before,
         "host drag pan must hit script view memo"
     );
@@ -607,7 +605,7 @@ fn host_camera_moves_proof_content_without_entering_vm() {
         0.5,
     );
     assert_eq!(
-        rt.state.world.content().unwrap().vm_calls(),
+        rt.state.content().unwrap().vm_calls(),
         calls_before,
         "camera-only poll must not enter VM"
     );
@@ -740,7 +738,6 @@ module.exports = {
 
     let query_bool = |rt: &Runtime<State>, export: &str| {
         rt.state
-            .world
             .content()
             .unwrap()
             .query(export, [])
@@ -750,7 +747,6 @@ module.exports = {
     };
     let query = |rt: &Runtime<State>, export: &str| {
         rt.state
-            .world
             .content()
             .unwrap()
             .query(export, [])
@@ -878,13 +874,7 @@ module.exports = {
         rt.state.logs().iter().filter(|l| *l == "cfg:ready").count(),
         1
     );
-    let snap = rt
-        .state
-        .world
-        .content()
-        .unwrap()
-        .query("snapshot", [])
-        .unwrap();
+    let snap = rt.state.content().unwrap().query("snapshot", []).unwrap();
     assert_eq!(snap.get("proof").get("label").as_str(), Some("Alpha"));
     assert_eq!(snap.get("n").as_i64(), Some(1));
     assert_eq!(rt.state.config(), json!({"proof":{"label":"Alpha"},"n":1}));
@@ -893,23 +883,17 @@ module.exports = {
     write_config(&paths.config, "{\"proof\":{\"label\":\"Beta\"},\"n\":2}\n");
     rt.frame(1.0 / 60.0);
     assert_eq!(element_text(&rt, "probe.cfg"), "Beta");
-    let fires = rt
-        .state
-        .world
-        .content()
-        .unwrap()
-        .query("fires", [])
-        .unwrap();
+    let fires = rt.state.content().unwrap().query("fires", []).unwrap();
     assert_eq!(fires.as_i64(), Some(1));
-    let seen = rt.state.world.content().unwrap().query("seen", []).unwrap();
+    let seen = rt.state.content().unwrap().query("seen", []).unwrap();
     assert_eq!(
         seen.get("value").get("proof").get("label").as_str(),
         Some("Beta")
     );
     assert_eq!(seen.get("current").get("n").as_i64(), Some(2));
     assert_eq!(rt.state.config(), json!({"proof":{"label":"Beta"},"n":2}));
-    assert_eq!(rt.state.world.content().unwrap().reload_count(), 0);
-    assert_eq!(rt.state.world.content().unwrap().metrics().reloads, 0);
+    assert_eq!(rt.state.content().unwrap().reload_count(), 0);
+    assert_eq!(rt.state.content().unwrap().metrics().reloads, 0);
     assert_eq!(
         rt.state.logs().iter().filter(|l| *l == "cfg:enter").count(),
         1
@@ -926,7 +910,6 @@ module.exports = {
     assert_eq!(rt.state.config(), json!({"proof":{"label":"Beta"},"n":2}));
     assert_eq!(
         rt.state
-            .world
             .content()
             .unwrap()
             .query("fires", [])
@@ -935,12 +918,12 @@ module.exports = {
         Some(1)
     );
     assert_eq!(log_count(&rt, "invalid config"), 1);
-    let calls_before = rt.state.world.content().unwrap().vm_calls();
+    let calls_before = rt.state.content().unwrap().vm_calls();
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
     assert_eq!(log_count(&rt, "invalid config"), 1, "bad text logged once");
-    assert_eq!(rt.state.world.content().unwrap().vm_calls(), calls_before);
-    assert_eq!(rt.state.world.content().unwrap().reload_count(), 0);
+    assert_eq!(rt.state.content().unwrap().vm_calls(), calls_before);
+    assert_eq!(rt.state.content().unwrap().reload_count(), 0);
 
     // Missing file keeps last-good and logs unreadable once; reappearing valid file recovers.
     fs::remove_file(&paths.config).unwrap();
@@ -955,7 +938,6 @@ module.exports = {
     assert_eq!(element_text(&rt, "probe.cfg"), "Gamma");
     assert_eq!(
         rt.state
-            .world
             .content()
             .unwrap()
             .query("fires", [])
@@ -964,8 +946,8 @@ module.exports = {
         Some(2)
     );
     assert_eq!(rt.state.config(), json!({"proof":{"label":"Gamma"}}));
-    assert_eq!(rt.state.world.content().unwrap().reload_count(), 0);
-    assert_eq!(rt.state.world.content().unwrap().metrics().reloads, 0);
+    assert_eq!(rt.state.content().unwrap().reload_count(), 0);
+    assert_eq!(rt.state.content().unwrap().metrics().reloads, 0);
 }
 
 #[test]
@@ -1011,8 +993,8 @@ fn proof_config_changes_label_accent_loop_without_reload() {
         Some(color_hex("#f472b6"))
     );
     assert_eq!(element(&rt, "proof.press").fill, color_hex("#f472b6"));
-    assert_eq!(rt.state.world.content().unwrap().reload_count(), 0);
-    assert_eq!(rt.state.world.content().unwrap().metrics().reloads, 0);
+    assert_eq!(rt.state.content().unwrap().reload_count(), 0);
+    assert_eq!(rt.state.content().unwrap().metrics().reloads, 0);
     assert_eq!(log_count(&rt, "proof:enter"), 1);
     assert_eq!(log_count(&rt, "proof:ready"), 1);
     let phase_a = element(&rt, "proof.spinner")
@@ -1030,7 +1012,6 @@ fn proof_config_changes_label_accent_loop_without_reload() {
     );
     let config_info = rt
         .state
-        .world
         .content()
         .unwrap()
         .query("configInfo", [])
@@ -1050,15 +1031,15 @@ fn proof_config_changes_label_accent_loop_without_reload() {
 
     // Invalid JSON keeps last-good rendered output and does not enter the VM or reload.
     write_config(&paths.config, "{ definitely not json");
-    let calls_before = rt.state.world.content().unwrap().vm_calls();
+    let calls_before = rt.state.content().unwrap().vm_calls();
     rt.frame(1.0 / 60.0);
     assert_eq!(element_text(&rt, "proof.label"), label);
     assert_eq!(element(&rt, "proof.spinner").fill, color_hex("#f472b6"));
     assert_eq!(log_count(&rt, "invalid config"), 1);
-    assert_eq!(rt.state.world.content().unwrap().vm_calls(), calls_before);
+    assert_eq!(rt.state.content().unwrap().vm_calls(), calls_before);
     rt.frame(1.0 / 60.0);
     assert_eq!(log_count(&rt, "invalid config"), 1);
-    assert_eq!(rt.state.world.content().unwrap().reload_count(), 0);
+    assert_eq!(rt.state.content().unwrap().reload_count(), 0);
 
     // Recovery after a valid fix.
     write_config(&paths.config, &config_text("Recovered", "#a78bfa", 1.0));
@@ -1067,7 +1048,7 @@ fn proof_config_changes_label_accent_loop_without_reload() {
     assert!(label.contains("Recovered"), "recovered label: {label}");
     assert!(label.contains("presses 1"));
     assert_eq!(element(&rt, "proof.spinner").fill, color_hex("#a78bfa"));
-    assert_eq!(rt.state.world.content().unwrap().reload_count(), 0);
+    assert_eq!(rt.state.content().unwrap().reload_count(), 0);
     assert_eq!(log_count(&rt, "proof:enter"), 1);
     assert_eq!(log_count(&rt, "proof:ready"), 1);
     click_press(&mut rt);
@@ -1098,7 +1079,7 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
 
     replace_press_text(&tool, "Reloaded", &base_source);
     rt.frame(1.0 / 60.0);
-    let content = rt.state.world.content().unwrap();
+    let content = rt.state.content().unwrap();
     assert_eq!(content.reload_count(), 1);
     assert_eq!(content.metrics().reloads, 1);
     assert!(content.error().is_none());
@@ -1139,7 +1120,7 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
     )
     .unwrap();
     rt.frame(1.0 / 60.0);
-    let content = rt.state.world.content().unwrap();
+    let content = rt.state.content().unwrap();
     assert_eq!(content.reload_count(), 1, "failed reload is not counted");
     assert_eq!(content.metrics().reloads, 1);
     assert!(content.error().is_none(), "old VM stays healthy");
@@ -1164,7 +1145,7 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
         log_len,
         "bad snapshot must not retry/log repeatedly"
     );
-    assert_eq!(rt.state.world.content().unwrap().reload_count(), 1);
+    assert_eq!(rt.state.content().unwrap().reload_count(), 1);
     // The old VM is still live and clickable during the failed state.
     click_press(&mut rt);
     assert!(element_text(&rt, "proof.label").contains("presses 3"));
@@ -1172,7 +1153,7 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
     // Fixing the file reloads and carries the latest hot state (3 presses).
     replace_press_text(&tool, "Fixed", &base_source);
     rt.frame(1.0 / 60.0);
-    let content = rt.state.world.content().unwrap();
+    let content = rt.state.content().unwrap();
     assert_eq!(content.reload_count(), 2);
     assert_eq!(content.metrics().reloads, 2);
     assert!(
@@ -1208,9 +1189,9 @@ fn initial_compile_failure_shows_error_card_and_recovers() {
     let paths = paths_with_tool(&temp, tool.clone());
     write_config(&paths.config, &config_text("Recovery", "#4ade80", 4.0));
     let state = State::with_paths(paths);
-    assert!(state.world.has_content());
+    assert!(state.content().is_some());
     {
-        let content = state.world.content().unwrap();
+        let content = state.content().unwrap();
         assert!(content.error().is_some(), "initial compile error recorded");
         assert_eq!(content.reload_count(), 0);
     }
@@ -1239,7 +1220,7 @@ fn initial_compile_failure_shows_error_card_and_recovers() {
     let proof_source = fs::read_to_string(repo_root().join("scripts/proof/init.js")).unwrap();
     fs::write(tool.join("init.js"), proof_source).unwrap();
     rt.frame(1.0 / 60.0);
-    let content = rt.state.world.content().unwrap();
+    let content = rt.state.content().unwrap();
     assert_eq!(content.reload_count(), 1);
     assert!(content.error().is_none());
     assert!(rt.presented("proof.press").is_some());
@@ -1266,7 +1247,7 @@ fn native_animation_and_idle_poll_frames_do_not_enter_vm() {
             .expect("spinner pose")
             .moving()
     );
-    let calls_before = rt.state.world.content().unwrap().vm_calls();
+    let calls_before = rt.state.content().unwrap().vm_calls();
     let logs_before = rt.state.logs().len();
     for _ in 0..120 {
         rt.frame(1.0 / 120.0);
@@ -1284,7 +1265,7 @@ fn native_animation_and_idle_poll_frames_do_not_enter_vm() {
             .moving()
     );
     assert_eq!(
-        rt.state.world.content().unwrap().vm_calls(),
+        rt.state.content().unwrap().vm_calls(),
         calls_before,
         "idle animation frames and host file polling must not enter script VM"
     );
@@ -1293,7 +1274,7 @@ fn native_animation_and_idle_poll_frames_do_not_enter_vm() {
         logs_before,
         "idle frames log nothing"
     );
-    assert_eq!(rt.state.world.content().unwrap().reload_count(), 0);
+    assert_eq!(rt.state.content().unwrap().reload_count(), 0);
 }
 
 #[test]
@@ -1323,7 +1304,7 @@ fn camera_persists_with_content_and_survives_reload() {
     let restored = State::with_paths(paths.clone());
     assert_eq!(restored.camera.center(), [120.0, -45.0]);
     assert_eq!(restored.camera.zoom(), 1.5);
-    assert!(restored.world.has_content());
+    assert!(restored.content().is_some());
     let mut rt2 = runtime(restored, 960.0, 640.0);
     rt2.frame(0.0);
     assert_rect_close(
@@ -1335,7 +1316,7 @@ fn camera_persists_with_content_and_survives_reload() {
     // Content reload leaves camera and persisted view untouched.
     replace_press_text(&tool, "Persisted", &base_source);
     rt2.frame(1.0 / 60.0);
-    assert_eq!(rt2.state.world.content().unwrap().reload_count(), 1);
+    assert_eq!(rt2.state.content().unwrap().reload_count(), 1);
     assert_eq!(rt2.state.camera.view_transform(), transform);
     assert_eq!(fs::read_to_string(&paths.state).unwrap(), saved_text);
     assert_rect_close(
@@ -1376,7 +1357,7 @@ module.exports = {
     rt.frame(0.0);
     assert_eq!(element_text(&rt, "probe.plain"), "plain");
     {
-        let content = rt.state.world.content().unwrap();
+        let content = rt.state.content().unwrap();
         assert!(
             rt.state
                 .logs()
@@ -1392,7 +1373,7 @@ module.exports = {
         );
     }
     // Explicit unmount queries optional `exit` (also missing); both log views stay clean.
-    let content = rt.state.world.content().unwrap();
+    let content = rt.state.content().unwrap();
     content.unmount();
     assert!(
         rt.state
@@ -1422,7 +1403,7 @@ fn error_card_fits_screen_space_at_default_and_panned_zoomed_camera() {
     let paths = paths_with_tool(&temp, tool);
     write_config(&paths.config, "{}\n");
     let state = State::with_paths(paths);
-    assert!(state.world.content().unwrap().error().is_some());
+    assert!(state.content().unwrap().error().is_some());
     assert!(state.camera.focus_point([640.0, -420.0], Some(2.5)));
     let mut rt = runtime(state, 960.0, 640.0);
     rt.frame(0.0);
@@ -1465,8 +1446,8 @@ module.exports = {
     let paths = paths_with_tool(&temp, tool);
     write_config(&paths.config, "{\"allow\":false}\n");
     let state = State::with_paths(paths.clone());
-    assert!(state.world.content().unwrap().error().is_some());
-    assert_eq!(state.world.content().unwrap().reload_count(), 0);
+    assert!(state.content().unwrap().error().is_some());
+    assert_eq!(state.content().unwrap().reload_count(), 0);
     assert!(state.camera.focus_point([500.0, -300.0], Some(2.0)));
     let mut rt = runtime(state, 960.0, 640.0);
     rt.frame(0.0);
@@ -1485,7 +1466,7 @@ module.exports = {
     click_key(&mut rt, "js-reload");
     rt.frame(1.0 / 60.0);
 
-    let content = rt.state.world.content().unwrap();
+    let content = rt.state.content().unwrap();
     assert!(content.error().is_none());
     assert_eq!(content.metrics().reloads, 1);
     assert_eq!(content.reload_count(), 1);
@@ -1511,7 +1492,7 @@ module.exports = {
     }
     assert_eq!(log_count(&rt, "card:enter"), 1);
     assert_eq!(log_count(&rt, "card:ready"), 1);
-    assert_eq!(rt.state.world.content().unwrap().reload_count(), 1);
+    assert_eq!(rt.state.content().unwrap().reload_count(), 1);
 
     rt.state.unmount_content();
     assert_eq!(log_count(&rt, "card:exit"), 1);
@@ -1540,7 +1521,7 @@ module.exports = {
     let paths = paths_with_tool(&temp, tool);
     write_config(&paths.config, "{}\n");
     let state = State::with_paths(paths.clone());
-    assert!(state.world.content().unwrap().error().is_none());
+    assert!(state.content().unwrap().error().is_none());
     assert!(state.camera.focus_point([-400.0, 250.0], Some(1.75)));
     let mut rt = runtime(state, 960.0, 640.0);
     rt.frame(0.0);
@@ -1548,8 +1529,8 @@ module.exports = {
     assert_eq!(log_count(&rt, "rerender:enter"), 1);
     assert_eq!(log_count(&rt, "rerender:ready"), 1);
     assert_eq!(log_count(&rt, "rerender:exit"), 0);
-    assert_eq!(rt.state.world.content().unwrap().reload_count(), 0);
-    assert_eq!(rt.state.world.content().unwrap().error().is_some(), false);
+    assert_eq!(rt.state.content().unwrap().reload_count(), 0);
+    assert_eq!(rt.state.content().unwrap().error().is_some(), false);
 
     assert!(rt.state.camera.reset());
     rt.invalidate();
@@ -1561,7 +1542,7 @@ module.exports = {
     click_key(&mut rt, "js-reload");
     rt.frame(1.0 / 60.0);
 
-    let content = rt.state.world.content().unwrap();
+    let content = rt.state.content().unwrap();
     assert!(content.error().is_none());
     assert_eq!(content.metrics().reloads, 1);
     assert_eq!(content.reload_count(), 1);
@@ -1607,7 +1588,7 @@ module.exports = {
             .iter()
             .any(|line| line.contains("healthy render noise"))
     );
-    assert!(!rt.state.world.content().unwrap().surface_is_error());
+    assert!(!rt.state.content().unwrap().surface_is_error());
     assert!(
         !rt.elements()
             .iter()
@@ -1622,11 +1603,11 @@ module.exports = {
 
     // Camera-only frames hit the script surface memo; error classification must stay false
     // and the content must follow the camera rather than sticking in screen space.
-    let calls_before = rt.state.world.content().unwrap().vm_calls();
+    let calls_before = rt.state.content().unwrap().vm_calls();
     rt.wheel_event(WheelEvent::new(0.0, -30.0).at(480.0, 320.0));
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.world.content().unwrap().vm_calls(), calls_before);
-    assert!(!rt.state.world.content().unwrap().surface_is_error());
+    assert_eq!(rt.state.content().unwrap().vm_calls(), calls_before);
+    assert!(!rt.state.content().unwrap().surface_is_error());
     let expected = expected_screen_rect(&rt, [10.0, 20.0, 40.0, 20.0]);
     assert_rect_close(presented(&rt, "probe.console"), expected, 0.5);
     assert!(
@@ -1672,7 +1653,7 @@ module.exports = {
     rt.frame(0.0);
 
     assert!(rt.state.logs().iter().any(|line| line.contains("row boom")));
-    assert!(!rt.state.world.content().unwrap().surface_is_error());
+    assert!(!rt.state.content().unwrap().surface_is_error());
     assert!(
         !rt.elements()
             .iter()
@@ -1714,7 +1695,7 @@ module.exports = {
         rt.invalidate();
         rt.frame(0.0);
     }
-    let content = rt.state.world.content().unwrap();
+    let content = rt.state.content().unwrap();
     assert!(
         content.surface_is_error(),
         "repeated errors must remain classified"
@@ -1785,7 +1766,7 @@ module.exports = {
     );
     assert_eq!(log_count(&rt, "order:enter"), 1);
     assert_eq!(log_count(&rt, "order:ready"), 1);
-    assert_eq!(rt.state.world.content().unwrap().reload_count(), 1);
+    assert_eq!(rt.state.content().unwrap().reload_count(), 1);
     assert_eq!(element_text(&rt, "probe.ordered"), "ordered");
 }
 
