@@ -18,26 +18,7 @@ impl TempDir {
         ));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create temp test dir");
-        let temp = Self { path };
-        temp.install_default_workspace();
-        temp
-    }
-
-    /// Copy the repository default workspace controller into this isolated temp root so tests
-    /// always load a live controller without depending on or mutating repo files.
-    fn install_default_workspace(&self) {
-        let source = hippocompass_host::paths::repo_root()
-            .join("scripts")
-            .join("workspace")
-            .join("init.js");
-        let dir = self.path.join("scripts").join("workspace");
-        std::fs::create_dir_all(&dir).expect("create temp workspace controller dir");
-        std::fs::copy(&source, dir.join("init.js")).unwrap_or_else(|error| {
-            panic!(
-                "copy default workspace controller source {}: {error}",
-                source.display()
-            )
-        });
+        Self { path }
     }
 
     #[allow(dead_code)]
@@ -50,7 +31,6 @@ impl TempDir {
             config: self.path.join("config.json"),
             state: self.path.join("state").join("workspace-view.json"),
             tool: None,
-            workspace: self.path.join("scripts").join("workspace"),
         }
     }
 }

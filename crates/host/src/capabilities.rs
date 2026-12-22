@@ -12,20 +12,12 @@
 //! - `@app/config`: `get()` (current JSON snapshot) and the `changed` host signal fired by
 //!   the host on valid config edits. No setters.
 //!
-//! The default workspace controller additionally receives the controller-only module:
-//! - `@app/input`: `events`, a host signal (`workspace-input`) fired by the native view with
-//!   raw viewport input payloads. `Script::fire` skips VM entry/data conversion when no
-//!   listener is connected. `Connect`/`Once` wrap listener callbacks so a synchronous listener
-//!   exception is recorded as actual dispatch failure (while still rethrowing so Rune logs it
-//!   via `on_log`); normal returns, including error-level `console.error` calls, are not
-//!   failures. Content units never receive this module.
+//! Content units never receive raw viewport input; workspace wheel input is native host code
+//! (see `input::apply_wheel_default`).
 
-use std::cell::Cell;
 use std::rc::Rc;
 
-use rune_psychoscript::{
-    Data, DirectArgs, FnHandle, Host, HostCtx, JsError, JsResult, Val, ValHandle,
-};
+use rune_psychoscript::{Data, DirectArgs, Host, JsResult, Val};
 
 use crate::camera::{CameraHandle, Rect};
 use crate::config::ConfigStore;
@@ -36,10 +28,6 @@ pub const CAMERA_MODULE: &str = "@app/camera";
 pub const CONFIG_MODULE: &str = "@app/config";
 /// Host signal fired into mounted content when config.json changes to valid JSON.
 pub const CONFIG_CHANGED_SIGNAL: &str = "config-changed";
-/// Capability module name for raw workspace-controller input events.
-pub const INPUT_MODULE: &str = "@app/input";
-/// Host signal name for raw viewport input delivered to the workspace controller.
-pub const INPUT_SIGNAL: &str = "workspace-input";
 
 /// Register `@app/camera` and `@app/config` for one mounted content VM boot.
 pub(crate) fn register(
@@ -48,21 +36,6 @@ pub(crate) fn register(
     config: &Rc<ConfigStore>,
 ) -> JsResult<()> {
     register_camera_and_config(host, camera, config)
-}
-
-/// Register `@app/camera`, `@app/config`, and the controller-only `@app/input` module for one
-/// workspace-controller VM boot. Mounted content units keep the narrower `register` set.
-pub(crate) fn register_workspace(
-    host: &mut Host<'_>,
-    camera: &Rc<CameraHandle>,
-    config: &Rc<ConfigStore>,
-    input_failure: Rc<Cell<bool>>,
-) -> JsResult<()> {
-    register_camera_and_config(host, camera, config)?;
-    let input_signal = host.signal(INPUT_SIGNAL)?;
-    let input_module = build_input_module(host, input_signal, input_failure)?;
-    host.register_module(INPUT_MODULE, input_module);
-    Ok(())
 }
 
 fn register_camera_and_config(
@@ -76,82 +49,6 @@ fn register_camera_and_config(
     host.register_module(CAMERA_MODULE, camera_module);
     host.register_module(CONFIG_MODULE, config_module);
     Ok(())
-}
-
-fn build_input_module(
-    host: &mut Host<'_>,
-    events_signal: Val,
-    input_failure: Rc<Cell<bool>>,
-) -> JsResult<Val> {
-    let ctx = host.ctx();
-    let module = ctx.new_object(1);
-    let signal_handle = ctx.pin_val(events_signal);
-    let connect = ctx
-        .obj_get_str(events_signal, "Connect")
-        .and_then(|value| ctx.pin_fn(value))
-        .ok_or_else(|| JsError::runtime("@app/input host signal has no Connect"))?;
-    let once = ctx
-        .obj_get_str(events_signal, "Once")
-        .and_then(|value| ctx.pin_fn(value))
-        .ok_or_else(|| JsError::runtime("@app/input host signal has no Once"))?;
-
-    let connect_failure = Rc::clone(&input_failure);
-    let connect_wrapper = ctx.new_local_fn("Connect", move |ctx, args: DirectArgs<'_>| {
-        wrapped_subscribe(
-            ctx,
-            connect,
-            signal_handle,
-            args,
-            Rc::clone(&connect_failure),
-        )
-    });
-    ctx.obj_set_str(events_signal, "Connect", connect_wrapper);
-
-    let once_wrapper = ctx.new_local_fn("Once", move |ctx, args: DirectArgs<'_>| {
-        wrapped_subscribe(ctx, once, signal_handle, args, Rc::clone(&input_failure))
-    });
-    ctx.obj_set_str(events_signal, "Once", once_wrapper);
-
-    ctx.obj_set_str(module, "events", events_signal);
-    Ok(module)
-}
-
-/// Subscribe a listener through the original host signal subscription function, wrapping
-/// synchronous callback exceptions so `WorkspaceController::dispatch_input` can tell an actual
-/// listener failure from a normal return (including a listener that logs an error). The wrapper
-/// rethrows the original exception so Rune reports it through `on_log`.
-fn wrapped_subscribe(
-    ctx: &mut HostCtx<'_>,
-    subscribe: FnHandle,
-    signal: ValHandle,
-    args: DirectArgs<'_>,
-    input_failure: Rc<Cell<bool>>,
-) -> Result<Val, Val> {
-    let callback = args.get(0);
-    if !ctx.is_fn(callback) {
-        // Delegate invalid subscriptions so the host signal raises its standard error.
-        let sig = ctx.get_val(signal);
-        let subscribe = ctx.get_fn(subscribe);
-        return ctx.call_fn_val(subscribe, sig, &[callback]);
-    }
-    let callback_handle = ctx.pin_val(callback);
-    let wrapped = ctx.new_local_fn("inputListener", move |ctx, args: DirectArgs<'_>| {
-        let cb = ctx.get_val(callback_handle);
-        let mut call_args = Vec::with_capacity(args.len());
-        for index in 0..args.len() {
-            call_args.push(args.get(index));
-        }
-        match ctx.call_fn_val(cb, args.this(), &call_args) {
-            Ok(value) => Ok(value),
-            Err(error) => {
-                input_failure.set(true);
-                Err(error)
-            }
-        }
-    });
-    let sig = ctx.get_val(signal);
-    let subscribe = ctx.get_fn(subscribe);
-    ctx.call_fn_val(subscribe, sig, &[wrapped])
 }
 
 fn build_camera_module(host: &mut Host<'_>, camera: Rc<CameraHandle>) -> Val {

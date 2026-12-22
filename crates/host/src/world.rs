@@ -5,9 +5,9 @@
 //!
 //! `World` is the host-owned runtime record referenced by `EditorScene` by id rather than
 //! owned by it. In Milestone 1 it may optionally hold one mounted content unit (a hosted
-//! PsychoScript VM); with no tool mounted it stays empty (no content VM) while the separate
-//! default invisible workspace controller owns wheel policy, and the native view emits only the
-//! viewport, background, and grid layers.
+//! PsychoScript VM); with no tool mounted it stays empty (no content VM), native wheel input
+//! drives the camera directly, and the native view emits only the viewport, background, and
+//! grid layers.
 
 use std::fmt;
 

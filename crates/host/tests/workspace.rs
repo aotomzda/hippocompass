@@ -338,16 +338,15 @@ fn grid_pans_and_zooms_with_camera_and_background_stays_screen_space() {
 }
 
 #[test]
-fn default_wheel_controller_and_native_magnify_drive_camera_and_redraw() {
+fn native_wheel_default_and_magnify_drive_camera_and_redraw() {
     let temp = TempDir::new("wheel");
     let paths = temp.paths();
     let store = ViewStore::new(paths.state.clone());
     let state = State::with_paths(paths);
     let mut rt = Runtime::new(state, view, (960.0, 640.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let calls_before = rt.state.workspace.vm_calls();
 
-    // Plain vertical wheel zooms at the cursor through the default script controller.
+    // Plain vertical wheel zooms at the cursor through the native default policy.
     let commits = rt.stats.commits;
     let cursor = [640.0, 220.0];
     let before = rt.state.camera.view_transform();
@@ -375,10 +374,9 @@ fn default_wheel_controller_and_native_magnify_drive_camera_and_redraw() {
         "plain wheel anchor y",
     );
     assert!(rt.stats.commits > commits, "wheel zoom commits/redraws");
-    assert_eq!(
-        rt.state.workspace.vm_calls(),
-        calls_before + 1,
-        "wheel event enters the workspace controller VM once"
+    assert!(
+        rt.state.world.is_empty(),
+        "native wheel input creates no content VM"
     );
     assert_close(
         store.load().zoom,
@@ -442,11 +440,6 @@ fn default_wheel_controller_and_native_magnify_drive_camera_and_redraw() {
     let world_after = after.viewport_to_world(cursor);
     assert_close(world_after[0], world_before[0], 1e-2, "ctrl-wheel anchor x");
     assert_close(world_after[1], world_before[1], 1e-2, "ctrl-wheel anchor y");
-    assert_eq!(
-        rt.state.workspace.vm_calls(),
-        calls_before + 4,
-        "each wheel event enters the controller once"
-    );
 
     // Shift/Alt wheel pans instead of zooming.
     let before = rt.state.camera.view_transform();
@@ -508,8 +501,7 @@ fn default_wheel_controller_and_native_magnify_drive_camera_and_redraw() {
         "precise wheel pans y",
     );
 
-    // Trackpad/touch pinch reaches on_magnify (native, not the controller) and zooms at the pointer.
-    let controller_calls = rt.state.workspace.vm_calls();
+    // Trackpad/touch pinch reaches on_magnify (native) and zooms at the pointer.
     let before = rt.state.camera.view_transform();
     let cursor = [300.0, 420.0];
     let world_before = before.viewport_to_world(cursor);
@@ -539,13 +531,12 @@ fn default_wheel_controller_and_native_magnify_drive_camera_and_redraw() {
     let world_after = after.viewport_to_world(cursor);
     assert_close(world_after[0], world_before[0], 1e-2, "magnify anchor x");
     assert_close(world_after[1], world_before[1], 1e-2, "magnify anchor y");
-    assert_eq!(
-        rt.state.workspace.vm_calls(),
-        controller_calls,
-        "magnify remains native input outside the controller"
+    assert!(
+        rt.state.world.is_empty(),
+        "native magnify input creates no content VM"
     );
 
-    // Native input never adds visible UI elements and the controller never renders.
+    // Native input never adds visible UI elements.
     assert_eq!(rt.elements().len(), 3);
     assert_eq!(
         rt.elements()
@@ -573,7 +564,7 @@ fn repeated_equal_opposite_wheel_pairs_cancel_without_drift() {
     let start_center = start.center();
     let start_world_anchor = start.viewport_to_world(cursor);
 
-    // Equal opposite wheel pairs must cancel through the default workspace controller. The old
+    // Equal opposite wheel pairs must cancel through the native default wheel policy. The old
     // linear factor drifted by (1 + a)(1 - a) = 0.96 per +40/-40 pair, losing most zoom quickly.
     for _ in 0..32 {
         rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]));
@@ -840,9 +831,9 @@ fn continuous_input_coalesces_view_persistence_and_gesture_end_flushes() {
     assert_close(after_drag.center_y, 5.0, 1e-3, "drag end persists y");
     assert_eq!(after_drag.zoom, 2.0);
 
-    // Several script-driven wheel zoom events queued in one frame are dispatched together and
-    // coalesce into one final persisted state after the frame; each controller @app/camera
-    // command defers during input dispatch and the frame writes once.
+    // Several wheel zoom events queued in one frame run together under the native default wheel
+    // policy and coalesce into one final persisted state after the frame; continuous-input scope
+    // defers writes until the frame flush.
     let before_wheel_frame = std::fs::read_to_string(&paths.state).unwrap();
     let zoom_before_wheel = rt.state.camera.zoom();
     for _ in 0..3 {
@@ -905,7 +896,7 @@ fn continuous_input_coalesces_view_persistence_and_gesture_end_flushes() {
     rt.frame(1.0 / 60.0);
     assert!(
         !rt.state.camera.has_pending_persist(),
-        "wheel Ended flushes pending script state"
+        "wheel Ended flushes pending view state"
     );
     assert_close(
         rt.state.camera.zoom(),
