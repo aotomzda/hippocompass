@@ -5,7 +5,7 @@ Status of the thin Rune host experiment on `exp/thin-host`. Checked items are im
 ## Milestone 1 — done
 
 - [x] Native shell/window spec (`Hippocompass`, default `960x640`) with clipped full-window viewport.
-- [x] Host camera service: state, transforms, zoom-at-cursor, magnify zoom, primary drag pan, fit/focus/reset, clamping, immediate transform, plain-file view persistence; continuous-input scope so hook/native camera commands coalesce during input.
+- [x] Host camera service: state, transforms, zoom-at-cursor, magnify zoom, mouse middle-button hold-drag pan (primary drag reserved for content/interaction; right/secondary, other buttons, and touch/stylus/pen drags do not pan), fit/focus/reset, clamping, immediate transform, plain-file view persistence; continuous-input scope so hook/native camera commands coalesce during input.
 - [x] Adaptive world-aligned grid drawn in screen space; camera-independent screen-space background.
 - [x] Host-owned `World` record referenced by `EditorScene` (not a node); `WorldSpace` as coordinate convention only.
 - [x] Native default wheel policy promoted to native Rust as the single authoritative implementation (`input::apply_wheel_default` / `wheel_zoom_factor` in `crates/host/src/input.rs`, dispatched via `InputPipeline::dispatch_wheel` / `view::on_wheel` inside `CameraHandle::with_continuous_input`): plain vertical wheel zooms at cursor with a symmetric exponential factor so equal opposite deltas cancel; touch/precise scroll, Shift/Alt, horizontal-dominant scroll pan; clamps, non-finite sanitization, canonical transform anchoring, persistence.
@@ -17,8 +17,8 @@ Status of the thin Rune host experiment on `exp/thin-host`. Checked items are im
 - [x] Generic live config file reload (`config.json`, `HIPPOCOMPASS_CONFIG`) with last-good fallback; `@app/config` read-only `get()` + `changed` signal for mounted content and hook listeners.
 - [x] Narrow capabilities: `@app/camera` (`get`, `panBy`, `zoomAt`, `focusBounds`, `focusPoint`, `reset`) for content and hooks; `@app/config` read-only; `@app/input` retired and never registered.
 - [x] M1 lifecycle subset for content: construct/top-level, optional `saveHotState`/`loadHotState`, host-invoked optional `enter`/`ready` via `Script::query`, per-frame `Script::poll`, `exit` on unmount/shutdown; missing hooks are quiet no-ops. Hook units share construct/top-level + polled tasks/timers and source reload, with no host lifecycle calls or error card.
-- [x] In-process test coverage (`cargo test -p hippocompass-host`), Rune headless verification workflow (`--tree`, `--snap`, `--script`), and isolated prebuilt-host fast checks (`scripts/dev/fast-content-check.py`: 11 content/native-wheel/hook scenarios with temp proof copy, per-scenario temp hooks root via `HIPPOCOMPASS_HOOKS`, isolated config/state, and live temp hook-source reload; never invoking Cargo).
-- [x] M1 documentation (`README.md`, `AGENTS.md`, `docs/`) updated for native wheel default, archive, optional input hooks, and the new empty-workspace invariant.
+- [x] In-process test coverage (`cargo test -p hippocompass-host`), Rune headless verification workflow (`--tree`, `--snap`, `--script`), and isolated prebuilt-host fast checks (`scripts/dev/fast-content-check.py`: 12 content/native-wheel/middle-drag-pan/hook scenarios with temp proof copy, per-scenario temp hooks root via `HIPPOCOMPASS_HOOKS`, isolated config/state, and live temp hook-source reload; never invoking Cargo).
+- [x] M1 documentation (`README.md`, `AGENTS.md`, `docs/`) updated for native wheel default, native middle-button pan drag, archive, optional input hooks, and the new empty-workspace invariant.
 
 ## Proposed next increment (not implemented): generic node/unit tree in `World`
 

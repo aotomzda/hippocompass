@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast isolated headless checks for Hippocompass content, native wheel default, and direct input hooks.
+"""Fast isolated headless checks for Hippocompass content, native input, and direct input hooks.
 
 Uses an already built host binary plus Rune's headless tooling flags. It never
 invokes Cargo, builds Rust, or touches the repository or user config/state: each
@@ -7,9 +7,10 @@ scenario runs in a fresh temporary workspace under a TemporaryDirectory with
 copied proof content, isolated temp config and state, and (for hook scenarios) a
 temp hooks root selected via HIPPOCOMPASS_HOOKS.
 
-Hook scenarios write temp hook units and can edit the temp hook source to prove
-live source reload without rebuilding the host. Native and content scenarios
-mount no hooks.
+Content scenarios mount proof content; native scenarios (wheel default and mouse
+middle-button drag pan) mount no tool or hooks; hook scenarios write temp hook
+units and can edit the temp hook source to prove live source reload without
+rebuilding the host.
 """
 
 from __future__ import annotations
@@ -912,6 +913,51 @@ def scenario_native_wheel_cancel(host_bin: Path, ws_root: Path) -> None:
     )
 
 
+def scenario_native_middle_drag_pan(host_bin: Path, ws_root: Path) -> None:
+    ws = create_workspace(
+        ws_root, label="Native middle drag pan", accent="#38bdf8", spin_seconds=7
+    )
+    write_json_file(
+        ws.events,
+        [
+            # Primary drag: reserved for content/interaction, must not pan. Use a
+            # different delta than the middle drag so a primary-pans regression cannot
+            # alias to the expected center.
+            {"t": 0.05, "type": "down", "button": "primary", "x": 480, "y": 320},
+            {"t": 0.08, "type": "move", "x": 540, "y": 390},
+            {"t": 0.10, "type": "up", "button": "primary", "x": 540, "y": 390},
+            # Middle click without movement: must be a no-op.
+            {"t": 0.15, "type": "down", "button": "middle", "x": 300, "y": 200},
+            {"t": 0.18, "type": "up", "button": "middle", "x": 300, "y": 200},
+            # Middle-button hold-drag dx=40, dy=30: pans to (-40, -30) at zoom 1.
+            {"t": 0.22, "type": "down", "button": "middle", "x": 480, "y": 320},
+            {"t": 0.25, "type": "move", "x": 520, "y": 350},
+            {"t": 0.28, "type": "up", "button": "middle", "x": 520, "y": 350},
+            # No-button move after release: must not pan.
+            {"t": 0.32, "type": "move", "x": 600, "y": 420},
+        ],
+        ws.root,
+    )
+    run_static(
+        host_bin,
+        ws,
+        ["--script", str(ws.events), "--tree", str(ws.tree)],
+        "native-middle-drag-pan",
+    )
+    checker = empty_tree_checker(ws.tree, "native-middle-drag-pan")
+    raise_if_failures([checker])
+    state = load_state(ws.state, "native-middle-drag-pan")
+    expect_close(
+        "native-middle-drag-pan: persisted zoom", 1.0, state["zoom"], 1e-4
+    )
+    expect_close(
+        "native-middle-drag-pan: persisted center[0]", -40.0, state["center"][0], 1e-3
+    )
+    expect_close(
+        "native-middle-drag-pan: persisted center[1]", -30.0, state["center"][1], 1e-3
+    )
+
+
 def scenario_hook_pass_through(host_bin: Path, ws_root: Path) -> None:
     ws = create_workspace(
         ws_root,
@@ -1153,6 +1199,11 @@ SCENARIOS = [
         scenario_native_wheel_cancel,
     ),
     (
+        "native-middle-drag-pan",
+        "middle-button hold-drag pans and persists; primary drag, middle click, and post-release move do not pan",
+        scenario_native_middle_drag_pan,
+    ),
+    (
         "hook-pass-through",
         "pass-through wheel hook lets native default run once and persists state",
         scenario_hook_pass_through,
@@ -1185,8 +1236,8 @@ def parse_args(argv=None):
         prog="fast-content-check.py",
         description=(
             "Fast isolated headless checks for Hippocompass content, native wheel default, "
-            "and direct input hooks using a prebuilt host binary. Never invokes Cargo or "
-            "builds Rust."
+            "native middle-button drag pan, and direct input hooks using a prebuilt host "
+            "binary. Never invokes Cargo or builds Rust."
         ),
         epilog=(
             "Host binary resolution: non-empty HIPPOCOMPASS_HOST_BIN (relative paths "

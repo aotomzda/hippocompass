@@ -20,7 +20,7 @@ Only `scripts/proof` provides proof content. The host and CLI never load a tool 
 cargo run -p hippocompass-host
 ```
 
-The tree is exactly `editor.viewport` containing `editor.background` and `editor.grid`; `World` is empty and there is no content VM, hook VM, content layer, panel, toolbar, HUD, or overlay. No tool and no hooks root are configured by default (`Paths.tool == None`, `Paths.hooks == None`), so no script VM exists and no hook directory is scanned. Native wheel input still drives the camera through the native default policy.
+The tree is exactly `editor.viewport` containing `editor.background` and `editor.grid`; `World` is empty and there is no content VM, hook VM, content layer, panel, toolbar, HUD, or overlay. No tool and no hooks root are configured by default (`Paths.tool == None`, `Paths.hooks == None`), so no script VM exists and no hook directory is scanned. Native wheel input still drives the camera through the native default policy, and mouse middle-button hold-drag pans natively.
 
 ### Mount the proof content unit
 
@@ -30,7 +30,7 @@ cargo run -p hippocompass-host -- --tool scripts/proof
 HIPPOCOMPASS_TOOL=scripts/proof cargo run -p hippocompass-host
 ```
 
-`--tool DIR` and `--tool=DIR` are accepted (explicit CLI wins over `HIPPOCOMPASS_TOOL=`; empty env values are ignored). Host/CLI mounting is always explicit; only the opt-in dev desktop wrapper below defaults to proof content when present. Plain vertical wheel zooms at the cursor (negative `dy` zooms out, positive zooms in); trackpad/touch or precise scroll, Shift/Alt-modified wheel, and horizontal-dominant wheel pan; Ctrl/Cmd plain vertical wheel still zooms at the pointer; trackpad magnify/pinch zooms at the pointer; primary drag pans. If an optional hooks root is mounted, hook units run first and the native default applies only when no hook consumes the event. The proof card has a **Press proof** button that increments its counter, a native spinning accent tile, and a label configured by `config.json`.
+`--tool DIR` and `--tool=DIR` are accepted (explicit CLI wins over `HIPPOCOMPASS_TOOL=`; empty env values are ignored). Host/CLI mounting is always explicit; only the opt-in dev desktop wrapper below defaults to proof content when present. Plain vertical wheel zooms at the cursor (negative `dy` zooms out, positive zooms in); trackpad/touch or precise scroll, Shift/Alt-modified wheel, and horizontal-dominant wheel pan; Ctrl/Cmd plain vertical wheel still zooms at the pointer; trackpad magnify/pinch zooms at the pointer; mouse middle-button press/hold-drag pans (middle click without movement is a no-op; cancel/Escape restores the start center). Primary drag is reserved for content/interaction; right/secondary and other mouse buttons, and touch/stylus/pen drags, do not pan. If an optional hooks root is mounted, hook units run first and the native default applies only when no hook consumes the event. The proof card has a **Press proof** button that increments its counter, a native spinning accent tile, and a label configured by `config.json`.
 
 ### Hot reload
 
@@ -95,7 +95,7 @@ A valid change updates the label, accent color, and native spin loop immediately
 
 Default location: `state/workspace-view.json` at the repository root (gitignored). It stores only the schema version, camera center, and zoom (`{"schema_version":1,"center":[x,y],"zoom":z}`); viewport size is runtime-only and never persisted. Override with `HIPPOCOMPASS_STATE`.
 
-Discrete camera commands persist immediately; continuous input (wheel through hooks or the native default, magnify, drag) coalesces writes and flushes at frame/gesture end (drag Up and wheel `Ended` flush). Camera commands issued through `@app/camera` during wheel input dispatch are wrapped in the continuous-input scope and coalesced; direct `@app/camera` commands outside input persist immediately. Writes go through a sibling temp file and rename. A missing state file falls back silently to center `(0, 0)`, zoom `1`; unreadable or invalid state falls back to the same defaults with a stderr notice.
+Discrete camera commands persist immediately; continuous input (wheel through hooks or the native default, magnify, middle-button pan drag) coalesces writes and flushes at frame/gesture end (middle-button pan drag Up and wheel `Ended` flush; a cancelled/Escape drag restores the start center and flushes it). Camera commands issued through `@app/camera` during wheel input dispatch are wrapped in the continuous-input scope and coalesced; direct `@app/camera` commands outside input persist immediately. Writes go through a sibling temp file and rename. A missing state file falls back silently to center `(0, 0)`, zoom `1`; unreadable or invalid state falls back to the same defaults with a stderr notice.
 
 ## Launch from the desktop (dev)
 
@@ -149,18 +149,18 @@ Notes:
 - `--tool DIR`/`--tool=DIR` and `--hooks DIR`/`--hooks=DIR` are passed through as host extra args and can appear alongside Rune flags; CLI `--tool`/`--hooks` take precedence over `HIPPOCOMPASS_TOOL`/`HIPPOCOMPASS_HOOKS`. Run `cargo run -p hippocompass-host -- --help` for Rune's flag list.
 - Default config/state paths resolve from the repository root (via the crate manifest location); relative `--tool scripts/proof` and `--hooks` paths resolve from your current working directory, so run from the repo root as shown.
 
-### Fast content, native-wheel, and hook checks (prebuilt host)
+### Fast content, native-wheel, native-drag, and hook checks (prebuilt host)
 
 After building the host once (`cargo build -p hippocompass-host`), run the isolated checks without invoking Cargo again:
 
 ```bash
-python3 scripts/dev/fast-content-check.py              # all 11 scenarios
+python3 scripts/dev/fast-content-check.py              # all 12 scenarios
 python3 scripts/dev/fast-content-check.py --list       # names/descriptions, no binary needed
 python3 scripts/dev/fast-content-check.py baseline press
-python3 scripts/dev/fast-content-check.py native-wheel-zoom hook-handles hook-reload
+python3 scripts/dev/fast-content-check.py native-wheel-zoom native-middle-drag-pan hook-handles hook-reload
 ```
 
-The stdlib-only Python 3 harness runs `baseline`, `press`, `config-reload`, `source-reload`, `native-wheel-zoom`, `native-wheel-cancel`, `hook-pass-through`, `hook-handles`, `hook-stateful`, `hook-error-consumes`, and `hook-reload` in fresh temporary workspaces (copied proof content, temp `config.json` and `HIPPOCOMPASS_STATE`, and a per-scenario temp hooks root via `HIPPOCOMPASS_HOOKS` for hook scenarios; it never touches repository or user config/state and clears inherited `HIPPOCOMPASS_TOOL`/`HIPPOCOMPASS_HOOKS`). It never invokes Cargo or builds Rust. It resolves the prebuilt binary from non-empty `HIPPOCOMPASS_HOST_BIN` (relative paths from the invocation directory), else `$CARGO_TARGET_DIR/debug/hippocompass-host` (relative `CARGO_TARGET_DIR` resolves from the repository root), else `<repo-root>/target/debug/hippocompass-host`; custom target triples need `HIPPOCOMPASS_HOST_BIN`. Pass scenario names to run a subset. Content scenarios mount no hooks and cover baseline rendering, press taps, live config reload, and live source reload. Native scenarios mount no tool or hooks and cover plain-wheel zoom-at-cursor with persisted state and equal opposite wheel cancellation with no drift. Hook scenarios mount one temp hook unit and cover pass-through to the native default, handled direct camera zoom skipping the default, stateful pass-then-handle dispatch, error-after-mutation consuming the event without default double-application, and editing the temp hook source live (with proof content mounted) to prove hook source reload and changed wheel handling without rebuilding the host.
+The stdlib-only Python 3 harness runs `baseline`, `press`, `config-reload`, `source-reload`, `native-wheel-zoom`, `native-wheel-cancel`, `native-middle-drag-pan`, `hook-pass-through`, `hook-handles`, `hook-stateful`, `hook-error-consumes`, and `hook-reload` in fresh temporary workspaces (copied proof content, temp `config.json` and `HIPPOCOMPASS_STATE`, and a per-scenario temp hooks root via `HIPPOCOMPASS_HOOKS` for hook scenarios; it never touches repository or user config/state and clears inherited `HIPPOCOMPASS_TOOL`/`HIPPOCOMPASS_HOOKS`). It never invokes Cargo or builds Rust. It resolves the prebuilt binary from non-empty `HIPPOCOMPASS_HOST_BIN` (relative paths from the invocation directory), else `$CARGO_TARGET_DIR/debug/hippocompass-host` (relative `CARGO_TARGET_DIR` resolves from the repository root), else `<repo-root>/target/debug/hippocompass-host`; custom target triples need `HIPPOCOMPASS_HOST_BIN`. Pass scenario names to run a subset. Content scenarios mount no hooks and cover baseline rendering, press taps, live config reload, and live source reload. Native scenarios mount no tool or hooks and cover plain-wheel zoom-at-cursor with persisted state, equal opposite wheel cancellation with no drift, and mouse middle-button hold-drag panning with persisted state while primary drag, middle click without movement, and post-release no-button moves do not pan. Hook scenarios mount one temp hook unit and cover pass-through to the native default, handled direct camera zoom skipping the default, stateful pass-then-handle dispatch, error-after-mutation consuming the event without default double-application, and editing the temp hook source live (with proof content mounted) to prove hook source reload and changed wheel handling without rebuilding the host.
 
 ## Documentation
 

@@ -21,6 +21,11 @@ Wheel policy is native Rust in `crates/host/src/input.rs`:
 - `InputPipeline::dispatch_wheel` (`input_hooks.rs`) runs active direct hooks first and calls `apply_wheel_default` once when no hook consumes the event, with the whole dispatch wrapped in `camera.with_continuous_input`. `view::on_wheel` calls `state.input.dispatch_wheel(&state.camera, &event)`, requests `tx.instant()` on camera change, and calls `camera.flush()` on `GesturePhase::Ended`.
 - No script VM, source directory, disk load, controller lifecycle, or duplicate fallback is involved in the native default.
 
+## Native input gestures
+
+- Native mouse middle-button hold-drag pans the camera: the viewport opts into `PointerButton::Middle`; the handler requires `tx.button() == PointerButton::Middle`, `!drag.touch()`, and `drag.pointer_kind() == PointerKind::Mouse`; press captures the start center, movement pans, and release ends the drag and flushes pending view persistence. Middle click without movement is a no-op; Rune holds pointer capture across leave/cancel, and cancel/Escape restores and persists the start center. Primary drags are reserved for content/interaction; right/secondary and other mouse buttons, and touch/stylus/pen drags, do not pan.
+- Pinch magnify (host-side, `1 + delta` at the pointer) and wheel input through the native default or direct hooks are likewise host-side native behaviors, not new script APIs. Scripts only see the existing `@app/camera` commands; mounted content never receives raw input and input hooks receive only wheel `handleInput(event)`.
+
 ## Direct input hooks
 
 ### Root, units, and manifest
