@@ -6,7 +6,7 @@
 
 - The host owns `ToolLayer` (`crates/host/src/tools.rs`) as a controller above the scene/viewport. It is **not** a scene node and is separate from node lifecycle.
 - Built-in native tools, all active by default, are `navigation` (wheel and magnify), `middle-pan` (mouse middle-button hold-drag panning), and `hold-menu` (stationary primary-mouse hold menu). There is no tool catalog and no scripted tool by default.
-- Content can register scripted tools through the content-only `@app/tools` capability; they are active by default, owned by the mounted content node, receive monotonically allocated tool ids, and dispatch in registration order after active built-ins/UI precedence.
+- Content can register scripted tools through the content-only `@app/tools` capability; they are active by default, owned by the mounted content node, receive monotonically allocated tool ids, and dispatch in registration order after UI/menus and before native tools/hooks (precedence: UI/menus → active scripted tools → native tools/hooks → passed-through content/local handlers).
 - Tools do not own node state; nodes do not own global input policy. Tools read `RootScene` snapshots/bounds and issue host/camera/session commands.
 
 ## Input precedence
