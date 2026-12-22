@@ -9,6 +9,8 @@
 - A tool directory's entry is `init.js` (with Rune's `init.ts`, `init.tsx`, `init.jsx` fallbacks). The host loads a source snapshot recursively from the directory: `.js`, `.jsx`, `.ts`, `.tsx` (excluding `.d.ts`), and `.json` files. Local `require` of snapshot modules/JSON works. Keep live config files outside the tool directory so config edits do not also change the script source snapshot.
 - Scripts get Rune's built-in UI/timer/console environment and only the host-provided modules currently registered. Mounted content units get `@app/camera` and `@app/config` (never `@app/input`). The default workspace controller gets `@app/camera`, `@app/config`, and controller-only `@app/input`, with UI nodes disabled. No filesystem, network, process, or OpenCode host capability is granted in M1.
 
+Script-owned behavior uses PsychoScript as the default live implementation tier; deliberate promotion to native Rust and retirement of the replaced script are described in [promotion.md](promotion.md). That model is **not yet applied**: the embedded workspace controller policy (`scripts/workspace/init.js`) and the minimal native wheel fallback still coexist.
+
 ## Default workspace controller (`scripts/workspace/init.js`)
 
 - Source: `scripts/workspace/init.js` is embedded at build time with `include_str!` (`workspace::EMBEDDED_SOURCE`) and loaded by `State::with_paths_and_viewport` unconditionally, even with no tool mounted and `World` empty. It is not hot-reloaded and not read from the filesystem at runtime; rebuilding the host is required to change it. Tests can inject an explicit source snapshot with `WorkspaceController::from_sources(camera, config, logs, sources)` (the `State::workspace` field is public) to exercise failure paths.

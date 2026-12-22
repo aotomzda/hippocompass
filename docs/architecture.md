@@ -10,6 +10,8 @@ This describes the implemented M1 host in `crates/host`, on `exp/thin-host`. It 
 - **Camera service contributes transform and editor commands:** `Camera` (`camera.rs`) is low-level pose only (world center + zoom). `CameraHandle` is the camera service/controller: it shares the `Rc<Viewport>`, exposes the canonical `ViewTransform` over viewport + pose, applies editor policy commands (pan, zoom-at-cursor, fit, focus, reset), handles persistence/drag state, and provides a continuous-input scope that defers normally-immediate commands during input dispatch. It never owns content, layers, or viewport size.
 - **One canonical transform:** `ViewTransform` (`viewport.rs`) is the single implementation of world<->viewport mapping and its exact inverse. Content placement, grid generation, visible-world queries, pointer/input mapping, and camera policy commands all go through it.
 
+Implementation tier policy for script-owned behavior, including the default workspace controller, is defined in [promotion.md](promotion.md): PsychoScript is the default live tier and promotion to native Rust is deliberate and evidence-driven. That model is **not yet applied**: the embedded controller (`scripts/workspace/init.js`) and the minimal native fallback (`view.rs`/`input.rs`) still coexist for workspace wheel policy.
+
 ## Native structure and runtime wiring
 
 - `crates/host` builds library `hippocompass_host` and binary `hippocompass-host`. `main.rs` calls `run()` -> `rune::run(spec())`. The crate uses `#![forbid(unsafe_code)]`.

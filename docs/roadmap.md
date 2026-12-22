@@ -29,7 +29,15 @@ This is a design candidate only; no generic node/unit code exists yet.
 - Keep the empty-workspace invariant: an empty tree still means no content VM (the default invisible workspace controller remains separate, renders nothing, and owns wheel policy/fallback) and exactly `editor.viewport` / `editor.background` / `editor.grid`.
 - Map the existing single mounted `ContentUnit` to one root node/unit attached to `World`; its current optional `enter`/`ready`/`exit` behavior remains the base case for the tree lifecycle.
 
+## Design/process model (not yet applied)
+
+- [Promotion model](promotion.md): PsychoScript is the default live implementation tier; promotion to native Rust is deliberate and evidence-driven, keeps one active implementation at a time, and retires/archives the replaced script rather than keeping a duplicate fallback. **Not yet applied:** the workspace wheel policy still uses the embedded `scripts/workspace/init.js` controller plus the minimal native fallback (`view.rs`/`input.rs`) with the duplicated exponential wheel factor and parity tests.
+
 ## Deferred / next ideas
+
+### Architecture and promotion
+
+- [ ] Apply the [promotion model](promotion.md) to the workspace wheel policy: choose one authoritative implementation and remove or archive the duplicate path (candidate cleanup only, not committed).
 
 ### UI and workspace
 
