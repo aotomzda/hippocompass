@@ -31,6 +31,7 @@ pub mod camera;
 pub mod capabilities;
 pub mod config;
 pub mod content;
+pub mod content_runtime;
 pub mod editor_api;
 pub mod grid;
 pub mod input;
@@ -248,8 +249,12 @@ impl State {
     /// and replaced on remount. Updates `paths.tool` and applies any attached waker.
     pub fn mount_content(&mut self, dir: impl Into<PathBuf>) -> bool {
         let dir = dir.into();
+        let old_unit = self.root_scene.content_unit();
         let old_content = self.root_scene.content_id();
         self.root_scene.detach_content();
+        if let Some(unit) = old_unit {
+            unit.unmount();
+        }
         if let Some(old_content) = old_content {
             self.root_scene.remove_controllers_for_content(old_content);
             self.tools.remove_scripted_tools_owned_by(old_content);
@@ -279,8 +284,12 @@ impl State {
     /// scripted tools, and invokes optional `exit`); leaves the default RootScene intact.
     /// Returns whether any content node was mounted.
     pub fn unmount_content(&mut self) -> bool {
+        let old_unit = self.root_scene.content_unit();
         let old_content = self.root_scene.content_id();
         let had = self.root_scene.detach_content().is_some();
+        if let Some(unit) = old_unit {
+            unit.unmount();
+        }
         if let Some(old_content) = old_content {
             self.root_scene.remove_controllers_for_content(old_content);
             self.tools.remove_scripted_tools_owned_by(old_content);
@@ -451,6 +460,7 @@ impl State {
     /// continuous-input scope; persisted view state flushes on `GesturePhase::Ended`. Returns
     /// whether redraw is needed (camera/scene/tool change or scripted consumption).
     pub fn handle_wheel(&mut self, event: &WheelEvent) -> bool {
+        self.settle_content_boundary();
         let before_camera = self.camera.view_state();
         let before_scene = self.root_scene.revision();
         let before_tools = self.tools.revision();
@@ -480,6 +490,7 @@ impl State {
     /// navigation does nothing when no scripted tool consumes. Returns whether redraw is
     /// needed (camera/scene/tool change or scripted consumption).
     pub fn handle_magnify(&mut self, event: &MagnifyEvent) -> bool {
+        self.settle_content_boundary();
         let before_camera = self.camera.view_state();
         let before_scene = self.root_scene.revision();
         let before_tools = self.tools.revision();
@@ -547,6 +558,7 @@ impl State {
         dy: f32,
         cancelled: bool,
     ) -> bool {
+        self.settle_content_boundary();
         let before_camera = self.camera.view_state();
         let before_scene = self.root_scene.revision();
         let before_tools = self.tools.revision();
@@ -661,6 +673,7 @@ impl State {
         {
             return false;
         }
+        self.settle_content_boundary();
         let before_camera = self.camera.view_state();
         let before_scene = self.root_scene.revision();
         let before_tools = self.tools.revision();
@@ -716,6 +729,12 @@ impl State {
 
     fn drain_controller_events(&self) -> bool {
         editor_api::drain_controller_events(&self.root_scene)
+    }
+
+    fn settle_content_boundary(&self) {
+        if let Some(content) = self.content() {
+            content.settle_candidate_at_boundary();
+        }
     }
 
     fn changed_since(

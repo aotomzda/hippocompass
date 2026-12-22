@@ -795,6 +795,46 @@ impl RootScene {
         self.revision
     }
 
+    /// Current Background and Grid node states (used by the content capability transaction to
+    /// snapshot/restore controller-driven parent mutations on failed candidate boots).
+    pub fn control_states(&self) -> (BackgroundState, GridState) {
+        let background = match self.nodes.get(&self.background_id).map(|node| &node.state) {
+            Some(NodeState::Background(state)) => *state,
+            _ => BackgroundState::default(),
+        };
+        let grid = match self.nodes.get(&self.grid_id).map(|node| &node.state) {
+            Some(NodeState::Grid(state)) => *state,
+            _ => GridState::default(),
+        };
+        (background, grid)
+    }
+
+    /// Restore the Background and Grid node states captured by `control_states`, bumping the
+    /// scene revision only when something changed.
+    pub fn restore_control_states(&mut self, background: BackgroundState, grid: GridState) -> bool {
+        let background_id = self.background_id;
+        let grid_id = self.grid_id;
+        let mut changed = false;
+        if let Some(node) = self.nodes.get_mut(&background_id)
+            && let NodeState::Background(state) = &mut node.state
+            && *state != background
+        {
+            *state = background;
+            changed = true;
+        }
+        if let Some(node) = self.nodes.get_mut(&grid_id)
+            && let NodeState::Grid(state) = &mut node.state
+            && *state != grid
+        {
+            *state = grid;
+            changed = true;
+        }
+        if changed {
+            self.bump_revision();
+        }
+        changed
+    }
+
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
@@ -1195,6 +1235,20 @@ impl SceneHandle {
 
     pub fn revision(&self) -> u64 {
         self.borrow().revision()
+    }
+
+    /// Snapshot current Background/Grid node states for capability transaction rollback.
+    pub(crate) fn control_states(&self) -> (BackgroundState, GridState) {
+        self.borrow().control_states()
+    }
+
+    /// Restore Background/Grid node states (returns whether anything changed).
+    pub(crate) fn restore_control_states(
+        &self,
+        background: BackgroundState,
+        grid: GridState,
+    ) -> bool {
+        self.0.borrow_mut().restore_control_states(background, grid)
     }
 
     pub fn len(&self) -> usize {

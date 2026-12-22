@@ -48,11 +48,12 @@ use rune_psychoscript::{Data, Host, HostCtx, JsResult, Val};
 use serde_json::{Value, json};
 
 use crate::content::ContentUnit;
+use crate::content_runtime::ContentRuntime;
 use crate::scene::{
     ControllerCommand, ControllerState, LifecyclePhase, NodeId, NodeKind, NodeSpec, NodeState,
     NodeStateSnapshot, SceneHandle, WeakScene,
 };
-use crate::tools::{ToolDescriptor, ToolId, ToolLayer};
+use crate::tools::{NAVIGATION_TOOL, ToolDescriptor, ToolId, ToolLayer};
 
 /// Capability module name for host node tree snapshots and controller operations.
 pub const NODES_MODULE: &str = "@app/nodes";
@@ -77,9 +78,18 @@ pub(crate) fn register_nodes_module(
     host: &mut Host<'_>,
     owner: NodeId,
     weak_scene: &WeakScene,
+    runtime: &ContentRuntime,
+    generation: u64,
 ) -> JsResult<()> {
     let node_event_signal = host.signal(NODE_EVENT_SIGNAL)?;
-    let module = build_nodes_module(host, owner, weak_scene.clone(), node_event_signal);
+    let module = build_nodes_module(
+        host,
+        owner,
+        weak_scene.clone(),
+        runtime.clone(),
+        generation,
+        node_event_signal,
+    );
     host.register_module(NODES_MODULE, module);
     Ok(())
 }
@@ -90,8 +100,17 @@ pub(crate) fn register_tools_module(
     owner: NodeId,
     weak_scene: &WeakScene,
     tools: &ToolLayer,
+    runtime: &ContentRuntime,
+    generation: u64,
 ) -> JsResult<()> {
-    let module = build_tools_module(host, owner, weak_scene.clone(), tools.clone());
+    let module = build_tools_module(
+        host,
+        owner,
+        weak_scene.clone(),
+        tools.clone(),
+        runtime.clone(),
+        generation,
+    );
     host.register_module(TOOLS_MODULE, module);
     Ok(())
 }
@@ -100,17 +119,18 @@ fn build_nodes_module(
     host: &mut Host<'_>,
     owner: NodeId,
     weak_scene: WeakScene,
+    runtime: ContentRuntime,
+    generation: u64,
     node_event_signal: Val,
 ) -> Val {
     let ctx = host.ctx();
     let module = ctx.new_object(7);
 
     let root_scene = weak_scene.clone();
+    let root_runtime = runtime.clone();
     let root = ctx.new_local_fn("root", move |ctx, _args| {
         let value = match upgrade_scene(&root_scene) {
-            Some(scene) => scene
-                .node(scene.root_id())
-                .map(|snapshot| snapshot.to_json())
+            Some(scene) => filtered_node_json(&scene, &root_runtime, generation, scene.root_id())
                 .unwrap_or(Value::Null),
             None => Value::Null,
         };
@@ -119,6 +139,7 @@ fn build_nodes_module(
     ctx.obj_set_str(module, "root", root);
 
     let get_scene = weak_scene.clone();
+    let get_runtime = runtime.clone();
     let get = ctx.new_local_fn(
         "get",
         move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
@@ -126,10 +147,9 @@ fn build_nodes_module(
                 return Ok(Val::Null);
             };
             let value = match upgrade_scene(&get_scene) {
-                Some(scene) => scene
-                    .node(id)
-                    .map(|snapshot| snapshot.to_json())
-                    .unwrap_or(Value::Null),
+                Some(scene) => {
+                    filtered_node_json(&scene, &get_runtime, generation, id).unwrap_or(Value::Null)
+                }
                 None => Value::Null,
             };
             Ok(json_to_val(ctx, &value))
@@ -138,9 +158,10 @@ fn build_nodes_module(
     ctx.obj_set_str(module, "get", get);
 
     let list_scene = weak_scene.clone();
+    let list_runtime = runtime.clone();
     let list = ctx.new_local_fn("list", move |ctx, _args| {
         let value = match upgrade_scene(&list_scene) {
-            Some(scene) => scene.snapshot().to_json(),
+            Some(scene) => filtered_scene_json(&scene, &list_runtime, generation),
             None => Value::Null,
         };
         Ok(json_to_val(ctx, &value))
@@ -148,6 +169,7 @@ fn build_nodes_module(
     ctx.obj_set_str(module, "list", list);
 
     let attach_scene = weak_scene.clone();
+    let attach_runtime = runtime.clone();
     let attach = ctx.new_local_fn(
         "attachController",
         move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
@@ -180,7 +202,10 @@ fn build_nodes_module(
                 label,
             }));
             match scene.attach(parent_id, spec) {
-                Ok(id) => Ok(Val::Num(id.0 as f64)),
+                Ok(id) => {
+                    attach_runtime.tag_controller(id, generation);
+                    Ok(Val::Num(id.0 as f64))
+                }
                 Err(_) => Ok(Val::Null),
             }
         },
@@ -188,6 +213,7 @@ fn build_nodes_module(
     ctx.obj_set_str(module, "attachController", attach);
 
     let remove_scene = weak_scene.clone();
+    let remove_runtime = runtime.clone();
     let remove = ctx.new_local_fn(
         "removeController",
         move |_ctx, args: rune_psychoscript::DirectArgs<'_>| {
@@ -203,12 +229,16 @@ fn build_nodes_module(
             if !controller_owned_by(&scene, controller_id, owner) {
                 return Ok(Val::Bool(false));
             }
+            if !remove_runtime.controller_visible(controller_id, generation) {
+                return Ok(Val::Bool(false));
+            }
             Ok(Val::Bool(scene.detach(controller_id).is_ok()))
         },
     );
     ctx.obj_set_str(module, "removeController", remove);
 
     let command_scene = weak_scene.clone();
+    let command_runtime = runtime.clone();
     let command = ctx.new_local_fn(
         "command",
         move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
@@ -225,6 +255,9 @@ fn build_nodes_module(
                 return Ok(Val::Bool(false));
             }
             if !controller_owned_by(&scene, controller_id, owner) {
+                return Ok(Val::Bool(false));
+            }
+            if !command_runtime.controller_visible(controller_id, generation) {
                 return Ok(Val::Bool(false));
             }
             let payload = Data::from_val(ctx, args.get(2)).to_json();
@@ -248,6 +281,8 @@ fn build_tools_module(
     owner: NodeId,
     weak_scene: WeakScene,
     tools: ToolLayer,
+    runtime: ContentRuntime,
+    generation: u64,
 ) -> Val {
     let ctx = host.ctx();
     let module = ctx.new_object(4);
@@ -281,7 +316,7 @@ fn build_tools_module(
             if !content_can_mutate(&scene, owner) {
                 return Ok(Val::Null);
             }
-            match register_tools.register_scripted_tool(owner, &name, &handler) {
+            match register_tools.register_scripted_tool(owner, generation, &name, &handler) {
                 Ok(id) => Ok(Val::Num(id.0 as f64)),
                 Err(_) => Ok(Val::Null),
             }
@@ -290,14 +325,23 @@ fn build_tools_module(
     ctx.obj_set_str(module, "register", register);
 
     let session_tools = tools.clone();
+    let session_scene = weak_scene.clone();
+    let session_runtime = runtime.clone();
     let session = ctx.new_local_fn("session", move |ctx, _args| {
-        let value = session_json(&session_tools);
+        let value = session_json(
+            &session_tools,
+            &session_runtime,
+            &session_scene,
+            owner,
+            generation,
+        );
         Ok(json_to_val(ctx, &value))
     });
     ctx.obj_set_str(module, "session", session);
 
     let select_scene = weak_scene.clone();
     let select_tools = tools.clone();
+    let select_runtime = runtime.clone();
     let select_node = ctx.new_local_fn(
         "selectNode",
         move |_ctx, args: rune_psychoscript::DirectArgs<'_>| {
@@ -311,6 +355,11 @@ fn build_tools_module(
             if !content_can_mutate(&scene, owner) {
                 return Ok(Val::Bool(false));
             }
+            if let Some(id) = target
+                && !select_runtime.node_visible_for(&scene, id, generation)
+            {
+                return Ok(Val::Bool(false));
+            }
             Ok(Val::Bool(select_tools.select_node(&scene, target).is_ok()))
         },
     );
@@ -318,6 +367,7 @@ fn build_tools_module(
 
     let focus_scene = weak_scene.clone();
     let focus_tools = tools.clone();
+    let focus_runtime = runtime.clone();
     let focus_node = ctx.new_local_fn(
         "focusNode",
         move |_ctx, args: rune_psychoscript::DirectArgs<'_>| {
@@ -331,6 +381,11 @@ fn build_tools_module(
             if !content_can_mutate(&scene, owner) {
                 return Ok(Val::Bool(false));
             }
+            if let Some(id) = target
+                && !focus_runtime.node_visible_for(&scene, id, generation)
+            {
+                return Ok(Val::Bool(false));
+            }
             Ok(Val::Bool(focus_tools.focus_node(&scene, target).is_ok()))
         },
     );
@@ -341,6 +396,33 @@ fn build_tools_module(
 
 fn upgrade_scene(weak: &WeakScene) -> Option<SceneHandle> {
     SceneHandle::from_weak(weak)
+}
+
+/// Filter a node snapshot for `generation`: hidden old-generation content-owned controllers are
+/// removed from both the node list and every parent's children list.
+fn filtered_node_json(
+    scene: &SceneHandle,
+    runtime: &ContentRuntime,
+    generation: u64,
+    id: NodeId,
+) -> Option<Value> {
+    let hidden = runtime.hidden_controller_ids(scene, generation);
+    if hidden.contains(&id) {
+        return None;
+    }
+    let mut snapshot = scene.node(id)?;
+    snapshot.children.retain(|child| !hidden.contains(child));
+    Some(snapshot.to_json())
+}
+
+fn filtered_scene_json(scene: &SceneHandle, runtime: &ContentRuntime, generation: u64) -> Value {
+    let hidden = runtime.hidden_controller_ids(scene, generation);
+    let mut snapshot = scene.snapshot();
+    snapshot.nodes.retain(|node| !hidden.contains(&node.id));
+    for node in &mut snapshot.nodes {
+        node.children.retain(|child| !hidden.contains(child));
+    }
+    snapshot.to_json()
 }
 
 /// Mutating content capabilities require the VM's owner node to be the current content node
@@ -500,11 +582,31 @@ fn json_to_val(ctx: &mut HostCtx<'_>, value: &Value) -> Val {
     Data::from_json(value).to_val(ctx)
 }
 
-/// JSON snapshot of the editor session plus active tool descriptors.
-fn session_json(tools: &ToolLayer) -> Value {
-    let session = tools.session();
+/// JSON snapshot of the editor session plus active tool descriptors filtered to
+/// `generation` (old-generation scripted tools and hidden controller references are not
+/// leaked to candidate top-level reads).
+fn session_json(
+    tools: &ToolLayer,
+    runtime: &ContentRuntime,
+    weak_scene: &WeakScene,
+    owner: NodeId,
+    generation: u64,
+) -> Value {
+    let mut session = tools.session_for_generation(owner, generation, Some(NAVIGATION_TOOL));
+    if let Some(scene) = upgrade_scene(weak_scene) {
+        if let Some(id) = session.selected_node
+            && !runtime.node_visible_for(&scene, id, generation)
+        {
+            session.selected_node = None;
+        }
+        if let Some(id) = session.focused_node
+            && !runtime.node_visible_for(&scene, id, generation)
+        {
+            session.focused_node = None;
+        }
+    }
     let active_tools: Vec<Value> = tools
-        .list()
+        .visible_descriptors(owner, generation)
         .iter()
         .filter(|tool| tool.active)
         .map(tool_descriptor_json)
@@ -642,6 +744,9 @@ pub(crate) fn dispatch_scripted_tool(
         tools.report_scripted_tool_error(tool.id, "owner content is not mounted");
         return false;
     };
+    if tool.generation != unit.active_generation() {
+        return false;
+    }
     let event = with_tool_fields(base_event, tool);
     match unit.call_tool_handler(&tool.handler, &event) {
         Ok(result) => match interpret_tool_result(&result) {
@@ -672,7 +777,13 @@ pub(crate) fn dispatch_active_scripted_tools(
     tools: &ToolLayer,
     base_event: &Value,
 ) -> Option<ToolId> {
-    for tool in tools.active_scripted_tools() {
+    let unit = scene.content_unit()?;
+    let owner = unit.owner_node_id();
+    let generation = unit.active_generation();
+    if generation == 0 {
+        return None;
+    }
+    for tool in tools.active_scripted_tools_for(owner, generation) {
         if dispatch_scripted_tool(scene, tools, &tool, base_event) {
             return Some(tool.id);
         }

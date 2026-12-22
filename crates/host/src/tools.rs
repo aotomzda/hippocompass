@@ -163,6 +163,7 @@ pub(crate) struct ScriptedToolInfo {
     pub name: String,
     pub owner: NodeId,
     pub handler: String,
+    pub generation: u64,
 }
 
 /// Error returned by tool/session operations. Rejected operations never mutate state.
@@ -345,7 +346,11 @@ impl MenuState {
 
 enum ToolSource {
     Native(NativeTool),
-    Scripted { owner: NodeId, handler: String },
+    Scripted {
+        owner: NodeId,
+        handler: String,
+        generation: u64,
+    },
 }
 
 struct ToolEntry {
@@ -366,7 +371,7 @@ impl ToolEntry {
                 owner: None,
                 handler: None,
             },
-            ToolSource::Scripted { owner, handler } => ToolDescriptor {
+            ToolSource::Scripted { owner, handler, .. } => ToolDescriptor {
                 id: self.id,
                 name: self.name.clone(),
                 active: self.active,
@@ -380,11 +385,16 @@ impl ToolEntry {
     fn scripted_info(&self) -> Option<ScriptedToolInfo> {
         match &self.source {
             ToolSource::Native(_) => None,
-            ToolSource::Scripted { owner, handler } => Some(ScriptedToolInfo {
+            ToolSource::Scripted {
+                owner,
+                handler,
+                generation,
+            } => Some(ScriptedToolInfo {
                 id: self.id,
                 name: self.name.clone(),
                 owner: *owner,
                 handler: handler.clone(),
+                generation: *generation,
             }),
         }
     }
@@ -503,6 +513,7 @@ impl ToolLayer {
     pub fn register_scripted_tool(
         &self,
         owner: NodeId,
+        generation: u64,
         name: &str,
         handler: &str,
     ) -> Result<ToolId, ToolError> {
@@ -521,7 +532,20 @@ impl ToolLayer {
             return Err(ToolError::InvalidToolHandler);
         }
         let mut data = self.0.borrow_mut();
-        if data.tools.iter().any(|entry| entry.name == trimmed) {
+        let duplicate = data.tools.iter().any(|entry| {
+            if entry.name != trimmed {
+                return false;
+            }
+            match &entry.source {
+                ToolSource::Native(_) => true,
+                ToolSource::Scripted {
+                    owner: existing_owner,
+                    generation: existing_generation,
+                    ..
+                } => !(*existing_owner == owner && *existing_generation != generation),
+            }
+        });
+        if duplicate {
             return Err(ToolError::DuplicateToolName(trimmed.to_owned()));
         }
         let id = ToolId(data.next_tool_id);
@@ -532,6 +556,7 @@ impl ToolLayer {
             source: ToolSource::Scripted {
                 owner,
                 handler: trimmed_handler.to_owned(),
+                generation,
             },
             active: true,
         });
@@ -539,15 +564,88 @@ impl ToolLayer {
         Ok(id)
     }
 
-    /// Active scripted tools in registration order.
-    pub(crate) fn active_scripted_tools(&self) -> Vec<ScriptedToolInfo> {
+    /// Active scripted tools owned by `owner` created by `generation` in registration order.
+    pub(crate) fn active_scripted_tools_for(
+        &self,
+        owner: NodeId,
+        generation: u64,
+    ) -> Vec<ScriptedToolInfo> {
         self.0
             .borrow()
             .tools
             .iter()
             .filter(|entry| entry.active)
             .filter_map(ToolEntry::scripted_info)
+            .filter(|tool| tool.owner == owner && tool.generation == generation)
             .collect()
+    }
+
+    /// Tool descriptors visible to `owner`'s `generation` (native tools plus that generation's
+    /// scripted tools; old-generation scripted tools are hidden during candidate evaluation).
+    pub(crate) fn visible_descriptors(
+        &self,
+        owner: NodeId,
+        generation: u64,
+    ) -> Vec<ToolDescriptor> {
+        self.0
+            .borrow()
+            .tools
+            .iter()
+            .filter(|entry| match &entry.source {
+                ToolSource::Native(_) => true,
+                ToolSource::Scripted {
+                    owner: existing_owner,
+                    generation: existing_generation,
+                    ..
+                } => *existing_owner == owner && *existing_generation == generation,
+            })
+            .map(ToolEntry::descriptor)
+            .collect()
+    }
+
+    /// Session snapshot filtered for `owner`'s `generation`: hidden old-generation active-tool
+    /// and capture references fall back/clear so candidate reads never leak stale ids.
+    pub(crate) fn session_for_generation(
+        &self,
+        owner: NodeId,
+        generation: u64,
+        active_fallback: Option<ToolId>,
+    ) -> EditorSession {
+        let data = self.0.borrow();
+        let visible = |id: ToolId| {
+            data.tools.iter().any(|entry| {
+                entry.id == id
+                    && match &entry.source {
+                        ToolSource::Native(_) => true,
+                        ToolSource::Scripted {
+                            owner: existing_owner,
+                            generation: existing_generation,
+                            ..
+                        } => *existing_owner == owner && *existing_generation == generation,
+                    }
+            })
+        };
+        let mut session = data.session.clone();
+        if let Some(active) = session.active_tool
+            && !visible(active)
+        {
+            session.active_tool = active_fallback.filter(|id| visible(*id));
+        }
+        if let Some(capture) = session.capture
+            && !visible(capture.tool)
+        {
+            session.capture = None;
+        }
+        session
+    }
+
+    /// Restore a previously captured session snapshot (candidate rollback).
+    pub(crate) fn restore_session(&self, session: EditorSession) {
+        let mut data = self.0.borrow_mut();
+        if data.session != session {
+            data.session = session;
+            Self::bump(&mut data);
+        }
     }
 
     /// Scripted tool metadata by id (regardless of its active flag, for captured drags).
@@ -558,22 +656,6 @@ impl ToolLayer {
             .iter()
             .find(|entry| entry.id == id)
             .and_then(ToolEntry::scripted_info)
-    }
-
-    /// Ids of scripted tools currently owned by `owner` (registration order).
-    pub(crate) fn scripted_tool_ids_owned_by(&self, owner: NodeId) -> Vec<ToolId> {
-        self.0
-            .borrow()
-            .tools
-            .iter()
-            .filter(|entry| {
-                matches!(
-                    &entry.source,
-                    ToolSource::Scripted { owner: tool_owner, .. } if *tool_owner == owner
-                )
-            })
-            .map(|entry| entry.id)
-            .collect()
     }
 
     /// Remove all scripted tools owned by `owner` (never native tools). Clears session capture
@@ -594,18 +676,52 @@ impl ToolLayer {
         Self::finish_removal(&mut data, &removed)
     }
 
-    /// Remove the exact scripted tool ids in `ids` (used for old-generation reload cleanup so
-    /// newly registered top-level tools survive). Returns removed count.
-    pub(crate) fn remove_scripted_tools_by_ids(&self, ids: &[ToolId]) -> usize {
-        if ids.is_empty() {
-            return 0;
-        }
-        let target: HashSet<ToolId> = ids.iter().copied().collect();
+    /// Remove scripted tools owned by `owner` created by `generation` (candidate rollback).
+    pub(crate) fn remove_scripted_tools_by_generation(
+        &self,
+        owner: NodeId,
+        generation: u64,
+    ) -> usize {
         let mut data = self.0.borrow_mut();
         let removed: HashSet<ToolId> = data
             .tools
             .iter()
-            .filter(|entry| target.contains(&entry.id) && entry.scripted_info().is_some())
+            .filter(|entry| {
+                matches!(
+                    &entry.source,
+                    ToolSource::Scripted {
+                        owner: tool_owner,
+                        generation: tool_generation,
+                        ..
+                    } if *tool_owner == owner && *tool_generation == generation
+                )
+            })
+            .map(|entry| entry.id)
+            .collect();
+        Self::finish_removal(&mut data, &removed)
+    }
+
+    /// Remove scripted tools owned by `owner` whose generation is not `keep_generation`
+    /// (successful reload cleanup; keeps the candidate generation's tools).
+    pub(crate) fn remove_scripted_tools_not_generation(
+        &self,
+        owner: NodeId,
+        keep_generation: u64,
+    ) -> usize {
+        let mut data = self.0.borrow_mut();
+        let removed: HashSet<ToolId> = data
+            .tools
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    &entry.source,
+                    ToolSource::Scripted {
+                        owner: tool_owner,
+                        generation: tool_generation,
+                        ..
+                    } if *tool_owner == owner && *tool_generation != keep_generation
+                )
+            })
             .map(|entry| entry.id)
             .collect();
         Self::finish_removal(&mut data, &removed)

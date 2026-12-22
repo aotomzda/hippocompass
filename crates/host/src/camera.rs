@@ -292,6 +292,10 @@ pub struct CameraHandle {
     /// Nesting depth of `with_continuous_input` scopes; while > 0 even normally-immediate
     /// commands defer persistence into `dirty`.
     continuous_depth: Cell<u32>,
+    /// Depth of candidate-VM transaction scopes. While > 0 camera commands defer persistence
+    /// and flushes/persists are suppressed so a failing script boot cannot write candidate
+    /// view state; rollback restores the captured baseline in memory.
+    candidate_depth: Cell<u32>,
 }
 
 impl CameraHandle {
@@ -304,6 +308,7 @@ impl CameraHandle {
             dirty: Cell::new(false),
             drag_active: Cell::new(false),
             continuous_depth: Cell::new(0),
+            candidate_depth: Cell::new(0),
         })
     }
 
@@ -363,6 +368,9 @@ impl CameraHandle {
     /// Write the current view state to the store (no-op without a store). Returns I/O errors.
     /// Clears the pending-persistence flag on success.
     pub fn persist(&self) -> io::Result<()> {
+        if self.candidate_depth.get() > 0 {
+            return Ok(());
+        }
         let Some(store) = &self.store else {
             self.dirty.set(false);
             return Ok(());
@@ -382,6 +390,9 @@ impl CameraHandle {
     /// changes were written successfully, `false` when nothing was pending or the write failed
     /// (errors are logged; pending state stays dirty).
     pub fn flush(&self) -> bool {
+        if self.candidate_depth.get() > 0 {
+            return false;
+        }
         if !self.dirty.get() {
             return false;
         }
@@ -421,13 +432,47 @@ impl CameraHandle {
             change(&mut camera)
         };
         if changed {
-            if immediate && self.continuous_depth.get() == 0 {
+            if immediate && self.continuous_depth.get() == 0 && self.candidate_depth.get() == 0 {
                 self.persist_now_logged();
             } else if self.store.is_some() {
                 self.dirty.set(true);
             }
         }
         changed
+    }
+
+    /// Capture the in-memory view state and pending-persist flag for a candidate-VM
+    /// transaction.
+    pub(crate) fn candidate_baseline(&self) -> (ViewState, bool) {
+        (self.view_state(), self.has_pending_persist())
+    }
+
+    /// Begin a candidate-VM transaction scope: commands defer into `dirty` and file
+    /// flush/persist is suppressed until the scope is committed or rolled back.
+    pub(crate) fn begin_candidate_scope(&self) {
+        self.candidate_depth
+            .set(self.candidate_depth.get().saturating_add(1));
+    }
+
+    /// Finish a candidate-VM transaction scope. Commit leaves the candidate pose in memory and
+    /// flushes pending state once the last candidate scope ends. Rollback restores the captured
+    /// view state and pending flag without writing the candidate state to the view store.
+    pub(crate) fn finish_candidate_scope(&self, baseline: (ViewState, bool), commit: bool) {
+        self.candidate_depth
+            .set(self.candidate_depth.get().saturating_sub(1));
+        if commit {
+            if self.candidate_depth.get() == 0 {
+                self.flush();
+            }
+        } else {
+            {
+                let mut camera = self.camera.borrow_mut();
+                camera.center_x = baseline.0.center_x;
+                camera.center_y = baseline.0.center_y;
+                camera.zoom = baseline.0.zoom;
+            }
+            self.dirty.set(baseline.1);
+        }
     }
 
     /// Run `f` in a continuous-input scope: while active, even normally-immediate camera

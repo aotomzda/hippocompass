@@ -45,9 +45,10 @@ use rune_psychoscript::{
 use crate::camera::CameraHandle;
 use crate::capabilities::{self, CONFIG_CHANGED_SIGNAL};
 use crate::config::{ConfigStore, LogBuffer};
+use crate::content_runtime::ContentRuntime;
 use crate::editor_api::{NODE_EVENT_SIGNAL, drain_controller_events};
 use crate::scene::{NodeId, RootScene, SceneHandle};
-use crate::tools::{ToolId, ToolLayer};
+use crate::tools::ToolLayer;
 
 /// Script name used for the mounted content VM.
 pub const CONTENT_NAME: &str = "content";
@@ -62,13 +63,10 @@ pub struct ContentUnit {
     source_dir: PathBuf,
     /// Owner `Content` node id in `RootScene` (preassigned before load).
     owner_node: NodeId,
-    /// Weak scene handle for controller cleanup on successful reload/unmount.
+    /// Weak scene handle for controller event delivery.
     weak_scene: Weak<RefCell<RootScene>>,
-    /// Host tool layer handle for scripted tool cleanup on reload/unmount.
-    tools: ToolLayer,
-    /// Last observed controller/tool ids owned by this content generation (used to clean up
-    /// exactly the old generation on reload, including error-card reloads).
-    last_owned: RefCell<OwnedItems>,
+    /// Generation/transaction state shared with this content's capability closures.
+    runtime: ContentRuntime,
     script: Script,
     last_sources: RefCell<Sources>,
     last_scan_error: RefCell<Option<String>>,
@@ -110,12 +108,20 @@ impl ContentUnit {
         let log_capture = Rc::new(RefCell::new(None::<Vec<(LogLevel, String)>>));
         let on_log_capture = Rc::clone(&log_capture);
         let on_log_logs = Rc::clone(&logs);
+        let runtime = ContentRuntime::new(
+            owner_node,
+            weak_scene.clone(),
+            Rc::clone(&camera),
+            tools.clone(),
+        );
         let setup_camera = Rc::clone(&camera);
         let setup_config = Rc::clone(&config);
         let setup_scene = weak_scene.clone();
         let setup_tools = tools.clone();
+        let setup_runtime = runtime.clone();
         let options = ScriptOptions::new()
             .setup(move |host| {
+                let generation = setup_runtime.begin_boot();
                 capabilities::register_content(
                     host,
                     &setup_camera,
@@ -123,6 +129,8 @@ impl ContentUnit {
                     owner_node,
                     &setup_scene,
                     &setup_tools,
+                    &setup_runtime,
+                    generation,
                 )
             })
             .on_log(move |level: LogLevel, message: &str| {
@@ -152,6 +160,11 @@ impl ContentUnit {
         let script = Script::with_options(CONTENT_NAME, sources.clone(), options);
         let observed_script_reloads = script.metrics().reloads;
         let start_error = script.error();
+        if start_error.is_none() {
+            let _ = runtime.commit_pending();
+        } else {
+            let _ = runtime.rollback_pending();
+        }
         let surface_error = start_error.is_some();
         if let Some(error) = &start_error {
             logs.borrow_mut().push(format!(
@@ -164,8 +177,7 @@ impl ContentUnit {
             source_dir,
             owner_node,
             weak_scene,
-            tools,
-            last_owned: RefCell::new(OwnedItems::default()),
+            runtime,
             script,
             last_sources: RefCell::new(sources),
             last_scan_error: RefCell::new(scan_error),
@@ -186,24 +198,50 @@ impl ContentUnit {
         self.owner_node
     }
 
+    /// Currently active committed content generation (0 before a successful VM boot).
+    pub(crate) fn active_generation(&self) -> u64 {
+        self.runtime.active_generation()
+    }
+
+    /// Roll back an uncommitted candidate boot if the script is now in error-card state.
+    fn settle_candidate_if_failed(&self) -> bool {
+        if self.runtime.has_pending() && self.script.error().is_some() {
+            self.runtime.rollback_pending()
+        } else {
+            false
+        }
+    }
+
+    /// Settle candidate side effects at a host boundary (input handlers, queries): roll back
+    /// a failed candidate, or reconcile/commit a successful external (error-card) reload.
+    pub(crate) fn settle_candidate_at_boundary(&self) -> bool {
+        if self.settle_candidate_if_failed() {
+            return true;
+        }
+        if self.runtime.has_pending()
+            && self.script.metrics().reloads > self.observed_script_reloads.get()
+        {
+            return self.reconcile_script_reloads();
+        }
+        false
+    }
+
     /// Node enter lifecycle: run script `enter` if the VM is live, then deliver any controller
-    /// events queued by the script call and refresh the owned-item snapshot.
+    /// events queued by the script call.
     pub(crate) fn enter_node(&self) {
         self.exited.set(false);
         if self.script_live.get() {
             self.call_optional("enter");
         }
-        self.refresh_owned_snapshot();
         self.drain_node_events();
     }
 
     /// Node ready lifecycle: run script `ready` if the VM is live, then deliver any controller
-    /// events queued by the script call and refresh the owned-item snapshot.
+    /// events queued by the script call.
     pub(crate) fn ready_node(&self) {
         if self.script_live.get() {
             self.call_optional("ready");
         }
-        self.refresh_owned_snapshot();
         self.drain_node_events();
     }
 
@@ -272,8 +310,8 @@ impl ContentUnit {
         name: &str,
         args: impl IntoIterator<Item = Data>,
     ) -> Result<Data, ScriptError> {
+        self.settle_candidate_at_boundary();
         let result = self.script.query(name, args);
-        self.refresh_owned_snapshot();
         self.drain_node_events();
         result
     }
@@ -287,6 +325,7 @@ impl ContentUnit {
         export: &str,
         event: &serde_json::Value,
     ) -> Result<Data, ScriptError> {
+        self.settle_candidate_at_boundary();
         *self.log_capture.borrow_mut() = Some(Vec::new());
         let result = self.script.query(export, [Data::from_json(event)]);
         let captured = self.log_capture.borrow_mut().take().unwrap_or_default();
@@ -308,7 +347,6 @@ impl ContentUnit {
                 }
             }
         }
-        self.refresh_owned_snapshot();
         self.drain_node_events();
         result
     }
@@ -317,11 +355,8 @@ impl ContentUnit {
     /// signal. `Script::fire` returns false without entering the VM when no listener is
     /// connected.
     pub fn fire_node_event(&self, event: &serde_json::Value) -> bool {
-        let fired = self
-            .script
-            .fire(NODE_EVENT_SIGNAL, [Data::from_json(event)]);
-        self.refresh_owned_snapshot();
-        fired
+        self.script
+            .fire(NODE_EVENT_SIGNAL, [Data::from_json(event)])
     }
 
     /// Render the entry module's `render(view)` surface, returning Rune's built-in error
@@ -331,6 +366,7 @@ impl ContentUnit {
     /// content; no log-delta heuristics are used, and memo-hit frames always refresh the
     /// recorded status.
     pub fn view<S: 'static>(&self, cx: &Cx<S>) -> El {
+        self.settle_candidate_if_failed();
         let dark = cx.system_dark();
         let reduced = cx.is_reduced_motion();
         self.script.set_reduced_motion(reduced);
@@ -419,20 +455,19 @@ impl ContentUnit {
         // Reconcile framework error-card reloads before advancing timers/tasks so a reloaded
         // module's enter/ready run before timers or microtasks scheduled during its top-level
         // evaluation are polled.
+        self.settle_candidate_if_failed();
         let reconciled = self.reconcile_script_reloads();
         let changed = self.script.poll(now, tx);
-        self.refresh_owned_snapshot();
         reconciled || changed
     }
 
     /// Deliver a valid config snapshot to the mounted script's `config-changed` signal. A
-    /// listener may register tools/attach controllers, so the owned-item snapshot is refreshed
-    /// and queued controller events delivered after the signal returns.
+    /// listener may register tools/attach controllers, so queued controller events are
+    /// delivered after the signal returns.
     pub fn fire_config_changed(&self, value: &serde_json::Value) -> bool {
         let fired = self
             .script
             .fire(CONFIG_CHANGED_SIGNAL, [Data::from_json(value)]);
-        self.refresh_owned_snapshot();
         self.drain_node_events();
         fired
     }
@@ -441,15 +476,15 @@ impl ContentUnit {
     /// snapshot, attempt a hot reload (which carries hot state and disposes the old VM).
     /// Returns true only when a reload succeeded and the rendered content may change.
     pub fn poll_sources(&self) -> bool {
+        self.settle_candidate_if_failed();
         let changed = self.reconcile_script_reloads();
         let Some(sources) = self.scan_sources() else {
             return changed;
         };
         // Record the attempted snapshot before reloading so a failing snapshot is not
-        // retried every poll; the next distinct file change can recover. Snapshot the old
-        // generation's owned controllers/tools before reload so only they are cleaned up
-        // after a successful swap (new top-level registrations survive).
-        let old_owned = self.snapshot_owned_items();
+        // retried every poll; the next distinct file change can recover. Candidate boot
+        // side effects are generation-tagged and either committed (old generation cleanup)
+        // or rolled back below.
         *self.last_sources.borrow_mut() = sources.clone();
         match self.script.reload(sources) {
             Ok(_) => {
@@ -458,14 +493,14 @@ impl ContentUnit {
                 self.reloads.set(self.reloads.get().saturating_add(1));
                 self.script_live.set(true);
                 self.exited.set(false);
-                self.cleanup_owned_snapshot(&old_owned);
+                let _ = self.runtime.commit_pending();
                 self.call_optional("enter");
                 self.call_optional("ready");
-                self.refresh_owned_snapshot();
                 self.drain_node_events();
                 true
             }
             Err(error) => {
+                let _ = self.runtime.rollback_pending();
                 let message = format!(
                     "hippocompass-host: content reload failed for {}: {}",
                     self.source_dir.display(),
@@ -481,43 +516,14 @@ impl ContentUnit {
     /// scripted tools, and stale queued controller events. Never called on reload.
     pub fn unmount(&self) {
         self.exit_node();
-        self.cleanup_all_owned();
-    }
-
-    /// Remove controller nodes and scripted tools owned by this content (all generations).
-    fn cleanup_all_owned(&self) {
-        if let Some(scene) = SceneHandle::from_weak(&self.weak_scene) {
-            scene.remove_controllers_for_content(self.owner_node);
-            scene.purge_controller_events_for_content(self.owner_node);
-        }
-        self.tools.remove_scripted_tools_owned_by(self.owner_node);
-        self.refresh_owned_snapshot();
-    }
-
-    /// Remove the exact old-generation owned controllers/tools captured before a successful
-    /// reload and purge their queued controller events; new-generation items survive.
-    fn cleanup_owned_snapshot(&self, old: &OwnedItems) {
-        if let Some(scene) = SceneHandle::from_weak(&self.weak_scene) {
-            if !old.controllers.is_empty() {
-                scene.remove_controllers_for_content_in(self.owner_node, &old.controllers);
+        if self.runtime.has_pending() {
+            if self.script.error().is_some() {
+                let _ = self.runtime.rollback_pending();
+            } else {
+                let _ = self.runtime.commit_pending();
             }
-            scene.purge_controller_events_after_cleanup(self.owner_node, &old.controllers);
         }
-        if !old.tools.is_empty() {
-            self.tools.remove_scripted_tools_by_ids(&old.tools);
-        }
-    }
-
-    fn snapshot_owned_items(&self) -> OwnedItems {
-        let controllers = SceneHandle::from_weak(&self.weak_scene)
-            .map(|scene| scene.controllers_for_content(self.owner_node))
-            .unwrap_or_default();
-        let tools = self.tools.scripted_tool_ids_owned_by(self.owner_node);
-        OwnedItems { controllers, tools }
-    }
-
-    fn refresh_owned_snapshot(&self) {
-        *self.last_owned.borrow_mut() = self.snapshot_owned_items();
+        self.runtime.cleanup_all_owned();
     }
 
     fn drain_node_events(&self) {
@@ -531,21 +537,20 @@ impl ContentUnit {
     /// VM-live/cleanup/enter/ready transition as a host reload and keeps host reload count in
     /// sync.
     fn reconcile_script_reloads(&self) -> bool {
+        self.settle_candidate_if_failed();
         let current = self.script.metrics().reloads;
         let observed = self.observed_script_reloads.get();
         if current <= observed {
             return false;
         }
-        let old_owned = self.last_owned.borrow().clone();
         self.observed_script_reloads.set(current);
         self.reloads
             .set(self.reloads.get().saturating_add(current - observed));
+        let _ = self.runtime.commit_pending();
         self.script_live.set(true);
         self.exited.set(false);
-        self.cleanup_owned_snapshot(&old_owned);
         self.call_optional("enter");
         self.call_optional("ready");
-        self.refresh_owned_snapshot();
         self.drain_node_events();
         true
     }
@@ -601,12 +606,6 @@ impl ContentUnit {
             logs.push(message);
         }
     }
-}
-
-#[derive(Clone, Debug, Default)]
-struct OwnedItems {
-    controllers: Vec<NodeId>,
-    tools: Vec<ToolId>,
 }
 
 fn is_missing_optional_export(message: &str) -> bool {

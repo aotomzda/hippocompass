@@ -1,0 +1,970 @@
+mod common;
+
+use std::fs;
+use std::path::Path;
+
+use common::TempDir;
+use hippocompass_host::paths::Paths;
+use hippocompass_host::scene::{GridState, NodeId, NodeKind, NodeStateSnapshot};
+use hippocompass_host::tools::{DEFAULT_ACTIVE_TOOL, InputCapture, NAVIGATION_TOOL, ToolId};
+use hippocompass_host::{State, poll, view};
+use rune::{Color, Env, GesturePhase, Phase, PointerButton, PointerKind, Runtime, WheelEvent};
+use rune_psychoscript::Data;
+use serde_json::{Value, json};
+
+fn write_content(dir: &Path, source: &str) {
+    fs::create_dir_all(dir).expect("create content dir");
+    fs::write(dir.join("init.js"), source).expect("write init.js");
+}
+
+fn write_config(path: &Path, text: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create config dir");
+    }
+    fs::write(path, text).expect("write config");
+}
+
+fn paths_with_tool(temp: &TempDir, tool: &Path) -> Paths {
+    let mut paths = temp.paths();
+    paths.tool = Some(tool.to_path_buf());
+    paths
+}
+
+fn runtime(state: State) -> Runtime<State> {
+    let mut rt = Runtime::new(state, view, (960.0, 640.0), Env::new(true, 1.0));
+    rt.poll = Some(poll);
+    rt
+}
+
+fn query_data(state: &State, export: &str, args: Vec<Data>) -> Data {
+    state
+        .content()
+        .expect("mounted content")
+        .query(export, args)
+        .unwrap_or_else(|error| panic!("query {export} failed: {error}"))
+}
+
+fn query_json(state: &State, export: &str) -> Value {
+    query_data(state, export, Vec::new()).to_json()
+}
+
+fn log_json(state: &State, prefix: &str) -> Value {
+    let line = state
+        .logs()
+        .into_iter()
+        .find(|line| line.contains(prefix))
+        .unwrap_or_else(|| panic!("missing log prefix {prefix}: {:?}", state.logs()));
+    let index = line.find(prefix).expect("prefix position") + prefix.len();
+    serde_json::from_str(&line[index..])
+        .unwrap_or_else(|error| panic!("invalid JSON after {prefix} in {line:?}: {error}"))
+}
+
+fn all_log_json(state: &State, prefix: &str) -> Vec<Value> {
+    state
+        .logs()
+        .into_iter()
+        .filter_map(|line| {
+            let index = line.find(prefix)? + prefix.len();
+            serde_json::from_str(&line[index..]).ok()
+        })
+        .collect()
+}
+
+fn node_color(state: &State, node: NodeId) -> Option<Color> {
+    match state.root_scene.node(node).expect("node").state {
+        NodeStateSnapshot::Background { color } => color,
+        other => panic!("expected background, got {other:?}"),
+    }
+}
+
+fn grid_state(state: &State) -> GridState {
+    match state
+        .root_scene
+        .node(state.root_scene.grid_id())
+        .unwrap()
+        .state
+    {
+        NodeStateSnapshot::Grid {
+            visible,
+            minor_color,
+            major_color,
+        } => GridState {
+            visible,
+            minor_color,
+            major_color,
+        },
+        other => panic!("expected grid, got {other:?}"),
+    }
+}
+
+fn controllers_in_scene(state: &State) -> Vec<(NodeId, Option<String>)> {
+    state
+        .root_scene
+        .nodes()
+        .into_iter()
+        .filter(|node| node.kind == NodeKind::Controller)
+        .map(|node| {
+            let label = match node.state {
+                NodeStateSnapshot::Controller { label, .. } => label,
+                _ => None,
+            };
+            (node.id, label)
+        })
+        .collect()
+}
+
+const SAME_NAME_V1: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const tools = require("@app/tools");
+let events = [];
+let bgCtrl = null;
+let gridCtrl = null;
+let toolId = null;
+nodes.events.Connect((ev) => { events.push({ phase: ev.phase, controller: ev.controller }); });
+const draw = tools.register("draw");
+module.exports = {
+  render() {
+    return ui.box({ key: "probe.world", w: 1, h: 1 }, [
+      ui.box({ key: "probe.tile", pin: { left: 0, top: 0 }, w: 10, h: 10, fill: ui.hex("#60a5fa") }),
+    ]);
+  },
+  enter() {
+    const scene = nodes.list();
+    const bg = scene.nodes.find((n) => n.kind === "background");
+    const grid = scene.nodes.find((n) => n.kind === "grid");
+    bgCtrl = nodes.attachController(bg.id, "v1-bg");
+    gridCtrl = nodes.attachController(grid.id, "v1-grid");
+    toolId = draw;
+  },
+  handleToolInput(ev) {
+    if (ev.kind === "wheel") {
+      nodes.command(bgCtrl, "setColor", [1, 0, 0, 1]);
+      return { handled: true };
+    }
+    if (ev.kind === "drag" && ev.phase === "down") return true;
+    return false;
+  },
+  info() { return { ids: { bgCtrl, gridCtrl }, draw, toolId, events, version: 1 }; },
+};
+"##;
+
+const SAME_NAME_V2: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const tools = require("@app/tools");
+let events = [];
+const sceneAtTop = nodes.list();
+const sessionAtTop = tools.session();
+const bgAtTop = sceneAtTop.nodes.find((n) => n.kind === "background");
+const topView = {
+  controllersAtTop: sceneAtTop.nodes.filter((n) => n.kind === "controller").map((n) => n.state.label),
+  bgChildrenAtTop: bgAtTop.children.length,
+  activeTool: sessionAtTop.activeTool,
+  selectedNode: sessionAtTop.selectedNode,
+  focusedNode: sessionAtTop.focusedNode,
+  capture: sessionAtTop.capture,
+  activeTools: sessionAtTop.activeTools.map((t) => t.name),
+};
+const draw = tools.register("draw");
+const bgCtrl = nodes.attachController(bgAtTop.id, "v2-bg");
+nodes.events.Connect((ev) => { events.push({ phase: ev.phase, controller: ev.controller }); });
+module.exports = {
+  render() {
+    return ui.box({ key: "probe.world", w: 1, h: 1 }, [
+      ui.box({ key: "probe.tile", pin: { left: 0, top: 0 }, w: 10, h: 10, fill: ui.hex("#60a5fa") }),
+    ]);
+  },
+  enter() {
+    const grid = nodes.list().nodes.find((n) => n.kind === "grid");
+    events.push({ phase: "enter", gridChildren: grid.children.length });
+  },
+  handleToolInput(ev) {
+    if (ev.kind !== "wheel") return false;
+    nodes.command(bgCtrl, "setColor", [0, 0, 1, 1]);
+    return { handled: true };
+  },
+  info() {
+    return {
+      topView,
+      draw,
+      bgCtrl,
+      controllers: nodes.list().nodes
+        .filter((n) => n.kind === "controller")
+        .map((n) => ({ id: n.id, label: n.state.label })),
+      events,
+    };
+  },
+};
+"##;
+
+#[test]
+fn top_level_same_name_registration_replaces_old_generation_with_candidate_view() {
+    let temp = TempDir::new("ext-generation-same-name");
+    let tool = temp.path().join("tool");
+    write_content(&tool, SAME_NAME_V1);
+    let paths = paths_with_tool(&temp, &tool);
+    write_config(&paths.config, "{}\n");
+    let mut state = State::with_paths(paths);
+    let scene = state.root_scene.clone();
+    let content_id = scene.content_id().expect("content node");
+    let background = scene.background_id();
+    let v1 = query_json(&state, "info");
+    let v1_bg = NodeId(v1["ids"]["bgCtrl"].as_u64().unwrap());
+    let v1_grid = NodeId(v1["ids"]["gridCtrl"].as_u64().unwrap());
+    let v1_tool = ToolId(v1["draw"].as_u64().unwrap());
+    assert_eq!(v1["draw"], v1["toolId"]);
+    assert_eq!(v1_tool.0 > 3, true);
+    assert!(scene.node(v1_bg).is_some());
+    assert!(scene.node(v1_grid).is_some());
+
+    state.select_tool("draw").expect("activate v1 draw");
+    state.select_node(Some(v1_bg)).unwrap();
+    state.focus_node(Some(v1_grid)).unwrap();
+    assert!(state.handle_drag_event(
+        PointerButton::Primary,
+        false,
+        PointerKind::Mouse,
+        Phase::Down,
+        1.0,
+        2.0,
+        0.0,
+        0.0,
+        false,
+    ));
+    assert_eq!(
+        state.session().capture,
+        Some(InputCapture::tool_drag(v1_tool))
+    );
+
+    write_content(&tool, SAME_NAME_V2);
+    let mut tx = rune::Tx::default();
+    assert!(poll(&mut state, 0.0, &mut tx));
+    assert_eq!(state.content().unwrap().reload_count(), 1);
+    let v2 = query_json(&state, "info");
+    let top = &v2["topView"];
+    assert_eq!(top["controllersAtTop"], json!([]));
+    assert_eq!(top["bgChildrenAtTop"], json!(0));
+    assert_eq!(top["activeTool"], json!(NAVIGATION_TOOL.0));
+    assert!(top["selectedNode"].is_null());
+    assert!(top["focusedNode"].is_null());
+    assert!(top["capture"].is_null());
+    assert_eq!(
+        top["activeTools"],
+        json!(["navigation", "middle-pan", "hold-menu"])
+    );
+
+    let v2_tool = ToolId(v2["draw"].as_u64().expect("v2 draw non-null"));
+    let v2_bg = NodeId(v2["bgCtrl"].as_u64().unwrap());
+    assert!(v2_tool.0 > v1_tool.0);
+    assert_ne!(v2_bg, v1_bg);
+    assert!(scene.node(v1_bg).is_none());
+    assert!(scene.node(v1_grid).is_none());
+
+    let tools = state.tools.list();
+    assert_eq!(tools.len(), 4, "3 native + one draw");
+    assert_eq!(state.tools.tool_by_name("draw").unwrap().id, v2_tool);
+    assert_eq!(
+        state.tools.tool_by_name("draw").unwrap().owner,
+        Some(content_id)
+    );
+    assert!(state.tools.tool(v1_tool).is_none());
+    let controllers = controllers_in_scene(&state);
+    assert_eq!(controllers.len(), 1);
+    assert_eq!(controllers[0].0, v2_bg);
+    assert_eq!(controllers[0].1.as_deref(), Some("v2-bg"));
+
+    assert_eq!(state.session().active_tool, DEFAULT_ACTIVE_TOOL);
+    assert_eq!(state.session().selected_node, None);
+    assert_eq!(state.session().focused_node, None);
+    assert_eq!(state.session().capture, None);
+
+    let events = v2["events"].as_array().unwrap();
+    assert!(
+        events
+            .iter()
+            .all(|event| { event["phase"] == json!("enter") || event["phase"] == json!("ready") })
+    );
+    assert!(events.iter().any(|event| {
+        event["phase"] == json!("enter") && event.get("gridChildren") == Some(&json!(0))
+    }));
+    assert!(events.iter().any(|event| {
+        event["phase"] == json!("enter") && event["controller"] == json!(v2_bg.0)
+    }));
+    assert!(events.iter().any(|event| {
+        event["controller"] == json!(v2_bg.0) && event["phase"] == json!("ready")
+    }));
+    assert!(events.iter().all(|event| {
+        event["controller"].as_u64() != Some(v1_bg.0)
+            && event["controller"].as_u64() != Some(v1_grid.0)
+    }));
+
+    // New generation handler dispatches: background turns blue, camera untouched.
+    assert!(
+        state.handle_wheel(
+            &WheelEvent::new(0.0, 40.0)
+                .at(640.0, 220.0)
+                .phase(GesturePhase::Ended)
+        )
+    );
+    assert_eq!(
+        node_color(&state, background),
+        Some(Color {
+            r: 0.0,
+            g: 0.0,
+            b: 1.0,
+            a: 1.0,
+        })
+    );
+    assert_eq!(state.camera.zoom(), 1.0);
+}
+
+const FAILED_RELOAD_V1: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const tools = require("@app/tools");
+let events = [];
+let bgCtrl = null;
+let gridCtrl = null;
+let toolId = null;
+nodes.events.Connect((ev) => { events.push({ phase: ev.phase, controller: ev.controller }); });
+const shared = tools.register("shared", "sharedHandler");
+module.exports = {
+  render() {
+    return ui.box({ key: "probe.world", w: 1, h: 1 }, [
+      ui.box({ key: "probe.tile", pin: { left: 0, top: 0 }, w: 10, h: 10, fill: ui.hex("#60a5fa") }),
+    ]);
+  },
+  enter() {
+    const scene = nodes.list();
+    const bg = scene.nodes.find((n) => n.kind === "background");
+    const grid = scene.nodes.find((n) => n.kind === "grid");
+    bgCtrl = nodes.attachController(bg.id, "v1-bg");
+    gridCtrl = nodes.attachController(grid.id, "v1-grid");
+    nodes.command(bgCtrl, "setColor", [0.2, 0.4, 0.6, 1]);
+    nodes.command(gridCtrl, "setColors", { minor: [1, 0, 0, 1], major: [0, 1, 0, 1] });
+    toolId = shared;
+  },
+  sharedHandler(ev) {
+    if (ev.kind === "wheel") return { handled: true };
+    if (ev.kind === "drag" && ev.phase === "down") return true;
+    return false;
+  },
+  info() { return { bgCtrl, gridCtrl, toolId, events }; },
+};
+"##;
+
+const FAILED_RELOAD_V2: &str = r##"
+const nodes = require("@app/nodes");
+const tools = require("@app/tools");
+const camera = require("@app/camera");
+const scene = nodes.list();
+const session = tools.session();
+const bg = scene.nodes.find((n) => n.kind === "background");
+const grid = scene.nodes.find((n) => n.kind === "grid");
+console.log("candidate-view:" + JSON.stringify({
+  controllerIds: scene.nodes.filter((n) => n.kind === "controller").map((n) => n.id),
+  bgChildren: bg.children.length,
+  gridChildren: grid.children.length,
+  activeTool: session.activeTool,
+  selectedNode: session.selectedNode,
+  focusedNode: session.focusedNode,
+  capture: session.capture,
+  activeTools: session.activeTools.map((t) => t.name),
+}));
+const bgCtrl = nodes.attachController(bg.id, "v2-bad-bg");
+const gridCtrl = nodes.attachController(grid.id, "v2-bad-grid");
+const shared = tools.register("shared", "badHandler");
+const extra = tools.register("v2-bad-tool");
+const bgChanged = nodes.command(bgCtrl, "setColor", [1, 1, 0, 1]);
+const gridChanged = nodes.command(gridCtrl, "setVisible", false);
+const selectChanged = tools.selectNode(grid.id);
+const focusChanged = tools.focusNode(null);
+camera.focusPoint(-100, -200, 3.0);
+console.log("candidate-mutations:" + JSON.stringify({
+  bgCtrl, gridCtrl, shared, extra, bgChanged, gridChanged, selectChanged, focusChanged,
+}));
+throw new Error("candidate boom");
+"##;
+
+#[test]
+fn failed_reload_rolls_back_candidate_mutations_and_preserves_last_good() {
+    let temp = TempDir::new("ext-generation-failed-reload");
+    let tool = temp.path().join("tool");
+    write_content(&tool, FAILED_RELOAD_V1);
+    let paths = paths_with_tool(&temp, &tool);
+    write_config(&paths.config, "{}\n");
+    let mut state = State::with_paths(paths.clone());
+    let scene = state.root_scene.clone();
+    let background = scene.background_id();
+    let v1 = query_json(&state, "info");
+    let old_bg = NodeId(v1["bgCtrl"].as_u64().unwrap());
+    let old_grid = NodeId(v1["gridCtrl"].as_u64().unwrap());
+    let old_tool = ToolId(v1["toolId"].as_u64().unwrap());
+    assert!(state.camera.focus_point([10.0, 20.0], Some(1.5)));
+    state.select_tool("shared").unwrap();
+    state.select_node(Some(old_bg)).unwrap();
+    state.focus_node(Some(old_grid)).unwrap();
+    assert!(state.handle_drag_event(
+        PointerButton::Primary,
+        false,
+        PointerKind::Mouse,
+        Phase::Down,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        false,
+    ));
+    let baseline_capture = state.session().capture.expect("old capture");
+    assert_eq!(baseline_capture.tool, old_tool);
+    let baseline_bg_color = Color {
+        r: 0.2,
+        g: 0.4,
+        b: 0.6,
+        a: 1.0,
+    };
+    assert_eq!(node_color(&state, background), Some(baseline_bg_color));
+    let baseline_grid = grid_state(&state);
+    assert_eq!(
+        baseline_grid.minor_color,
+        Some(Color {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0
+        })
+    );
+    assert_eq!(
+        baseline_grid.major_color,
+        Some(Color {
+            r: 0.0,
+            g: 1.0,
+            b: 0.0,
+            a: 1.0
+        })
+    );
+    let state_file_before = fs::read_to_string(&paths.state).expect("baseline state file");
+
+    write_content(&tool, FAILED_RELOAD_V2);
+    let mut tx = rune::Tx::default();
+    let _ = poll(&mut state, 0.1, &mut tx);
+    assert!(
+        state
+            .logs()
+            .iter()
+            .any(|line| line.contains("content reload failed"))
+    );
+    assert_eq!(state.content().unwrap().reload_count(), 0);
+
+    let view = log_json(&state, "candidate-view:");
+    assert_eq!(view["controllerIds"], json!([]));
+    assert_eq!(view["bgChildren"], json!(0));
+    assert_eq!(view["gridChildren"], json!(0));
+    assert_eq!(view["activeTool"], json!(NAVIGATION_TOOL.0));
+    assert!(view["selectedNode"].is_null());
+    assert!(view["focusedNode"].is_null());
+    assert!(view["capture"].is_null());
+    assert_eq!(
+        view["activeTools"],
+        json!(["navigation", "middle-pan", "hold-menu"])
+    );
+    let mutations = log_json(&state, "candidate-mutations:");
+    let cand_bg = NodeId(mutations["bgCtrl"].as_u64().expect("candidate bg ctrl"));
+    let cand_grid = NodeId(mutations["gridCtrl"].as_u64().expect("candidate grid ctrl"));
+    let cand_shared = ToolId(mutations["shared"].as_u64().expect("candidate shared tool"));
+    let cand_extra = ToolId(mutations["extra"].as_u64().expect("candidate extra tool"));
+    assert_eq!(mutations["bgChanged"], json!(true));
+    assert_eq!(mutations["gridChanged"], json!(true));
+    assert_eq!(mutations["selectChanged"], json!(true));
+    assert_eq!(mutations["focusChanged"], json!(true));
+
+    // Old generation preserved; candidate controllers/tools removed; state restored.
+    assert!(scene.node(old_bg).is_some());
+    assert!(scene.node(old_grid).is_some());
+    assert!(scene.node(cand_bg).is_none());
+    assert!(scene.node(cand_grid).is_none());
+    assert_eq!(controllers_in_scene(&state).len(), 2);
+    assert_eq!(node_color(&state, background), Some(baseline_bg_color));
+    assert_eq!(grid_state(&state), baseline_grid);
+    assert_eq!(state.camera.center(), [10.0, 20.0]);
+    assert_eq!(state.camera.zoom(), 1.5);
+    assert_eq!(
+        fs::read_to_string(&paths.state).expect("state file after rollback"),
+        state_file_before,
+        "candidate camera command must not persist"
+    );
+    assert_eq!(state.tools.list().len(), 4);
+    assert_eq!(state.tools.tool_by_name("shared").unwrap().id, old_tool);
+    assert!(state.tools.tool(old_tool).is_some());
+    assert!(state.tools.tool(cand_shared).is_none());
+    assert!(state.tools.tool(cand_extra).is_none());
+    assert_eq!(state.session().active_tool, Some(old_tool));
+    assert_eq!(state.session().selected_node, Some(old_bg));
+    assert_eq!(state.session().focused_node, Some(old_grid));
+    assert_eq!(state.session().capture, Some(baseline_capture));
+
+    // Old listener received no candidate events.
+    let info = query_json(&state, "info");
+    let old_events = info["events"].as_array().unwrap();
+    assert!(old_events.iter().all(|event| {
+        let id = event["controller"].as_u64().unwrap();
+        id == old_bg.0 || id == old_grid.0
+    }));
+    assert!(
+        old_events
+            .iter()
+            .all(|event| event["controller"] != json!(cand_bg.0))
+    );
+    assert!(
+        old_events
+            .iter()
+            .all(|event| event["controller"] != json!(cand_grid.0))
+    );
+    assert!(!old_events.iter().any(|event| {
+        event["controller"] == json!(cand_bg.0) || event["controller"] == json!(cand_grid.0)
+    }));
+
+    // Old handler still dispatches and consumes wheel without changing the camera.
+    let zoom_before = state.camera.zoom();
+    assert!(
+        state.handle_wheel(
+            &WheelEvent::new(0.0, 40.0)
+                .at(640.0, 220.0)
+                .phase(GesturePhase::Ended)
+        )
+    );
+    assert_eq!(state.camera.zoom(), zoom_before);
+    assert_eq!(state.session().capture, Some(baseline_capture));
+    let _ = state.release_capture();
+}
+
+const INITIAL_ERROR_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const tools = require("@app/tools");
+const camera = require("@app/camera");
+const config = require("@app/config");
+const allowed = config.get() && config.get().allow === true;
+if (!allowed) {
+  const scene = nodes.list();
+  const bg = scene.nodes.find((n) => n.kind === "background");
+  const grid = scene.nodes.find((n) => n.kind === "grid");
+  const bgCtrl = nodes.attachController(bg.id, "bad-bg");
+  const gridCtrl = nodes.attachController(grid.id, "bad-grid");
+  nodes.command(bgCtrl, "setColor", [1, 0, 0, 1]);
+  nodes.command(gridCtrl, "setColors", { minor: [1, 0, 0, 1], major: [0, 0, 1, 1] });
+  nodes.command(gridCtrl, "setVisible", false);
+  tools.register("bad-tool");
+  tools.selectNode(bg.id);
+  camera.focusPoint(50, 60, 2.0);
+  throw new Error("startup candidate boom");
+}
+module.exports = {
+  render() {
+    return ui.box({ key: "probe.world", w: 1, h: 1 }, [
+      ui.box({ key: "probe.ok", pin: { left: 0, top: 0 }, w: 20, h: 20, fill: ui.hex("#60a5fa") }),
+    ]);
+  },
+  enter() { console.log("recovered:enter"); },
+  ready() { console.log("recovered:ready"); },
+  registerGood() {
+    const scene = nodes.list();
+    const bg = scene.nodes.find((n) => n.kind === "background");
+    const ctrl = nodes.attachController(bg.id, "good-ctrl");
+    const id = tools.register("good-tool");
+    return { ctrl, id };
+  },
+};
+"##;
+
+#[test]
+fn initial_runtime_error_rolls_back_top_level_mutations_and_recovers() {
+    let temp = TempDir::new("ext-generation-initial-error");
+    let tool = temp.path().join("tool");
+    write_content(&tool, INITIAL_ERROR_SCRIPT);
+    let paths = paths_with_tool(&temp, &tool);
+    write_config(&paths.config, "{\"allow\":false}\n");
+    let state = State::with_paths(paths.clone());
+    let scene = state.root_scene.clone();
+    let background = scene.background_id();
+    assert!(state.content().unwrap().error().is_some());
+    assert_eq!(node_color(&state, background), None);
+    assert_eq!(grid_state(&state), GridState::default());
+    assert!(controllers_in_scene(&state).is_empty());
+    assert_eq!(state.tools.list().len(), 3);
+    assert_eq!(state.session().active_tool, DEFAULT_ACTIVE_TOOL);
+    assert_eq!(state.session().selected_node, None);
+    assert_eq!(state.session().focused_node, None);
+    assert_eq!(state.session().capture, None);
+    assert_eq!(state.camera.center(), [0.0, 0.0]);
+    assert_eq!(state.camera.zoom(), 1.0);
+    assert!(
+        !paths.state.exists(),
+        "failed initial camera command must not persist"
+    );
+    assert!(scene.controller_events().is_empty());
+
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.presented("js-reload").is_some());
+    write_config(&paths.config, "{\"allow\":true}\n");
+    rt.frame(1.0 / 60.0);
+    let (x, y) = rt.find("js-reload").expect("reload button");
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.content().unwrap().error().is_none());
+    assert_eq!(rt.state.content().unwrap().reload_count(), 1);
+    assert_eq!(
+        rt.state
+            .logs()
+            .iter()
+            .filter(|l| *l == "recovered:enter")
+            .count(),
+        1
+    );
+    assert_eq!(
+        rt.state
+            .logs()
+            .iter()
+            .filter(|l| *l == "recovered:ready")
+            .count(),
+        1
+    );
+    assert_eq!(node_color(&rt.state, background), None);
+    assert_eq!(grid_state(&rt.state), GridState::default());
+    assert_eq!(rt.state.camera.center(), [0.0, 0.0]);
+    assert_eq!(rt.state.camera.zoom(), 1.0);
+    assert!(controllers_in_scene(&rt.state).is_empty());
+    assert_eq!(rt.state.tools.list().len(), 3);
+
+    let good = query_json(&rt.state, "registerGood");
+    let good_ctrl = NodeId(good["ctrl"].as_u64().unwrap());
+    let good_tool = ToolId(good["id"].as_u64().unwrap());
+    assert!(rt.state.root_scene.node(good_ctrl).is_some());
+    assert_eq!(
+        rt.state.tools.tool_by_name("good-tool").unwrap().id,
+        good_tool
+    );
+}
+
+const RENDER_CREATE_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const tools = require("@app/tools");
+let created = false;
+let enters = 0;
+module.exports = {
+  render() {
+    if (!created) {
+      created = true;
+      const bg = nodes.list().nodes.find((n) => n.kind === "background");
+      const ctrl = nodes.attachController(bg.id, "render-ctrl");
+      const tool = tools.register("render-tool", "renderTool");
+      console.log("render-created:" + JSON.stringify({ ctrl, tool }));
+    }
+    throw new Error("render boom");
+  },
+  renderTool() { return false; },
+  enter() {
+    enters += 1;
+    console.log("render-card:enter:" + enters);
+  },
+};
+"##;
+
+#[test]
+fn render_created_extensions_are_removed_on_error_card_reload() {
+    let temp = TempDir::new("ext-generation-render-card");
+    let tool = temp.path().join("tool");
+    write_content(&tool, RENDER_CREATE_SCRIPT);
+    let paths = paths_with_tool(&temp, &tool);
+    write_config(&paths.config, "{}\n");
+    let state = State::with_paths(paths);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.presented("js-reload").is_some());
+    let first = log_json(&rt.state, "render-created:");
+    let old_ctrl = NodeId(first["ctrl"].as_u64().unwrap());
+    let old_tool = ToolId(first["tool"].as_u64().unwrap());
+    assert!(rt.state.root_scene.node(old_ctrl).is_some());
+    assert!(rt.state.tools.tool(old_tool).is_some());
+    assert_eq!(controllers_in_scene(&rt.state).len(), 1);
+
+    let (x, y) = rt.find("js-reload").expect("reload button");
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.content().unwrap().reload_count(), 1);
+
+    let created = all_log_json(&rt.state, "render-created:");
+    assert!(
+        created.len() >= 2,
+        "render creates again in new generation: {created:?}"
+    );
+    let new_ctrl = NodeId(created.last().unwrap()["ctrl"].as_u64().unwrap());
+    let new_tool = ToolId(created.last().unwrap()["tool"].as_u64().unwrap());
+    assert_ne!(new_ctrl, old_ctrl);
+    assert_ne!(new_tool, old_tool);
+    assert!(rt.state.root_scene.node(old_ctrl).is_none());
+    assert!(rt.state.root_scene.node(new_ctrl).is_some());
+    assert!(rt.state.tools.tool(old_tool).is_none());
+    assert!(rt.state.tools.tool(new_tool).is_some());
+    let controllers = controllers_in_scene(&rt.state);
+    assert_eq!(controllers.len(), 1);
+    assert_eq!(controllers[0].0, new_ctrl);
+    assert_eq!(controllers[0].1.as_deref(), Some("render-ctrl"));
+    assert_eq!(rt.state.tools.list().len(), 4);
+    assert_eq!(
+        rt.state.tools.tool_by_name("render-tool").unwrap().id,
+        new_tool
+    );
+    assert_eq!(
+        rt.state
+            .tools
+            .tool_by_name("render-tool")
+            .unwrap()
+            .handler
+            .as_deref(),
+        Some("renderTool")
+    );
+    // One enter per generation: old VM and reloaded VM each logged enter:1.
+    assert_eq!(
+        rt.state
+            .logs()
+            .iter()
+            .filter(|l| l.as_str() == "render-card:enter:1")
+            .count(),
+        2
+    );
+    assert_eq!(
+        rt.state
+            .logs()
+            .iter()
+            .filter(|l| l.starts_with("render-card:enter:"))
+            .count(),
+        2
+    );
+}
+
+const SAVE_HOT_V1: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const tools = require("@app/tools");
+let created = false;
+module.exports = {
+  render() {
+    if (!created) {
+      created = true;
+      const bg = nodes.list().nodes.find((n) => n.kind === "background");
+      const ctrl = nodes.attachController(bg.id, "v1-render-ctrl");
+      const tool = tools.register("v1-render-tool");
+      console.log("v1-render:" + JSON.stringify({ ctrl, tool }));
+    }
+    return ui.box({ key: "probe.world", w: 1, h: 1 }, [
+      ui.box({ key: "probe.tile", pin: { left: 0, top: 0 }, w: 10, h: 10, fill: ui.hex("#60a5fa") }),
+    ]);
+  },
+  saveHotState() {
+    const bg = nodes.list().nodes.find((n) => n.kind === "background");
+    const ctrl = nodes.attachController(bg.id, "save-ctrl");
+    const tool = tools.register("save-tool");
+    console.log("save-hot:" + JSON.stringify({ ctrl, tool }));
+    return { ok: true };
+  },
+};
+"##;
+
+const SAVE_HOT_V2: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const tools = require("@app/tools");
+module.exports = {
+  render() {
+    return ui.box({ key: "probe.world", w: 1, h: 1 }, [
+      ui.box({ key: "probe.tile", pin: { left: 0, top: 0 }, w: 10, h: 10, fill: ui.hex("#60a5fa") }),
+    ]);
+  },
+  enter() {
+    const bg = nodes.list().nodes.find((n) => n.kind === "background");
+    const ctrl = nodes.attachController(bg.id, "v2-enter-ctrl");
+    const tool = tools.register("v2-enter-tool");
+    console.log("v2-enter:" + JSON.stringify({ ctrl, tool }));
+  },
+};
+"##;
+
+#[test]
+fn render_and_save_hot_state_extensions_are_removed_on_successful_reload() {
+    let temp = TempDir::new("ext-generation-save-hot");
+    let tool = temp.path().join("tool");
+    write_content(&tool, SAVE_HOT_V1);
+    let paths = paths_with_tool(&temp, &tool);
+    write_config(&paths.config, "{}\n");
+    let mut state = State::with_paths(paths);
+    let mut tx = rune::Tx::default();
+    let _ = poll(&mut state, 0.0, &mut tx);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let v1_render = log_json(&rt.state, "v1-render:");
+    let old_ctrl = NodeId(v1_render["ctrl"].as_u64().unwrap());
+    let old_tool = ToolId(v1_render["tool"].as_u64().unwrap());
+    assert!(rt.state.root_scene.node(old_ctrl).is_some());
+    assert!(rt.state.tools.tool(old_tool).is_some());
+
+    write_content(&tool, SAVE_HOT_V2);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.content().unwrap().reload_count(), 1);
+    let save = log_json(&rt.state, "save-hot:");
+    let save_ctrl = NodeId(save["ctrl"].as_u64().unwrap());
+    let save_tool = ToolId(save["tool"].as_u64().unwrap());
+    let v2 = log_json(&rt.state, "v2-enter:");
+    let v2_ctrl = NodeId(v2["ctrl"].as_u64().unwrap());
+    let v2_tool = ToolId(v2["tool"].as_u64().unwrap());
+
+    assert!(rt.state.root_scene.node(old_ctrl).is_none());
+    assert!(rt.state.root_scene.node(save_ctrl).is_none());
+    assert!(rt.state.root_scene.node(v2_ctrl).is_some());
+    let controllers = controllers_in_scene(&rt.state);
+    assert_eq!(controllers.len(), 1);
+    assert_eq!(controllers[0].0, v2_ctrl);
+    assert_eq!(controllers[0].1.as_deref(), Some("v2-enter-ctrl"));
+    assert!(rt.state.tools.tool(old_tool).is_none());
+    assert!(rt.state.tools.tool(save_tool).is_none());
+    assert!(rt.state.tools.tool(v2_tool).is_some());
+    assert_eq!(rt.state.tools.list().len(), 4);
+    assert_eq!(
+        rt.state.tools.tool_by_name("v2-enter-tool").unwrap().id,
+        v2_tool
+    );
+}
+
+const CARD_CANDIDATE_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const tools = require("@app/tools");
+const camera = require("@app/camera");
+const config = require("@app/config");
+const allowed = config.get() && config.get().allow === true;
+if (!allowed) {
+  const scene = nodes.list();
+  const bg = scene.nodes.find((n) => n.kind === "background");
+  const ctrl = nodes.attachController(bg.id, "card-bad-ctrl");
+  nodes.command(ctrl, "setColor", [1, 0, 0, 1]);
+  tools.register("card-bad-tool");
+  tools.selectNode(bg.id);
+  camera.focusPoint(33, 44, 2.5);
+  throw new Error("card candidate boom");
+}
+let events = [];
+let ctrl = null;
+let tool = null;
+nodes.events.Connect((ev) => { events.push({ phase: ev.phase, controller: ev.controller }); });
+module.exports = {
+  render() { throw new Error("render boom"); },
+  enter() {
+    const bg = nodes.list().nodes.find((n) => n.kind === "background");
+    ctrl = nodes.attachController(bg.id, "card-old-ctrl");
+    tool = tools.register("card-old-tool");
+  },
+  info() { return { ctrl, tool, events }; },
+};
+"##;
+
+#[test]
+fn failed_error_card_candidate_top_level_rolls_back_and_recovers() {
+    let temp = TempDir::new("ext-generation-card-fail");
+    let tool = temp.path().join("tool");
+    write_content(&tool, CARD_CANDIDATE_SCRIPT);
+    let paths = paths_with_tool(&temp, &tool);
+    write_config(&paths.config, "{\"allow\":true}\n");
+    let state = State::with_paths(paths.clone());
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.presented("js-reload").is_some());
+    let scene = rt.state.root_scene.clone();
+    let background = scene.background_id();
+    let old = query_json(&rt.state, "info");
+    let old_ctrl = NodeId(old["ctrl"].as_u64().unwrap());
+    let old_tool = ToolId(old["tool"].as_u64().unwrap());
+    assert!(scene.node(old_ctrl).is_some());
+    assert!(rt.state.tools.tool(old_tool).is_some());
+
+    // A failing error-card reload candidate mutates extensions/scene/camera/session then throws.
+    write_config(&paths.config, "{\"allow\":false}\n");
+    rt.frame(1.0 / 60.0);
+    let (x, y) = rt.find("js-reload").expect("reload button");
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("card candidate boom"))
+    );
+    assert_eq!(rt.state.content().unwrap().reload_count(), 0);
+    assert!(scene.node(old_ctrl).is_some());
+    assert!(rt.state.tools.tool(old_tool).is_some());
+    assert_eq!(controllers_in_scene(&rt.state).len(), 1);
+    assert_eq!(rt.state.tools.list().len(), 4);
+    assert_eq!(node_color(&rt.state, background), None);
+    assert_eq!(grid_state(&rt.state), GridState::default());
+    assert_eq!(rt.state.camera.center(), [0.0, 0.0]);
+    assert_eq!(rt.state.camera.zoom(), 1.0);
+    assert_eq!(rt.state.session().selected_node, None);
+    assert!(
+        !paths.state.exists(),
+        "failed card candidate camera must not persist"
+    );
+    let after_fail = query_json(&rt.state, "info");
+    let events = after_fail["events"].as_array().unwrap();
+    assert!(
+        events
+            .iter()
+            .all(|event| event["controller"] == json!(old_ctrl.0))
+    );
+    assert!(scene.controller_events().is_empty());
+
+    // Fixing the config and reloading from the card succeeds and cleans up the old generation.
+    write_config(&paths.config, "{\"allow\":true}\n");
+    rt.frame(1.0 / 60.0);
+    let (x, y) = rt.find("js-reload").expect("reload button");
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.content().unwrap().reload_count(), 1);
+    assert!(rt.state.content().unwrap().error().is_none());
+    let recovered = query_json(&rt.state, "info");
+    let new_ctrl = NodeId(recovered["ctrl"].as_u64().unwrap());
+    let new_tool = ToolId(recovered["tool"].as_u64().unwrap());
+    assert_ne!(new_ctrl, old_ctrl);
+    assert_ne!(new_tool, old_tool);
+    assert!(scene.node(old_ctrl).is_none());
+    assert!(scene.node(new_ctrl).is_some());
+    assert!(rt.state.tools.tool(old_tool).is_none());
+    assert!(rt.state.tools.tool(new_tool).is_some());
+    assert_eq!(node_color(&rt.state, background), None);
+    assert_eq!(rt.state.camera.center(), [0.0, 0.0]);
+    assert_eq!(rt.state.camera.zoom(), 1.0);
+    assert_eq!(rt.state.session().selected_node, None);
+    let events = recovered["events"].as_array().unwrap();
+    assert!(
+        events
+            .iter()
+            .all(|event| event["controller"] == json!(new_ctrl.0))
+    );
+    assert!(events.iter().any(|event| event["phase"] == json!("enter")));
+    assert!(events.iter().any(|event| event["phase"] == json!("ready")));
+}
