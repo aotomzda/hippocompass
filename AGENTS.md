@@ -20,6 +20,7 @@ Hippocompass Milestone 1 is a thin, generic native **Rune host** for a 2D world-
 - `crates/host/tests/`: in-process camera, workspace/layer, workspace-controller/input/fallback, and content/hot-reload/config tests.
 - `scripts/proof/init.js`: mounted proof content.
 - `scripts/workspace/init.js`: default workspace-controller policy script (embedded at build time; plain vertical wheel zooms at cursor with a symmetric exponential factor so equal opposite deltas cancel, trackpad/touch/Shift/Alt/horizontal scroll pans).
+- `scripts/dev/fast-content-check.py`: stdlib Python 3 isolated headless content checks against a prebuilt host binary (temp proof copy, config, and state; never invokes Cargo or build tooling). Covers baseline, press, config-reload, and source-reload; controller-specific checks are deferred because the workspace controller is embedded at build time.
 - `packaging/`: dev desktop entry template, launcher wrapper, per-user installer (`install-dev-desktop.sh`), and icon.
 - `config.json`: default generic host config (currently holds proof settings). `state/` is generated runtime state and gitignored.
 - `docs/`: architecture, scripting boundary, roadmap, promotion model, index.
@@ -52,6 +53,8 @@ cargo run -p hippocompass-host -- --tree /tmp/empty-tree.json   # verifies empty
 ```
 
 Run from the repo root so relative `scripts/proof` resolves; default config/state paths resolve from the repository root through `Paths`. Environment overrides: `HIPPOCOMPASS_CONFIG`, `HIPPOCOMPASS_STATE`, `HIPPOCOMPASS_TOOL` (non-empty values only). The default workspace controller is embedded from `scripts/workspace/init.js` at build time (no hot reload; rebuild to change it). `--help` lists Rune flags.
+
+After building the host once, run fast isolated headless content checks with `python3 scripts/dev/fast-content-check.py` (pass scenario names to filter; `--list` needs no binary). It never invokes Cargo and resolves the prebuilt binary via `HIPPOCOMPASS_HOST_BIN` (relative to invocation cwd), else `$CARGO_TARGET_DIR/debug/hippocompass-host` (relative `CARGO_TARGET_DIR` resolves from the repo root), else `target/debug/hippocompass-host`; custom target triples need `HIPPOCOMPASS_HOST_BIN`. Scenarios cover baseline, press, config-reload, and source-reload in temp tool/config/state paths. Controller-specific fast checks are deferred until the embedded workspace controller can load from disk.
 
 ## Hard boundaries
 

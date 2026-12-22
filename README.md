@@ -106,6 +106,18 @@ Notes:
 - `--tool DIR`/`--tool=DIR` is passed through as a host extra arg and can appear alongside Rune flags; CLI `--tool` takes precedence over `HIPPOCOMPASS_TOOL`. Run `cargo run -p hippocompass-host -- --help` for Rune's flag list.
 - Default config/state paths resolve from the repository root (via the crate manifest location); the relative `--tool scripts/proof` path resolves from your current working directory, so run from the repo root as shown.
 
+### Fast content checks (prebuilt host)
+
+After building the host once (`cargo build -p hippocompass-host`), run the isolated content checks without invoking Cargo again:
+
+```bash
+python3 scripts/dev/fast-content-check.py              # all scenarios
+python3 scripts/dev/fast-content-check.py --list       # names/descriptions, no binary needed
+python3 scripts/dev/fast-content-check.py baseline press
+```
+
+The stdlib-only Python 3 harness runs `baseline`, `press`, `config-reload`, and `source-reload` in fresh temporary workspaces (copied proof content, temp `config.json`, and `HIPPOCOMPASS_STATE`; it never touches repository or user config/state). It never invokes Cargo or builds Rust. It resolves the prebuilt binary from non-empty `HIPPOCOMPASS_HOST_BIN` (relative paths from the invocation directory), else `$CARGO_TARGET_DIR/debug/hippocompass-host` (relative `CARGO_TARGET_DIR` resolves from the repository root), else `<repo-root>/target/debug/hippocompass-host`; custom target triples need `HIPPOCOMPASS_HOST_BIN`. Pass scenario names to run a subset. Controller-specific fast checks are deferred until the workspace controller can load from disk (it is embedded at build time).
+
 ## Documentation
 
 - [Documentation map](docs/index.md)
