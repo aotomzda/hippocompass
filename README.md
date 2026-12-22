@@ -168,5 +168,6 @@ The stdlib-only Python 3 harness runs `baseline`, `press`, `config-reload`, `sou
 - [Architecture](docs/architecture.md)
 - [Scripting boundary and proof/hook contracts](docs/scripting.md)
 - [Roadmap and deferred ideas](docs/roadmap.md)
+- [Target design (not implemented): RootScene, nodes, and input/tools](docs/design/index.md)
 - [Promotion model](docs/promotion.md)
 - [Agent guide](AGENTS.md)

@@ -24,7 +24,7 @@ Hippocompass Milestone 1 is a thin, generic native **Rune host** for a 2D world-
 - `scripts/dev/fast-content-check.py`: stdlib Python 3 isolated headless checks against a prebuilt host binary (temp proof copy, temp hooks root for hook scenarios, temp config/state; never invokes Cargo or build tooling). Covers 12 scenarios: baseline, press, config-reload, source-reload, native-wheel-zoom, native-wheel-cancel, native-middle-drag-pan, hook-pass-through, hook-handles, hook-stateful, hook-error-consumes, and hook-reload. Content/native scenarios mount no hooks; `native-middle-drag-pan` drives headless pointer events to verify mouse middle-button hold-drag panning and persisted state while primary drag, middle click, and post-release moves do not pan; hook scenarios set `HIPPOCOMPASS_HOOKS` to a per-scenario temp root; hook-reload edits the temp hook source live without rebuilding.
 - `packaging/`: dev desktop entry template, launcher wrapper, per-user installer (`install-dev-desktop.sh`), and icon.
 - `config.json`: default generic host config (currently holds proof settings). `state/` is generated runtime state and gitignored.
-- `docs/`: architecture, scripting boundary, roadmap, promotion model, index.
+- `docs/`: architecture, scripting boundary, roadmap, promotion model, index, and `docs/design/` (**target design, not implemented**: RootScene/node tree and input/tool layer).
 
 ## Rune pin
 
@@ -79,3 +79,4 @@ After building the host once, run fast isolated headless content, native-input (
 - [docs/scripting.md](docs/scripting.md): host/script boundary, native wheel policy, direct input hooks contract/reload/errors/sandbox, proof contract, lifecycle subset, hot state, `@app/config`/`@app/camera` APIs (`@app/input` retired), error behavior.
 - [docs/roadmap.md](docs/roadmap.md): M1 status and deferred ideas.
 - [docs/promotion.md](docs/promotion.md): implementation tier and promotion model (PsychoScript as the default live tier, deliberate native Rust promotion, retire/archive discipline; applied to the workspace wheel policy on 2026-12-22 with `scripts/archive/workspace-controller/` as the archive example).
+- [docs/design/index.md](docs/design/index.md): **target design, not implemented** — default `RootScene`/native nodes/node lifecycle ([scene-and-nodes.md](docs/design/scene-and-nodes.md)) and host-owned input/tool layer ([input-and-tools.md](docs/design/input-and-tools.md)); do not treat as current behavior. Design docs under `docs/design/` are target only; the M1 docs above describe implemented state.

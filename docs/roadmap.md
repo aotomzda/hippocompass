@@ -20,16 +20,20 @@ Status of the thin Rune host experiment on `exp/thin-host`. Checked items are im
 - [x] In-process test coverage (`cargo test -p hippocompass-host`), Rune headless verification workflow (`--tree`, `--snap`, `--script`), and isolated prebuilt-host fast checks (`scripts/dev/fast-content-check.py`: 12 content/native-wheel/middle-drag-pan/hook scenarios with temp proof copy, per-scenario temp hooks root via `HIPPOCOMPASS_HOOKS`, isolated config/state, and live temp hook-source reload; never invoking Cargo).
 - [x] M1 documentation (`README.md`, `AGENTS.md`, `docs/`) updated for native wheel default, native middle-button pan drag, archive, optional input hooks, and the new empty-workspace invariant.
 
-## Proposed next increment (not implemented): generic node/unit tree in `World`
+## Agreed target design (not implemented): RootScene, node tree, and input/tool layer
 
-This is a design candidate only; no generic node/unit code exists yet.
+The earlier "generic node/unit tree in `World`" candidate is superseded by the agreed target design in [docs/design/index.md](design/index.md). **None of it is implemented yet**; the checked M1 items above remain the current host.
 
-- Add a uniform node/unit envelope in `World`: stable ID, optional parent/children links, and world-space bounds (`Rect`, still using the `WorldSpace` convention).
-- Mutations are host-driven (attach, detach, reparent, replace); scripts do not mutate the tree directly.
-- Lifecycle: top-down `enter` when a node is attached, then bottom-up `ready` once the subtree is attached/prepared; detach/unmount invokes `exit` (and clean shutdown behavior mirrors the existing content-unit rules).
-- Reuse the viewport/camera contracts: `ViewTransform::layer_transform` for placement, `visible_world_rect` for culling, and `viewport_to_world`/`world_to_viewport` for picking. Do not duplicate transform arithmetic.
-- Keep the empty-workspace invariant: an empty tree still means no content VM (no hook VM either unless an explicit hooks root is mounted; hook units stay invisible and separate), the native default wheel policy remains authoritative, and the view still has exactly `editor.viewport` / `editor.background` / `editor.grid`.
-- Map the existing single mounted `ContentUnit` to one root node/unit attached to `World`; its current optional `enter`/`ready`/`exit` behavior remains the base case for the tree lifecycle.
+- [Scene and nodes](design/scene-and-nodes.md): default `RootScene` with native `Camera`, `Background`, and `Grid` nodes under the same node tree/envelope/lifecycle as any other node; paint order follows tree order; `RootScene` persists across content reloads and references the active runtime `World`.
+- [Input and tools](design/input-and-tools.md): host-owned input/tool layer above the scene with session state and precedence (UI/menus → tool layer/active tools → content/local node handlers); global gestures move there, replacing the temporary proof `proof.surface` hold-left workaround.
+
+Target implementation increments (in order):
+
+1. Minimal generic node envelope/tree + host-owned lifecycle (`enter`/`ready`/`poll`/`exit`; host-driven mutations; no node catalog).
+2. Native `Camera`/`Background`/`Grid` as default `RootScene` nodes (same lifecycle/tree; default root order; remove fixed hardcoded layer-order assumptions when this lands).
+3. Content node migration (`RootScene` persists across content reloads; content mounted under `RootScene`; active runtime `World` referenced by `RootScene`; preserve the no-VM default when nothing scripted is mounted).
+4. Host-owned input/tool layer + session state and precedence; move global gestures including the proof hold-left menu trigger into the tool layer and retire the temporary proof surface workaround.
+5. Add new node kinds only on concrete need; no node catalog.
 
 ## Design/process model (applied to the workspace wheel policy)
 
