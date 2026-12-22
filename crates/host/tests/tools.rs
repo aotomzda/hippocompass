@@ -854,6 +854,7 @@ fn hold_menu_short_click_movement_and_non_mouse_do_not_open() {
 
     // Inactive hold-menu tool opens no menu on a valid mouse hold.
     rt.state.deactivate_tool(HOLD_MENU_TOOL).unwrap();
+    advance(&mut rt, &mut clock, 0.05);
     hold_pointer(&mut rt, &mut clock, 480.0, 320.0, 0.5);
     assert!(
         !rt.state.tools.menu_open(),
@@ -1034,6 +1035,178 @@ fn hold_menu_padding_outside_and_item_clicks() {
             .filter(|line| line.as_str() == MENU_ITEM1_ACTION)
             .count()
             == 1
+    );
+}
+
+#[test]
+fn hold_menu_slow_press_stays_inside_menu_and_activates_items() {
+    let temp = TempDir::new("tools-menu-slow-press");
+    let state = proof_state(&temp, "Tool test");
+    let mut rt = runtime(state);
+    let mut clock = 0.0;
+    let press = element(&rt, "proof.press").rect;
+    let press_center = [press[0] + press[2] * 0.5, press[1] + press[3] * 0.5];
+
+    // Open the host menu with a long hold over the proof button, then release.
+    hold_pointer(&mut rt, &mut clock, press_center[0], press_center[1], 0.45);
+    rt.pointer_up(press_center[0], press_center[1]);
+    advance(&mut rt, &mut clock, 0.05);
+    assert!(rt.state.tools.menu_open());
+    let menu_before = rt.state.tools.menu().unwrap();
+    let menu_rect_before = element(&rt, MENU_KEY).rect;
+
+    // A slow press (>=350 ms) on a menu item must not climb to the viewport hold-menu
+    // trigger: the menu stays put while held and the item activates on release.
+    let item1 = element(&rt, MENU_ITEM1_KEY).rect;
+    let item1_center = [item1[0] + item1[2] * 0.5, item1[1] + item1[3] * 0.5];
+    rt.pointer_move(item1_center[0], item1_center[1]);
+    rt.pointer_down(item1_center[0], item1_center[1]);
+    advance(&mut rt, &mut clock, 0.5);
+    assert_eq!(
+        rt.state.tools.menu(),
+        Some(menu_before),
+        "slow menu item press must not reposition the menu"
+    );
+    assert_rect_close(element(&rt, MENU_KEY).rect, menu_rect_before, 0.5);
+    assert!(
+        !rt.state.logs().iter().any(|line| line == MENU_ITEM1_ACTION),
+        "item action runs on release, not while held"
+    );
+    rt.pointer_up(item1_center[0], item1_center[1]);
+    advance(&mut rt, &mut clock, 0.05);
+    assert!(
+        !rt.state.tools.menu_open(),
+        "releasing a slow item press activates the item and closes the menu"
+    );
+    assert_eq!(
+        rt.state
+            .logs()
+            .iter()
+            .filter(|line| line.as_str() == MENU_ITEM1_ACTION)
+            .count(),
+        1,
+        "slow item press logs the item action on release"
+    );
+    assert_eq!(
+        element_text(&rt, "proof.label"),
+        "Tool test · presses 0",
+        "the opening hold and menu item click must not press the proof button"
+    );
+
+    // A normal quick item click still works on a freshly opened menu.
+    rt.state.tools.open_menu(&rt.state.camera, [0.0, 0.0]);
+    advance(&mut rt, &mut clock, 0.05);
+    assert!(rt.state.tools.menu_open());
+    let quick_item = element(&rt, MENU_ITEM1_KEY).rect;
+    let quick_center = [
+        quick_item[0] + quick_item[2] * 0.5,
+        quick_item[1] + quick_item[3] * 0.5,
+    ];
+    click_pointer(&mut rt, &mut clock, quick_center[0], quick_center[1]);
+    assert!(!rt.state.tools.menu_open());
+    assert_eq!(
+        rt.state
+            .logs()
+            .iter()
+            .filter(|line| line.as_str() == MENU_ITEM1_ACTION)
+            .count(),
+        2,
+        "quick item click still activates after the slow-press regression"
+    );
+
+    // A slow press on the menu container padding keeps the menu open and unchanged, consumes
+    // the press (no proof press beneath), and logs no item action.
+    rt.state.tools.open_menu(&rt.state.camera, [0.0, 0.0]);
+    advance(&mut rt, &mut clock, 0.05);
+    assert!(rt.state.tools.menu_open());
+    let menu_before = rt.state.tools.menu().unwrap();
+    let menu_rect_before = element(&rt, MENU_KEY).rect;
+    let padding_point = [menu_rect_before[0] + 3.0, menu_rect_before[1] + 3.0];
+    rt.pointer_move(padding_point[0], padding_point[1]);
+    rt.pointer_down(padding_point[0], padding_point[1]);
+    advance(&mut rt, &mut clock, 0.5);
+    assert_eq!(
+        rt.state.tools.menu(),
+        Some(menu_before),
+        "slow padding press must not reposition the menu"
+    );
+    assert_rect_close(element(&rt, MENU_KEY).rect, menu_rect_before, 0.5);
+    rt.pointer_up(padding_point[0], padding_point[1]);
+    advance(&mut rt, &mut clock, 0.05);
+    assert!(
+        rt.state.tools.menu_open(),
+        "slow padding press keeps the menu open"
+    );
+    assert_eq!(
+        rt.state.tools.menu(),
+        Some(menu_before),
+        "slow padding press leaves the menu rect unchanged"
+    );
+    assert_rect_close(element(&rt, MENU_KEY).rect, menu_rect_before, 0.5);
+    assert_eq!(
+        rt.state
+            .logs()
+            .iter()
+            .filter(|line| line.as_str() == MENU_ITEM1_ACTION)
+            .count(),
+        2,
+        "padding press logs no item action"
+    );
+    assert_eq!(
+        element_text(&rt, "proof.label"),
+        "Tool test · presses 0",
+        "slow padding press must not fall through to the proof button"
+    );
+}
+
+#[test]
+fn inactive_hold_menu_does_not_suppress_proof_press_and_reactivation_restores() {
+    let temp = TempDir::new("tools-hold-inactive-press");
+    let state = proof_state(&temp, "Tool test");
+    let mut rt = runtime(state);
+    let mut clock = 0.0;
+    let press = element(&rt, "proof.press").rect;
+    let press_center = [press[0] + press[2] * 0.5, press[1] + press[3] * 0.5];
+
+    // Deactivate hold-menu and rebuild the view: the viewport must not arm long-press, so a
+    // long primary hold/release over proof.press behaves as an ordinary content press.
+    rt.state.deactivate_tool(HOLD_MENU_TOOL).unwrap();
+    assert!(!rt.state.tools.tool(HOLD_MENU_TOOL).unwrap().active);
+    advance(&mut rt, &mut clock, 0.05);
+    rt.pointer_move(press_center[0], press_center[1]);
+    rt.pointer_down(press_center[0], press_center[1]);
+    advance(&mut rt, &mut clock, 0.5);
+    assert!(
+        !rt.state.tools.menu_open(),
+        "inactive hold-menu opens no menu on a long hold"
+    );
+    rt.pointer_up(press_center[0], press_center[1]);
+    advance(&mut rt, &mut clock, 0.05);
+    assert_eq!(
+        element_text(&rt, "proof.label"),
+        "Tool test · presses 1",
+        "inactive hold-menu must not suppress the proof press"
+    );
+    assert!(!rt.state.tools.menu_open());
+    assert!(!menu_keys_present(&rt));
+
+    // Reactivate hold-menu and rebuild: long mouse hold opens the menu and suppresses the
+    // held proof press again.
+    rt.state.activate_tool(HOLD_MENU_TOOL).unwrap();
+    assert!(rt.state.tools.tool(HOLD_MENU_TOOL).unwrap().active);
+    advance(&mut rt, &mut clock, 0.05);
+    hold_pointer(&mut rt, &mut clock, press_center[0], press_center[1], 0.45);
+    assert!(
+        rt.state.tools.menu_open(),
+        "reactivated hold-menu opens the menu on a long mouse hold"
+    );
+    rt.pointer_up(press_center[0], press_center[1]);
+    advance(&mut rt, &mut clock, 0.05);
+    assert!(rt.state.tools.menu_open());
+    assert_eq!(
+        element_text(&rt, "proof.label"),
+        "Tool test · presses 1",
+        "reactivated hold-menu suppresses the held press again"
     );
 }
 

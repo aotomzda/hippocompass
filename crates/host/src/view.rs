@@ -54,7 +54,7 @@ use rune::{
 use crate::State;
 use crate::grid::grid_shape;
 use crate::scene::{GridState, RenderNode};
-use crate::tools::{MENU_CONTAINER_LABEL, MENU_ITEM_LABELS, MenuScreenLayout};
+use crate::tools::{MENU_CONTAINER_LABEL, MENU_ITEM_LABELS, MenuScreenLayout, NativeTool};
 pub use crate::tools::{MENU_ITEM1_KEY, MENU_ITEM2_KEY, MENU_KEY};
 
 /// Stable key of the clipped full-window viewport.
@@ -92,14 +92,19 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .clip_rounded(0.0)
         .pointer_buttons([PointerButton::Middle])
-        .on_long_press(on_long_press)
-        .long_press_delay(Duration::from_millis(LONG_PRESS_DELAY_MS))
-        .long_press_pointer_kinds([PointerKind::Mouse])
-        .click_slop(LONG_PRESS_CLICK_SLOP)
         .on_any_press(on_any_press)
         .on_drag(on_drag)
         .on_wheel(on_wheel)
         .on_magnify(on_magnify);
+    // Only arm the viewport hold-menu gesture while the hold-menu tool is active; an inactive
+    // tool must not swallow or cancel ordinary content presses/drags.
+    if state.tools.native_active(NativeTool::HoldMenu) {
+        viewport = viewport
+            .on_long_press(on_long_press)
+            .long_press_delay(Duration::from_millis(LONG_PRESS_DELAY_MS))
+            .long_press_pointer_kinds([PointerKind::Mouse])
+            .click_slop(LONG_PRESS_CLICK_SLOP);
+    }
 
     // Tree-order rendering: flatten the scene in pre-order; each renderable node appends its
     // element to the viewport in tree order. No layer ordering is hardcoded here.
@@ -220,6 +225,11 @@ fn menu_view(state: &State, theme: &tok::Theme) -> Option<El> {
             .border(layout.border_width, theme.control_off)
             .transition(Transition::none())
             .motion(Spring::NONE)
+            // Stop Rune long-press resolution at the menu: a slow click/hold on menu padding or an
+            // item must stay an ordinary menu press (never climb to the viewport hold-menu
+            // trigger, reposition the menu, or drop the item's on_press).
+            .on_long_press(menu_long_press)
+            .long_press_pointer_kinds(std::iter::empty::<PointerKind>())
             .on_press(menu_padding_press)
             .child(item1)
             .child(item2),
@@ -263,6 +273,8 @@ fn menu_item(
 }
 
 fn menu_padding_press(_state: &mut State, _tx: &mut Tx) {}
+
+fn menu_long_press(_state: &mut State, _event: PointerEvent, _tx: &mut Tx) {}
 
 fn on_drag(state: &mut State, drag: &mut Drag, tx: &mut Tx) {
     if state.handle_drag(
