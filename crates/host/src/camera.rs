@@ -1,7 +1,13 @@
-//! Native, host-owned camera service for the infinite 2D canvas.
+//! Native, host-owned camera service/controller for the infinite 2D canvas.
+//!
+//! `Camera` is low-level pose only: world center and zoom. Editor policy commands (pan, zoom
+//! at cursor, fit, focus, reset), persistence/drag state, and the shared viewport reference live
+//! on `CameraHandle`, the camera service/controller. The camera owns no content, layers, or
+//! viewport size; the viewport owns runtime surface geometry (`viewport.rs`) and the camera
+//! contributes a canonical `ViewTransform` over it.
 //!
 //! Coordinates are the WorldSpace convention: y-down, one world unit equals one logical point at
-//! zoom 1, fixed origin. Screen coordinates are viewport-local logical points: `(0, 0)` is the
+//! zoom 1, fixed origin. Viewport coordinates are viewport-local logical points: `(0, 0)` is the
 //! viewport's top-left corner and `(viewport_width, viewport_height)` its bottom-right.
 //!
 //! Zoom is clamped to `MIN_ZOOM..=MAX_ZOOM` (0.1..=8.0). The camera is independent of Rune and
@@ -18,6 +24,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
+pub use crate::viewport::Rect;
+use crate::viewport::{ViewTransform, Viewport};
+
 /// Minimum camera zoom (zoomed far out).
 pub const MIN_ZOOM: f32 = 0.1;
 /// Maximum camera zoom (zoomed far in).
@@ -28,41 +37,6 @@ pub const DEFAULT_ZOOM: f32 = 1.0;
 pub const DEFAULT_CENTER: [f32; 2] = [0.0, 0.0];
 /// Schema version written to the view-state JSON file.
 pub const VIEW_STATE_SCHEMA_VERSION: u32 = 1;
-
-/// Axis-aligned rectangle in world units (or any consistent 2D units).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Rect {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-}
-
-impl Rect {
-    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
-        Self {
-            x,
-            y,
-            width,
-            height,
-        }
-    }
-
-    /// Whether all coordinates are finite and the extents are non-negative.
-    pub fn is_valid(&self) -> bool {
-        self.x.is_finite()
-            && self.y.is_finite()
-            && self.width.is_finite()
-            && self.height.is_finite()
-            && self.width >= 0.0
-            && self.height >= 0.0
-    }
-
-    /// Center point of the rectangle.
-    pub fn center(&self) -> [f32; 2] {
-        [self.x + self.width * 0.5, self.y + self.height * 0.5]
-    }
-}
 
 /// Persisted camera view state: center and zoom plus schema version. Never contains the
 /// viewport size.
@@ -236,14 +210,6 @@ fn finite_or(value: f32, fallback: f32) -> f32 {
     if value.is_finite() { value } else { fallback }
 }
 
-fn sanitize_viewport(value: f32) -> f32 {
-    if value.is_finite() && value > 0.0 {
-        value
-    } else {
-        0.0
-    }
-}
-
 fn clamp_zoom_ratio(value: f32) -> Option<f32> {
     if value.is_nan() {
         None
@@ -256,128 +222,39 @@ fn clamp_zoom_ratio(value: f32) -> Option<f32> {
     }
 }
 
-/// Immutable camera snapshot used by views and grid geometry.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CameraSnapshot {
-    pub center_x: f32,
-    pub center_y: f32,
-    pub zoom: f32,
-    pub viewport_width: f32,
-    pub viewport_height: f32,
-}
-
-impl CameraSnapshot {
-    pub fn center(&self) -> [f32; 2] {
-        [self.center_x, self.center_y]
-    }
-
-    pub fn viewport(&self) -> [f32; 2] {
-        [self.viewport_width, self.viewport_height]
-    }
-
-    /// World point -> viewport-local screen point.
-    pub fn world_to_screen(&self, world: [f32; 2]) -> [f32; 2] {
-        let zoom = sanitize_zoom(self.zoom);
-        let center = self.center();
-        let viewport = self.viewport();
-        let wx = finite_or(world[0], center[0]);
-        let wy = finite_or(world[1], center[1]);
-        [
-            (wx - center[0]) * zoom + viewport[0] * 0.5,
-            (wy - center[1]) * zoom + viewport[1] * 0.5,
-        ]
-    }
-
-    /// Viewport-local screen point -> world point.
-    pub fn screen_to_world(&self, screen: [f32; 2]) -> [f32; 2] {
-        let zoom = sanitize_zoom(self.zoom);
-        let center = self.center();
-        let viewport = self.viewport();
-        let sx = finite_or(screen[0], viewport[0] * 0.5);
-        let sy = finite_or(screen[1], viewport[1] * 0.5);
-        [
-            (sx - viewport[0] * 0.5) / zoom + center[0],
-            (sy - viewport[1] * 0.5) / zoom + center[1],
-        ]
-    }
-
-    /// Visible world rectangle, expanded by `padding` screen points on every side.
-    pub fn visible_world_rect(&self, padding: f32) -> Rect {
-        let zoom = sanitize_zoom(self.zoom);
-        let center = self.center();
-        let viewport = self.viewport();
-        let padding = if padding.is_finite() && padding > 0.0 {
-            padding
-        } else {
-            0.0
-        };
-        let width = (viewport[0] + 2.0 * padding) / zoom;
-        let height = (viewport[1] + 2.0 * padding) / zoom;
-        Rect {
-            x: center[0] - width * 0.5,
-            y: center[1] - height * 0.5,
-            width,
-            height,
-        }
-    }
-
-    pub fn to_view_state(&self) -> ViewState {
-        ViewState {
-            schema_version: VIEW_STATE_SCHEMA_VERSION,
-            center_x: finite_or(self.center_x, DEFAULT_CENTER[0]),
-            center_y: finite_or(self.center_y, DEFAULT_CENTER[1]),
-            zoom: sanitize_zoom(self.zoom),
-        }
-    }
-}
-
-/// Mutable camera state. Always holds finite center/zoom within the clamp and a non-negative
-/// viewport.
+/// Low-level camera pose: world center and zoom. Always finite with zoom within the clamp.
+///
+/// Editor policy commands, viewport access, and persistence live on `CameraHandle`; this type
+/// stores no viewport size and knows nothing about content, layers, or scripts.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     center_x: f32,
     center_y: f32,
     zoom: f32,
-    viewport_width: f32,
-    viewport_height: f32,
 }
 
 impl Default for Camera {
     fn default() -> Self {
-        Self::new(0.0, 0.0)
+        Self::new()
     }
 }
 
 impl Camera {
-    /// Default view at origin, zoom 1, with the given viewport size in logical points.
-    pub fn new(viewport_width: f32, viewport_height: f32) -> Self {
+    /// Default pose at the world origin with zoom 1.
+    pub const fn new() -> Self {
         Self {
             center_x: DEFAULT_CENTER[0],
             center_y: DEFAULT_CENTER[1],
             zoom: DEFAULT_ZOOM,
-            viewport_width: sanitize_viewport(viewport_width),
-            viewport_height: sanitize_viewport(viewport_height),
         }
     }
 
-    /// Build a camera from persisted view state and a runtime viewport size.
-    pub fn from_view_state(state: &ViewState, viewport_width: f32, viewport_height: f32) -> Self {
+    /// Build a camera pose from persisted view state, sanitizing invalid values to defaults.
+    pub fn from_view_state(state: &ViewState) -> Self {
         Self {
             center_x: finite_or(state.center_x, DEFAULT_CENTER[0]),
             center_y: finite_or(state.center_y, DEFAULT_CENTER[1]),
             zoom: sanitize_zoom(state.zoom),
-            viewport_width: sanitize_viewport(viewport_width),
-            viewport_height: sanitize_viewport(viewport_height),
-        }
-    }
-
-    pub fn snapshot(&self) -> CameraSnapshot {
-        CameraSnapshot {
-            center_x: self.center_x,
-            center_y: self.center_y,
-            zoom: self.zoom,
-            viewport_width: self.viewport_width,
-            viewport_height: self.viewport_height,
         }
     }
 
@@ -397,166 +274,16 @@ impl Camera {
     pub fn zoom(&self) -> f32 {
         self.zoom
     }
-
-    pub fn viewport(&self) -> [f32; 2] {
-        [self.viewport_width, self.viewport_height]
-    }
-
-    /// Update the viewport size in logical points. Non-finite or negative sizes become 0.
-    /// Returns whether the viewport changed.
-    pub fn set_viewport(&mut self, width: f32, height: f32) -> bool {
-        let width = sanitize_viewport(width);
-        let height = sanitize_viewport(height);
-        if width == self.viewport_width && height == self.viewport_height {
-            return false;
-        }
-        self.viewport_width = width;
-        self.viewport_height = height;
-        true
-    }
-
-    /// Set the world center; non-finite coordinates are ignored.
-    pub fn set_center(&mut self, center: [f32; 2]) -> bool {
-        if !center[0].is_finite() || !center[1].is_finite() {
-            return false;
-        }
-        if center[0] == self.center_x && center[1] == self.center_y {
-            return false;
-        }
-        self.center_x = center[0];
-        self.center_y = center[1];
-        true
-    }
-
-    /// Pan content by a screen-space delta: center moves opposite the delta divided by zoom.
-    /// This is the shared behavior for plain wheel and drag panning. Non-finite deltas are
-    /// ignored.
-    pub fn pan_by_screen_delta(&mut self, dx: f32, dy: f32) -> bool {
-        if !dx.is_finite() || !dy.is_finite() {
-            return false;
-        }
-        let x = self.center_x - dx / self.zoom;
-        let y = self.center_y - dy / self.zoom;
-        self.set_center([x, y])
-    }
-
-    /// Multiply zoom by `factor` while keeping the world point under `anchor` (viewport-local
-    /// screen points) fixed. Invalid factors are ignored; a non-finite anchor falls back to the
-    /// viewport center. Zoom is clamped to `MIN_ZOOM..=MAX_ZOOM`.
-    pub fn zoom_at_screen(&mut self, anchor: [f32; 2], factor: f32) -> bool {
-        if !factor.is_finite() || factor <= 0.0 {
-            return false;
-        }
-        let raw = self.zoom * factor;
-        let Some(new_zoom) = clamp_zoom_ratio(raw) else {
-            return false;
-        };
-        if new_zoom == self.zoom {
-            return false;
-        }
-        let anchor = if anchor[0].is_finite() && anchor[1].is_finite() {
-            anchor
-        } else {
-            [self.viewport_width * 0.5, self.viewport_height * 0.5]
-        };
-        let half_w = self.viewport_width as f64 * 0.5;
-        let half_h = self.viewport_height as f64 * 0.5;
-        let ax = anchor[0] as f64;
-        let ay = anchor[1] as f64;
-        let old_zoom = self.zoom as f64;
-        let new_zoom_f = new_zoom as f64;
-        let world_x = (ax - half_w) / old_zoom + self.center_x as f64;
-        let world_y = (ay - half_h) / old_zoom + self.center_y as f64;
-        let next_x = world_x - (ax - half_w) / new_zoom_f;
-        let next_y = world_y - (ay - half_h) / new_zoom_f;
-        if !next_x.is_finite() || !next_y.is_finite() {
-            return false;
-        }
-        let next_x = next_x as f32;
-        let next_y = next_y as f32;
-        if !next_x.is_finite() || !next_y.is_finite() {
-            return false;
-        }
-        self.zoom = new_zoom;
-        self.center_x = next_x;
-        self.center_y = next_y;
-        true
-    }
-
-    /// Fit `bounds` inside the viewport with `padding` screen points on every side, centered on
-    /// the bounds' center. Degenerate bounds are handled safely: zero width or height fits only
-    /// along the positive extent, and a point (both zero) centers without changing zoom. Invalid
-    /// bounds are ignored; an empty viewport centers without changing zoom; padding is clamped
-    /// to the non-negative finite range and the zoom is clamped to `MIN_ZOOM..=MAX_ZOOM`.
-    pub fn fit_bounds(&mut self, bounds: Rect, padding: f32) -> bool {
-        if !bounds.is_valid() {
-            return false;
-        }
-        let center = bounds.center();
-        if !center[0].is_finite() || !center[1].is_finite() {
-            return false;
-        }
-        let padding = if padding.is_finite() && padding > 0.0 {
-            padding
-        } else {
-            0.0
-        };
-        let mut new_zoom = self.zoom;
-        if self.viewport_width > 0.0 && self.viewport_height > 0.0 {
-            let avail_w = (self.viewport_width - 2.0 * padding).max(1.0);
-            let avail_h = (self.viewport_height - 2.0 * padding).max(1.0);
-            let fit_zoom = match (bounds.width > 0.0, bounds.height > 0.0) {
-                (true, true) => Some((avail_w / bounds.width).min(avail_h / bounds.height)),
-                (true, false) => Some(avail_w / bounds.width),
-                (false, true) => Some(avail_h / bounds.height),
-                (false, false) => None,
-            };
-            if let Some(zoom) = fit_zoom.and_then(clamp_zoom_ratio) {
-                new_zoom = zoom;
-            }
-        }
-        let changed =
-            new_zoom != self.zoom || center[0] != self.center_x || center[1] != self.center_y;
-        self.zoom = new_zoom;
-        self.center_x = center[0];
-        self.center_y = center[1];
-        changed
-    }
-
-    /// Center on a world point, optionally setting zoom (clamped; non-finite zoom leaves the
-    /// current zoom unchanged). Invalid points are ignored.
-    pub fn focus_point(&mut self, point: [f32; 2], zoom: Option<f32>) -> bool {
-        if !point[0].is_finite() || !point[1].is_finite() {
-            return false;
-        }
-        let new_zoom = match zoom {
-            Some(zoom) if zoom.is_finite() => sanitize_zoom(zoom),
-            _ => self.zoom,
-        };
-        let changed =
-            new_zoom != self.zoom || point[0] != self.center_x || point[1] != self.center_y;
-        self.zoom = new_zoom;
-        self.center_x = point[0];
-        self.center_y = point[1];
-        changed
-    }
-
-    /// Reset camera center to the world origin and zoom to 1.
-    pub fn reset(&mut self) -> bool {
-        let changed = self.center_x != DEFAULT_CENTER[0]
-            || self.center_y != DEFAULT_CENTER[1]
-            || self.zoom != DEFAULT_ZOOM;
-        self.center_x = DEFAULT_CENTER[0];
-        self.center_y = DEFAULT_CENTER[1];
-        self.zoom = DEFAULT_ZOOM;
-        changed
-    }
 }
 
-/// Shared, interior-mutable camera handle used by the native view/input and (in Task 2) the
+/// Shared, interior-mutable camera service/controller used by the native view/input and the
 /// `@app/camera` capability. UI-thread only.
+///
+/// The service owns the low-level camera pose, shares the runtime `Viewport` by reference
+/// (never owning content/layers), applies editor policy commands, and handles persistence.
 pub struct CameraHandle {
     camera: RefCell<Camera>,
+    viewport: Rc<Viewport>,
     store: Option<ViewStore>,
     /// Deferred continuous-input changes not yet written to `store`.
     dirty: Cell<bool>,
@@ -565,10 +292,11 @@ pub struct CameraHandle {
 }
 
 impl CameraHandle {
-    /// Wrap a camera with an optional persistence store. Wrapped in `Rc` for shared access.
-    pub fn new(camera: Camera, store: Option<ViewStore>) -> Rc<Self> {
+    /// Wrap a camera pose with an optional persistence store and shared runtime viewport.
+    pub fn new(camera: Camera, store: Option<ViewStore>, viewport: Rc<Viewport>) -> Rc<Self> {
         Rc::new(Self {
             camera: RefCell::new(camera),
+            viewport,
             store,
             dirty: Cell::new(false),
             drag_active: Cell::new(false),
@@ -576,24 +304,24 @@ impl CameraHandle {
     }
 
     /// Load persisted view state (or defaults on missing/invalid state) and wrap it in a handle.
-    pub fn from_store(
-        store: Option<ViewStore>,
-        viewport_width: f32,
-        viewport_height: f32,
-    ) -> Rc<Self> {
+    /// Viewport geometry comes from the shared runtime `Viewport`, never from persisted state.
+    pub fn from_store(store: Option<ViewStore>, viewport: Rc<Viewport>) -> Rc<Self> {
         let state = store.as_ref().map(ViewStore::load).unwrap_or_default();
-        Self::new(
-            Camera::from_view_state(&state, viewport_width, viewport_height),
-            store,
-        )
+        Self::new(Camera::from_view_state(&state), store, viewport)
     }
 
     pub fn store_path(&self) -> Option<&Path> {
         self.store.as_ref().map(ViewStore::path)
     }
 
-    pub fn snapshot(&self) -> CameraSnapshot {
-        self.camera.borrow().snapshot()
+    fn transform_for(&self, camera: &Camera) -> ViewTransform {
+        ViewTransform::new(self.viewport.size(), camera.center(), camera.zoom())
+    }
+
+    /// Canonical immutable transform over the shared viewport and current camera pose.
+    pub fn view_transform(&self) -> ViewTransform {
+        let camera = self.camera.borrow();
+        self.transform_for(&camera)
     }
 
     pub fn view_state(&self) -> ViewState {
@@ -608,28 +336,24 @@ impl CameraHandle {
         self.camera.borrow().zoom()
     }
 
-    pub fn viewport(&self) -> [f32; 2] {
-        self.camera.borrow().viewport()
+    /// Runtime viewport size in logical points.
+    pub fn viewport_size(&self) -> [f32; 2] {
+        self.viewport.size()
     }
 
-    /// World point -> viewport-local screen point for the current camera.
-    pub fn world_to_screen(&self, world: [f32; 2]) -> [f32; 2] {
-        self.camera.borrow().snapshot().world_to_screen(world)
+    /// World point -> viewport-local point through the canonical view transform.
+    pub fn world_to_viewport(&self, world: [f32; 2]) -> [f32; 2] {
+        self.view_transform().world_to_viewport(world)
     }
 
-    /// Viewport-local screen point -> world point for the current camera.
-    pub fn screen_to_world(&self, screen: [f32; 2]) -> [f32; 2] {
-        self.camera.borrow().snapshot().screen_to_world(screen)
+    /// Viewport-local point -> world point through the canonical view transform.
+    pub fn viewport_to_world(&self, viewport: [f32; 2]) -> [f32; 2] {
+        self.view_transform().viewport_to_world(viewport)
     }
 
-    /// Visible world rectangle expanded by `padding` screen points.
+    /// Visible world rectangle expanded by `padding` viewport points.
     pub fn visible_world_rect(&self, padding: f32) -> Rect {
-        self.camera.borrow().snapshot().visible_world_rect(padding)
-    }
-
-    /// Update viewport size only. Viewport changes are never persisted.
-    pub fn set_viewport(&self, width: f32, height: f32) -> bool {
-        self.camera.borrow_mut().set_viewport(width, height)
+        self.view_transform().visible_world_rect(padding)
     }
 
     /// Write the current view state to the store (no-op without a store). Returns I/O errors.
@@ -712,24 +436,161 @@ impl CameraHandle {
         self.apply_with(change, false)
     }
 
+    fn set_camera_center(camera: &mut Camera, center: [f32; 2]) -> bool {
+        if !center[0].is_finite() || !center[1].is_finite() {
+            return false;
+        }
+        if center[0] == camera.center_x && center[1] == camera.center_y {
+            return false;
+        }
+        camera.center_x = center[0];
+        camera.center_y = center[1];
+        true
+    }
+
+    fn pan_camera(&self, camera: &mut Camera, dx: f32, dy: f32) -> bool {
+        if !dx.is_finite() || !dy.is_finite() {
+            return false;
+        }
+        let transform = self.transform_for(camera);
+        let delta = transform.viewport_delta_to_world_delta([dx, dy]);
+        let center = camera.center();
+        Self::set_camera_center(camera, [center[0] - delta[0], center[1] - delta[1]])
+    }
+
+    fn zoom_camera(&self, camera: &mut Camera, anchor: [f32; 2], factor: f32) -> bool {
+        if !factor.is_finite() || factor <= 0.0 {
+            return false;
+        }
+        let raw = camera.zoom * factor;
+        let Some(new_zoom) = clamp_zoom_ratio(raw) else {
+            return false;
+        };
+        if new_zoom == camera.zoom {
+            return false;
+        }
+        let transform = self.transform_for(camera);
+        let viewport = transform.viewport_size();
+        let anchor = if anchor[0].is_finite() && anchor[1].is_finite() {
+            anchor
+        } else {
+            [viewport[0] * 0.5, viewport[1] * 0.5]
+        };
+        let world_anchor = transform.viewport_to_world(anchor);
+        let probe = ViewTransform::new(viewport, DEFAULT_CENTER, new_zoom);
+        let anchored_offset = probe.viewport_to_world(anchor);
+        let next_center = [
+            world_anchor[0] - anchored_offset[0],
+            world_anchor[1] - anchored_offset[1],
+        ];
+        if !next_center[0].is_finite() || !next_center[1].is_finite() {
+            return false;
+        }
+        camera.zoom = new_zoom;
+        camera.center_x = next_center[0];
+        camera.center_y = next_center[1];
+        true
+    }
+
+    fn fit_camera(&self, camera: &mut Camera, bounds: Rect, padding: f32) -> bool {
+        if !bounds.is_valid() {
+            return false;
+        }
+        let center = bounds.center();
+        if !center[0].is_finite() || !center[1].is_finite() {
+            return false;
+        }
+        let viewport = self.transform_for(camera).viewport_size();
+        let padding = if padding.is_finite() && padding > 0.0 {
+            padding
+        } else {
+            0.0
+        };
+        let mut new_zoom = camera.zoom;
+        if viewport[0] > 0.0 && viewport[1] > 0.0 {
+            let avail_w = (viewport[0] - 2.0 * padding).max(1.0);
+            let avail_h = (viewport[1] - 2.0 * padding).max(1.0);
+            let fit_zoom = match (bounds.width > 0.0, bounds.height > 0.0) {
+                (true, true) => Some((avail_w / bounds.width).min(avail_h / bounds.height)),
+                (true, false) => Some(avail_w / bounds.width),
+                (false, true) => Some(avail_h / bounds.height),
+                (false, false) => None,
+            };
+            if let Some(zoom) = fit_zoom.and_then(clamp_zoom_ratio) {
+                new_zoom = zoom;
+            }
+        }
+        let changed =
+            new_zoom != camera.zoom || center[0] != camera.center_x || center[1] != camera.center_y;
+        if changed {
+            camera.zoom = new_zoom;
+            camera.center_x = center[0];
+            camera.center_y = center[1];
+        }
+        changed
+    }
+
+    fn focus_camera(&self, camera: &mut Camera, point: [f32; 2], zoom: Option<f32>) -> bool {
+        if !point[0].is_finite() || !point[1].is_finite() {
+            return false;
+        }
+        let new_zoom = match zoom {
+            Some(zoom) if zoom.is_finite() => sanitize_zoom(zoom),
+            _ => camera.zoom,
+        };
+        let changed =
+            new_zoom != camera.zoom || point[0] != camera.center_x || point[1] != camera.center_y;
+        if changed {
+            camera.zoom = new_zoom;
+            camera.center_x = point[0];
+            camera.center_y = point[1];
+        }
+        changed
+    }
+
+    fn reset_camera(camera: &mut Camera) -> bool {
+        let changed = camera.center_x != DEFAULT_CENTER[0]
+            || camera.center_y != DEFAULT_CENTER[1]
+            || camera.zoom != DEFAULT_ZOOM;
+        if changed {
+            camera.center_x = DEFAULT_CENTER[0];
+            camera.center_y = DEFAULT_CENTER[1];
+            camera.zoom = DEFAULT_ZOOM;
+        }
+        changed
+    }
+
+    /// Pan content by a screen-space delta: center moves opposite the viewport delta divided
+    /// by zoom. Non-finite deltas are ignored. Discrete command: persists immediately.
     pub fn pan_by_screen_delta(&self, dx: f32, dy: f32) -> bool {
-        self.apply(|camera| camera.pan_by_screen_delta(dx, dy))
+        self.apply(|camera| self.pan_camera(camera, dx, dy))
     }
 
+    /// Multiply zoom by `factor` while keeping the world point under `anchor` (viewport-local
+    /// screen points) fixed. Invalid factors are ignored; a non-finite anchor falls back to the
+    /// viewport center. Zoom is clamped to `MIN_ZOOM..=MAX_ZOOM`. Discrete command.
     pub fn zoom_at_screen(&self, anchor: [f32; 2], factor: f32) -> bool {
-        self.apply(|camera| camera.zoom_at_screen(anchor, factor))
+        self.apply(|camera| self.zoom_camera(camera, anchor, factor))
     }
 
+    /// Fit `bounds` inside the viewport with `padding` screen points on every side, centered on
+    /// the bounds' center. Degenerate bounds are handled safely: zero width or height fits only
+    /// along the positive extent, and a point (both zero) centers without changing zoom. Invalid
+    /// bounds are ignored; an empty viewport centers without changing zoom; padding is clamped
+    /// to the non-negative finite range and the zoom is clamped to `MIN_ZOOM..=MAX_ZOOM`.
     pub fn fit_bounds(&self, bounds: Rect, padding: f32) -> bool {
-        self.apply(|camera| camera.fit_bounds(bounds, padding))
+        self.apply(|camera| self.fit_camera(camera, bounds, padding))
     }
 
+    /// Center on a world point, optionally setting zoom (clamped; non-finite zoom leaves the
+    /// current zoom unchanged). Invalid points are ignored. Discrete command.
     pub fn focus_point(&self, point: [f32; 2], zoom: Option<f32>) -> bool {
-        self.apply(|camera| camera.focus_point(point, zoom))
+        self.apply(|camera| self.focus_camera(camera, point, zoom))
     }
 
+    /// Reset camera center to the world origin and zoom to 1. Discrete command.
     pub fn reset(&self) -> bool {
-        self.apply(Camera::reset)
+        self.apply(Self::reset_camera)
     }
 
     /// Plain wheel pans by `(dx, dy)`; Ctrl/Cmd + wheel zooms at `cursor` using
@@ -738,9 +599,9 @@ impl CameraHandle {
     pub fn apply_wheel(&self, dx: f32, dy: f32, zoom_modifier: bool, cursor: [f32; 2]) -> bool {
         if zoom_modifier {
             let factor = crate::input::wheel_zoom_factor(dy);
-            self.apply_deferred(|camera| camera.zoom_at_screen(cursor, factor))
+            self.apply_deferred(|camera| self.zoom_camera(camera, cursor, factor))
         } else {
-            self.apply_deferred(|camera| camera.pan_by_screen_delta(dx, dy))
+            self.apply_deferred(|camera| self.pan_camera(camera, dx, dy))
         }
     }
 
@@ -748,7 +609,7 @@ impl CameraHandle {
     /// wheel input until a coalesced flush or gesture end.
     pub fn apply_magnify(&self, delta: f32, cursor: [f32; 2]) -> bool {
         match crate::input::magnify_zoom_factor(delta) {
-            Some(factor) => self.apply_deferred(|camera| camera.zoom_at_screen(cursor, factor)),
+            Some(factor) => self.apply_deferred(|camera| self.zoom_camera(camera, cursor, factor)),
             None => false,
         }
     }
@@ -760,20 +621,36 @@ impl CameraHandle {
         self.camera.borrow().center()
     }
 
-    /// Pan to `start_center - (dx, dy) / zoom` while dragging. Persistence is deferred until
-    /// drag Up or an explicit flush.
+    fn drag_camera(&self, camera: &mut Camera, start_center: [f32; 2], dx: f32, dy: f32) -> bool {
+        let sx = finite_or(start_center[0], DEFAULT_CENTER[0]);
+        let sy = finite_or(start_center[1], DEFAULT_CENTER[1]);
+        let target = if !dx.is_finite() || !dy.is_finite() {
+            [sx, sy]
+        } else {
+            let transform = self.transform_for(camera);
+            let delta = transform.viewport_delta_to_world_delta([dx, dy]);
+            let x = sx - delta[0];
+            let y = sy - delta[1];
+            if x.is_finite() && y.is_finite() {
+                [x, y]
+            } else {
+                [sx, sy]
+            }
+        };
+        Self::set_camera_center(camera, target)
+    }
+
+    /// Pan to `start_center - viewport_delta_to_world_delta((dx, dy))` using the current zoom
+    /// while dragging. Persistence is deferred until drag Up or an explicit flush.
     pub fn drag_to(&self, start_center: [f32; 2], dx: f32, dy: f32) -> bool {
-        self.apply_deferred(|camera| {
-            let target = crate::input::drag_pan_center(start_center, dx, dy, camera.zoom);
-            camera.set_center(target)
-        })
+        self.apply_deferred(|camera| self.drag_camera(camera, start_center, dx, dy))
     }
 
     /// Finish a drag: cancelled drags restore `start_center`; otherwise apply the final pan.
     /// Always ends the active drag and flushes the final view state if changes are pending.
     pub fn end_drag(&self, start_center: [f32; 2], dx: f32, dy: f32, cancelled: bool) -> bool {
         let changed = if cancelled {
-            self.apply_deferred(|camera| camera.set_center(start_center))
+            self.apply_deferred(|camera| Self::set_camera_center(camera, start_center))
         } else {
             self.drag_to(start_center, dx, dy)
         };

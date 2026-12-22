@@ -7,14 +7,18 @@
 //! - `editor.background`: screen-space, camera-independent background fill
 //! - `editor.grid`: host-native adaptive world-space grid drawn in screen-space primitives
 //!
+//! The viewport surface geometry (`Rc<Viewport>`) is set from the window size on every view
+//! build; the camera service supplies a canonical `ViewTransform` over that viewport, which
+//! grid generation, visible bounds, input, and content placement all share.
+//!
 //! When a content unit is mounted in `World`, its cached script surface is added
 //! above the grid (and inside the clipped viewport) in a host-owned `editor.content` layer
-//! carrying the camera transform: origin `(0, 0)`, scale `zoom`, offset
-//! `viewport / 2 - center * zoom`. Camera-only changes update this wrapper immediately;
-//! the script surface memo hits so no script VM is entered. Framework error surfaces (the
-//! built-in error card after a compile/start failure or a render-time throw) stay in screen
-//! space instead of receiving the world camera transform, so they remain fully visible at
-//! any camera center/zoom.
+//! carrying the canonical layer transform from `ViewTransform::layer_transform()`: origin
+//! `(0, 0)`, scale `zoom`, offset from the view transform (never recomputed here). Camera-only
+//! changes update this wrapper immediately; the script surface memo hits so no script VM is
+//! entered. Framework error surfaces (the built-in error card after a compile/start failure or
+//! a render-time throw) stay in screen space instead of receiving the world camera transform,
+//! so they remain fully visible at any camera center/zoom.
 
 use rune::tok;
 use rune::{
@@ -38,20 +42,21 @@ pub const CONTENT_KEY: &str = "editor.content";
 /// Build the native view from host state and the current window size.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let (width, height) = cx.window_size();
-    state.camera.set_viewport(width, height);
-    let camera = state.camera.snapshot();
+    state.viewport.set_size(width, height);
+    let transform = state.camera.view_transform();
+    let viewport_size = transform.viewport_size();
     let theme = tok::theme(cx.env().system_dark);
     let background = el()
         .key(BACKGROUND_KEY)
         .role("none")
         .absolute(0.0, 0.0)
-        .size(camera.viewport_width, camera.viewport_height)
+        .size(viewport_size[0], viewport_size[1])
         .fill(theme.bg);
-    let grid = canvas(grid_shape(&camera, theme.separator, theme.control_off))
+    let grid = canvas(grid_shape(&transform, theme.separator, theme.control_off))
         .key(GRID_KEY)
         .role("none")
         .absolute(0.0, 0.0)
-        .size(camera.viewport_width, camera.viewport_height);
+        .size(viewport_size[0], viewport_size[1]);
     let mut viewport = col()
         .key(VIEWPORT_KEY)
         .w_full()
@@ -70,15 +75,14 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .key(CONTENT_KEY)
             .role("none")
             .absolute(0.0, 0.0)
-            .size(camera.viewport_width, camera.viewport_height)
+            .size(viewport_size[0], viewport_size[1])
             .transition(Transition::none());
         if !error_surface {
-            let offset_x = camera.viewport_width * 0.5 - camera.center_x * camera.zoom;
-            let offset_y = camera.viewport_height * 0.5 - camera.center_y * camera.zoom;
+            let layer_transform = transform.layer_transform();
             layer = layer
                 .origin(0.0, 0.0)
-                .scale(camera.zoom)
-                .offset(offset_x, offset_y)
+                .scale(layer_transform.scale)
+                .offset(layer_transform.offset[0], layer_transform.offset[1])
                 .motion(Spring::NONE)
                 .scale_motion(Anim::INSTANT)
                 .offset_motion(Anim::INSTANT);

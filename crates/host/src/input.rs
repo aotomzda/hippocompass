@@ -1,14 +1,13 @@
-//! Pure input math shared by the native Rune handlers and unit tests.
+//! Pure input classification/factor math shared by the native Rune handlers and unit tests.
 //!
-//! Plain wheel deltas pan content (camera center moves opposite the delta divided by zoom);
-//! Ctrl/Cmd + wheel zooms at the pointer (unless Alt/Option is held or the delta is a touch pan);
-//! magnify pinches zoom at the pointer. Drag pans from the camera center captured on drag Down
-//! minus pointer travel divided by zoom.
+//! This module classifies plain wheel vs Ctrl/Cmd zoom (unless Alt/Option is held or the delta
+//! is a touch pan) and converts wheel/magnify deltas into zoom factors. Camera pan/zoom policy
+//! and viewport-delta math live in the camera service/controller (`camera.rs`) using the
+//! canonical `ViewTransform`; the drag facades below mirror the native view's drag lifecycle.
 
 use rune::Mods;
 
 use crate::camera::CameraHandle;
-use crate::camera::{DEFAULT_ZOOM, MIN_ZOOM};
 
 /// Wheel points that correspond to a 100% zoom change for Ctrl/Cmd + wheel.
 pub const WHEEL_ZOOM_POINTS_PER_UNIT: f32 = 200.0;
@@ -49,36 +48,6 @@ pub fn magnify_zoom_factor(delta: f32) -> Option<f32> {
         Some(factor)
     } else {
         None
-    }
-}
-
-/// Camera center while dragging from `start_center` by cumulative pointer travel `(dx, dy)`:
-/// `start_center - (dx, dy) / zoom`. Invalid travel keeps `start_center`.
-pub fn drag_pan_center(start_center: [f32; 2], dx: f32, dy: f32, zoom: f32) -> [f32; 2] {
-    let sx = if start_center[0].is_finite() {
-        start_center[0]
-    } else {
-        0.0
-    };
-    let sy = if start_center[1].is_finite() {
-        start_center[1]
-    } else {
-        0.0
-    };
-    let zoom = if zoom.is_finite() {
-        zoom.clamp(MIN_ZOOM, crate::camera::MAX_ZOOM)
-    } else {
-        DEFAULT_ZOOM
-    };
-    if !dx.is_finite() || !dy.is_finite() {
-        return [sx, sy];
-    }
-    let x = sx - dx / zoom;
-    let y = sy - dy / zoom;
-    if x.is_finite() && y.is_finite() {
-        [x, y]
-    } else {
-        [sx, sy]
     }
 }
 

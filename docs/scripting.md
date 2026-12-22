@@ -2,8 +2,8 @@
 
 ## Host/script boundary
 
-- The native host owns the viewport, camera service and native input, background, adaptive grid, view-state persistence, generic config loading/watching, source polling, logging, and the mounted content runtime. It is thin and generic: it does not interpret config keys or hardcode proof content.
-- Mounted content is one PsychoScript VM that owns its rendered world-space UI and app behavior, using `@rune/ui` plus the host modules granted to it. It exposes `render(view)`; the host renders that surface inside the clipped viewport in the host-owned `editor.content` layer above the grid, under the camera transform.
+- The native host owns the runtime viewport surface geometry (`Viewport`), the camera service/controller and native input, background, adaptive grid, view-state persistence, generic config loading/watching, source polling, logging, and the mounted content runtime. The viewport owns surface size; the view/world own layers and content; the camera service contributes only the canonical `ViewTransform` (world<->viewport and exact inverse) and editor commands. The host is thin and generic: it does not interpret config keys or hardcode proof content.
+- Mounted content is one PsychoScript VM that owns its rendered world-space UI and app behavior, using `@rune/ui` plus the host modules granted to it. It exposes `render(view)`; the host renders that surface inside the clipped viewport in the host-owned `editor.content` layer above the grid, placed with the canonical view layer transform.
 - Host/CLI mounting is always explicit: `--tool DIR` or `--tool=DIR` selects a tool directory; `HIPPOCOMPASS_TOOL=DIR` is the environment alternative. An explicit CLI value takes precedence over the environment; empty env values are ignored. The host loads no tool by default. (The opt-in developer desktop wrapper `packaging/hippocompass-dev-launch` is the exception: it adds `--tool <repo>/scripts/proof` when that entry exists unless a `--tool` argument or non-empty `HIPPOCOMPASS_TOOL` is provided; see README.) Host helpers `State::mount_content(dir)`, `unmount_content()`, and `shutdown()` provide the same lifecycle programmatically.
 - A tool directory's entry is `init.js` (with Rune's `init.ts`, `init.tsx`, `init.jsx` fallbacks). The host loads a source snapshot recursively from the directory: `.js`, `.jsx`, `.ts`, `.tsx` (excluding `.d.ts`), and `.json` files. Local `require` of snapshot modules/JSON works. Keep live config files outside the tool directory so config edits do not also change the script source snapshot.
 - Scripts get Rune's built-in UI/timer/console environment and only the host-provided modules currently registered: `@app/camera` and `@app/config`. No filesystem, network, process, or OpenCode host capability is granted in M1.
@@ -78,19 +78,19 @@ Config file behavior:
 
 ## `@app/camera` capability
 
-Module name: `@app/camera`. All commands update the shared native camera immediately, persist discrete changes immediately, and return a boolean indicating whether the camera changed. Invalid, missing, or non-finite arguments are safe no-ops returning `false` (or sanitized defaults where noted).
+Module name: `@app/camera`. The JS API and field names below are unchanged. `get()` reports current values from the canonical `ViewTransform` over the shared runtime viewport and camera pose, and every command delegates to the host camera service/controller policy command (using that same transform/inverse for pan, zoom-at-cursor, fit, focus, and reset). All commands update the shared native camera immediately, persist discrete changes immediately, and return a boolean indicating whether the camera changed. Invalid, missing, or non-finite arguments are safe no-ops returning `false` (or sanitized defaults where noted). Viewport geometry is runtime-only and never persisted.
 
 - `get()`: returns a fresh plain object snapshot with exact fields:
   - `centerX`, `centerY`, `zoom`;
   - `viewportWidth`, `viewportHeight`;
   - `visibleWorld: { x, y, w, h }` (visible world rectangle, unexpanded).
-- `panBy(dx, dy)`: pan content by a screen-point delta; camera center moves opposite `(dx, dy) / zoom`. Missing/non-finite values default to 0.
-- `zoomAt(screenX, screenY, factor)`: zoom by `factor` while keeping the world point under viewport-local screen anchor `(screenX, screenY)` fixed. Factor must be finite and positive; zoom is clamped to `0.1..=8.0`. Non-finite anchor falls back to viewport center.
+- `panBy(dx, dy)`: pan content by a viewport-point delta; camera center moves opposite `viewport_delta_to_world_delta(dx, dy)` (i.e. `(dx, dy) / zoom`). Missing/non-finite values default to 0.
+- `zoomAt(screenX, screenY, factor)`: zoom by `factor` while keeping the world point under viewport-local anchor `(screenX, screenY)` fixed (via the canonical transform inverse). Factor must be finite and positive; zoom is clamped to `0.1..=8.0`. Non-finite anchor falls back to viewport center.
 - `focusBounds(x, y, w, h, padding?)`: center the camera on the bounds and fit them in the viewport with optional screen-point `padding` (default 0; negative/non-finite treated as 0). Degenerate bounds are handled safely; invalid bounds are a no-op.
 - `focusPoint(x, y, zoom?)`: center on world point `(x, y)`, optionally setting zoom (clamped). Missing/non-finite zoom leaves the current zoom unchanged.
 - `reset()`: reset center to `(0, 0)` and zoom to `1.0`.
 
-See [architecture.md](architecture.md) for camera transforms, input conventions, clamping, and persistence details.
+See [architecture.md](architecture.md) for the Viewport/Camera boundary, canonical `ViewTransform` and inverse use sites, input conventions, clamping, and persistence details.
 
 ## Error behavior and logs
 

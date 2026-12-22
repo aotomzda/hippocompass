@@ -6,12 +6,13 @@ Hippocompass Milestone 1 is a thin, generic native **Rune host** for a 2D world-
 
 ## Repository map
 
-- `crates/host/src/lib.rs`: `State`, `AppSpec` wiring, mount/unmount helpers, `State::poll`, `run()`.
+- `crates/host/src/lib.rs`: `State` (owns shared runtime `Viewport`, `CameraHandle`, and `World`), `AppSpec` wiring, mount/unmount helpers, `State::poll`, `run()`.
 - `crates/host/src/paths.rs`: repo-root defaults, env overrides, `--tool` parsing.
-- `crates/host/src/camera.rs`, `input.rs`: host camera service, transforms, persistence, pure input math.
-- `crates/host/src/grid.rs`: adaptive world-aligned grid geometry and screen-space drawing.
+- `crates/host/src/viewport.rs`: `Viewport` shared runtime surface geometry, canonical `ViewTransform` with exact world<->viewport inverse, `LayerTransform`, `Rect`.
+- `crates/host/src/camera.rs`: low-level `Camera` pose (center + zoom only), `CameraHandle` service/controller (editor policy commands, shared viewport view transform, persistence/drag state), `ViewState`/`ViewStore`; `input.rs`: pure wheel/magnify classification/factor math and drag facades.
+- `crates/host/src/grid.rs`: adaptive world-aligned grid geometry derived from `ViewTransform` and screen-space drawing.
 - `crates/host/src/world.rs`: `World`, `WorldId`, `EditorScene`, `WorldSpace` convention.
-- `crates/host/src/view.rs`: native Rune view and layer/input wiring.
+- `crates/host/src/view.rs`: native Rune view, runtime viewport sizing, and layer/input wiring using the canonical transform/layer placement.
 - `crates/host/src/config.rs`: generic JSON config snapshot and tolerant live file scan.
 - `crates/host/src/capabilities.rs`: `@app/camera` and `@app/config` host modules/signals.
 - `crates/host/src/content.rs`: mounted `ContentUnit`, source polling/hot reload, error cards, M1 lifecycle subset.
@@ -53,6 +54,7 @@ Run from the repo root so relative `scripts/proof` resolves; default config/stat
 ## Hard boundaries
 
 - **Thin generic host:** keep app-specific behavior/content in scripts. Do not add proof-specific concepts to the Rust host.
+- **Viewport/camera boundary:** the viewport owns runtime surface geometry, the view/`World` own layers and content, and the camera service contributes only the canonical `ViewTransform` and editor commands. Do not put viewport size, content, or layers on `Camera`, and do not duplicate world<->viewport arithmetic outside `ViewTransform` (use `layer_transform`, `visible_world_rect`, and `viewport_delta_to_world_delta`).
 - **No old app stack:** do not reintroduce old `hc-server`, `hc-protocol`, or client code, or their server/restaurant architecture docs.
 - **No default UI furniture:** no default panels, toolbars, HUD, overlays, presets, or content placeholders. Preserve the empty-workspace invariant: with no tool mounted, `World` is empty, no script VM exists, and the view emits only `editor.viewport` containing `editor.background` and `editor.grid` (no text/labels/focusable controls).
 - **Scripts own content:** mounted content renders world-space UI through `@rune/ui`; host capabilities are deliberately narrow (currently `@app/camera` and `@app/config`). The host does not interpret config keys.

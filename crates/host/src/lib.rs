@@ -1,15 +1,19 @@
 //! Hippocompass thin Rune host (Milestone 1).
 //!
-//! Native infrastructure: a host-owned camera service (`camera`), an empty-or-mounted host
-//! `World` record referenced by `EditorScene` (`world`), path resolution (`paths`), pure
-//! input math (`input`), adaptive world-aligned grid geometry (`grid`), a generic JSON config
-//! store with live file watching (`config`), narrow host capabilities (`capabilities`), an
-//! optional mounted PsychoScript content unit with hot reload and the M1 lifecycle subset
-//! (`content`), and a Rune view (`view`) with a clipped viewport, screen-space background,
-//! host-native grid, and camera-transformed content above the grid.
+//! Native infrastructure: the runtime viewport surface geometry and canonical world<->viewport
+//! transform (`viewport`), a host-owned camera service/controller (`camera`), an empty-or-mounted
+//! host `World` content record referenced by `EditorScene` (`world`), path resolution
+//! (`paths`), pure input classification/factor math (`input`), adaptive world-aligned grid
+//! geometry (`grid`), a generic JSON config store with live file watching (`config`), narrow
+//! host capabilities (`capabilities`), an optional mounted PsychoScript content unit with hot
+//! reload and the M1 lifecycle subset (`content`), and a Rune view (`view`) with a clipped
+//! viewport, screen-space background, host-native grid, and camera-transformed content above
+//! the grid.
 //!
-//! With no tool mounted (`Paths::tool == None`) the host creates no script VM and the view
-//! emits only the viewport/background/grid layers.
+//! Ownership boundaries: the viewport owns runtime surface geometry, the view and `World` own
+//! layers and content, and the camera service contributes only a view transform and editor
+//! commands. With no tool mounted (`Paths::tool == None`) the host creates no script VM and the
+//! view emits only the viewport/background/grid layers.
 
 #![forbid(unsafe_code)]
 
@@ -21,6 +25,7 @@ pub mod grid;
 pub mod input;
 pub mod paths;
 pub mod view;
+pub mod viewport;
 pub mod world;
 
 use std::cell::Cell;
@@ -33,6 +38,7 @@ use crate::camera::{CameraHandle, ViewStore};
 use crate::config::{ConfigChange, ConfigStore, LogBuffer, new_log_buffer};
 use crate::content::ContentUnit;
 use crate::paths::Paths;
+use crate::viewport::Viewport;
 use crate::world::{EditorScene, World};
 
 /// Application title used by the root `AppSpec`.
@@ -48,9 +54,11 @@ pub const DEFAULT_SIZE: (f32, f32) = (960.0, 640.0);
 pub struct State {
     /// Host-local config, state, and explicit tool paths.
     pub paths: Paths,
-    /// Shared native camera handle (host input and `@app/camera` capability).
+    /// Shared runtime viewport surface geometry (owned by the viewport, not the camera).
+    pub viewport: Rc<Viewport>,
+    /// Shared native camera service/controller (transform + editor commands).
     pub camera: Rc<CameraHandle>,
-    /// Host-owned world runtime record (empty or holding one content unit).
+    /// Host-owned world runtime record and content (empty or holding one content unit).
     pub world: World,
     /// Logical editor scene referencing the world record by id.
     pub scene: EditorScene,
@@ -61,8 +69,10 @@ pub struct State {
     dirty: Cell<bool>,
 }
 
-fn camera_pose(camera: crate::camera::CameraSnapshot) -> [f32; 3] {
-    [camera.center_x, camera.center_y, camera.zoom]
+fn camera_pose(camera: &CameraHandle) -> [f32; 3] {
+    let transform = camera.view_transform();
+    let center = transform.center();
+    [center[0], center[1], transform.zoom()]
 }
 
 impl State {
@@ -83,7 +93,8 @@ impl State {
         let logs = new_log_buffer();
         let config = ConfigStore::load(paths.config.clone(), Rc::clone(&logs));
         let store = ViewStore::new(paths.state.clone());
-        let camera = CameraHandle::from_store(Some(store), viewport_width, viewport_height);
+        let viewport = Rc::new(Viewport::new(viewport_width, viewport_height));
+        let camera = CameraHandle::from_store(Some(store), Rc::clone(&viewport));
         let mut world = World::empty();
         if let Some(tool) = paths.tool.clone() {
             let content = ContentUnit::load(
@@ -95,9 +106,10 @@ impl State {
             world.mount_content(content);
         }
         let scene = EditorScene::new(world.id());
-        let last_camera = Cell::new(camera_pose(camera.snapshot()));
+        let last_camera = Cell::new(camera_pose(&camera));
         Self {
             paths,
+            viewport,
             camera,
             world,
             scene,
@@ -163,7 +175,7 @@ impl State {
         }
         self.paths.tool = Some(dir);
         self.world.mount_content(content);
-        self.last_camera.set(camera_pose(self.camera.snapshot()));
+        self.last_camera.set(camera_pose(&self.camera));
         self.dirty.set(true);
         true
     }
@@ -205,7 +217,7 @@ impl State {
 
         // Host camera changes (input or `@app/camera`) rerender the transform wrapper; the
         // script surface memo stays hot when the script itself did not bump its version.
-        let camera = camera_pose(self.camera.snapshot());
+        let camera = camera_pose(&self.camera);
         if camera != self.last_camera.get() {
             self.last_camera.set(camera);
             changed = true;

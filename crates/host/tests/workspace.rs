@@ -1,13 +1,14 @@
 mod common;
 
 use common::{TempDir, assert_close, assert_rect_close};
-use hippocompass_host::camera::{CameraSnapshot, MAX_ZOOM, Rect, ViewStore};
+use hippocompass_host::camera::{MAX_ZOOM, Rect, ViewStore};
 use hippocompass_host::grid::{
     LINE_WIDTH, MAX_LINES_PER_AXIS, MAX_SCREEN_SPACING, MIN_SCREEN_SPACING, grid_geometry,
     world_step,
 };
 use hippocompass_host::input::wheel_is_zoom;
 use hippocompass_host::view::{BACKGROUND_KEY, GRID_KEY, VIEWPORT_KEY};
+use hippocompass_host::viewport::ViewTransform;
 use hippocompass_host::world::World;
 use hippocompass_host::{State, view};
 use rune::{Env, GesturePhase, MagnifyEvent, Mods, Runtime, WheelEvent};
@@ -119,12 +120,15 @@ fn empty_workspace_renders_only_native_infrastructure() {
     assert_eq!(state.scene.world(), state.world.id());
     assert!(state.paths.tool.is_none());
 
-    // Viewport size comes from Cx::window_size(); resizing does not persist view state.
-    assert_eq!(rt.state.camera.snapshot().viewport(), [960.0, 640.0]);
+    // Viewport size comes from Cx::window_size() and is owned by the runtime Viewport;
+    // resizing never persists view state.
+    assert_eq!(rt.state.viewport.size(), [960.0, 640.0]);
+    assert_eq!(rt.state.camera.viewport_size(), [960.0, 640.0]);
     assert!(!state_file.exists());
     rt.set_viewport((800.0, 500.0), 1.0);
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.camera.snapshot().viewport(), [800.0, 500.0]);
+    assert_eq!(rt.state.viewport.size(), [800.0, 500.0]);
+    assert_eq!(rt.state.camera.viewport_size(), [800.0, 500.0]);
     assert_rect_close(rect_of(&rt, VIEWPORT_KEY), [0.0, 0.0, 800.0, 500.0], 0.01);
     assert_rect_close(rect_of(&rt, BACKGROUND_KEY), [0.0, 0.0, 800.0, 500.0], 0.01);
     assert_rect_close(rect_of(&rt, GRID_KEY), [0.0, 0.0, 800.0, 500.0], 0.01);
@@ -145,10 +149,8 @@ fn grid_is_adaptive_world_aligned_and_bounded() {
             "spacing {spacing} at zoom {zoom} outside [{MIN_SCREEN_SPACING}, {MAX_SCREEN_SPACING}]"
         );
 
-        let mut camera = hippocompass_host::camera::Camera::new(960.0, 640.0);
-        camera.focus_point([37.25, -18.5], Some(zoom));
-        let snapshot = camera.snapshot();
-        let geometry = grid_geometry(&snapshot);
+        let transform = ViewTransform::new([960.0, 640.0], [37.25, -18.5], zoom);
+        let geometry = grid_geometry(&transform);
         assert_eq!(geometry.line_width, LINE_WIDTH);
         assert_close(geometry.screen_spacing, step * zoom, 1e-3, "screen spacing");
         assert!(geometry.vertical.len() <= MAX_LINES_PER_AXIS);
@@ -173,7 +175,7 @@ fn grid_is_adaptive_world_aligned_and_bounded() {
                 "line world {} is not a multiple of step {step}",
                 line.world
             );
-            let expected = snapshot.world_to_screen([line.world, 0.0])[0];
+            let expected = transform.world_to_viewport([line.world, 0.0])[0];
             assert_close(line.screen, expected, 1e-2, "vertical line screen position");
             assert!(
                 line.screen >= -1e-2 && line.screen <= 960.0 + 1e-2,
@@ -184,7 +186,7 @@ fn grid_is_adaptive_world_aligned_and_bounded() {
         for line in &geometry.horizontal {
             let ratio = line.world / step;
             assert!((ratio - ratio.round()).abs() < 1e-3);
-            let expected = snapshot.world_to_screen([0.0, line.world])[1];
+            let expected = transform.world_to_viewport([0.0, line.world])[1];
             assert_close(
                 line.screen,
                 expected,
@@ -214,32 +216,18 @@ fn grid_is_adaptive_world_aligned_and_bounded() {
     }
 
     // Pathologically large viewports are capped per axis.
-    let huge = grid_geometry(&CameraSnapshot {
-        center_x: 0.0,
-        center_y: 0.0,
-        zoom: 1.0,
-        viewport_width: 100_000.0,
-        viewport_height: 100_000.0,
-    });
+    let huge = grid_geometry(&ViewTransform::new([100_000.0, 100_000.0], [0.0, 0.0], 1.0));
     assert!(huge.vertical.len() <= MAX_LINES_PER_AXIS);
     assert!(huge.horizontal.len() <= MAX_LINES_PER_AXIS);
 
     // Zero or invalid viewports produce no lines and do not panic.
-    let zero = grid_geometry(&CameraSnapshot {
-        center_x: 0.0,
-        center_y: 0.0,
-        zoom: 1.0,
-        viewport_width: 0.0,
-        viewport_height: 0.0,
-    });
+    let zero = grid_geometry(&ViewTransform::new([0.0, 0.0], [0.0, 0.0], 1.0));
     assert_eq!(zero.line_count(), 0);
-    let invalid = grid_geometry(&CameraSnapshot {
-        center_x: f32::NAN,
-        center_y: f32::INFINITY,
-        zoom: f32::NAN,
-        viewport_width: f32::NAN,
-        viewport_height: 400.0,
-    });
+    let invalid = grid_geometry(&ViewTransform::new(
+        [f32::NAN, 400.0],
+        [f32::NAN, f32::INFINITY],
+        f32::NAN,
+    ));
     assert_eq!(invalid.line_count(), 0);
 }
 
@@ -249,13 +237,13 @@ fn grid_pans_and_zooms_with_camera_and_background_stays_screen_space() {
     let paths = temp.paths();
     let state = State::with_paths(paths.clone());
 
-    let base = state.camera.snapshot();
+    let base = state.camera.view_transform();
     let base_geom = grid_geometry(&base);
     assert!(base_geom.line_count() > 0);
 
     // Pan by screen delta: world step stays, lines shift by the exact screen delta.
     assert!(state.camera.pan_by_screen_delta(37.0, -19.0));
-    let panned = state.camera.snapshot();
+    let panned = state.camera.view_transform();
     let panned_geom = grid_geometry(&panned);
     assert_eq!(panned_geom.world_step, base_geom.world_step);
     for line in &base_geom.vertical {
@@ -296,18 +284,27 @@ fn grid_pans_and_zooms_with_camera_and_background_stays_screen_space() {
 
     // Zooming at the cursor keeps anchor world position fixed and keeps spacing/width bounded.
     let cursor = [700.0, 200.0];
-    let anchor_world = panned.screen_to_world(cursor);
+    let anchor_world = panned.viewport_to_world(cursor);
     assert!(state.camera.zoom_at_screen(cursor, 2.5));
-    let zoomed = state.camera.snapshot();
+    let zoomed = state.camera.view_transform();
     let zoomed_geom = grid_geometry(&zoomed);
-    let anchor_after = zoomed.screen_to_world(cursor);
+    let anchor_after = zoomed.viewport_to_world(cursor);
     assert_close(anchor_after[0], anchor_world[0], 1e-2, "grid zoom anchor x");
     assert_close(anchor_after[1], anchor_world[1], 1e-2, "grid zoom anchor y");
     assert!(zoomed_geom.screen_spacing >= MIN_SCREEN_SPACING - 1e-3);
     assert!(zoomed_geom.screen_spacing <= MAX_SCREEN_SPACING + 1e-3);
     assert_eq!(zoomed_geom.line_width, LINE_WIDTH);
     assert!(zoomed_geom.vertical.len() <= (960.0 / MIN_SCREEN_SPACING).ceil() as usize + 2);
-    assert_ne!(zoomed.zoom, panned.zoom);
+    assert_ne!(zoomed.zoom(), panned.zoom());
+    for line in &zoomed_geom.vertical {
+        let expected = zoomed.world_to_viewport([line.world, 0.0])[0];
+        assert_close(
+            line.screen,
+            expected,
+            1e-2,
+            "grid uses canonical projection",
+        );
+    }
 
     // Headless: background stays screen-space while grid geometry responds to camera state.
     let fresh = State::with_paths(paths);
@@ -316,10 +313,10 @@ fn grid_pans_and_zooms_with_camera_and_background_stays_screen_space() {
     rt.frame(0.0);
     let background_before = rect_of(&rt, BACKGROUND_KEY);
     assert_rect_close(background_before, [0.0, 0.0, 960.0, 640.0], 0.01);
-    let before_geom = grid_geometry(&rt.state.camera.snapshot());
+    let before_geom = grid_geometry(&rt.state.camera.view_transform());
     assert!(rt.state.camera.pan_by_screen_delta(48.0, -24.0));
     rt.frame(1.0 / 60.0);
-    let after_geom = grid_geometry(&rt.state.camera.snapshot());
+    let after_geom = grid_geometry(&rt.state.camera.view_transform());
     assert_ne!(
         after_geom
             .vertical
@@ -354,10 +351,11 @@ fn native_wheel_and_magnify_input_drive_camera_and_redraw() {
     let commits = rt.stats.commits;
     rt.wheel_event(WheelEvent::new(0.0, -40.0).at(480.0, 320.0));
     rt.frame(1.0 / 60.0);
-    let snapshot = rt.state.camera.snapshot();
-    assert_close(snapshot.center_x, 0.0, 1e-4, "plain wheel leaves x");
-    assert_close(snapshot.center_y, 40.0, 1e-4, "plain wheel pans y");
-    assert_eq!(snapshot.zoom, 1.0);
+    let transform = rt.state.camera.view_transform();
+    let center = transform.center();
+    assert_close(center[0], 0.0, 1e-4, "plain wheel leaves x");
+    assert_close(center[1], 40.0, 1e-4, "plain wheel pans y");
+    assert_eq!(transform.zoom(), 1.0);
     assert!(rt.stats.commits > commits, "wheel pan commits/redraws");
     assert_close(store.load().center_y, 40.0, 1e-4, "wheel pan persisted");
 
@@ -365,31 +363,36 @@ fn native_wheel_and_magnify_input_drive_camera_and_redraw() {
     rt.wheel_event(WheelEvent::new(24.0, 0.0).at(480.0, 320.0));
     rt.frame(1.0 / 60.0);
     assert_close(
-        rt.state.camera.snapshot().center_x,
+        rt.state.camera.center()[0],
         -24.0,
         1e-4,
         "plain wheel pans x",
     );
 
     // Cmd/Ctrl + wheel zooms at the cursor with anchor invariance.
-    let before = rt.state.camera.snapshot();
+    let before = rt.state.camera.view_transform();
     let cursor = [640.0, 220.0];
-    let world_before = before.screen_to_world(cursor);
+    let world_before = before.viewport_to_world(cursor);
     rt.wheel_event(
         WheelEvent::new(0.0, 40.0)
             .at(cursor[0], cursor[1])
             .mods(Mods::CMD),
     );
     rt.frame(1.0 / 60.0);
-    let after = rt.state.camera.snapshot();
-    assert_close(after.zoom, before.zoom * 1.2, 1e-4, "cmd-wheel zoom factor");
-    let world_after = after.screen_to_world(cursor);
+    let after = rt.state.camera.view_transform();
+    assert_close(
+        after.zoom(),
+        before.zoom() * 1.2,
+        1e-4,
+        "cmd-wheel zoom factor",
+    );
+    let world_after = after.viewport_to_world(cursor);
     assert_close(world_after[0], world_before[0], 1e-2, "cmd-wheel anchor x");
     assert_close(world_after[1], world_before[1], 1e-2, "cmd-wheel anchor y");
 
     // Ctrl + wheel (Mods::ctrl) behaves the same.
-    let before = rt.state.camera.snapshot();
-    let world_before = before.screen_to_world(cursor);
+    let before = rt.state.camera.view_transform();
+    let world_before = before.viewport_to_world(cursor);
     let ctrl = Mods {
         ctrl: true,
         ..Mods::NONE
@@ -400,21 +403,21 @@ fn native_wheel_and_magnify_input_drive_camera_and_redraw() {
             .mods(ctrl),
     );
     rt.frame(1.0 / 60.0);
-    let after = rt.state.camera.snapshot();
+    let after = rt.state.camera.view_transform();
     assert_close(
-        after.zoom,
-        before.zoom * 1.2,
+        after.zoom(),
+        before.zoom() * 1.2,
         1e-4,
         "ctrl-wheel zoom factor",
     );
-    let world_after = after.screen_to_world(cursor);
+    let world_after = after.viewport_to_world(cursor);
     assert_close(world_after[0], world_before[0], 1e-2, "ctrl-wheel anchor x");
     assert_close(world_after[1], world_before[1], 1e-2, "ctrl-wheel anchor y");
 
     // Trackpad/touch pinch reaches on_magnify and zooms at the pointer.
-    let before = rt.state.camera.snapshot();
+    let before = rt.state.camera.view_transform();
     let cursor = [300.0, 420.0];
-    let world_before = before.screen_to_world(cursor);
+    let world_before = before.viewport_to_world(cursor);
     rt.magnify_event(
         MagnifyEvent::new(0.25)
             .at(cursor[0], cursor[1])
@@ -431,9 +434,14 @@ fn native_wheel_and_magnify_input_drive_camera_and_redraw() {
             .phase(GesturePhase::Ended),
     );
     rt.frame(1.0 / 60.0);
-    let after = rt.state.camera.snapshot();
-    assert_close(after.zoom, before.zoom * 1.25, 1e-4, "magnify zoom factor");
-    let world_after = after.screen_to_world(cursor);
+    let after = rt.state.camera.view_transform();
+    assert_close(
+        after.zoom(),
+        before.zoom() * 1.25,
+        1e-4,
+        "magnify zoom factor",
+    );
+    let world_after = after.viewport_to_world(cursor);
     assert_close(world_after[0], world_before[0], 1e-2, "magnify anchor x");
     assert_close(world_after[1], world_before[1], 1e-2, "magnify anchor y");
 
@@ -481,19 +489,21 @@ fn wheel_modifier_and_touch_classification_controls_zoom_vs_pan() {
     // Ctrl+Alt + wheel pans (Alt excludes synthetic pinch in Rune's native wheel routing).
     rt.wheel_event(WheelEvent::new(30.0, -50.0).at(480.0, 320.0).mods(ctrl_alt));
     rt.frame(1.0 / 60.0);
-    let snapshot = rt.state.camera.snapshot();
-    assert_eq!(snapshot.zoom, 1.0, "Ctrl+Alt wheel must not zoom");
-    assert_close(snapshot.center_x, -30.0, 1e-4, "Ctrl+Alt wheel pans x");
-    assert_close(snapshot.center_y, 50.0, 1e-4, "Ctrl+Alt wheel pans y");
+    let transform = rt.state.camera.view_transform();
+    let center = transform.center();
+    assert_eq!(transform.zoom(), 1.0, "Ctrl+Alt wheel must not zoom");
+    assert_close(center[0], -30.0, 1e-4, "Ctrl+Alt wheel pans x");
+    assert_close(center[1], 50.0, 1e-4, "Ctrl+Alt wheel pans y");
     assert_close(store.load().center_x, -30.0, 1e-4, "Ctrl+Alt pan persisted");
 
     // Cmd+Alt + wheel pans as well.
     rt.wheel_event(WheelEvent::new(0.0, 20.0).at(480.0, 320.0).mods(cmd_alt));
     rt.frame(1.0 / 60.0);
-    let snapshot = rt.state.camera.snapshot();
-    assert_eq!(snapshot.zoom, 1.0, "Cmd+Alt wheel must not zoom");
-    assert_close(snapshot.center_x, -30.0, 1e-4, "Cmd+Alt wheel leaves x");
-    assert_close(snapshot.center_y, 30.0, 1e-4, "Cmd+Alt wheel pans y");
+    let transform = rt.state.camera.view_transform();
+    let center = transform.center();
+    assert_eq!(transform.zoom(), 1.0, "Cmd+Alt wheel must not zoom");
+    assert_close(center[0], -30.0, 1e-4, "Cmd+Alt wheel leaves x");
+    assert_close(center[1], 30.0, 1e-4, "Cmd+Alt wheel pans y");
 
     // Touchscreen two-finger pans stay pans even with Cmd or Ctrl held.
     rt.wheel_event(
@@ -503,10 +513,11 @@ fn wheel_modifier_and_touch_classification_controls_zoom_vs_pan() {
             .touch(true),
     );
     rt.frame(1.0 / 60.0);
-    let snapshot = rt.state.camera.snapshot();
-    assert_eq!(snapshot.zoom, 1.0, "touch pan with Cmd must not zoom");
-    assert_close(snapshot.center_x, -40.0, 1e-4, "Cmd+touch pan x");
-    assert_close(snapshot.center_y, 50.0, 1e-4, "Cmd+touch pan y");
+    let transform = rt.state.camera.view_transform();
+    let center = transform.center();
+    assert_eq!(transform.zoom(), 1.0, "touch pan with Cmd must not zoom");
+    assert_close(center[0], -40.0, 1e-4, "Cmd+touch pan x");
+    assert_close(center[1], 50.0, 1e-4, "Cmd+touch pan y");
 
     rt.wheel_event(
         WheelEvent::new(0.0, 10.0)
@@ -515,36 +526,37 @@ fn wheel_modifier_and_touch_classification_controls_zoom_vs_pan() {
             .touch(true),
     );
     rt.frame(1.0 / 60.0);
-    let snapshot = rt.state.camera.snapshot();
-    assert_eq!(snapshot.zoom, 1.0, "touch pan with Ctrl must not zoom");
-    assert_close(snapshot.center_x, -40.0, 1e-4, "Ctrl+touch pan leaves x");
-    assert_close(snapshot.center_y, 40.0, 1e-4, "Ctrl+touch pan y");
+    let transform = rt.state.camera.view_transform();
+    let center = transform.center();
+    assert_eq!(transform.zoom(), 1.0, "touch pan with Ctrl must not zoom");
+    assert_close(center[0], -40.0, 1e-4, "Ctrl+touch pan leaves x");
+    assert_close(center[1], 40.0, 1e-4, "Ctrl+touch pan y");
 
     // Ctrl/Cmd + non-touch wheel still zooms at the pointer.
     let cursor = [600.0, 240.0];
-    let before = rt.state.camera.snapshot();
-    let world_before = before.screen_to_world(cursor);
+    let before = rt.state.camera.view_transform();
+    let world_before = before.viewport_to_world(cursor);
     rt.wheel_event(
         WheelEvent::new(0.0, 40.0)
             .at(cursor[0], cursor[1])
             .mods(Mods::CMD),
     );
     rt.frame(1.0 / 60.0);
-    let after = rt.state.camera.snapshot();
-    assert_close(after.zoom, before.zoom * 1.2, 1e-4, "Cmd+wheel zooms");
-    let world_after = after.screen_to_world(cursor);
+    let after = rt.state.camera.view_transform();
+    assert_close(after.zoom(), before.zoom() * 1.2, 1e-4, "Cmd+wheel zooms");
+    let world_after = after.viewport_to_world(cursor);
     assert_close(world_after[0], world_before[0], 1e-2, "zoom anchor x");
     assert_close(world_after[1], world_before[1], 1e-2, "zoom anchor y");
 
-    let before = rt.state.camera.snapshot();
+    let before = rt.state.camera.view_transform();
     rt.wheel_event(
         WheelEvent::new(0.0, 40.0)
             .at(cursor[0], cursor[1])
             .mods(ctrl),
     );
     rt.frame(1.0 / 60.0);
-    let after = rt.state.camera.snapshot();
-    assert_close(after.zoom, before.zoom * 1.2, 1e-4, "Ctrl+wheel zooms");
+    let after = rt.state.camera.view_transform();
+    assert_close(after.zoom(), before.zoom() * 1.2, 1e-4, "Ctrl+wheel zooms");
 }
 
 #[test]
@@ -568,18 +580,9 @@ fn continuous_input_coalesces_view_persistence_and_gesture_end_flushes() {
     rt.pointer_down(480.0, 320.0);
     rt.pointer_move(520.0, 350.0);
     rt.frame(1.0 / 60.0);
-    assert_close(
-        rt.state.camera.snapshot().center_x,
-        -10.0,
-        1e-3,
-        "drag midpoint x",
-    );
-    assert_close(
-        rt.state.camera.snapshot().center_y,
-        5.0,
-        1e-3,
-        "drag midpoint y",
-    );
+    let center = rt.state.camera.center();
+    assert_close(center[0], -10.0, 1e-3, "drag midpoint x");
+    assert_close(center[1], 5.0, 1e-3, "drag midpoint y");
     assert!(rt.state.camera.has_pending_persist());
     assert_eq!(
         std::fs::read_to_string(&paths.state).unwrap(),
@@ -604,7 +607,7 @@ fn continuous_input_coalesces_view_persistence_and_gesture_end_flushes() {
     }
     rt.frame(1.0 / 60.0);
     assert_close(
-        rt.state.camera.snapshot().center_y,
+        rt.state.camera.center()[1],
         20.0,
         1e-3,
         "three wheel pans in one frame",
@@ -621,7 +624,7 @@ fn continuous_input_coalesces_view_persistence_and_gesture_end_flushes() {
     assert!(!rt.state.camera.has_pending_persist());
 
     // Phased magnify events coalesce, and gesture end persists the final zoom.
-    let zoom_before = rt.state.camera.snapshot().zoom;
+    let zoom_before = rt.state.camera.zoom();
     rt.magnify_event(
         MagnifyEvent::new(0.25)
             .at(640.0, 200.0)
@@ -642,7 +645,7 @@ fn continuous_input_coalesces_view_persistence_and_gesture_end_flushes() {
             .phase(GesturePhase::Ended),
     );
     rt.frame(1.0 / 60.0);
-    let final_zoom = rt.state.camera.snapshot().zoom;
+    let final_zoom = rt.state.camera.zoom();
     assert_close(final_zoom, zoom_before * 1.25 * 1.25, 1e-4, "magnify zoom");
     assert_close(
         store.load().zoom,
@@ -668,7 +671,7 @@ fn continuous_input_coalesces_view_persistence_and_gesture_end_flushes() {
     );
     assert_close(
         store.load().zoom,
-        rt.state.camera.snapshot().zoom.min(MAX_ZOOM),
+        rt.state.camera.zoom().min(MAX_ZOOM),
         1e-4,
         "discrete command persists full current state",
     );
@@ -695,24 +698,25 @@ fn native_drag_pans_camera_cancels_and_redraws() {
     rt.pointer_move(520.0, 350.0);
     rt.pointer_up(520.0, 350.0);
     rt.frame(1.0 / 60.0);
-    let after = rt.state.camera.snapshot();
-    assert_close(after.center_x, -20.0, 1e-3, "drag pan x = -40 / zoom");
-    assert_close(after.center_y, -15.0, 1e-3, "drag pan y = -30 / zoom");
-    assert_eq!(after.zoom, 2.0);
+    let transform = rt.state.camera.view_transform();
+    let center = transform.center();
+    assert_close(center[0], -20.0, 1e-3, "drag pan x = -40 / zoom");
+    assert_close(center[1], -15.0, 1e-3, "drag pan y = -30 / zoom");
+    assert_eq!(transform.zoom(), 2.0);
     assert!(rt.stats.commits > commits, "drag pan commits/redraws");
     assert_close(store.load().center_x, -20.0, 1e-3, "drag pan x persisted");
     assert_close(store.load().center_y, -15.0, 1e-3, "drag pan y persisted");
 
     // A cancelled drag restores the center captured on Down.
-    let start = rt.state.camera.snapshot().center();
+    let start = rt.state.camera.center();
     rt.pointer_move(480.0, 320.0);
     rt.pointer_down(480.0, 320.0);
     rt.pointer_move(580.0, 420.0);
     rt.frame(1.0 / 60.0);
-    assert_ne!(rt.state.camera.snapshot().center(), start);
+    assert_ne!(rt.state.camera.center(), start);
     rt.cancel_pointer();
     rt.frame(1.0 / 60.0);
-    let restored = rt.state.camera.snapshot().center();
+    let restored = rt.state.camera.center();
     assert_close(restored[0], start[0], 1e-3, "cancelled drag restores x");
     assert_close(restored[1], start[1], 1e-3, "cancelled drag restores y");
     assert_close(
@@ -736,16 +740,16 @@ fn host_camera_commands_persist_and_reload_without_script() {
     let paths = temp.paths();
     let store = ViewStore::new(paths.state.clone());
     let state = State::with_paths(paths.clone());
-    assert_eq!(state.camera.snapshot().center(), [0.0, 0.0]);
-    assert_eq!(state.camera.snapshot().zoom, 1.0);
+    assert_eq!(state.camera.center(), [0.0, 0.0]);
+    assert_eq!(state.camera.zoom(), 1.0);
 
     let cursor = [700.0, 200.0];
-    let anchor_before = state.camera.snapshot().screen_to_world(cursor);
+    let anchor_before = state.camera.viewport_to_world(cursor);
     assert!(state.camera.zoom_at_screen(cursor, 2.0));
     assert!(paths.state.exists());
-    let after_zoom = state.camera.snapshot();
-    assert_eq!(after_zoom.zoom, 2.0);
-    let anchor_after = after_zoom.screen_to_world(cursor);
+    let after_zoom = state.camera.view_transform();
+    assert_eq!(after_zoom.zoom(), 2.0);
+    let anchor_after = after_zoom.viewport_to_world(cursor);
     assert_close(
         anchor_after[0],
         anchor_before[0],
@@ -767,8 +771,8 @@ fn host_camera_commands_persist_and_reload_without_script() {
 
     // A new State (as init would build on next launch) restores the saved view.
     let reloaded = State::with_paths(paths.clone());
-    assert_eq!(reloaded.camera.snapshot().center(), [250.0, -125.0]);
-    assert_eq!(reloaded.camera.snapshot().zoom, 1.5);
+    assert_eq!(reloaded.camera.center(), [250.0, -125.0]);
+    assert_eq!(reloaded.camera.zoom(), 1.5);
 
     // fit_bounds and reset are host commands too, and each persists.
     assert!(
@@ -776,16 +780,17 @@ fn host_camera_commands_persist_and_reload_without_script() {
             .camera
             .fit_bounds(Rect::new(-50.0, -25.0, 100.0, 50.0), 10.0)
     );
-    assert_eq!(state.camera.snapshot().center(), [0.0, 0.0]);
-    assert_eq!(state.camera.snapshot().zoom, MAX_ZOOM);
+    assert_eq!(state.camera.center(), [0.0, 0.0]);
+    assert_eq!(state.camera.zoom(), MAX_ZOOM);
     assert_eq!(store.load().center_x, 0.0);
     assert_eq!(store.load().zoom, MAX_ZOOM);
 
     assert!(state.camera.reset());
     let reloaded = State::with_paths(paths);
-    assert_eq!(reloaded.camera.snapshot().center(), [0.0, 0.0]);
-    assert_eq!(reloaded.camera.snapshot().zoom, 1.0);
-    assert_eq!(reloaded.camera.snapshot().viewport(), [960.0, 640.0]);
+    assert_eq!(reloaded.camera.center(), [0.0, 0.0]);
+    assert_eq!(reloaded.camera.zoom(), 1.0);
+    assert_eq!(reloaded.camera.viewport_size(), [960.0, 640.0]);
+    assert_eq!(reloaded.viewport.size(), [960.0, 640.0]);
 }
 #[test]
 fn app_spec_is_wired_with_setup_and_poll() {
@@ -809,19 +814,24 @@ fn zero_size_viewport_does_not_panic_and_recovers_on_resize() {
     let state = State::with_paths(temp.paths());
     let mut rt = Runtime::new(state, view, (0.0, 0.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    assert_eq!(rt.state.camera.snapshot().viewport(), [0.0, 0.0]);
+    assert_eq!(rt.state.viewport.size(), [0.0, 0.0]);
+    assert_eq!(rt.state.camera.viewport_size(), [0.0, 0.0]);
     assert_eq!(rt.elements().len(), 3);
-    assert_eq!(grid_geometry(&rt.state.camera.snapshot()).line_count(), 0);
+    assert_eq!(
+        grid_geometry(&rt.state.camera.view_transform()).line_count(),
+        0
+    );
 
     rt.set_viewport((640.0, 480.0), 1.0);
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.camera.snapshot().viewport(), [640.0, 480.0]);
-    assert!(grid_geometry(&rt.state.camera.snapshot()).line_count() > 0);
+    assert_eq!(rt.state.viewport.size(), [640.0, 480.0]);
+    assert_eq!(rt.state.camera.viewport_size(), [640.0, 480.0]);
+    assert!(grid_geometry(&rt.state.camera.view_transform()).line_count() > 0);
 
     rt.wheel_event(WheelEvent::new(0.0, -20.0).at(320.0, 240.0));
     rt.frame(1.0 / 60.0);
     assert_close(
-        rt.state.camera.snapshot().center_y,
+        rt.state.camera.center()[1],
         20.0,
         1e-4,
         "wheel after zero viewport",

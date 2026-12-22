@@ -4,9 +4,10 @@
 //! runs user lifecycle code or schedules timers. Every VM boot/reload gets fresh bindings
 //! over the shared host camera and config store.
 //!
-//! - `@app/camera`: `get()` (narrow plain snapshot), `panBy(dx, dy)` (screen-point delta),
-//!   `zoomAt(screenX, screenY, factor)`, `focusBounds(x, y, w, h, padding?)`,
-//!   `focusPoint(x, y, zoom?)`, `reset()`. Commands return a boolean changed flag.
+//! - `@app/camera`: `get()` (narrow plain snapshot from the canonical view transform),
+//!   `panBy(dx, dy)` (screen-point delta), `zoomAt(screenX, screenY, factor)`,
+//!   `focusBounds(x, y, w, h, padding?)`, `focusPoint(x, y, zoom?)`, `reset()`.
+//!   Commands are camera-service policy commands and return a boolean changed flag.
 //! - `@app/config`: `get()` (current JSON snapshot) and the `changed` host signal fired by
 //!   the host on valid config edits. No setters.
 
@@ -44,14 +45,16 @@ fn build_camera_module(host: &mut Host<'_>, camera: Rc<CameraHandle>) -> Val {
 
     let camera_get = Rc::clone(&camera);
     let get = ctx.new_local_fn("get", move |ctx, _args| {
-        let snapshot = camera_get.snapshot();
-        let visible = snapshot.visible_world_rect(0.0);
+        let transform = camera_get.view_transform();
+        let center = transform.center();
+        let viewport = transform.viewport_size();
+        let visible = transform.visible_world_rect(0.0);
         let value = serde_json::json!({
-            "centerX": snapshot.center_x,
-            "centerY": snapshot.center_y,
-            "zoom": snapshot.zoom,
-            "viewportWidth": snapshot.viewport_width,
-            "viewportHeight": snapshot.viewport_height,
+            "centerX": center[0],
+            "centerY": center[1],
+            "zoom": transform.zoom(),
+            "viewportWidth": viewport[0],
+            "viewportHeight": viewport[1],
             "visibleWorld": {
                 "x": visible.x,
                 "y": visible.y,

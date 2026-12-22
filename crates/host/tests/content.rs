@@ -99,13 +99,13 @@ fn log_positions(rt: &Runtime<State>, needle: &str) -> Vec<usize> {
 }
 
 fn expected_screen_rect(rt: &Runtime<State>, world: [f32; 4]) -> [f32; 4] {
-    let snapshot = rt.state.camera.snapshot();
-    let origin = snapshot.world_to_screen([world[0], world[1]]);
+    let transform = rt.state.camera.view_transform();
+    let origin = transform.world_to_viewport([world[0], world[1]]);
     [
         origin[0],
         origin[1],
-        world[2] * snapshot.zoom,
-        world[3] * snapshot.zoom,
+        world[2] * transform.zoom(),
+        world[3] * transform.zoom(),
     ]
 }
 
@@ -380,6 +380,26 @@ fn host_camera_moves_proof_content_without_entering_vm() {
         0.5,
     );
 
+    // Host content placement uses the canonical layer transform, not a recomputed offset.
+    let transform = rt.state.camera.view_transform();
+    let layer = transform.layer_transform();
+    let placed_origin = layer.apply([PRESS_WORLD[0], PRESS_WORLD[1]]);
+    let press_rect = presented(&rt, "proof.press");
+    assert_close(press_rect[0], placed_origin[0], 0.5, "layer offset x");
+    assert_close(press_rect[1], placed_origin[1], 0.5, "layer offset y");
+    assert_close(
+        press_rect[2],
+        PRESS_WORLD[2] * layer.scale,
+        0.5,
+        "layer scale x",
+    );
+    assert_close(
+        press_rect[3],
+        PRESS_WORLD[3] * layer.scale,
+        0.5,
+        "layer scale y",
+    );
+
     // @app/camera get() narrow snapshot shape.
     let info = rt
         .state
@@ -388,29 +408,36 @@ fn host_camera_moves_proof_content_without_entering_vm() {
         .unwrap()
         .query("cameraInfo", [])
         .expect("cameraInfo");
-    let snapshot = rt.state.camera.snapshot();
+    let transform = rt.state.camera.view_transform();
+    let center = transform.center();
+    let viewport = transform.viewport_size();
     assert_close(
         data_f64(&info, "centerX") as f32,
-        snapshot.center_x,
+        center[0],
         1e-3,
         "centerX",
     );
     assert_close(
         data_f64(&info, "centerY") as f32,
-        snapshot.center_y,
+        center[1],
         1e-3,
         "centerY",
     );
-    assert_close(data_f64(&info, "zoom") as f32, snapshot.zoom, 1e-3, "zoom");
+    assert_close(
+        data_f64(&info, "zoom") as f32,
+        transform.zoom(),
+        1e-3,
+        "zoom",
+    );
     assert_close(
         data_f64(&info, "viewportWidth") as f32,
-        snapshot.viewport_width,
+        viewport[0],
         1e-3,
         "viewportWidth",
     );
     assert_close(
         data_f64(&info, "viewportHeight") as f32,
-        snapshot.viewport_height,
+        viewport[1],
         1e-3,
         "viewportHeight",
     );
@@ -446,24 +473,24 @@ fn host_camera_moves_proof_content_without_entering_vm() {
 
     // Ctrl/Cmd + wheel zooms around the cursor; transformed rect scales and stays anchored.
     let cursor = [640.0, 220.0];
-    let world_before = rt.state.camera.snapshot().screen_to_world(cursor);
-    let before_zoom = rt.state.camera.snapshot().zoom;
+    let world_before = rt.state.camera.viewport_to_world(cursor);
+    let before_zoom = rt.state.camera.zoom();
     rt.wheel_event(
         WheelEvent::new(0.0, 40.0)
             .at(cursor[0], cursor[1])
             .mods(Mods::CMD),
     );
     rt.frame(1.0 / 60.0);
-    let zoomed = rt.state.camera.snapshot();
-    assert_close(zoomed.zoom, before_zoom * 1.2, 1e-3, "cmd-wheel zoom");
-    let world_after = zoomed.screen_to_world(cursor);
+    let zoomed = rt.state.camera.view_transform();
+    assert_close(zoomed.zoom(), before_zoom * 1.2, 1e-3, "cmd-wheel zoom");
+    let world_after = zoomed.viewport_to_world(cursor);
     assert_close(world_after[0], world_before[0], 1e-2, "zoom anchor x");
     assert_close(world_after[1], world_before[1], 1e-2, "zoom anchor y");
     let zoomed_rect = presented(&rt, "proof.press");
     assert_rect_close(zoomed_rect, expected_screen_rect(&rt, PRESS_WORLD), 1.0);
     assert_close(
         zoomed_rect[2],
-        PRESS_WORLD[2] * zoomed.zoom,
+        PRESS_WORLD[2] * zoomed.zoom(),
         0.5,
         "press width scales with zoom",
     );
@@ -501,24 +528,10 @@ fn host_camera_moves_proof_content_without_entering_vm() {
         "host drag pan must hit script view memo"
     );
     let saved = store.load();
-    assert_close(
-        saved.center_x,
-        rt.state.camera.snapshot().center_x,
-        1e-3,
-        "persisted center x",
-    );
-    assert_close(
-        saved.center_y,
-        rt.state.camera.snapshot().center_y,
-        1e-3,
-        "persisted center y",
-    );
-    assert_close(
-        saved.zoom,
-        rt.state.camera.snapshot().zoom,
-        1e-3,
-        "persisted zoom",
-    );
+    let center = rt.state.camera.center();
+    assert_close(saved.center_x, center[0], 1e-3, "persisted center x");
+    assert_close(saved.center_y, center[1], 1e-3, "persisted center y");
+    assert_close(saved.zoom, rt.state.camera.zoom(), 1e-3, "persisted zoom");
 
     // A camera-only poll still returns changed so the host view rerenders the wrapper.
     assert!(rt.state.camera.reset());
@@ -609,7 +622,7 @@ module.exports = {
     assert_eq!(rt.state.camera.center(), [-30.0, 10.0]);
     rt.frame(1.0 / 60.0);
     let moved = presented(&rt, "probe.box");
-    let expected = rt.state.camera.world_to_screen([0.0, 0.0]);
+    let expected = rt.state.camera.world_to_viewport([0.0, 0.0]);
     assert_close(moved[0], expected[0], 0.5, "capability pan moves content x");
     assert_close(moved[1], expected[1], 0.5, "capability pan moves content y");
     assert_close(moved[2], 40.0, 0.5, "capability pan keeps width");
@@ -640,13 +653,13 @@ module.exports = {
     assert_eq!(rt.state.camera.zoom(), 1.0);
     assert!(!query_bool(&rt, "reset"));
 
-    let snapshot = rt.state.camera.snapshot();
+    let transform = rt.state.camera.view_transform();
     for bad in ["panMissing", "zoomBad", "focusBad", "fitBad"] {
         assert!(!query_bool(&rt, bad), "{bad} must be a safe no-op");
     }
     assert_eq!(
-        rt.state.camera.snapshot(),
-        snapshot,
+        rt.state.camera.view_transform(),
+        transform,
         "bad args leave camera unchanged"
     );
     rt.state.unmount_content();
@@ -920,7 +933,7 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
     // Change camera, then reload; camera and persisted view stay put.
     rt.wheel_event(WheelEvent::new(0.0, -40.0).at(480.0, 320.0));
     rt.frame(1.0 / 60.0);
-    let camera_before = rt.state.camera.snapshot();
+    let camera_before = rt.state.camera.view_transform();
     let view_file_before = fs::read_to_string(&paths.state).expect("persisted camera state");
     let rect_before = presented(&rt, "proof.press");
     assert_eq!(log_count(&rt, "proof:exit"), 0);
@@ -950,7 +963,7 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
         element_text(&rt, "proof.label")
     );
     assert_eq!(
-        rt.state.camera.snapshot(),
+        rt.state.camera.view_transform(),
         camera_before,
         "reload keeps camera"
     );
@@ -1018,7 +1031,7 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
     assert_eq!(log_count(&rt, "proof:enter"), 3);
     assert_eq!(log_count(&rt, "proof:ready"), 3);
     assert_eq!(log_count(&rt, "proof:exit"), 0);
-    assert_eq!(rt.state.camera.snapshot(), camera_before);
+    assert_eq!(rt.state.camera.view_transform(), camera_before);
 
     rt.state.unmount_content();
     assert_eq!(log_count(&rt, "proof:exit"), 1);
@@ -1137,9 +1150,9 @@ fn camera_persists_with_content_and_survives_reload() {
     rt.frame(0.0);
     rt.state.camera.focus_point([120.0, -45.0], Some(1.5));
     rt.frame(1.0 / 60.0);
-    let snapshot = rt.state.camera.snapshot();
-    assert_eq!(snapshot.center(), [120.0, -45.0]);
-    assert_eq!(snapshot.zoom, 1.5);
+    let transform = rt.state.camera.view_transform();
+    assert_eq!(transform.center(), [120.0, -45.0]);
+    assert_eq!(transform.zoom(), 1.5);
     assert!(paths.state.exists());
     let saved_text = fs::read_to_string(&paths.state).unwrap();
     assert_rect_close(
@@ -1150,8 +1163,8 @@ fn camera_persists_with_content_and_survives_reload() {
 
     // New State restores camera and mounts content with the restored transform.
     let restored = State::with_paths(paths.clone());
-    assert_eq!(restored.camera.snapshot().center(), [120.0, -45.0]);
-    assert_eq!(restored.camera.snapshot().zoom, 1.5);
+    assert_eq!(restored.camera.center(), [120.0, -45.0]);
+    assert_eq!(restored.camera.zoom(), 1.5);
     assert!(restored.world.has_content());
     let mut rt2 = runtime(restored, 960.0, 640.0);
     rt2.frame(0.0);
@@ -1165,7 +1178,7 @@ fn camera_persists_with_content_and_survives_reload() {
     replace_press_text(&tool, "Persisted", &base_source);
     rt2.frame(1.0 / 60.0);
     assert_eq!(rt2.state.world.content().unwrap().reload_count(), 1);
-    assert_eq!(rt2.state.camera.snapshot(), snapshot);
+    assert_eq!(rt2.state.camera.view_transform(), transform);
     assert_eq!(fs::read_to_string(&paths.state).unwrap(), saved_text);
     assert_rect_close(
         presented(&rt2, "proof.press"),

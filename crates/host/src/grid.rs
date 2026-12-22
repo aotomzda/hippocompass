@@ -1,14 +1,16 @@
 //! Host-native adaptive grid geometry for the infinite 2D canvas.
 //!
-//! Grid lines are aligned to world coordinates (multiples of an adaptive world step) and
-//! projected into viewport-local screen space from the camera snapshot. Spacing adapts by powers
-//! of two from `BASE_WORLD_STEP` so screen spacing stays in `[MIN_SCREEN_SPACING, MAX_SCREEN_SPACING]`
+//! Grid lines are aligned to world coordinates (multiples of an adaptive world step), with
+//! visible world bounds from the canonical `ViewTransform::visible_world_rect` and screen
+//! positions from `ViewTransform::world_to_viewport`. Spacing adapts by powers of two from
+//! `BASE_WORLD_STEP` so screen spacing stays in `[MIN_SCREEN_SPACING, MAX_SCREEN_SPACING]`
 //! (for the camera's zoom clamp of 0.1..8 it is in [24, 48) px), bounding the line count.
 //! Every line has constant screen thickness `LINE_WIDTH` logical points, independent of zoom.
 
 use rune::{Color, LineCap, Shape};
 
-use crate::camera::{CameraSnapshot, sanitize_zoom};
+use crate::camera::sanitize_zoom;
+use crate::viewport::ViewTransform;
 
 /// World-space grid spacing at zoom 1 before adaptation.
 pub const BASE_WORLD_STEP: f32 = 16.0;
@@ -34,7 +36,7 @@ pub struct GridLine {
     pub major: bool,
 }
 
-/// Complete grid geometry for one camera snapshot.
+/// Complete grid geometry for one canonical view transform.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GridGeometry {
     pub world_step: f32,
@@ -71,39 +73,32 @@ pub fn world_step(zoom: f32) -> f32 {
     step
 }
 
-fn sanitize_len(value: f32) -> f32 {
-    if value.is_finite() && value > 0.0 {
-        value
-    } else {
-        0.0
-    }
-}
-
-fn sanitize_coord(value: f32) -> f32 {
-    if value.is_finite() { value } else { 0.0 }
-}
-
-/// Compute world-aligned grid lines for `camera`, in viewport-local screen coordinates.
-pub fn grid_geometry(camera: &CameraSnapshot) -> GridGeometry {
-    let zoom = sanitize_zoom(camera.zoom);
-    let width = sanitize_len(camera.viewport_width);
-    let height = sanitize_len(camera.viewport_height);
+/// Compute world-aligned grid lines for `view`, in viewport-local screen coordinates.
+pub fn grid_geometry(view: &ViewTransform) -> GridGeometry {
+    let zoom = view.zoom();
+    let viewport = view.viewport_size();
+    let width = viewport[0];
+    let height = viewport[1];
     let step = world_step(zoom);
     let mut vertical = Vec::new();
     let mut horizontal = Vec::new();
     if width > 0.0 && height > 0.0 {
+        let visible = view.visible_world_rect(0.0);
+        let step_f64 = step as f64;
         collect_axis(
-            sanitize_coord(camera.center_x),
-            width,
-            zoom,
-            step,
+            view,
+            visible.x as f64,
+            visible.x as f64 + visible.width as f64,
+            step_f64,
+            true,
             &mut vertical,
         );
         collect_axis(
-            sanitize_coord(camera.center_y),
-            height,
-            zoom,
-            step,
+            view,
+            visible.y as f64,
+            visible.y as f64 + visible.height as f64,
+            step_f64,
+            false,
             &mut horizontal,
         );
     }
@@ -116,13 +111,14 @@ pub fn grid_geometry(camera: &CameraSnapshot) -> GridGeometry {
     }
 }
 
-fn collect_axis(center: f32, length: f32, zoom: f32, step: f32, out: &mut Vec<GridLine>) {
-    let half = length as f64 * 0.5;
-    let center = center as f64;
-    let zoom = zoom as f64;
-    let step = step as f64;
-    let world_min = center - half / zoom;
-    let world_max = center + half / zoom;
+fn collect_axis(
+    view: &ViewTransform,
+    world_min: f64,
+    world_max: f64,
+    step: f64,
+    vertical: bool,
+    out: &mut Vec<GridLine>,
+) {
     let first = (world_min / step).ceil();
     let last = (world_max / step).floor();
     if !first.is_finite() || !last.is_finite() || last < first {
@@ -137,7 +133,11 @@ fn collect_axis(center: f32, length: f32, zoom: f32, step: f32, out: &mut Vec<Gr
         if !world_f32.is_finite() {
             continue;
         }
-        let screen = ((world - center) * zoom + half) as f32;
+        let screen = if vertical {
+            view.world_to_viewport([world_f32, 0.0])[0]
+        } else {
+            view.world_to_viewport([0.0, world_f32])[1]
+        };
         if !screen.is_finite() {
             continue;
         }
@@ -151,10 +151,11 @@ fn collect_axis(center: f32, length: f32, zoom: f32, step: f32, out: &mut Vec<Gr
 }
 
 /// Screen-space grid primitives clipped to the viewport bounds, drawn with constant thickness.
-pub fn grid_shape(camera: &CameraSnapshot, minor: Color, major: Color) -> Shape {
-    let geometry = grid_geometry(camera);
-    let width = sanitize_len(camera.viewport_width);
-    let height = sanitize_len(camera.viewport_height);
+pub fn grid_shape(view: &ViewTransform, minor: Color, major: Color) -> Shape {
+    let geometry = grid_geometry(view);
+    let viewport = view.viewport_size();
+    let width = viewport[0];
+    let height = viewport[1];
     let mut shape = Shape::with_capacity(geometry.vertical.len() + geometry.horizontal.len());
     for line in &geometry.vertical {
         let color = if line.major { major } else { minor };

@@ -17,6 +17,17 @@ Status of the thin Rune host experiment on `exp/thin-host`. Checked items are im
 - [x] In-process test coverage (`cargo test -p hippocompass-host`) plus Rune headless verification workflow (`--tree`, `--snap`, `--script`).
 - [x] M1 documentation (`README.md`, `AGENTS.md`, `docs/`).
 
+## Proposed next increment (not implemented): generic node/unit tree in `World`
+
+This is a design candidate only; no generic node/unit code exists yet.
+
+- Add a uniform node/unit envelope in `World`: stable ID, optional parent/children links, and world-space bounds (`Rect`, still using the `WorldSpace` convention).
+- Mutations are host-driven (attach, detach, reparent, replace); scripts do not mutate the tree directly.
+- Lifecycle: top-down `enter` when a node is attached, then bottom-up `ready` once the subtree is attached/prepared; detach/unmount invokes `exit` (and clean shutdown behavior mirrors the existing content-unit rules).
+- Reuse the viewport/camera contracts: `ViewTransform::layer_transform` for placement, `visible_world_rect` for culling, and `viewport_to_world`/`world_to_viewport` for picking. Do not duplicate transform arithmetic.
+- Keep the empty-workspace invariant: an empty tree still means no script VM and exactly `editor.viewport` / `editor.background` / `editor.grid`.
+- Map the existing single mounted `ContentUnit` to one root node/unit attached to `World`; its current optional `enter`/`ready`/`exit` behavior remains the base case for the tree lifecycle.
+
 ## Deferred / next ideas
 
 ### UI and workspace
