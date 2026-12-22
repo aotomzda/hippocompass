@@ -49,6 +49,12 @@ pub fn assert_close(actual: f32, expected: f32, tolerance: f32, label: &str) {
     );
 }
 
+/// Independent f64 expectation for the symmetric exponential wheel zoom factor.
+#[allow(dead_code)]
+pub fn wheel_factor(dy: f32) -> f32 {
+    (f64::from(dy) / 200.0).exp().clamp(0.05, 20.0) as f32
+}
+
 #[allow(dead_code)]
 #[track_caller]
 pub fn assert_rect_close(actual: [f32; 4], expected: [f32; 4], tolerance: f32) {

@@ -19,7 +19,7 @@ Hippocompass Milestone 1 is a thin, generic native **Rune host** for a 2D world-
 - `crates/host/src/content.rs`: mounted `ContentUnit`, source polling/hot reload, error cards, M1 lifecycle subset.
 - `crates/host/tests/`: in-process camera, workspace/layer, workspace-controller/input/fallback, and content/hot-reload/config tests.
 - `scripts/proof/init.js`: mounted proof content.
-- `scripts/workspace/init.js`: default workspace-controller policy script (embedded at build time; plain vertical wheel zooms at cursor, trackpad/touch/Shift/Alt/horizontal scroll pans).
+- `scripts/workspace/init.js`: default workspace-controller policy script (embedded at build time; plain vertical wheel zooms at cursor with a symmetric exponential factor so equal opposite deltas cancel, trackpad/touch/Shift/Alt/horizontal scroll pans).
 - `packaging/`: dev desktop entry template, launcher wrapper, per-user installer (`install-dev-desktop.sh`), and icon.
 - `config.json`: default generic host config (currently holds proof settings). `state/` is generated runtime state and gitignored.
 - `docs/`: architecture, scripting boundary, roadmap, index.

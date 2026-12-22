@@ -1,6 +1,6 @@
 mod common;
 
-use common::{TempDir, assert_close, assert_rect_close};
+use common::{TempDir, assert_close, assert_rect_close, wheel_factor};
 use hippocompass_host::camera::{MAX_ZOOM, Rect, ViewStore};
 use hippocompass_host::grid::{
     LINE_WIDTH, MAX_LINES_PER_AXIS, MAX_SCREEN_SPACING, MIN_SCREEN_SPACING, grid_geometry,
@@ -357,7 +357,7 @@ fn default_wheel_controller_and_native_magnify_drive_camera_and_redraw() {
     let after = rt.state.camera.view_transform();
     assert_close(
         after.zoom(),
-        before.zoom() * 1.2,
+        before.zoom() * wheel_factor(40.0),
         1e-4,
         "plain wheel zoom factor",
     );
@@ -396,7 +396,7 @@ fn default_wheel_controller_and_native_magnify_drive_camera_and_redraw() {
     let after = rt.state.camera.view_transform();
     assert_close(
         after.zoom(),
-        before.zoom() * 0.8,
+        before.zoom() * wheel_factor(-40.0),
         1e-4,
         "plain wheel zoom out factor",
     );
@@ -416,7 +416,7 @@ fn default_wheel_controller_and_native_magnify_drive_camera_and_redraw() {
     let after = rt.state.camera.view_transform();
     assert_close(
         after.zoom(),
-        before.zoom() * 1.2,
+        before.zoom() * wheel_factor(40.0),
         1e-4,
         "cmd-wheel zoom factor",
     );
@@ -435,7 +435,7 @@ fn default_wheel_controller_and_native_magnify_drive_camera_and_redraw() {
     let after = rt.state.camera.view_transform();
     assert_close(
         after.zoom(),
-        before.zoom() * 1.2,
+        before.zoom() * wheel_factor(40.0),
         1e-4,
         "ctrl-wheel zoom factor",
     );
@@ -553,6 +553,82 @@ fn default_wheel_controller_and_native_magnify_drive_camera_and_redraw() {
             .filter(|element| element.text.is_some() || element.label.is_some())
             .count(),
         0
+    );
+}
+
+#[test]
+fn repeated_equal_opposite_wheel_pairs_cancel_without_drift() {
+    let temp = TempDir::new("wheel-cancel");
+    let paths = temp.paths();
+    let store = ViewStore::new(paths.state.clone());
+    let state = State::with_paths(paths);
+    let mut rt = Runtime::new(state, view, (960.0, 640.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.state.camera.focus_point([75.0, -45.0], Some(1.75)));
+    rt.frame(1.0 / 60.0);
+
+    let cursor = [700.0, 180.0];
+    let start = rt.state.camera.view_transform();
+    let start_zoom = start.zoom();
+    let start_center = start.center();
+    let start_world_anchor = start.viewport_to_world(cursor);
+
+    // Equal opposite wheel pairs must cancel through the default workspace controller. The old
+    // linear factor drifted by (1 + a)(1 - a) = 0.96 per +40/-40 pair, losing most zoom quickly.
+    for _ in 0..32 {
+        rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]));
+        rt.frame(1.0 / 60.0);
+        rt.wheel_event(WheelEvent::new(0.0, -40.0).at(cursor[0], cursor[1]));
+        rt.frame(1.0 / 60.0);
+    }
+
+    let end = rt.state.camera.view_transform();
+    assert_close(
+        end.zoom(),
+        start_zoom,
+        1e-4,
+        "repeated up/down wheel pairs return zoom",
+    );
+    assert_close(
+        end.center()[0],
+        start_center[0],
+        1e-3,
+        "repeated up/down wheel pairs return center x",
+    );
+    assert_close(
+        end.center()[1],
+        start_center[1],
+        1e-3,
+        "repeated up/down wheel pairs return center y",
+    );
+    let end_world_anchor = end.viewport_to_world(cursor);
+    assert_close(
+        end_world_anchor[0],
+        start_world_anchor[0],
+        1e-3,
+        "repeated up/down wheel pairs return world anchor x",
+    );
+    assert_close(
+        end_world_anchor[1],
+        start_world_anchor[1],
+        1e-3,
+        "repeated up/down wheel pairs return world anchor y",
+    );
+    assert_eq!(rt.elements().len(), 3);
+    assert!(!rt.state.camera.has_pending_persist());
+    let saved = store.load();
+    assert_close(saved.zoom, end.zoom(), 1e-4, "persisted zoom matches");
+    assert_close(
+        saved.center_x,
+        end.center()[0],
+        1e-3,
+        "persisted center x matches",
+    );
+    assert_close(
+        saved.center_y,
+        end.center()[1],
+        1e-3,
+        "persisted center y matches",
     );
 }
 
@@ -692,7 +768,12 @@ fn wheel_policy_modifiers_and_gesture_behavior() {
     );
     rt.frame(1.0 / 60.0);
     let after = rt.state.camera.view_transform();
-    assert_close(after.zoom(), before.zoom() * 1.2, 1e-4, "Cmd+wheel zooms");
+    assert_close(
+        after.zoom(),
+        before.zoom() * wheel_factor(40.0),
+        1e-4,
+        "Cmd+wheel zooms",
+    );
     let world_after = after.viewport_to_world(cursor);
     assert_close(world_after[0], world_before[0], 1e-2, "zoom anchor x");
     assert_close(world_after[1], world_before[1], 1e-2, "zoom anchor y");
@@ -706,7 +787,12 @@ fn wheel_policy_modifiers_and_gesture_behavior() {
     );
     rt.frame(1.0 / 60.0);
     let after = rt.state.camera.view_transform();
-    assert_close(after.zoom(), before.zoom() * 1.2, 1e-4, "Ctrl+wheel zooms");
+    assert_close(
+        after.zoom(),
+        before.zoom() * wheel_factor(40.0),
+        1e-4,
+        "Ctrl+wheel zooms",
+    );
     let world_after = after.viewport_to_world(cursor);
     assert_close(world_after[0], world_before[0], 1e-2, "ctrl zoom anchor x");
     assert_close(world_after[1], world_before[1], 1e-2, "ctrl zoom anchor y");
@@ -766,7 +852,7 @@ fn continuous_input_coalesces_view_persistence_and_gesture_end_flushes() {
     let final_wheel_zoom = rt.state.camera.zoom();
     assert_close(
         final_wheel_zoom,
-        zoom_before_wheel * 0.95 * 0.95 * 0.95,
+        zoom_before_wheel * wheel_factor(-10.0).powi(3),
         1e-4,
         "three wheel zooms in one frame",
     );
@@ -823,7 +909,7 @@ fn continuous_input_coalesces_view_persistence_and_gesture_end_flushes() {
     );
     assert_close(
         rt.state.camera.zoom(),
-        zoom_before_end * 1.05 * 1.05,
+        zoom_before_end * wheel_factor(10.0).powi(2),
         1e-4,
         "phased wheel zoom events apply",
     );
@@ -887,6 +973,166 @@ fn continuous_input_coalesces_view_persistence_and_gesture_end_flushes() {
         "discrete command persists full current state immediately",
     );
     rt.frame(1.0 / 60.0);
+    assert_eq!(rt.elements().len(), 3);
+}
+
+#[test]
+fn equal_opposite_wheel_within_frame_and_gesture_cancel_and_coalesce_persistence() {
+    let temp = TempDir::new("wheel-cancel-persist");
+    let paths = temp.paths();
+    let store = ViewStore::new(paths.state.clone());
+    let state = State::with_paths(paths.clone());
+    let mut rt = Runtime::new(state, view, (960.0, 640.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.state.camera.focus_point([45.0, -30.0], Some(1.5)));
+    rt.frame(1.0 / 60.0);
+
+    let baseline_file = std::fs::read_to_string(&paths.state).unwrap();
+    let cursor = [700.0, 180.0];
+    let start = rt.state.camera.view_transform();
+    let start_zoom = start.zoom();
+    let start_center = start.center();
+    let start_world_anchor = start.viewport_to_world(cursor);
+
+    // Up then down queued before the next frame: both dispatch in one frame, the camera
+    // returns, and coalesced persistence writes only the final state on the frame flush.
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]));
+    assert_eq!(
+        std::fs::read_to_string(&paths.state).unwrap(),
+        baseline_file,
+        "queued wheel up must not write before the frame"
+    );
+    rt.wheel_event(WheelEvent::new(0.0, -40.0).at(cursor[0], cursor[1]));
+    assert_eq!(
+        std::fs::read_to_string(&paths.state).unwrap(),
+        baseline_file,
+        "queued wheel down must not write before the frame"
+    );
+    rt.frame(1.0 / 60.0);
+    let mid = rt.state.camera.view_transform();
+    assert_close(mid.zoom(), start_zoom, 1e-4, "same-frame pair returns zoom");
+    assert_close(
+        mid.center()[0],
+        start_center[0],
+        1e-3,
+        "same-frame pair returns center x",
+    );
+    assert_close(
+        mid.center()[1],
+        start_center[1],
+        1e-3,
+        "same-frame pair returns center y",
+    );
+    let mid_world_anchor = mid.viewport_to_world(cursor);
+    assert_close(
+        mid_world_anchor[0],
+        start_world_anchor[0],
+        1e-3,
+        "same-frame pair returns world anchor x",
+    );
+    assert_close(
+        mid_world_anchor[1],
+        start_world_anchor[1],
+        1e-3,
+        "same-frame pair returns world anchor y",
+    );
+    assert!(
+        !rt.state.camera.has_pending_persist(),
+        "frame flush clears pending wheel persistence"
+    );
+    let flushed = store.load();
+    assert_close(
+        flushed.zoom,
+        rt.state.camera.zoom(),
+        1e-5,
+        "frame flush persisted zoom",
+    );
+    assert_close(
+        flushed.center_x,
+        rt.state.camera.center()[0],
+        1e-4,
+        "frame flush persisted center x",
+    );
+    assert_close(
+        flushed.center_y,
+        rt.state.camera.center()[1],
+        1e-4,
+        "frame flush persisted center y",
+    );
+
+    // Phased wheel gesture (Began up, Moved down, Ended) in one frame: opposite deltas return
+    // zoom/center and gesture-end/coalesced flush still leaves no pending state.
+    let before_gesture_file = std::fs::read_to_string(&paths.state).unwrap();
+    rt.wheel_event(
+        WheelEvent::new(0.0, 40.0)
+            .at(cursor[0], cursor[1])
+            .phase(GesturePhase::Began),
+    );
+    assert_eq!(
+        std::fs::read_to_string(&paths.state).unwrap(),
+        before_gesture_file,
+        "queued wheel Began must not write before the frame"
+    );
+    rt.wheel_event(
+        WheelEvent::new(0.0, -40.0)
+            .at(cursor[0], cursor[1])
+            .phase(GesturePhase::Moved),
+    );
+    assert_eq!(
+        std::fs::read_to_string(&paths.state).unwrap(),
+        before_gesture_file,
+        "queued wheel Moved must not write before the frame"
+    );
+    rt.wheel_event(
+        WheelEvent::new(0.0, 0.0)
+            .at(cursor[0], cursor[1])
+            .phase(GesturePhase::Ended),
+    );
+    assert_eq!(
+        std::fs::read_to_string(&paths.state).unwrap(),
+        before_gesture_file,
+        "queued wheel Ended must not write before the frame"
+    );
+    rt.frame(1.0 / 60.0);
+    let phased = rt.state.camera.view_transform();
+    assert_close(phased.zoom(), start_zoom, 1e-4, "phased pair returns zoom");
+    assert_close(
+        phased.center()[0],
+        start_center[0],
+        1e-3,
+        "phased pair returns center x",
+    );
+    assert_close(
+        phased.center()[1],
+        start_center[1],
+        1e-3,
+        "phased pair returns center y",
+    );
+    assert!(
+        !rt.state.camera.has_pending_persist(),
+        "wheel Ended/frame flush leaves no pending persistence"
+    );
+    let ended = store.load();
+    assert_close(
+        ended.zoom,
+        rt.state.camera.zoom(),
+        1e-5,
+        "wheel Ended persisted zoom",
+    );
+    assert_close(
+        ended.center_x,
+        rt.state.camera.center()[0],
+        1e-4,
+        "wheel Ended persisted center x",
+    );
+    assert_close(
+        ended.center_y,
+        rt.state.camera.center()[1],
+        1e-4,
+        "wheel Ended persisted center y",
+    );
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.camera.has_pending_persist());
     assert_eq!(rt.elements().len(), 3);
 }
 
@@ -1043,7 +1289,7 @@ fn zero_size_viewport_does_not_panic_and_recovers_on_resize() {
     rt.frame(1.0 / 60.0);
     assert_close(
         rt.state.camera.zoom(),
-        0.9,
+        wheel_factor(-20.0),
         1e-4,
         "plain wheel zoom after zero viewport",
     );

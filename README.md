@@ -5,7 +5,7 @@ Hippocompass M1 is a **thin, generic native Rune host** for a 2D world-space wor
 - an empty workspace keeps `World` empty (no content VM) and renders only native infrastructure, while one default invisible workspace-controller PsychoScript VM owns workspace wheel input policy;
 - a native camera service drives pan/zoom-at-cursor/fit/focus/reset, with view state persisted in a plain local JSON file;
 - a screen-space background and adaptive world-aligned grid work without content scripts;
-- a default embedded workspace controller (`scripts/workspace/init.js`) owns wheel policy (plain vertical wheel zooms at the cursor; trackpad/touch scroll, Shift/Alt, or horizontal-dominant scroll pans) with a minimal native fallback if the controller cannot handle input;
+- a default embedded workspace controller (`scripts/workspace/init.js`) owns wheel policy (plain vertical wheel zooms at the cursor with a symmetric exponential factor, so equal opposite deltas cancel; trackpad/touch scroll, Shift/Alt, or horizontal-dominant scroll pans) with a minimal native fallback if the controller cannot handle input;
 - explicit content mounting, native UI rendering under the camera transform, hot reload with in-memory hot state, syntax-error retention/recovery, and framework error-card reload reconciliation;
 - generic live config reload and narrow host capabilities (`@app/camera`, `@app/config` for content; controller-only `@app/input`).
 

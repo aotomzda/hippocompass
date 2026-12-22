@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use common::{TempDir, assert_close, assert_rect_close};
+use common::{TempDir, assert_close, assert_rect_close, wheel_factor};
 use hippocompass_host::camera::{MAX_ZOOM, MIN_ZOOM, ViewStore};
 use hippocompass_host::content::WATCH_INTERVAL;
 use hippocompass_host::paths::Paths;
@@ -91,6 +91,37 @@ fn assert_zoom_anchor(
     let world_after = after.viewport_to_world(cursor);
     assert_close(world_after[0], world_before[0], 2e-2, label);
     assert_close(world_after[1], world_before[1], 2e-2, label);
+}
+
+fn assert_camera_parity(controller: &Runtime<State>, fallback: &Runtime<State>, label: &str) {
+    let c = controller.state.camera.view_transform();
+    let f = fallback.state.camera.view_transform();
+    assert_close(c.zoom(), f.zoom(), 1e-5, &format!("{label}: zoom parity"));
+    assert_close(
+        c.center()[0],
+        f.center()[0],
+        1e-3,
+        &format!("{label}: center x parity"),
+    );
+    assert_close(
+        c.center()[1],
+        f.center()[1],
+        1e-3,
+        &format!("{label}: center y parity"),
+    );
+}
+
+fn wheel_parity_step(
+    controller: &mut Runtime<State>,
+    fallback: &mut Runtime<State>,
+    make: impl Fn() -> WheelEvent,
+    label: &str,
+) {
+    controller.wheel_event(make());
+    fallback.wheel_event(make());
+    controller.frame(1.0 / 60.0);
+    fallback.frame(1.0 / 60.0);
+    assert_camera_parity(controller, fallback, label);
 }
 
 #[test]
@@ -300,7 +331,13 @@ fn controller_compile_failure_logs_and_native_fallback_keeps_input_usable() {
     let before = rt.state.camera.view_transform();
     rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]));
     rt.frame(1.0 / 60.0);
-    assert_zoom_anchor(&rt, before, cursor, before.zoom() * 1.2, "fallback zoom in");
+    assert_zoom_anchor(
+        &rt,
+        before,
+        cursor,
+        before.zoom() * wheel_factor(40.0),
+        "fallback zoom in",
+    );
     assert_close(
         store.load().zoom,
         rt.state.camera.zoom(),
@@ -317,7 +354,7 @@ fn controller_compile_failure_logs_and_native_fallback_keeps_input_usable() {
         &rt,
         before,
         cursor,
-        before.zoom() * 0.8,
+        before.zoom() * wheel_factor(-40.0),
         "fallback zoom out",
     );
 
@@ -439,6 +476,210 @@ fn controller_compile_failure_logs_and_native_fallback_keeps_input_usable() {
 }
 
 #[test]
+fn default_controller_and_native_fallback_wheel_behavior_parity() {
+    let controller_temp = TempDir::new("wheel-parity-controller");
+    let controller_paths = controller_temp.paths();
+    write_config(&controller_paths.config, "{}\n");
+    let controller_state = State::with_paths(controller_paths.clone());
+
+    let fallback_temp = TempDir::new("wheel-parity-fallback");
+    let fallback_paths = fallback_temp.paths();
+    write_config(&fallback_paths.config, "{}\n");
+    let mut fallback_state = State::with_paths(fallback_paths.clone());
+    install_controller(
+        &mut fallback_state,
+        "module.exports = { render() { const = ; } };",
+    );
+    assert!(!fallback_state.workspace.is_live());
+
+    let mut controller = runtime(controller_state, 960.0, 640.0);
+    let mut fallback = runtime(fallback_state, 960.0, 640.0);
+    controller.frame(0.0);
+    fallback.frame(0.0);
+    let controller_calls_before = controller.state.workspace.vm_calls();
+    assert_eq!(fallback.state.workspace.vm_calls(), 0);
+
+    let cursor = [640.0, 220.0];
+    let start_zoom = controller.state.camera.zoom();
+    let start_center = controller.state.camera.center();
+    let expected_in = start_zoom * wheel_factor(40.0);
+
+    // Plain vertical wheel zoom in/out: same exponential factor, anchor, and center both ways.
+    wheel_parity_step(
+        &mut controller,
+        &mut fallback,
+        || WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]),
+        "plain wheel zoom in",
+    );
+    assert_close(
+        controller.state.camera.zoom(),
+        expected_in,
+        1e-4,
+        "controller exponential zoom in",
+    );
+    assert_close(
+        fallback.state.camera.zoom(),
+        expected_in,
+        1e-4,
+        "fallback exponential zoom in",
+    );
+    assert!(
+        controller.state.workspace.vm_calls() > controller_calls_before,
+        "normal runtime routes wheel through the live controller"
+    );
+
+    wheel_parity_step(
+        &mut controller,
+        &mut fallback,
+        || WheelEvent::new(0.0, -40.0).at(cursor[0], cursor[1]),
+        "plain wheel zoom out",
+    );
+    assert_close(
+        controller.state.camera.zoom(),
+        start_zoom,
+        1e-4,
+        "controller zoom returns",
+    );
+    assert_close(
+        fallback.state.camera.zoom(),
+        start_zoom,
+        1e-4,
+        "fallback zoom returns",
+    );
+    assert_close(
+        controller.state.camera.center()[0],
+        start_center[0],
+        1e-3,
+        "controller center x returns",
+    );
+    assert_close(
+        controller.state.camera.center()[1],
+        start_center[1],
+        1e-3,
+        "controller center y returns",
+    );
+
+    // Ctrl/Cmd plain vertical wheel follows the same zoom branch.
+    wheel_parity_step(
+        &mut controller,
+        &mut fallback,
+        || {
+            WheelEvent::new(0.0, 40.0)
+                .at(cursor[0], cursor[1])
+                .mods(Mods::CMD)
+        },
+        "cmd-wheel zoom",
+    );
+
+    // Modifier, touch/precise, and horizontal-dominant pan rules match.
+    wheel_parity_step(
+        &mut controller,
+        &mut fallback,
+        || {
+            WheelEvent::new(0.0, -30.0)
+                .at(480.0, 320.0)
+                .mods(Mods::SHIFT)
+        },
+        "shift-wheel pan",
+    );
+    wheel_parity_step(
+        &mut controller,
+        &mut fallback,
+        || WheelEvent::new(0.0, 20.0).at(480.0, 320.0).mods(Mods::ALT),
+        "alt-wheel pan",
+    );
+    wheel_parity_step(
+        &mut controller,
+        &mut fallback,
+        || {
+            WheelEvent::new(10.0, -20.0)
+                .at(480.0, 320.0)
+                .mods(Mods::CMD)
+                .touch(true)
+        },
+        "touch-wheel pan",
+    );
+    wheel_parity_step(
+        &mut controller,
+        &mut fallback,
+        || WheelEvent::new(12.0, -8.0).at(480.0, 320.0).precise(true),
+        "precise-wheel pan",
+    );
+    wheel_parity_step(
+        &mut controller,
+        &mut fallback,
+        || WheelEvent::new(24.0, -10.0).at(480.0, 320.0),
+        "horizontal-wheel pan",
+    );
+
+    // Extreme deltas saturate factor and camera clamps identically on both paths.
+    wheel_parity_step(
+        &mut controller,
+        &mut fallback,
+        || WheelEvent::new(0.0, 1.0e9).at(cursor[0], cursor[1]),
+        "huge zoom-in clamp",
+    );
+    assert_eq!(controller.state.camera.zoom(), MAX_ZOOM);
+    assert_eq!(fallback.state.camera.zoom(), MAX_ZOOM);
+    wheel_parity_step(
+        &mut controller,
+        &mut fallback,
+        || WheelEvent::new(0.0, -1.0e9).at(cursor[0], cursor[1]),
+        "huge zoom-out first step",
+    );
+    wheel_parity_step(
+        &mut controller,
+        &mut fallback,
+        || WheelEvent::new(0.0, -1.0e9).at(cursor[0], cursor[1]),
+        "huge zoom-out clamp to min",
+    );
+    assert_eq!(controller.state.camera.zoom(), MIN_ZOOM);
+    assert_eq!(fallback.state.camera.zoom(), MIN_ZOOM);
+
+    // Non-finite deltas are ignored on both paths.
+    let before_controller = controller.state.camera.view_transform();
+    let before_fallback = fallback.state.camera.view_transform();
+    controller.wheel_event(WheelEvent::new(0.0, f32::NAN).at(cursor[0], cursor[1]));
+    fallback.wheel_event(WheelEvent::new(0.0, f32::NAN).at(cursor[0], cursor[1]));
+    controller.frame(1.0 / 60.0);
+    fallback.frame(1.0 / 60.0);
+    assert_eq!(
+        controller.state.camera.view_transform(),
+        before_controller,
+        "controller ignores non-finite wheel dy"
+    );
+    assert_eq!(
+        fallback.state.camera.view_transform(),
+        before_fallback,
+        "fallback ignores non-finite wheel dy"
+    );
+    assert_camera_parity(&controller, &fallback, "non-finite wheel");
+
+    let controller_saved = ViewStore::new(controller_paths.state.clone()).load();
+    let fallback_saved = ViewStore::new(fallback_paths.state.clone()).load();
+    assert_close(
+        controller_saved.zoom,
+        fallback_saved.zoom,
+        1e-5,
+        "persisted zoom parity",
+    );
+    assert_close(
+        controller_saved.center_x,
+        fallback_saved.center_x,
+        1e-3,
+        "persisted center x parity",
+    );
+    assert_close(
+        controller_saved.center_y,
+        fallback_saved.center_y,
+        1e-3,
+        "persisted center y parity",
+    );
+    assert_native_empty_view(&controller, "parity controller");
+    assert_native_empty_view(&fallback, "parity fallback");
+}
+
+#[test]
 fn controller_listener_throw_before_action_logs_and_falls_back_to_native_wheel() {
     let temp = TempDir::new("workspace-listener-throw");
     let paths = temp.paths();
@@ -469,7 +710,7 @@ module.exports = {};
         &rt,
         before,
         cursor,
-        before.zoom() * 1.2,
+        before.zoom() * wheel_factor(40.0),
         "listener throw falls back to native zoom",
     );
     assert!(

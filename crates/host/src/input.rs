@@ -7,23 +7,28 @@
 
 use crate::camera::CameraHandle;
 
-/// Wheel points that correspond to a 100% zoom change in the default wheel factor.
+/// Wheel points per unit in the exponent of the default wheel zoom factor.
 pub const WHEEL_ZOOM_POINTS_PER_UNIT: f32 = 200.0;
 /// Smallest multiplier accepted from a wheel delta.
 pub const WHEEL_ZOOM_FACTOR_MIN: f32 = 0.05;
 /// Largest multiplier accepted from a wheel delta.
 pub const WHEEL_ZOOM_FACTOR_MAX: f32 = 20.0;
 
-/// Convert a wheel vertical delta into a zoom multiplier: `(1 + dy / 200).clamp(0.05, 20)`.
+/// Convert a wheel vertical delta into a zoom multiplier: `exp(dy / 200).clamp(0.05, 20)`.
 ///
 /// Used only by the minimal native fallback when the workspace controller cannot handle input
 /// (the default controller implements the same formula in script). Positive `dy` zooms in;
-/// non-finite or zero deltas produce `1.0` (no change).
+/// non-finite or zero deltas produce `1.0` (no change). The symmetric exponential mapping makes
+/// equal opposite deltas reciprocal, so repeated scroll up/down cancels instead of drifting.
 pub fn wheel_zoom_factor(dy: f32) -> f32 {
     if !dy.is_finite() {
         return 1.0;
     }
-    (1.0 + dy / WHEEL_ZOOM_POINTS_PER_UNIT).clamp(WHEEL_ZOOM_FACTOR_MIN, WHEEL_ZOOM_FACTOR_MAX)
+    let exponent = f64::from(dy) / f64::from(WHEEL_ZOOM_POINTS_PER_UNIT);
+    exponent.exp().clamp(
+        f64::from(WHEEL_ZOOM_FACTOR_MIN),
+        f64::from(WHEEL_ZOOM_FACTOR_MAX),
+    ) as f32
 }
 
 /// Convert a magnify gesture delta into a zoom multiplier (`1 + delta`), or `None` when the

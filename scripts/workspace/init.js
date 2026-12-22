@@ -14,6 +14,17 @@ function finiteNumber(value, fallback) {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
+// Symmetric exponential mapping: factors for equal opposite deltas are reciprocals, so repeated
+// scroll up/down cancels instead of drifting. Non-finite or zero deltas map to 1.
+function wheelZoomFactor(dy) {
+  if (typeof dy !== "number" || !Number.isFinite(dy)) return 1;
+  const factor = Math.exp(dy / WHEEL_POINTS_PER_ZOOM_UNIT);
+  return Math.min(
+    WHEEL_ZOOM_FACTOR_MAX,
+    Math.max(WHEEL_ZOOM_FACTOR_MIN, factor)
+  );
+}
+
 function onInput(event) {
   if (!event || typeof event !== "object" || event.kind !== "wheel") return;
   if (event.cancelled) return;
@@ -33,10 +44,7 @@ function onInput(event) {
     return;
   }
 
-  const factor = Math.min(
-    WHEEL_ZOOM_FACTOR_MAX,
-    Math.max(WHEEL_ZOOM_FACTOR_MIN, 1 + dy / WHEEL_POINTS_PER_ZOOM_UNIT)
-  );
+  const factor = wheelZoomFactor(dy);
   if (factor === 1) return;
   camera.zoomAt(event.x, event.y, factor);
 }

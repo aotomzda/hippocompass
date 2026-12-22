@@ -3,7 +3,7 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use common::{TempDir, assert_close, assert_rect_close};
+use common::{TempDir, assert_close, assert_rect_close, wheel_factor};
 use hippocompass_host::camera::ViewStore;
 use hippocompass_host::paths::{Paths, repo_root};
 use hippocompass_host::view::{BACKGROUND_KEY, CONTENT_KEY, GRID_KEY, VIEWPORT_KEY};
@@ -486,7 +486,12 @@ fn host_camera_moves_proof_content_without_entering_vm() {
     rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]));
     rt.frame(1.0 / 60.0);
     let zoomed = rt.state.camera.view_transform();
-    assert_close(zoomed.zoom(), before_zoom * 1.2, 1e-3, "plain-wheel zoom");
+    assert_close(
+        zoomed.zoom(),
+        before_zoom * wheel_factor(40.0),
+        1e-3,
+        "plain-wheel zoom",
+    );
     let world_after = zoomed.viewport_to_world(cursor);
     assert_close(world_after[0], world_before[0], 1e-2, "plain zoom anchor x");
     assert_close(world_after[1], world_before[1], 1e-2, "plain zoom anchor y");
@@ -519,7 +524,12 @@ fn host_camera_moves_proof_content_without_entering_vm() {
     );
     rt.frame(1.0 / 60.0);
     let zoomed = rt.state.camera.view_transform();
-    assert_close(zoomed.zoom(), before_zoom * 1.2, 1e-3, "cmd-wheel zoom");
+    assert_close(
+        zoomed.zoom(),
+        before_zoom * wheel_factor(40.0),
+        1e-3,
+        "cmd-wheel zoom",
+    );
     let world_after = zoomed.viewport_to_world(cursor);
     assert_close(world_after[0], world_before[0], 1e-2, "zoom anchor x");
     assert_close(world_after[1], world_before[1], 1e-2, "zoom anchor y");
@@ -611,6 +621,93 @@ fn host_camera_moves_proof_content_without_entering_vm() {
         rt.state.world.content().unwrap().vm_calls(),
         calls_before,
         "camera-only poll must not enter VM"
+    );
+}
+
+#[test]
+fn proof_content_rect_returns_after_equal_opposite_wheel_pairs() {
+    let temp = TempDir::new("wheel-cancel-content");
+    let tool = proof_dir(&temp);
+    let paths = paths_with_tool(&temp, tool);
+    write_config(&paths.config, &config_text("Cancel", "#4ade80", 4.0));
+    let state = State::with_paths(paths);
+    let mut rt = runtime(state, 960.0, 640.0);
+    rt.frame(0.0);
+    assert!(rt.state.camera.focus_point([75.0, -45.0], Some(1.75)));
+    rt.frame(1.0 / 60.0);
+
+    let cursor = [700.0, 180.0];
+    let start_transform = rt.state.camera.view_transform();
+    let start_zoom = start_transform.zoom();
+    let start_center = start_transform.center();
+    let start_world_anchor = start_transform.viewport_to_world(cursor);
+    let start_rect = presented(&rt, "proof.press");
+    let controller_calls = rt.state.workspace.vm_calls();
+
+    // Equal opposite wheel pairs cancel through the default workspace controller. The old linear
+    // factor drifted by (1 + a)(1 - a) = 0.96 per +40/-40 pair, shrinking content cumulatively.
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]));
+    rt.frame(1.0 / 60.0);
+    assert_close(
+        rt.state.camera.zoom(),
+        start_zoom * wheel_factor(40.0),
+        1e-4,
+        "first wheel up zooms in",
+    );
+    rt.wheel_event(WheelEvent::new(0.0, -40.0).at(cursor[0], cursor[1]));
+    rt.frame(1.0 / 60.0);
+
+    for _ in 1..16 {
+        rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]));
+        rt.frame(1.0 / 60.0);
+        rt.wheel_event(WheelEvent::new(0.0, -40.0).at(cursor[0], cursor[1]));
+        rt.frame(1.0 / 60.0);
+    }
+
+    let end_transform = rt.state.camera.view_transform();
+    assert_close(
+        end_transform.zoom(),
+        start_zoom,
+        1e-4,
+        "repeated equal opposite pairs return zoom",
+    );
+    assert_close(
+        end_transform.center()[0],
+        start_center[0],
+        1e-3,
+        "repeated equal opposite pairs return center x",
+    );
+    assert_close(
+        end_transform.center()[1],
+        start_center[1],
+        1e-3,
+        "repeated equal opposite pairs return center y",
+    );
+    let end_world_anchor = end_transform.viewport_to_world(cursor);
+    assert_close(
+        end_world_anchor[0],
+        start_world_anchor[0],
+        1e-3,
+        "repeated equal opposite pairs return world anchor x",
+    );
+    assert_close(
+        end_world_anchor[1],
+        start_world_anchor[1],
+        1e-3,
+        "repeated equal opposite pairs return world anchor y",
+    );
+    let end_rect = presented(&rt, "proof.press");
+    assert_rect_close(end_rect, start_rect, 0.5);
+    assert_close(
+        end_rect[2],
+        start_rect[2],
+        0.5,
+        "content width returns without cumulative shrink",
+    );
+    assert_eq!(
+        rt.state.workspace.vm_calls(),
+        controller_calls + 16 * 2,
+        "all wheel events handled by the default workspace controller"
     );
 }
 

@@ -3,7 +3,7 @@ mod common;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use common::{TempDir, assert_close};
+use common::{TempDir, assert_close, wheel_factor};
 use hippocompass_host::State;
 use hippocompass_host::camera::{
     Camera, CameraHandle, MAX_ZOOM, MIN_ZOOM, Rect, VIEW_STATE_SCHEMA_VERSION, ViewState, ViewStore,
@@ -629,12 +629,23 @@ fn view_transform_single_sources_inverse_layer_and_visible_rect() {
 
 #[test]
 fn input_math_and_handle_commands() {
-    // Wheel zoom factor: (1 + dy / 200).clamp(0.05, 20); invalid/zero deltas are 1.
+    // Wheel zoom factor: clamp(exp(dy / 200), 0.05, 20); invalid/zero deltas are 1.
     assert_eq!(wheel_zoom_factor(0.0), 1.0);
+    assert_eq!(wheel_zoom_factor(-0.0), 1.0);
     assert_eq!(wheel_zoom_factor(f32::NAN), 1.0);
     assert_eq!(wheel_zoom_factor(f32::INFINITY), 1.0);
-    assert_close(wheel_zoom_factor(40.0), 1.2, 1e-5, "wheel zoom in");
-    assert_close(wheel_zoom_factor(-40.0), 0.8, 1e-5, "wheel zoom out");
+    assert_eq!(wheel_zoom_factor(f32::NEG_INFINITY), 1.0);
+    let up = wheel_factor(40.0);
+    let down = wheel_factor(-40.0);
+    assert!(up > 1.0 && down < 1.0, "wheel direction sign");
+    assert_close(wheel_zoom_factor(40.0), up, 1e-6, "wheel zoom in");
+    assert_close(wheel_zoom_factor(-40.0), down, 1e-6, "wheel zoom out");
+    assert_close(
+        wheel_zoom_factor(40.0) * wheel_zoom_factor(-40.0),
+        1.0,
+        1e-5,
+        "equal opposite wheel factors are reciprocal",
+    );
     assert_eq!(wheel_zoom_factor(1.0e9), 20.0);
     assert_eq!(wheel_zoom_factor(-1.0e9), 0.05);
 
