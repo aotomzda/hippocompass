@@ -1,0 +1,1649 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Audit: Symmetric Exponential Wheel Zoom Fix (80bec97)</title>
+<meta name="description" content="Trace-driven audit of the symmetric exponential wheel zoom fix on exp/thin-host at commit 80bec97: serialized OpenCode workflow timeline, assistant timing, tool/build waits, review, integration, and evidence-based recommendations.">
+<style>
+  :root {
+    --bg: #f2efe8;
+    --surface: #fffdf8;
+    --surface-alt: #f8f5ee;
+    --ink: #17212b;
+    --muted: #56616d;
+    --line: #dcd4c5;
+    --line-strong: #c7bdab;
+    --navy: #132238;
+    --teal: #0e766e;
+    --teal-soft: #e3f2ef;
+    --amber: #a34e06;
+    --amber-soft: #fdf0dc;
+    --blue: #1d4ed8;
+    --blue-soft: #e7edfd;
+    --purple: #6d28d9;
+    --c-p1: #526174;
+    --c-p2: #0f766e;
+    --c-p3: #9aa8b8;
+    --c-p4: #a34e06;
+    --c-p5: #6d28d9;
+    --c-p6: #1d4ed8;
+    --radius: 14px;
+    --shadow: 0 1px 2px rgba(20, 35, 56, 0.04), 0 8px 22px rgba(20, 35, 56, 0.045);
+    --font-display: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+    --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    background-color: var(--bg);
+    background-image:
+      radial-gradient(circle at 10% 0%, rgba(15, 118, 110, 0.09), transparent 34rem),
+      linear-gradient(#f4f1ea, #efece3);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 16px;
+    line-height: 1.55;
+  }
+  .page { max-width: 1140px; margin: 0 auto; padding: 24px 22px 48px; }
+  code {
+    font-family: var(--font-mono);
+    font-size: 0.88em;
+    background: #f1ede3;
+    border: 1px solid #e2dacb;
+    border-radius: 5px;
+    padding: 0.06em 0.32em;
+    overflow-wrap: anywhere;
+  }
+  p { margin: 0 0 10px; }
+  strong { color: var(--navy); }
+
+  /* Hero */
+  .hero {
+    position: relative;
+    overflow: hidden;
+    color: #f7f4ec;
+    background: linear-gradient(135deg, #0f2035 0%, #17334a 58%, #0f4a45 100%);
+    border-radius: 22px;
+    padding: 32px 34px 26px;
+    box-shadow: 0 16px 40px rgba(15, 32, 53, 0.22);
+  }
+  .hero::after {
+    content: "";
+    position: absolute;
+    width: 440px;
+    height: 440px;
+    right: -150px;
+    top: -200px;
+    border-radius: 50%;
+    background: radial-gradient(circle, rgba(255, 255, 255, 0.13), rgba(255, 255, 255, 0) 68%);
+    pointer-events: none;
+  }
+  .hero > * { position: relative; z-index: 1; }
+  .hero code { background: rgba(255, 255, 255, 0.11); border-color: rgba(255, 255, 255, 0.18); color: #eef7f5; }
+  .hero strong { color: #ffffff; }
+  .hero-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 16px;
+  }
+  .eyebrow {
+    text-transform: uppercase;
+    letter-spacing: 0.12em;
+    font-size: 0.72rem;
+    font-weight: 800;
+    color: #9fd8cf;
+  }
+  .hero-chips { display: flex; flex-wrap: wrap; gap: 7px; }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    background: rgba(255, 255, 255, 0.08);
+    color: #eaf2f4;
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .hero h1 {
+    font-family: var(--font-display);
+    font-size: clamp(2rem, 4.3vw, 3.25rem);
+    line-height: 1.08;
+    letter-spacing: -0.015em;
+    margin: 14px 0 10px;
+    color: #ffffff;
+  }
+  .lede {
+    max-width: 76ch;
+    color: #d8e3ea;
+    font-size: 1.05rem;
+    margin: 0;
+  }
+  .hero .meta-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 10px;
+    margin-top: 22px;
+  }
+  .meta-card {
+    background: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 12px;
+    padding: 11px 13px;
+  }
+  .meta-label {
+    text-transform: uppercase;
+    letter-spacing: 0.09em;
+    font-size: 0.64rem;
+    font-weight: 800;
+    color: #9fd8cf;
+    margin-bottom: 3px;
+  }
+  .meta-value { font-size: 0.88rem; font-weight: 700; color: #ffffff; line-height: 1.4; }
+  .meta-value .hash { font-weight: 600; }
+  .meta-sub { margin-top: 3px; font-size: 0.76rem; color: #c8d5de; line-height: 1.4; overflow-wrap: anywhere; }
+  .legend-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px 16px;
+    align-items: center;
+    margin-top: 16px;
+    padding-top: 13px;
+    border-top: 1px solid rgba(255, 255, 255, 0.15);
+    font-size: 0.77rem;
+    color: #ced9e2;
+  }
+  .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+
+  /* Badges */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    font-size: 0.64rem;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    line-height: 1.45;
+    text-transform: uppercase;
+    white-space: nowrap;
+    vertical-align: middle;
+  }
+  .badge.measured { color: #065f52; background: #d7f2ec; border-color: #a7dfd3; }
+  .badge.derived { color: #8a4300; background: #fcebd1; border-color: #f1cf9b; }
+  .badge.proposal { color: #1e40af; background: #e4ebff; border-color: #bccbf7; }
+  .hero .badge.measured { color: #053d36; background: #b7ecdf; border-color: #8bd9c8; }
+  .hero .badge.derived { color: #5b2c00; background: #fee2b8; border-color: #efc37f; }
+  .hero .badge.proposal { color: #172e7a; background: #dbe5ff; border-color: #b4c5f7; }
+
+  /* Contents */
+  .toc {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    align-items: center;
+    margin: 16px 2px 0;
+    padding: 10px 12px;
+    background: rgba(255, 253, 248, 0.82);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    font-size: 0.78rem;
+  }
+  .toc-title {
+    margin-right: 4px;
+    color: var(--muted);
+    font-size: 0.67rem;
+    font-weight: 800;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+  }
+  .toc a {
+    color: #1e3a5f;
+    font-weight: 650;
+    text-decoration: none;
+    padding: 3px 8px;
+    border-radius: 7px;
+  }
+  .toc a:hover { background: #e8f0ee; text-decoration: underline; }
+  .toc a:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; }
+
+  /* Sections */
+  .section { margin-top: 32px; }
+  .section-head { display: flex; align-items: flex-start; gap: 12px; margin-bottom: 12px; }
+  .section-num {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 34px;
+    height: 34px;
+    margin-top: 2px;
+    border-radius: 9px;
+    background: var(--navy);
+    color: #ffffff;
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    font-weight: 700;
+  }
+  .kicker {
+    margin: 0;
+    color: var(--teal);
+    font-size: 0.68rem;
+    font-weight: 800;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+  }
+  h2 {
+    margin: 1px 0 0;
+    font-family: var(--font-display);
+    font-size: clamp(1.45rem, 2.4vw, 1.85rem);
+    line-height: 1.18;
+    letter-spacing: -0.01em;
+    color: var(--navy);
+  }
+  h3 {
+    margin: 0 0 8px;
+    color: var(--navy);
+    font-size: 1.01rem;
+    line-height: 1.3;
+  }
+  .intro { max-width: 90ch; margin: 0 0 14px; color: var(--muted); }
+
+  /* Cards and grids */
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    box-shadow: var(--shadow);
+  }
+  .card + .card, .card + .callout, .callout + .card, .callout + .callout { margin-top: 14px; }
+  .card p:last-child { margin-bottom: 0; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: start; }
+  .grid-2 > .card + .card { margin-top: 0; }
+  .mini-card { border-radius: 12px; padding: 14px 16px; border: 1px solid var(--line); background: var(--surface-alt); }
+  .mini-card h3 { margin-bottom: 6px; }
+  .mini-card p { margin: 0; color: var(--muted); font-size: 0.88rem; }
+  .mini-card.ok { background: #eff8f5; border-color: #c3e3da; }
+  .mini-card.warn { background: #fdf4e6; border-color: #efd6ad; }
+
+  /* KPI cards */
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 12px; margin-bottom: 14px; }
+  .kpi {
+    position: relative;
+    overflow: hidden;
+    padding: 15px 16px 14px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 13px;
+    box-shadow: 0 1px 2px rgba(20, 35, 56, 0.04), 0 7px 18px rgba(20, 35, 56, 0.04);
+  }
+  .kpi::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 4px; background: var(--accent, var(--teal)); }
+  .kpi.k1 { --accent: #0f766e; }
+  .kpi.k2 { --accent: #1d4ed8; }
+  .kpi.k3 { --accent: #a34e06; }
+  .kpi.k4 { --accent: #6d28d9; }
+  .kpi.k5 { --accent: #526174; }
+  .kpi-head { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 7px; margin-bottom: 6px; }
+  .kpi-label { color: var(--muted); font-size: 0.7rem; font-weight: 800; letter-spacing: 0.07em; text-transform: uppercase; }
+  .kpi-value {
+    margin: 2px 0 6px;
+    color: var(--navy);
+    font-family: var(--font-display);
+    font-size: clamp(1.55rem, 2.5vw, 2rem);
+    font-weight: 700;
+    line-height: 1.1;
+    letter-spacing: -0.015em;
+    font-variant-numeric: tabular-nums;
+  }
+  .kpi-sub { margin: 0; color: var(--muted); font-size: 0.82rem; line-height: 1.45; }
+
+  /* Serial dependency chain */
+  .serial-chain {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: stretch;
+    gap: 6px;
+    margin: 12px 0 14px;
+  }
+  .chain-step {
+    flex: 1 1 138px;
+    min-width: 0;
+    padding: 10px 11px;
+    border: 1px solid var(--line);
+    border-radius: 11px;
+    background: var(--surface);
+    box-shadow: 0 1px 2px rgba(20, 35, 56, 0.03);
+    position: relative;
+  }
+  .chain-step::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 3px; border-radius: 11px 11px 0 0; background: var(--chain, var(--teal)); }
+  .chain-step.c1 { --chain: var(--c-p1); }
+  .chain-step.c2 { --chain: var(--c-p2); }
+  .chain-step.c3 { --chain: var(--c-p3); }
+  .chain-step.c4 { --chain: var(--c-p4); }
+  .chain-step.c5 { --chain: var(--c-p5); }
+  .chain-step.c6 { --chain: var(--c-p6); }
+  .chain-who { display: block; color: var(--muted); font-size: 0.62rem; font-weight: 800; letter-spacing: 0.07em; text-transform: uppercase; margin-bottom: 2px; }
+  .chain-step strong { display: block; color: var(--navy); font-size: 0.82rem; line-height: 1.25; margin-bottom: 4px; }
+  .chain-time { display: block; color: var(--muted); font-size: 0.74rem; font-variant-numeric: tabular-nums; line-height: 1.35; }
+  .chain-arrow { align-self: center; color: #7a8794; font-weight: 800; font-size: 1rem; line-height: 1; }
+
+  /* Formula card */
+  .formula-card { border-left: 4px solid var(--teal); }
+  .formula-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 7px 10px; }
+  .formula-head h3 { margin: 0; }
+  .formula-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 12px 0 11px; }
+  .formula-box { padding: 12px 14px; border: 1px solid var(--line); border-radius: 11px; background: #faf7f1; }
+  .formula-box.new { background: #eef8f5; border-color: #b9dfd5; }
+  .formula-label { margin-bottom: 5px; color: var(--muted); font-size: 0.7rem; font-weight: 800; letter-spacing: 0.07em; text-transform: uppercase; }
+  .formula-box.new .formula-label { color: #0c6158; }
+  .formula-math { margin-bottom: 6px; color: var(--navy); font-family: var(--font-mono); font-size: 1rem; font-weight: 700; overflow-wrap: anywhere; }
+  .formula-box p { margin: 0; color: var(--muted); font-size: 0.85rem; }
+  .fine { margin: 9px 0 0; color: var(--muted); font-size: 0.84rem; }
+
+  /* Findings and check lists */
+  .findings { list-style: none; margin: 0; padding: 0; display: grid; gap: 9px; }
+  .findings li { position: relative; padding-left: 22px; color: var(--muted); font-size: 0.92rem; }
+  .findings li::before {
+    content: "";
+    position: absolute;
+    left: 2px;
+    top: 0.58em;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--teal);
+    box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.12);
+  }
+  .check-list { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 6px; }
+  .check-list li { position: relative; padding-left: 22px; color: var(--muted); font-size: 0.88rem; }
+  .check-list li::before { content: "\2713"; position: absolute; left: 0; top: 0; color: var(--teal); font-weight: 900; }
+
+  /* CSS bars */
+  .figure { margin: 13px 0 14px; }
+  .figure-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; margin-bottom: 8px; }
+  .figure-title { color: var(--muted); font-size: 0.72rem; font-weight: 800; letter-spacing: 0.07em; text-transform: uppercase; }
+  .bar-stack {
+    display: flex;
+    width: 100%;
+    height: 30px;
+    overflow: hidden;
+    border: 1px solid var(--line-strong);
+    border-radius: 9px;
+    background: #ece7dc;
+  }
+  .bar-stack.compact { height: 26px; }
+  .bar-stack .seg {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 2px;
+    overflow: hidden;
+    border-right: 1px solid rgba(255, 255, 255, 0.35);
+    color: #ffffff;
+    font-size: 0.69rem;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .bar-stack .seg:last-child { border-right: 0; }
+  .seg.c-p1 { background: var(--c-p1); }
+  .seg.c-p2 { background: var(--c-p2); }
+  .seg.c-p3 { background: var(--c-p3); color: #102036; }
+  .seg.c-p4 { background: var(--c-p4); }
+  .seg.c-p5 { background: var(--c-p5); }
+  .seg.c-p6 { background: var(--c-p6); }
+  .seg.c-reason { background: #0f766e; }
+  .seg.c-tool { background: #1d4ed8; }
+  .seg.c-text { background: #9aa8b8; color: #102036; }
+  .seg.c-rest { background: #c7bdab; color: #3a3329; }
+  .tl-p1 { width: 7.677%; }
+  .tl-p2 { width: 54.604%; }
+  .tl-p3 { width: 0.808%; }
+  .tl-p4 { width: 21.88%; }
+  .tl-p5 { width: 0.985%; }
+  .tl-p6 { width: 14.046%; }
+  .wb-reason { width: 59.33%; }
+  .wb-tool { width: 36.96%; }
+  .wb-text { width: 0.6%; }
+  .wb-rest { width: 3.11%; }
+  .rv-reason { width: 70.61%; }
+  .rv-tool { width: 11.41%; }
+  .rv-text { width: 0.04%; }
+  .rv-rest { width: 17.94%; }
+  .lg-reason { width: 56.16%; }
+  .lg-tool { width: 35.12%; }
+  .lg-text { width: 0.66%; }
+  .lg-rest { width: 8.06%; }
+  .bar-legend { display: flex; flex-wrap: wrap; gap: 6px 16px; list-style: none; margin: 9px 0 0; padding: 0; color: var(--muted); font-size: 0.79rem; }
+  .bar-legend li { display: inline-flex; align-items: center; gap: 6px; }
+  .swatch { flex: 0 0 auto; display: inline-block; width: 10px; height: 10px; border-radius: 3px; }
+  .swatch.c-p1 { background: var(--c-p1); }
+  .swatch.c-p2 { background: var(--c-p2); }
+  .swatch.c-p3 { background: var(--c-p3); }
+  .swatch.c-p4 { background: var(--c-p4); }
+  .swatch.c-p5 { background: var(--c-p5); }
+  .swatch.c-p6 { background: var(--c-p6); }
+  .swatch.c-reason { background: #0f766e; }
+  .swatch.c-tool { background: #1d4ed8; }
+  .swatch.c-text { background: #9aa8b8; }
+  .swatch.c-rest { background: #c7bdab; }
+
+  /* Tables */
+  .table-wrap {
+    margin: 12px 0 14px;
+    overflow-x: auto;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    box-shadow: 0 1px 2px rgba(20, 35, 56, 0.03);
+    -webkit-overflow-scrolling: touch;
+  }
+  table { width: 100%; min-width: 720px; border-collapse: collapse; font-size: 0.88rem; }
+  .table-wide table { min-width: 860px; }
+  .table-xtra table { min-width: 900px; font-size: 0.83rem; }
+  .table-xtra th { white-space: normal; padding: 8px 9px; font-size: 0.63rem; }
+  .table-xtra td { padding: 9px 9px; }
+  .table-xtra td code { overflow-wrap: anywhere; word-break: break-word; }
+  caption { caption-side: top; padding: 12px 14px 9px; text-align: left; color: var(--muted); font-size: 0.78rem; font-weight: 600; }
+  th {
+    padding: 9px 12px;
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+    background: var(--surface-alt);
+    color: #43505d;
+    font-size: 0.67rem;
+    letter-spacing: 0.06em;
+    text-align: left;
+    text-transform: uppercase;
+    vertical-align: bottom;
+    white-space: nowrap;
+  }
+  td { padding: 10px 12px; border-bottom: 1px solid #ece6da; vertical-align: top; }
+  tbody tr:last-child td { border-bottom: 0; }
+  tr.total-row td { background: #f5f1e7; border-top: 2px solid var(--line-strong); font-weight: 750; }
+  .num { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .subtle { color: var(--muted); font-size: 0.8rem; }
+  .nowrap { white-space: nowrap; }
+
+  /* Callouts */
+  .callout {
+    padding: 13px 16px;
+    border: 1px solid var(--line);
+    border-left: 4px solid var(--blue);
+    border-radius: 12px;
+    background: var(--blue-soft);
+    font-size: 0.89rem;
+  }
+  .callout.ok { border-left-color: var(--teal); background: var(--teal-soft); }
+  .callout.warn { border-left-color: var(--amber); background: var(--amber-soft); }
+  .callout.info { border-left-color: var(--blue); background: var(--blue-soft); }
+  .callout p:last-child { margin-bottom: 0; }
+  .callout .badge { margin-right: 2px; }
+
+  /* Why cards */
+  .why-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 12px; margin-bottom: 14px; }
+  .why-card { padding: 14px 16px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 1px 2px rgba(20, 35, 56, 0.03); }
+  .why-time { margin-bottom: 3px; color: var(--navy); font-family: var(--font-display); font-size: 1.45rem; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; }
+  .why-card h3 { margin-bottom: 5px; font-size: 0.88rem; }
+  .why-card p { margin: 0; color: var(--muted); font-size: 0.85rem; }
+
+  /* Recommendations */
+  .rec-list { display: grid; gap: 12px; }
+  .rec {
+    display: grid;
+    grid-template-columns: 58px minmax(0, 1fr);
+    gap: 14px;
+    padding: 15px 16px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 13px;
+    box-shadow: 0 1px 2px rgba(20, 35, 56, 0.03);
+  }
+  .rec-prio { display: flex; flex-direction: column; align-items: center; gap: 6px; padding-top: 1px; }
+  .prio-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 42px;
+    height: 42px;
+    border-radius: 11px;
+    background: var(--navy);
+    color: #ffffff;
+    font-family: var(--font-mono);
+    font-size: 0.8rem;
+    font-weight: 800;
+  }
+  .prio-badge.p2 { background: #475569; }
+  .rec h3 { margin: 0 0 5px; font-size: 1rem; }
+  .rec p { margin: 0 0 5px; color: var(--muted); font-size: 0.87rem; }
+  .rec p:last-child { margin-bottom: 0; }
+  .rec .label { color: var(--ink); font-weight: 800; }
+
+  /* Appendix */
+  .limits { margin: 8px 0 0; padding-left: 20px; display: grid; gap: 6px; color: var(--muted); font-size: 0.88rem; }
+  .limits li::marker { color: var(--teal); font-weight: 800; }
+  .source-list { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 8px; font-size: 0.88rem; color: var(--muted); }
+  .source-list li { padding-left: 18px; position: relative; }
+  .source-list li::before { content: ""; position: absolute; left: 2px; top: 0.62em; width: 6px; height: 6px; border-radius: 50%; background: #b45309; }
+
+  .footer {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 8px 18px;
+    margin-top: 32px;
+    padding-top: 16px;
+    border-top: 1px solid var(--line-strong);
+    color: var(--muted);
+    font-size: 0.77rem;
+  }
+  .footer p { margin: 0; }
+
+  @media (max-width: 760px) {
+    .page { padding: 14px 14px 36px; }
+    .hero { padding: 22px 20px 20px; border-radius: 16px; }
+    .formula-grid, .grid-2 { grid-template-columns: 1fr; }
+    .toc { font-size: 0.74rem; }
+    .rec { grid-template-columns: 1fr; gap: 8px; }
+    .rec-prio { flex-direction: row; }
+    .chain-arrow { display: none; }
+    .chain-step { flex-basis: 100%; }
+  }
+  @media (max-width: 460px) {
+    .page { padding: 10px 10px 28px; }
+    .hero { padding: 19px 16px 17px; border-radius: 14px; }
+    .bar-stack { height: 25px; }
+    .kpi-grid { grid-template-columns: 1fr; }
+  }
+
+  @media print {
+    @page { size: A4; margin: 12mm; }
+    html { scroll-behavior: auto; }
+    body {
+      background: #ffffff !important;
+      color: #111111;
+      font-size: 9.4pt;
+      line-height: 1.43;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
+    .page { max-width: none; padding: 0; }
+    .hero {
+      background: #ffffff !important;
+      color: #111111 !important;
+      border: 1px solid #999999;
+      border-radius: 10px;
+      box-shadow: none;
+      padding: 15px 17px 13px;
+      break-inside: avoid;
+    }
+    .hero::after { display: none; }
+    .hero h1 { color: #111111; font-size: 23pt; margin: 7px 0 5px; }
+    .hero .lede { color: #333333 !important; font-size: 9.8pt; }
+    .hero .eyebrow { color: #0f5f57 !important; }
+    .hero .chip { background: #f3f3f3 !important; color: #111111 !important; border-color: #aaaaaa !important; }
+    .hero code, code { background: #f3f3f3 !important; color: #111111 !important; border-color: #cccccc !important; }
+    .hero strong { color: #111111 !important; }
+    .hero .meta-card { background: #fafafa !important; border-color: #bbbbbb !important; }
+    .hero .meta-label, .hero .meta-sub { color: #444444 !important; }
+    .hero .meta-value { color: #111111 !important; }
+    .hero .legend-row { color: #333333 !important; border-top-color: #cccccc !important; }
+    .legend-item { color: #333333 !important; }
+    .toc { display: none !important; }
+    .section { margin-top: 15px; }
+    .section-head { margin-bottom: 7px; break-after: avoid; }
+    .section-num { width: 25px; height: 25px; border-radius: 6px; background: #132238 !important; color: #ffffff !important; font-size: 8pt; }
+    h1, h2, h3 { break-after: avoid; }
+    h2 { font-size: 15.5pt; }
+    h3 { font-size: 10.2pt; }
+    p, li { orphans: 3; widows: 3; }
+    .card, .kpi, .why-card, .rec, .callout, .mini-card, .figure, .serial-chain { break-inside: avoid; box-shadow: none !important; }
+    .card, .kpi, .why-card, .rec, .mini-card, .table-wrap, .callout, .chain-step { border-color: #bbbbbb !important; }
+    .kpi-grid, .why-grid, .grid-2, .rec-list { gap: 8px; }
+    .kpi { padding: 9px 11px; border-radius: 8px; }
+    .kpi-value { font-size: 15.5pt; }
+    .kpi-sub { font-size: 8pt; }
+    .card { padding: 10px 12px; border-radius: 9px; }
+    .callout { padding: 8px 10px; border-radius: 8px; font-size: 8.7pt; }
+    .chain-step { box-shadow: none !important; padding: 7px 8px; }
+    .chain-arrow { font-size: 9pt; }
+    .table-wrap { overflow: visible !important; border-radius: 8px; box-shadow: none !important; margin: 8px 0 10px; }
+    table, .table-wide table, .table-xtra table { min-width: 0 !important; width: 100%; font-size: 8pt; }
+    .table-xtra table { font-size: 7.2pt; }
+    .table-xtra th, .table-xtra td { padding: 4px 4px; }
+    .table-xtra td.num { white-space: normal; }
+    caption { padding: 6px 7px 4px; font-size: 7.4pt; }
+    th {
+      padding: 5px 6px;
+      border-color: #bbbbbb !important;
+      background: #f2f2f2 !important;
+      color: #111111 !important;
+      font-size: 6.7pt;
+      white-space: normal;
+    }
+    td { padding: 5px 6px; border-bottom-color: #dddddd !important; }
+    thead { display: table-header-group; }
+    tr { break-inside: avoid; }
+    .bar-stack { height: 21px; }
+    .bar-stack.compact { height: 19px; }
+    .bar-stack .seg { font-size: 6.6pt; }
+    .badge {
+      border: 1px solid #999999 !important;
+      font-size: 6.1pt;
+      padding: 1px 5px;
+    }
+    .badge.measured { background: #e5f5f0 !important; color: #064e45 !important; }
+    .badge.derived { background: #fdf0dc !important; color: #7a3b00 !important; }
+    .badge.proposal { background: #e7edff !important; color: #17318a !important; }
+    .toc a, a { color: inherit; text-decoration: none; }
+    .footer { margin-top: 13px; padding-top: 8px; font-size: 7.4pt; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header class="hero">
+    <div class="hero-top">
+      <span class="eyebrow">Trace-driven engineering audit &middot; Report-only artifact</span>
+      <div class="hero-chips">
+        <span class="chip">exp/thin-host</span>
+        <span class="chip">80bec97</span>
+        <span class="chip">2026-12-22 &middot; UTC+08:00</span>
+      </div>
+    </div>
+    <h1>Symmetric exponential wheel zoom fix audit</h1>
+    <p class="lede">A trace-driven audit of the wheel-factor fix on <code>exp/thin-host</code>: three OpenCode sessions, <strong>18m 25.7s</strong> from bug report to final report, and how serialized model turns, tool waits, Cargo builds, review, and verification spent that time.</p>
+
+    <div class="meta-grid">
+      <div class="meta-card">
+        <div class="meta-label">Primary evidence</div>
+        <div class="meta-value">OpenCode execution traces &mdash; read-only local SQLite</div>
+        <div class="meta-sub"><code>session_v2</code>, <code>session_message</code>, <code>session_part</code>; orchestrator, worker, reviewer sessions; assistant timing + part spans + tool inputs.</div>
+      </div>
+      <div class="meta-card">
+        <div class="meta-label">Fix under audit &middot; Git ID only</div>
+        <div class="meta-value"><code>80bec97</code> &ldquo;Use symmetric exponential wheel zoom factor&rdquo;</div>
+        <div class="meta-sub">Worker trace commits it at 11:48:50; Git/reflog only corroborate integration at 11:53:20. Full hashes and baseline in &sect;09.</div>
+      </div>
+      <div class="meta-card">
+        <div class="meta-label">Trace volume &middot; measured</div>
+        <div class="meta-value">3 sessions &middot; 116 assistant turns &middot; 111 tool calls</div>
+        <div class="meta-sub">Orchestrator 19 turns in-window, worker 57, reviewer 40; 115 reasoning parts and 5 text parts across sessions.</div>
+      </div>
+      <div class="meta-card">
+        <div class="meta-label">Branch &amp; repository</div>
+        <div class="meta-value"><code>exp/thin-host</code></div>
+        <div class="meta-sub">/home/han/Work/tries/2026-12-14-brain/hippocompass</div>
+      </div>
+      <div class="meta-card">
+        <div class="meta-label">Audit date &amp; trace window &middot; measured</div>
+        <div class="meta-value">11:37:33.615 &rarr; 11:55:59.317</div>
+        <div class="meta-sub">2026-12-22 local time (+08:00) &middot; 1,105.702s &middot; 18m 25.7s &middot; user bug report to final orchestrator report/idle</div>
+      </div>
+      <div class="meta-card">
+        <div class="meta-label">Artifact</div>
+        <div class="meta-value">Report-only: no application code, tests, or other docs changed</div>
+        <div class="meta-sub">Only <code>docs/reports/wheel-zoom-fix-audit.html</code></div>
+      </div>
+    </div>
+
+    <div class="legend-row" aria-label="Evidence label legend">
+      <span class="legend-item"><span class="badge measured">Measured</span> direct trace/Git timestamp difference or recorded count</span>
+      <span class="legend-item"><span class="badge derived">Derived</span> arithmetic share, attribution, category, or synthesis</span>
+      <span class="legend-item"><span class="badge proposal">Proposal</span> recommendation; savings not measured</span>
+    </div>
+  </header>
+
+  <nav class="toc" aria-label="Report contents">
+    <span class="toc-title">Contents</span>
+    <a href="#summary">01 Summary</a>
+    <a href="#timeline">02 Timeline</a>
+    <a href="#worker">03 Worker</a>
+    <a href="#verification">04 Build/test</a>
+    <a href="#review">05 Review</a>
+    <a href="#model-time">06 Agent time</a>
+    <a href="#why">07 Why 18m</a>
+    <a href="#recommendations">08 Recommendations</a>
+    <a href="#evidence">09 Evidence</a>
+  </nav>
+
+  <main>
+
+    <!-- 01 Summary -->
+    <section class="section" id="summary" aria-labelledby="summary-title">
+      <div class="section-head">
+        <span class="section-num" aria-hidden="true">01</span>
+        <div>
+          <p class="kicker">Executive summary</p>
+          <h2 id="summary-title">A small formula fix, mostly spent on serialized model turns, tool waits, builds, and review</h2>
+        </div>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi k1">
+          <div class="kpi-head"><span class="kpi-label">Trace wall span</span><span class="badge measured">Measured</span></div>
+          <div class="kpi-value">18m 25.7s</div>
+          <p class="kpi-sub">1,105.702s from the user bug-report message (11:37:33.615) to final orchestrator report/idle (11:55:59.317). &ldquo;~20 minutes&rdquo; is reasonable rounding.</p>
+        </div>
+        <div class="kpi k2">
+          <div class="kpi-head"><span class="kpi-label">Worker trace span</span><span class="badge derived">Derived</span></div>
+          <div class="kpi-value">54.6%</div>
+          <p class="kpi-sub">603.8s (10m 03.8s) measured: 57 assistant turns, 56 tool calls. Captured reasoning 358.2s vs tool 223.1s.</p>
+        </div>
+        <div class="kpi k3">
+          <div class="kpi-head"><span class="kpi-label">Reviewer trace span</span><span class="badge derived">Derived</span></div>
+          <div class="kpi-value">21.9%</div>
+          <p class="kpi-sub">241.9s (4m 01.9s) measured: 40 assistant turns, 39 tool calls; reasoning 170.8s vs tool 27.6s. Verdict CLEAN.</p>
+        </div>
+        <div class="kpi k4">
+          <div class="kpi-head"><span class="kpi-label">Captured reasoning parts</span><span class="badge derived">Derived</span></div>
+          <div class="kpi-value">56.2%</div>
+          <p class="kpi-sub">621.0s summed across sessions; captured tool parts 35.1%; remainder ~8.1%. Trace-derived spans, not token latency (&sect;06).</p>
+        </div>
+        <div class="kpi k5">
+          <div class="kpi-head"><span class="kpi-label">Cargo build/test waits</span><span class="badge derived">Derived</span></div>
+          <div class="kpi-value">22.3%</div>
+          <p class="kpi-sub">~246.7s tool wait (worker 130.6s + integrated 116.1s). Two full-ish runs took ~3m 56.4s; shared target still built 1m 54s.</p>
+        </div>
+      </div>
+
+      <div class="callout ok">
+        <strong>Execution was serial, not parallel.</strong> <span class="badge measured">Trace sequence</span> <span class="badge derived">Phase shares</span> Orchestrator planning/dispatch (84.9s) &rarr; worker implementation/testing (603.8s) &rarr; handoff (8.9s) &rarr; independent reviewer (241.9s) &rarr; integration/cleanup (10.9s) &rarr; orchestrator integrated verification/final report (155.3s). The orchestrator idled while each subagent ran; worker and reviewer windows never overlap; Cargo tests and headless checks ran one at a time. No parallel worker/reviewer/test execution appears in the traces.
+      </div>
+
+      <div class="card formula-card">
+        <div class="formula-head">
+          <h3>What changed: the trace-confirmed fix in one line</h3>
+          <span class="badge measured">Trace-confirmed</span>
+        </div>
+        <div class="formula-grid">
+          <div class="formula-box">
+            <div class="formula-label">Problem: linear factors drift</div>
+            <div class="formula-math">(1 + a)(1 &minus; a) = 1 &minus; a&sup2; &lt; 1</div>
+            <p>Equal and opposite wheel deltas did not cancel; repeated pairs ratcheted the zoom level.</p>
+          </div>
+          <div class="formula-box new">
+            <div class="formula-label">Fix: symmetric exponential factor</div>
+            <div class="formula-math">factor(dy) = clamp(exp(dy / 200), 0.05, 20)</div>
+            <p>Because <code>factor(+d) &times; factor(&minus;d) = 1</code> in real arithmetic, equal opposite deltas cancel.</p>
+          </div>
+        </div>
+        <p class="fine">Worker traces show edits to both the default controller (<code>scripts/workspace/init.js</code>) and native wheel fallback (<code>crates/host/src/input.rs</code>), plus tests and docs; camera zoom clamp remains <code>0.1..=8.0</code>. Worker trace turns add cancellation, parity, clamp, non-finite, and reciprocity coverage; integrated verification passes 54 tests. Secondary Git diff stat and commit/reflog corroboration are kept in &sect;09.</p>
+      </div>
+
+      <div class="card">
+        <h3>Key findings from the traces</h3>
+        <ul class="findings">
+          <li><strong>Exact end-to-end span was 18m 25.7s, not 20m.</strong> <span class="badge measured">Trace measured</span> User bug report at 11:37:33.615 to final orchestrator report/idle at 11:55:59.317 (+08:00). &ldquo;~20 minutes&rdquo; is fair rounding for conversation.</li>
+          <li><strong>The workflow was strictly serialized, and two sessions took 76.5% of wall time.</strong> <span class="badge measured">Phase durations</span> <span class="badge derived">Shares</span> Worker 603.8s (54.6%) + reviewer 241.9s (21.9%); final verification/report 155.3s (14.0%); planning/dispatch 84.9s (7.7%); handoff 8.9s (0.8%); integration/cleanup 10.9s (1.0%). Orchestrator idled at 11:39:01.562 and 11:49:14.185 while worker and reviewer ran.</li>
+          <li><strong>The worker spent 3m 31.2s (35.0% of its wall) before first edit.</strong> <span class="badge measured">Trace timestamps</span> After <code>session.move</code> it read the controller, Rust fallback, tests, docs, and Rune checkout internals for wheel/headless <code>--script</code> schema and <code>exp</code> support. First edits at 11:42:29.723; 57 assistant turns; 56 tool calls.</li>
+          <li><strong>Worker captured reasoning was 358.2s vs 223.1s tool time.</strong> <span class="badge measured">Part spans</span> <span class="badge derived">Categories</span> Tool time included Cargo test/fmt ~131.7s, edits ~53.0s, read/search ~26.2s, headless ~11.1s, git ~0.7s, other ~0.3s. First full Cargo test alone took 120.3s without a shared target; three warm incremental runs were ~3.4s each.</li>
+          <li><strong>Independent review cost 4m 01.9s and was mostly reviewer reasoning, not tools.</strong> <span class="badge measured">Part spans</span> 170.8s reasoning (70.6% of review wall) vs 27.6s tool calls (39 calls); session/gaps ~43.4s. The reviewer read the diff/source/tests and Rune behavior, ran a 0.6s offline temp-target test (not a full build), and returned <code>VERDICT: CLEAN</code> / &ldquo;Approved.&rdquo;</li>
+          <li><strong>Across sessions, captured reasoning parts were 56.2% of wall; tools 35.1%.</strong> <span class="badge measured">Span sums</span> <span class="badge derived">Shares</span> 621.0s reasoning + 388.3s tool + 7.3s text + ~89.1s (8.1%) session/turn overhead. Assistant-message fields show worker streaming 360.2s vs 109.3s first-token wait; these are trace-derived spans, not pure network/token latency (&sect;06).</li>
+          <li><strong>Final verification passed and was cheap headless, expensive Cargo.</strong> <span class="badge measured">Trace outputs</span> 54 tests passed after a 116.1s integrated Cargo tool wait (Cargo reported 1m 54s build even on the shared target); headless checks took ~6.2s, including a 12-pair (+40/&minus;40, <code>precise:false</code>) replay ending at <code>zoom = 1.0</code>, <code>center = [0.0, 0.0]</code>.</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- 02 Timeline -->
+    <section class="section" id="timeline" aria-labelledby="timeline-title">
+      <div class="section-head">
+        <span class="section-num" aria-hidden="true">02</span>
+        <div>
+          <p class="kicker">Serialized execution trace</p>
+          <h2 id="timeline-title">Six sequential trace phases from bug report to final report</h2>
+        </div>
+      </div>
+      <p class="intro">The spine is the OpenCode trace: <code>session_message</code> and <code>session_part</code> timestamps show the user bug report, orchestrator turns and tool calls, worker/reviewer session creation and idle, synthetic background-result wakeups, integration, final verification, and final report. Git commit/reflog records only corroborate integration. Durations are exact timestamp differences; shares are derived and rounded to 0.1%.</p>
+
+      <div class="serial-chain" role="list" aria-label="Serialized execution chain: orchestrator plan and dispatch 84.9 seconds, worker 603.8 seconds, handoff 8.9 seconds, reviewer 241.9 seconds, integration and cleanup 10.9 seconds, orchestrator final verification and report 155.3 seconds.">
+        <div class="chain-step c1" role="listitem">
+          <span class="chain-who">Orchestrator</span>
+          <strong>Plan, inspect, create worktree, dispatch</strong>
+          <span class="chain-time">84.9s &middot; 7.7%</span>
+        </div>
+        <span class="chain-arrow" aria-hidden="true">&rarr;</span>
+        <div class="chain-step c2" role="listitem">
+          <span class="chain-who">Worker &middot; build</span>
+          <strong>Research, edit JS + Rust, test, replay, commit</strong>
+          <span class="chain-time">603.8s &middot; 54.6%</span>
+        </div>
+        <span class="chain-arrow" aria-hidden="true">&rarr;</span>
+        <div class="chain-step c3" role="listitem">
+          <span class="chain-who">Handoff</span>
+          <strong>Worker result wakes orchestrator; reviewer dispatched</strong>
+          <span class="chain-time">8.9s &middot; 0.8%</span>
+        </div>
+        <span class="chain-arrow" aria-hidden="true">&rarr;</span>
+        <div class="chain-step c4" role="listitem">
+          <span class="chain-who">Reviewer</span>
+          <strong>Inspect diff, files, tests, Rune behavior; verdict</strong>
+          <span class="chain-time">241.9s &middot; 21.9%</span>
+        </div>
+        <span class="chain-arrow" aria-hidden="true">&rarr;</span>
+        <div class="chain-step c5" role="listitem">
+          <span class="chain-who">Orchestrator</span>
+          <strong>Integrate, reflog reset, remove worktree</strong>
+          <span class="chain-time">10.9s &middot; 1.0%</span>
+        </div>
+        <span class="chain-arrow" aria-hidden="true">&rarr;</span>
+        <div class="chain-step c6" role="listitem">
+          <span class="chain-who">Orchestrator</span>
+          <strong>Cargo gate, headless replay, final report</strong>
+          <span class="chain-time">155.3s &middot; 14.0%</span>
+        </div>
+      </div>
+
+      <figure class="figure">
+        <div class="figure-head">
+          <span class="figure-title">Phase share of the 1,105.7s trace wall span</span>
+          <span class="badge derived">Derived widths</span>
+        </div>
+        <div class="bar-stack" role="img" aria-label="Timeline share of 1,105.7 seconds: Phase 1 orchestrator planning and dispatch 7.7 percent; Phase 2 worker 54.6 percent; Phase 3 handoff 0.8 percent; Phase 4 independent review 21.9 percent; Phase 5 integration and cleanup 1.0 percent; Phase 6 integrated verification and final report 14.0 percent.">
+          <span class="seg c-p1 tl-p1"></span>
+          <span class="seg c-p2 tl-p2">54.6%</span>
+          <span class="seg c-p3 tl-p3"></span>
+          <span class="seg c-p4 tl-p4">21.9%</span>
+          <span class="seg c-p5 tl-p5"></span>
+          <span class="seg c-p6 tl-p6">14.0%</span>
+        </div>
+        <ul class="bar-legend">
+          <li><span class="swatch c-p1"></span>1 Plan &amp; dispatch &middot; 7.7%</li>
+          <li><span class="swatch c-p2"></span>2 Worker &middot; 54.6%</li>
+          <li><span class="swatch c-p3"></span>3 Handoff &middot; 0.8%</li>
+          <li><span class="swatch c-p4"></span>4 Review &middot; 21.9%</li>
+          <li><span class="swatch c-p5"></span>5 Integrate &amp; cleanup &middot; 1.0%</li>
+          <li><span class="swatch c-p6"></span>6 Verify &amp; report &middot; 14.0%</li>
+        </ul>
+      </figure>
+
+      <div class="table-wrap table-wide">
+        <table>
+          <caption>Table 1. Serialized trace phases: measured boundaries and durations from OpenCode timestamps, derived shares. All times 2026-12-22 local (+08:00).</caption>
+          <thead>
+            <tr>
+              <th scope="col">Phase</th>
+              <th scope="col">Start</th>
+              <th scope="col">End</th>
+              <th scope="col">Measured duration</th>
+              <th scope="col">Share <span class="badge derived">Derived</span></th>
+              <th scope="col">Trace activity / transitions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>1. Orchestrator planning, context, worktree &amp; worker dispatch</strong></td>
+              <td class="num">11:37:33.615</td>
+              <td class="num">11:38:58.503</td>
+              <td class="num">84.9s <span class="subtle">(1m 24.9s)</span></td>
+              <td class="num">7.7%</td>
+              <td>User bug report (msg seq 3952) at 11:37:33.615; orchestrator first turn 11:37:33.635 reads controller/fallback/tests/docs, then Rune wheel mapping; worktree created ~11:38:47; worker dispatch turn 11:38:47.617, <code>subagent</code> tool 11:38:50.085 (8.41s call); worker session created 11:38:58.503; orchestrator idles 11:39:01.562.</td>
+            </tr>
+            <tr>
+              <td><strong>2. Worker: research, edits, Cargo tests, headless replay, commit</strong></td>
+              <td class="num">11:38:58.503</td>
+              <td class="num">11:49:02.263</td>
+              <td class="num">603.8s <span class="subtle">(10m 03.8s)</span></td>
+              <td class="num">54.6%</td>
+              <td>Worker 57 assistant turns / 56 tool calls. First edits 11:42:29.723; first full test 11:44:31.993&ndash;11:46:32.311; 3 incremental fmt+test runs ~3.4s each; headless replay 11:48:15&ndash;11:48:31; commit command 11:48:50.071; final text 11:48:54.500&rarr;11:49:02.239; idle 11:49:02.263.</td>
+            </tr>
+            <tr>
+              <td><strong>3. Handoff: worker result wakes orchestrator; reviewer dispatched</strong></td>
+              <td class="num">11:49:02.263</td>
+              <td class="num">11:49:11.194</td>
+              <td class="num">8.9s</td>
+              <td class="num">0.8%</td>
+              <td>Synthetic <code>background-result</code> at 11:49:02.263; orchestrator checks worktree status/head (turn 11:49:02.284&ndash;11:49:07.074); reviewer dispatch turn starts 11:49:07.099; <code>subagent</code> tool runs 11:49:09.723 (1.48s); reviewer session created 11:49:11.194.</td>
+            </tr>
+            <tr>
+              <td><strong>4. Reviewer: independent inspection &amp; verdict</strong></td>
+              <td class="num">11:49:11.194</td>
+              <td class="num">11:53:13.127</td>
+              <td class="num">241.9s <span class="subtle">(4m 01.9s)</span></td>
+              <td class="num">21.9%</td>
+              <td>40 assistant turns / 39 tool calls. Reads diff, source, tests, docs, Rune checkout; runs 0.6s offline test in fresh temp target; final text 11:53:06.829&rarr;11:53:13.106 contains <code>VERDICT: CLEAN</code> and &ldquo;Approved.&rdquo;; idle 11:53:13.127.</td>
+            </tr>
+            <tr>
+              <td><strong>5. Integration &amp; worktree cleanup</strong></td>
+              <td class="num">11:53:13.127</td>
+              <td class="num">11:53:24.015</td>
+              <td class="num">10.9s</td>
+              <td class="num">1.0%</td>
+              <td>Orchestrator wakes from reviewer result 11:53:13.127; integration script (rebase worktree, fast-forward target) tool starts 11:53:18.929; target reflog reset to <code>80bec97</code> at 11:53:20 (Git corroboration); <code>worktree_remove</code> 11:53:22.537 (1.41s); phase ends 11:53:24.015.</td>
+            </tr>
+            <tr>
+              <td><strong>6. Integrated verification, headless checks &amp; final report</strong></td>
+              <td class="num">11:53:24.015</td>
+              <td class="num">11:55:59.317</td>
+              <td class="num">155.3s <span class="subtle">(2m 35.3s)</span></td>
+              <td class="num">14.0%</td>
+              <td>Cargo fmt/test tool 11:53:27.039 for 116.1s (54 tests pass; Cargo reports 1m 54s build); headless/Rune checks ~6.2s incl. 12-pair replay at 11:55:47.856 (2.69s); final report turn 11:55:50.581&rarr;11:55:59.300; idle 11:55:59.317.</td>
+            </tr>
+            <tr class="total-row">
+              <td>Total measured trace window</td>
+              <td class="num">11:37:33.615</td>
+              <td class="num">11:55:59.317</td>
+              <td class="num">1,105.7s <span class="subtle">(18m 25.7s)</span></td>
+              <td class="num">100.0%</td>
+              <td>Exact span 1,105.702s; phase shares rounded to 0.1% and sum to 100.0% at displayed precision.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout info">
+        <strong>Serialization and attribution.</strong> <span class="badge measured">Trace-measured spans</span> <span class="badge derived">Phase boundaries/shares</span> Phase boundaries are the nearest recorded transitions in the trace (bug report &rarr; worker create &rarr; worker idle &rarr; reviewer create &rarr; reviewer idle &rarr; orchestrator post-integration turn &rarr; final idle). Durations are exact timestamp differences; displays round to 0.1s and shares to 0.1 points. Git reflog/commit timestamps only corroborate integration at 11:53:20 and the worker&rsquo;s commit at 11:48:50. No worker/reviewer/test overlap appears: reviewer was created 8.9s after worker idle, and Cargo/headless tool spans are disjoint.
+      </div>
+    </section>
+
+    <!-- 03 Worker -->
+    <section class="section" id="worker" aria-labelledby="worker-title">
+      <div class="section-head">
+        <span class="section-num" aria-hidden="true">03</span>
+        <div>
+          <p class="kicker">Worker deep dive</p>
+          <h2 id="worker-title">10m 03.8s inside the worker: research first, then dual-path edits, tests, and replay</h2>
+        </div>
+      </div>
+      <p class="intro">Measured from worker session creation (11:38:58.503) to idle (11:49:02.263). The worker trace has 64 session messages and 113 parts: 57 assistant turns, 56 reasoning parts, 56 <code>execute</code> tool calls, and one final text part. Subphase windows are exact timestamp differences; shares and tool buckets are derived.</p>
+
+      <div class="table-wrap table-wide">
+        <table>
+          <caption>Table 2. Worker internal trace subphases. All times 2026-12-22 local (+08:00).</caption>
+          <thead>
+            <tr>
+              <th scope="col">Worker subphase</th>
+              <th scope="col">Start &rarr; end</th>
+              <th scope="col">Measured duration</th>
+              <th scope="col">% of task <span class="badge derived">Derived</span></th>
+              <th scope="col">% of worker <span class="badge derived">Derived</span></th>
+              <th scope="col">What happened in the trace</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>W1. Session move, context reading, Rune API/headless research, test design</strong></td>
+              <td class="num">11:38:58.503 &rarr; 11:42:29.723</td>
+              <td class="num">211.2s <span class="subtle">(3m 31.2s)</span></td>
+              <td class="num">19.1%</td>
+              <td class="num">35.0%</td>
+              <td>First action <code>session.move</code>; git/status and file reads of controller, fallback, view, camera, tests, docs; searches Rune checkouts for wheel input, headless <code>--script</code> event schema, and <code>exp</code> support. First edits start 11:42:29.723. No files edited before this point.</td>
+            </tr>
+            <tr>
+              <td><strong>W2. Edit JS controller + Rust fallback + tests/docs, formatting before test</strong></td>
+              <td class="num">11:42:29.723 &rarr; 11:44:31.993</td>
+              <td class="num">122.3s <span class="subtle">(2m 02.3s)</span></td>
+              <td class="num">11.1%</td>
+              <td class="num">20.3%</td>
+              <td>Edits <code>scripts/workspace/init.js</code>, <code>crates/host/src/input.rs</code>, test helpers/tests (<code>camera</code>, <code>content</code>, <code>workspace</code>, <code>workspace_controller</code>), and docs; runs <code>cargo fmt --all</code> and diff stat. First full Cargo test tool starts 11:44:31.993.</td>
+            </tr>
+            <tr>
+              <td><strong>W3. First full Cargo test</strong></td>
+              <td class="num">11:44:31.993 &rarr; 11:46:32.311</td>
+              <td class="num">120.3s <span class="subtle">(2m 00.3s)</span></td>
+              <td class="num">10.9%</td>
+              <td class="num">19.9%</td>
+              <td><code>cargo test -p hippocompass-host</code> in the worktree default target, without shared <code>CARGO_TARGET_DIR</code>. One continuous tool wait; no parallel work.</td>
+            </tr>
+            <tr>
+              <td><strong>W4. Post-test checks, test refinements, incremental tests, headless replay, cleanup</strong></td>
+              <td class="num">11:46:32.311 &rarr; 11:48:50.071</td>
+              <td class="num">137.8s <span class="subtle">(2m 17.8s)</span></td>
+              <td class="num">12.5%</td>
+              <td class="num">22.8%</td>
+              <td>Greps old assertions, reads tests, strengthens cancellation/parity coverage, fixes persistence/parity test details. Three incremental <code>cargo fmt &amp;&amp; cargo test</code> runs: 3.459s + 3.408s + 3.393s = 10.26s. Headless-related tooling ~11.1s: replay runs and cleanup in temp dir; final diff check/fmt. Commit command starts 11:48:50.071.</td>
+            </tr>
+            <tr>
+              <td><strong>W5. Commit completion + final worker response</strong></td>
+              <td class="num">11:48:50.071 &rarr; 11:49:02.263</td>
+              <td class="num">12.2s</td>
+              <td class="num">1.1%</td>
+              <td class="num">2.0%</td>
+              <td>Commit command completes, final text turn 11:48:54.500&rarr;11:49:02.239 reports commit, 54 tests, and headless verification; worker session idle at 11:49:02.263.</td>
+            </tr>
+            <tr class="total-row">
+              <td>Worker total (W1&ndash;W5)</td>
+              <td class="num">11:38:58.503 &rarr; 11:49:02.263</td>
+              <td class="num">603.8s <span class="subtle">(10m 03.8s)</span></td>
+              <td class="num">54.6%</td>
+              <td class="num">100.0%</td>
+              <td>Shares rounded; task-column sub-shares sum to 54.7% before phase-level rounding.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>Worker wall budget by recorded part type <span class="badge measured">Trace spans</span></h3>
+          <figure class="figure" style="margin-top:10px;">
+            <div class="bar-stack compact" role="img" aria-label="Worker wall budget: reasoning 358.2 seconds, 59.3 percent; tool 223.1 seconds, 37.0 percent; text 3.6 seconds, 0.6 percent; session start and gaps about 18.8 seconds, 3.1 percent.">
+              <span class="seg c-reason wb-reason">59.3%</span>
+              <span class="seg c-tool wb-tool">37.0%</span>
+              <span class="seg c-text wb-text"></span>
+              <span class="seg c-rest wb-rest"></span>
+            </div>
+            <ul class="bar-legend">
+              <li><span class="swatch c-reason"></span>Reasoning &middot; 358.2s (56 parts) &middot; 59.3%</li>
+              <li><span class="swatch c-tool"></span>Tool &middot; 223.1s (56 calls) &middot; 37.0%</li>
+              <li><span class="swatch c-text"></span>Text &middot; 3.6s &middot; 0.6%</li>
+              <li><span class="swatch c-rest"></span>Session start/gaps &middot; ~18.8s &middot; 3.1%</li>
+            </ul>
+          </figure>
+          <p class="subtle">Recorded part totals: reasoning 358.2s across 56 parts; tool 223.1s across 56 calls; text 3.6s; remaining ~18.8s is worker session startup/gaps. <span class="badge derived">Derived</span> Shares of 603.8s. The worker&rsquo;s 57 assistant turns record 109.3s wait-to-first-token, 360.2s streaming, and 132.9s completion tail; see &sect;06 for why these are a separate, non-additive trace view.</p>
+        </div>
+
+        <div class="card">
+          <h3>Tool budget breakdown <span class="badge derived">Derived categorization</span></h3>
+          <div class="table-wrap" style="margin:8px 0 0;">
+            <table style="min-width:0;">
+              <caption>Table 3. Recorded worker <code>execute</code> tool spans (223.1s across 56 calls), bucketed from tool inputs. Durations are measured; buckets are derived.</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Bucket</th>
+                  <th scope="col">Tool span</th>
+                  <th scope="col">Share of tool</th>
+                  <th scope="col">Basis</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Cargo test / fmt</strong></td>
+                  <td class="num">~131.7s</td>
+                  <td class="num">~59.0%</td>
+                  <td><code>cargo test</code> 130.6s (first full 120.3s + 3 incremental 10.26s) + <code>fmt</code> ~1.1s.</td>
+                </tr>
+                <tr>
+                  <td><strong>File edits</strong></td>
+                  <td class="num">~53.0s</td>
+                  <td class="num">~23.8%</td>
+                  <td>Tool inputs applying script/Rust/test/doc edits.</td>
+                </tr>
+                <tr>
+                  <td><strong>Read / search</strong></td>
+                  <td class="num">~26.2s</td>
+                  <td class="num">~11.7%</td>
+                  <td>File reads, repository/Rune checkout greps and inspections.</td>
+                </tr>
+                <tr>
+                  <td><strong>Headless-related</strong></td>
+                  <td class="num">~11.1s</td>
+                  <td class="num">~5.0%</td>
+                  <td>Temp replay setup/runs and cleanup; individual calls ~1&ndash;2s.</td>
+                </tr>
+                <tr>
+                  <td><strong>Git</strong></td>
+                  <td class="num">~0.7s</td>
+                  <td class="num">~0.3%</td>
+                  <td>Status/diff/add/commit commands.</td>
+                </tr>
+                <tr>
+                  <td><strong>Other</strong></td>
+                  <td class="num">~0.3s</td>
+                  <td class="num">~0.1%</td>
+                  <td>Residual unclassified tool spans.</td>
+                </tr>
+                <tr class="total-row">
+                  <td>Total recorded tool</td>
+                  <td class="num">223.1s</td>
+                  <td class="num">100.0%</td>
+                  <td>Bucket sum ~223.0s; rounding accounts for 0.1s.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 04 Build/test/headless -->
+    <section class="section" id="verification" aria-labelledby="verification-title">
+      <div class="section-head">
+        <span class="section-num" aria-hidden="true">04</span>
+        <div>
+          <p class="kicker">Build, test, and headless evidence</p>
+          <h2 id="verification-title">Two ~2-minute Cargo waits, cheap headless checks, 54 passing tests</h2>
+        </div>
+      </div>
+      <p class="intro">Measured from tool parts in the worker and orchestrator traces plus observed command outputs. Test counts and durations are measured; shares and minute conversions are derived. Headless verification was an order of magnitude cheaper than full Cargo test waits.</p>
+
+      <div class="table-wrap table-xtra">
+        <table>
+          <caption>Table 4. Tool-wait evidence across worker and integrated verification. Tool spans are measured; bucket/category labels are derived.</caption>
+          <thead>
+            <tr>
+              <th scope="col">Check</th>
+              <th scope="col">Trace source / command</th>
+              <th scope="col">Measured time</th>
+              <th scope="col">Observed result</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Worker first full test</strong></td>
+              <td>Worker assistant turn seq 416, tool span 11:44:31.993&rarr;11:46:32.311: <code>cargo test -p hippocompass-host</code> in worktree default target; no shared <code>CARGO_TARGET_DIR</code>.</td>
+              <td class="num">120.3s <span class="subtle">(2m 00.3s)</span></td>
+              <td>Full test cycle after edits; dominant worker tool wait.</td>
+            </tr>
+            <tr>
+              <td><strong>Worker incremental tests</strong></td>
+              <td>Three later worker tool spans with <code>cargo fmt &amp;&amp; cargo test -p hippocompass-host</code>.</td>
+              <td class="num">10.26s total <span class="subtle">(3.459s, 3.408s, 3.393s)</span></td>
+              <td>~3.4s per run once the target was warm; used to refine cancellation/parity tests and rerun.</td>
+            </tr>
+            <tr>
+              <td><strong>Worker formatting</strong></td>
+              <td>Worker <code>cargo fmt</code> tool spans.</td>
+              <td class="num">~1.1s</td>
+              <td>Included in worker Cargo test/fmt total ~131.7s.</td>
+            </tr>
+            <tr>
+              <td><strong>Integrated verification gate</strong></td>
+              <td>Orchestrator turn seq 4075, tool span starting 11:53:27.039 (116.07s): <code>cargo fmt --all -- --check &amp;&amp; CARGO_TARGET_DIR=/home/han/.cache/hippocompass-m1-target cargo test -p hippocompass-host</code>.</td>
+              <td class="num">116.1s tool wait <span class="subtle">(Cargo reported 1m 54s = 114s build)</span></td>
+              <td><code>fmt</code> passed. <strong>54 tests passed, 0 failed</strong>: 2 unit, 10 camera, 20 content, 12 workspace, 10 workspace_controller. Shared target still paid ~2 min build.</td>
+            </tr>
+            <tr>
+              <td><strong>Headless empty workspace tree</strong></td>
+              <td>Worker headless-related tooling (~11.1s total); orchestrator final Rune/headless checks (~6.2s).</td>
+              <td class="num">Included in headless spans above</td>
+              <td>Emitted exactly <code>['editor.viewport','editor.background','editor.grid']</code>: three native layers; empty workspace invariant holds.</td>
+            </tr>
+            <tr>
+              <td><strong>Headless wheel replay</strong></td>
+              <td>Orchestrator turn seq 4141, tool span starting 11:55:47.856 (2.69s): 12 equal pairs of <code>dy=+40</code> / <code>dy=&minus;40</code>, x=480, y=320, explicit <code>"precise": false</code>; worker also replayed as part of its ~11.1s headless tooling.</td>
+              <td class="num">2.69s integrated replay tool wait; ~6.2s all final headless calls</td>
+              <td>Final persisted state: <code>zoom = 1.0</code>, <code>center = [0.0, 0.0]</code>. Single-step values: <code>dy=+40 &rarr; 1.2214027643203735</code>; <code>dy=&minus;40 &rarr; 0.8187307715415955</code>.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="callout warn">
+        <strong>Headless replay caveat.</strong> <span class="badge measured">Trace tool inputs</span> In <code>--script</code>, wheel events default to <code>precise: true</code>, which pans under the controller policy rather than zooming. The replay explicitly generated <code>"precise": false</code> events (12 pairs spaced 0.05s apart, with +40 and &minus;40 0.02s apart within each pair; x=480, y=320) so each wheel event exercised zoom. Headless costs stayed small: ~6.2s for the orchestrator&rsquo;s final headless/Rune calls and ~11.1s worker headless-related tooling.
+      </div>
+
+      <div class="callout info">
+        <strong>Build economics and the shared-target finding.</strong> <span class="badge measured">Trace tool spans</span> <span class="badge derived">Derived shares</span> Total measured Cargo build/test wait was ~246.7s (4m 06.7s) = 22.3% of the 1,105.7s wall. The two full-ish runs alone cost 120.3s + 116.1s = 236.4s (3m 56.4s = 21.4%). The worker&rsquo;s first full test ran in the worktree default target without shared <code>CARGO_TARGET_DIR</code>. The integrated gate used shared <code>/home/han/.cache/hippocompass-m1-target</code>, yet Cargo still reported a 1m 54s build. A shared warm target alone did not remove ~2 minutes of compile/link cost; after the worker&rsquo;s first build, incremental test runs were ~3.4s each. Because execution is serial, these waits sit directly on the critical path.
+      </div>
+
+      <div class="grid-2" style="margin-top:14px;">
+        <div class="card">
+          <h3>Regression coverage added or updated <span class="badge measured">Trace evidence</span></h3>
+          <p>Worker trace edits and final response describe: updating wheel-factor expectations to exponential values; adding reciprocity/non-finite coverage; repeated up/down cancellation at non-center pointers with camera, anchor, element, proof-rect and persisted-state checks; same-frame and phased cancellation with persistence coalescing/flush; and controller-vs-fallback parity across zoom, modifiers, pan, clamps, and non-finite deltas. Source edits are compact in both <code>scripts/workspace/init.js</code> and <code>crates/host/src/input.rs</code>; Git diff corroboration is in &sect;09.</p>
+          <ul class="check-list">
+            <li><strong>Cancellation:</strong> equal/opposite wheel pairs return; same-frame and phased gesture cancellation.</li>
+            <li><strong>Parity:</strong> controller/fallback parity tests cover the duplicated wheel policy.</li>
+            <li><strong>Robustness:</strong> factor clamp bounds 0.05..20, non-finite deltas, reciprocity; camera clamp 0.1..=8.0 preserved.</li>
+            <li><strong>Suite result:</strong> 54 tests passed in integrated verification (unit 2, camera 10, content 20, workspace 12, workspace_controller 10).</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>Headless evidence in detail <span class="badge measured">Trace outputs</span></h3>
+          <p><strong>Empty workspace tree:</strong> exactly <code>['editor.viewport','editor.background','editor.grid']</code> &mdash; no content VM or extra UI layers.</p>
+          <p><strong>12 equal opposite wheel pairs:</strong> repeated <code>dy=+40</code> / <code>dy=&minus;40</code> pairs with <code>"precise": false</code> ended at <code>zoom = 1.0</code> and <code>center = [0.0, 0.0]</code>, confirming cancellation has no residual drift over repeated pairs.</p>
+          <p><strong>Single-step reciprocity:</strong> <code>exp(40/200) = 1.2214027643203735</code> and <code>exp(&minus;40/200) = 0.8187307715415955</code>; their product is 1 in real arithmetic (observed values multiply to 1.0 at displayed precision).</p>
+          <p class="subtle">Headless costs: ~11.1s worker headless-related tooling; ~6.2s final orchestrator headless/Rune tool calls (incl. 2.69s replay). Tool spans are measured; attribution to headless is derived from recorded tool inputs.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 05 Review &amp; integration -->
+    <section class="section" id="review" aria-labelledby="review-title">
+      <div class="section-head">
+        <span class="section-num" aria-hidden="true">05</span>
+        <div>
+          <p class="kicker">Independent review &amp; integration</p>
+          <h2 id="review-title">4m 01.9s of independent review, CLEAN, then 10.9s to integrate and clean up</h2>
+        </div>
+      </div>
+      <p class="intro">After the worker went idle, the orchestrator dispatched a fresh reviewer session. The reviewer spent 40 assistant turns and 39 tool calls (27.6s) mostly on reasoning (170.8s), returned CLEAN, and then the orchestrator integrated and verified the unchanged commit serially.</p>
+
+      <div class="table-wrap table-wide">
+        <table>
+          <caption>Table 5. Handoff, review, integration, and final verification from OpenCode traces (local time, +08:00, 2026-12-22).</caption>
+          <thead>
+            <tr>
+              <th scope="col">Trace step</th>
+              <th scope="col">Window</th>
+              <th scope="col">Measured duration</th>
+              <th scope="col">Share <span class="badge derived">Derived</span></th>
+              <th scope="col">Observed activity / result</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Worker &rarr; reviewer handoff</strong></td>
+              <td class="num">11:49:02.263 &rarr; 11:49:11.194</td>
+              <td class="num">8.9s</td>
+              <td class="num">0.8%</td>
+              <td>Worker background-result at 11:49:02.263; orchestrator status/head check turn 11:49:02.284&ndash;11:49:07.074; reviewer dispatch turn starts 11:49:07.099 with <code>subagent</code> tool at 11:49:09.723 (1.48s); reviewer session created 11:49:11.194.</td>
+            </tr>
+            <tr>
+              <td><strong>Independent review</strong></td>
+              <td class="num">11:49:11.194 &rarr; 11:53:13.127</td>
+              <td class="num">241.9s <span class="subtle">(4m 01.9s)</span></td>
+              <td class="num">21.9%</td>
+              <td>40 assistant turns / 39 tool calls: reads status/log/diff, changed scripts/Rust/tests/docs, Rune checkout input/frame/exp behavior; runs offline <code>cargo test</code> in fresh temp target (<code>/tmp/opencode/review-hc-wheel-target</code>, 0.6s, not a full build); final text <code>VERDICT: CLEAN</code> + &ldquo;Approved.&rdquo; Parts: reasoning 170.8s, tool 27.6s, text 0.1s, session/gaps ~43.4s.</td>
+            </tr>
+            <tr>
+              <td><strong>Integration &amp; worktree cleanup</strong></td>
+              <td class="num">11:53:13.127 &rarr; 11:53:24.015</td>
+              <td class="num">10.9s</td>
+              <td class="num">1.0%</td>
+              <td>Reviewer result wakes orchestrator; integration script tool starts 11:53:18.929 (clean target/worktree checks, rebase worktree, fast-forward target); Git reflog reset to <code>80bec97</code> at 11:53:20 corroborates; <code>worktree_remove</code> 11:53:22.537 (1.41s); phase ends 11:53:24.015.</td>
+            </tr>
+            <tr>
+              <td><strong>Integrated verification + final report</strong></td>
+              <td class="num">11:53:24.015 &rarr; 11:55:59.317</td>
+              <td class="num">155.3s <span class="subtle">(2m 35.3s)</span></td>
+              <td class="num">14.0%</td>
+              <td>Cargo fmt/test tool 11:53:27.039 for 116.1s (54 tests passed); Rune/headless checks ~6.2s incl. 2.69s 12-pair replay; final report turn 11:55:50.581&rarr;11:55:59.300; idle 11:55:59.317. Remaining ~32.9s model/report/overhead.</td>
+            </tr>
+            <tr class="total-row">
+              <td>Phases 3&ndash;6 combined</td>
+              <td class="num">11:49:02.263 &rarr; 11:55:59.317</td>
+              <td class="num">417.1s <span class="subtle">(6m 57.1s)</span></td>
+              <td class="num">37.7%</td>
+              <td>Rows cover phases 3&ndash;6 of Table 1; displayed shares rounded.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h3>Reviewer budget: wall span 241.9s <span class="badge measured">Trace spans</span></h3>
+        <figure class="figure" style="margin-top:10px;">
+          <div class="bar-stack compact" role="img" aria-label="Reviewer wall budget: reasoning 170.8 seconds, 70.6 percent; tool 27.6 seconds, 11.4 percent; text 0.1 seconds, under 0.1 percent; session overhead about 43.4 seconds, 17.9 percent.">
+            <span class="seg c-reason rv-reason">70.6%</span>
+            <span class="seg c-tool rv-tool">11.4%</span>
+            <span class="seg c-text rv-text"></span>
+            <span class="seg c-rest rv-rest">17.9%</span>
+          </div>
+          <ul class="bar-legend">
+            <li><span class="swatch c-reason"></span>Reasoning &middot; 170.8s (40 parts) &middot; 70.6%</li>
+            <li><span class="swatch c-tool"></span>Tool &middot; 27.6s (39 calls) &middot; 11.4%</li>
+            <li><span class="swatch c-text"></span>Text &middot; 0.1s &middot; &lt;0.1%</li>
+            <li><span class="swatch c-rest"></span>Session/startup/gaps &middot; ~43.4s &middot; 17.9%</li>
+          </ul>
+        </figure>
+        <p class="subtle">Reviewer tool calls inspected the worktree (git status/log/diff), source and tests, and Rune checkout behavior; one offline <code>cargo test</code> in a fresh temp target at <code>/tmp/opencode/review-hc-wheel-target</code> completed in <strong>0.6s</strong> and was not a full verification build. Final verification was then paid serially in phase 6 (116.1s). Reviewer assistant-message timings: 40 turns, 69.2s first-token wait, 171.3s streaming, 0.8s completion tail (&sect;06).</p>
+      </div>
+
+      <div class="grid-2" style="margin-top:14px;">
+        <div class="mini-card ok">
+          <h3>Value of independent review <span class="badge derived">Assessment</span></h3>
+          <p>A fresh reviewer round on shared wheel/camera input policy returned <strong>CLEAN</strong> with no findings in the captured evidence. For a change duplicated across the default JS controller and native Rust fallback, that is independent assurance that cancellation, parity, and Rune behavior held up outside the worker&rsquo;s own tests and replay.</p>
+        </div>
+        <div class="mini-card warn">
+          <h3>Cost of independent review <span class="badge measured">Trace duration</span></h3>
+          <p>241.9s = 4m 01.9s = 21.9% of total task wall, on the serial critical path. Reasoning parts were 170.8s (70.6% of review wall) and session/gaps ~43.4s (17.9%); tool calls were only 27.6s (11.4%). Review cost was dominated by reviewer processing/context reconstruction, not tool execution.</p>
+        </div>
+      </div>
+      <div class="callout ok">
+        <strong>Assessment.</strong> <span class="badge derived">Derived judgment</span> Independent review is worth keeping for this policy surface; the leverage is in making it faster, not removing it. Supplying the scoped baseline&rarr;head diff, existing test evidence, and a warm shared target addresses the 43.4s overhead and cold 0.6s offline-test detour while preserving reviewer independence (&sect;08).
+      </div>
+    </section>
+
+    <!-- 06 Agent/model latency -->
+    <section class="section" id="model-time" aria-labelledby="model-time-title">
+      <div class="section-head">
+        <span class="section-num" aria-hidden="true">06</span>
+        <div>
+          <p class="kicker">Agent &amp; model time accounting</p>
+          <h2 id="model-time-title">Captured reasoning parts are 56.2% of wall; assistant turns show first-token wait and streaming</h2>
+        </div>
+      </div>
+      <p class="intro">Primary trace accounting from <code>session_part</code> durations and <code>session_message</code> assistant timing fields. Shares and derived ledgers are marked. These are trace-derived wall-clock spans, not pure network or token latency.</p>
+
+      <div class="table-wrap table-xtra">
+        <table>
+          <caption>Table 6. Per-session wall windows, assistant turns, and captured part spans (local time, +08:00, 2026-12-22).</caption>
+          <thead>
+            <tr>
+              <th scope="col">Session / role</th>
+              <th scope="col">Window</th>
+              <th scope="col">Wall span</th>
+              <th scope="col">Assistant turns</th>
+              <th scope="col">Captured reasoning</th>
+              <th scope="col">Captured tool</th>
+              <th scope="col">Captured text</th>
+              <th scope="col">Residual / notes</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Orchestrator</strong> (parent, in-window)<br><code class="subtle">ses_d66dab48bffeO4u0g45nwqTVKg</code></td>
+              <td class="num">11:37:33.615 &rarr; 11:55:59.317</td>
+              <td class="num">1,105.7s</td>
+              <td class="num">19</td>
+              <td class="num">92.0s<br><span class="subtle">(19 parts)</span></td>
+              <td class="num">137.6s<br><span class="subtle">(16 calls: 14 execute, 2 subagent)</span></td>
+              <td class="num">3.6s<br><span class="subtle">(3 parts)</span></td>
+              <td>~872.5s residual mostly idle/waiting on subagents plus gaps/final streaming; nested worker/reviewer windows sit inside this wall span.</td>
+            </tr>
+            <tr>
+              <td><strong>Worker</strong> (<code>build</code>, full session)<br><code class="subtle">ses_d642b49ccffepxyLmJDoiW5PH1</code></td>
+              <td class="num">11:38:58.503 &rarr; 11:49:02.263</td>
+              <td class="num">603.8s</td>
+              <td class="num">57</td>
+              <td class="num">358.2s<br><span class="subtle">(56 parts)</span></td>
+              <td class="num">223.1s<br><span class="subtle">(56 execute calls)</span></td>
+              <td class="num">3.6s<br><span class="subtle">(1 part)</span></td>
+              <td>~18.8s residual = session start/gaps. Nested inside orchestrator window.</td>
+            </tr>
+            <tr>
+              <td><strong>Reviewer</strong> (<code>reviewer</code>, full session)<br><code class="subtle">ses_d6421f06bffevDbRX5tnXGZhd5</code></td>
+              <td class="num">11:49:11.194 &rarr; 11:53:13.127</td>
+              <td class="num">241.9s</td>
+              <td class="num">40</td>
+              <td class="num">170.8s<br><span class="subtle">(40 parts)</span></td>
+              <td class="num">27.6s<br><span class="subtle">(39 execute calls)</span></td>
+              <td class="num">0.1s<br><span class="subtle">(1 part)</span></td>
+              <td>~43.4s residual = reviewer startup/turn gaps. Nested inside orchestrator window.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="table-wrap table-xtra">
+        <table>
+          <caption>Table 7. Assistant-message timing from <code>session_message</code> <code>time.created</code>, <code>firstToken</code>, <code>streamed</code>, <code>completed</code> and recorded token sums. Trace-derived spans; not pure network or per-token latency.</caption>
+          <thead>
+            <tr>
+              <th scope="col">Session (scope)</th>
+              <th scope="col">Assistant turns</th>
+              <th scope="col">First-token wait sum <span class="subtle">(avg / max)</span></th>
+              <th scope="col">Streaming span sum <span class="subtle">(firstToken&rarr;streamed)</span></th>
+              <th scope="col">Completion tail sum <span class="subtle">(streamed&rarr;completed)</span></th>
+              <th scope="col">Message-duration sum</th>
+              <th scope="col">Finish types</th>
+              <th scope="col">Output / reasoning tokens <span class="subtle">(recorded sum)</span></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Orchestrator</strong> (in-window)</td>
+              <td class="num">19</td>
+              <td class="num">55.6s <span class="subtle">(2.93s / 5.03s)</span></td>
+              <td class="num">92.5s</td>
+              <td class="num">117.5s</td>
+              <td class="num">265.5s</td>
+              <td>16 tool-calls, 3 stop</td>
+              <td class="num">5,068 / 9,608</td>
+            </tr>
+            <tr>
+              <td><strong>Worker</strong> (full session)</td>
+              <td class="num">57</td>
+              <td class="num">109.3s <span class="subtle">(1.92s / 3.12s)</span></td>
+              <td class="num">360.2s</td>
+              <td class="num">132.9s</td>
+              <td class="num">602.4s</td>
+              <td>56 tool-calls, 1 stop</td>
+              <td class="num">23,284 / 39,909</td>
+            </tr>
+            <tr>
+              <td><strong>Reviewer</strong> (full session)</td>
+              <td class="num">40</td>
+              <td class="num">69.2s <span class="subtle">(1.73s / 2.54s)</span></td>
+              <td class="num">171.3s</td>
+              <td class="num">0.8s</td>
+              <td class="num">241.3s</td>
+              <td>39 tool-calls, 1 stop</td>
+              <td class="num">6,210 / 21,184</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="fine" style="margin: -4px 0 14px;">How to read Table 7: each assistant message records <code>created &rarr; firstToken</code> (wait to first token), <code>firstToken &rarr; streamed</code> (streaming span), and <code>streamed &rarr; completed</code> (completion tail, often tool execution/wait). These sum to the message-duration sum. Do <em>not</em> add message-duration sums across sessions: orchestrator in-window message spans enclose the worker and reviewer windows. Do <em>not</em> add Table 7 to Table 6: tool parts can start before <code>streamed</code>, so assistant phase sums and part spans overlap differently (e.g., worker tool parts 223.1s vs completion tail 132.9s). Worker streaming 360.2s closely matches reasoning+text parts 361.7s, and reviewer streaming 171.3s matches reasoning+text 170.8s, consistent with model streaming covering reasoning/text output. Token columns are sums of recorded <code>tokens.output</code> / <code>tokens.reasoning</code> on assistant messages; no tokens/sec or per-token latency is inferred. Orchestrator metrics are filtered to the 11:37:33.615&ndash;11:55:59.317 task window (the session continued later).</p>
+
+      <div class="card">
+        <h3>Cross-session additive part ledger <span class="badge derived">Derived shares</span></h3>
+        <figure class="figure" style="margin-top:10px;">
+          <div class="figure-head">
+            <span class="figure-title">Share of the 1,105.7s measured end-to-end window</span>
+            <span class="badge measured">Measured part sums</span>
+          </div>
+          <div class="bar-stack" role="img" aria-label="Combined captured parts ledger across sessions: reasoning 621.0 seconds, 56.2 percent; tool 388.3 seconds, 35.1 percent; text 7.3 seconds, 0.7 percent; remaining unallocated wall 89.1 seconds, 8.1 percent.">
+            <span class="seg c-reason lg-reason">56.2%</span>
+            <span class="seg c-tool lg-tool">35.1%</span>
+            <span class="seg c-text lg-text"></span>
+            <span class="seg c-rest lg-rest">8.1%</span>
+          </div>
+          <ul class="bar-legend">
+            <li><span class="swatch c-reason"></span>Captured reasoning &middot; 621.0s (10m 21.0s) &middot; 56.2%</li>
+            <li><span class="swatch c-tool"></span>Captured tool &middot; 388.3s (6m 28.3s) &middot; 35.1%</li>
+            <li><span class="swatch c-text"></span>Captured text &middot; 7.3s &middot; 0.7%</li>
+            <li><span class="swatch c-rest"></span>Remaining wall &middot; ~89.1s &middot; 8.1%</li>
+          </ul>
+        </figure>
+        <p class="subtle">Measured part sums: reasoning 358.2 + 170.8 + 92.0 = 621.0s; tool 223.1 + 27.6 + 137.6 = 388.3s; text 3.6 + 0.1 + 3.6 = 7.3s. <span class="badge derived">Derived</span> Remaining ~89.1s is the balance of the 1,105.7s window not captured in recorded parts (session startup, queue/turn gaps, final streaming, gaps around tool calls), excluding nested waiting that is replaced by subagent activity in this ledger. Displayed percentages sum to 100.1% due to rounding; unrounded shares are 56.16%, 35.12%, 0.66%, 8.06%.</p>
+      </div>
+
+      <div class="callout warn">
+        <strong>Gaps, estimates, and unavailable metrics.</strong> <span class="badge measured">Trace spans</span> Recorded reasoning, tool, and text durations are wall-clock spans from <code>session_part</code>, summed additively for this report. Reasoning parts include model-processing and streaming wall time and may include waiting/streaming behavior; they are <em>not</em> pure network or per-token latency. Tool parts are recorded tool spans, not purely network I/O. Assistant first-token/stream fields are derived from recorded message timestamps and likewise are not GPU/network timing. No exact network latency, GPU timing, token-per-second rate, or separate model-API latency was available. Session wall spans are nested, so only captured part sums&mdash;not session walls or assistant message spans&mdash;are additive across sessions. Unallocated ~89.1s covers session start, queue/turn gaps, and final streaming not represented inside recorded parts.
+      </div>
+    </section>
+
+    <!-- 07 Why -->
+    <section class="section" id="why" aria-labelledby="why-title">
+      <div class="section-head">
+        <span class="section-num" aria-hidden="true">07</span>
+        <div>
+          <p class="kicker">Why did a tiny math change take ~20 minutes?</p>
+          <h2 id="why-title">The formula edit was small; serialized research, dual-path assurance, builds, review, and final verification were not</h2>
+        </div>
+      </div>
+      <p class="intro">Exact trace-measured span was 18m 25.7s; &ldquo;~20 minutes&rdquo; is reasonable rounded perception. Grouping measured trace spans shows where the time went (durations below are measured; combined totals and shares are derived).</p>
+
+      <div class="why-grid">
+        <div class="why-card">
+          <div class="why-time">18m 25.7s</div>
+          <h3>The trace-measured answer</h3>
+          <p>1,105.7s from the user bug-report message to final orchestrator report/idle, measured from OpenCode timestamps. &ldquo;~20 minutes&rdquo; rounds up by ~1m 34s, which is normal conversational rounding.</p>
+        </div>
+        <div class="why-card">
+          <div class="why-time">3m 31.2s</div>
+          <h3>Worker research before first edit</h3>
+          <p>35.0% of worker wall was spent after <code>session.move</code> reading the controller, Rust fallback, tests, docs, and Rune checkout internals for wheel/headless <code>--script</code> schema and <code>exp</code> support. First edits arrived at 11:42:29.723; nothing was edited before that.</p>
+        </div>
+        <div class="why-card">
+          <div class="why-time">2 paths, 54 tests</div>
+          <h3>Tiny formula, broad assurance surface</h3>
+          <p>Worker trace edits both implementations (JS controller + Rust fallback), preserves camera clamp <code>0.1..=8.0</code>, and adds cancellation/parity/clamp coverage plus docs. Review and the integrated gate pass 54 tests: small source change, wide regression/parity surface.</p>
+        </div>
+        <div class="why-card">
+          <div class="why-time">4m 06.7s</div>
+          <h3>Cargo build/test waits (22.3%)</h3>
+          <p>Serial waits: worker Cargo test/fmt ~131.7s + integrated Cargo gate 116.1s. Two full-ish runs alone took 3m 56.4s. Worker first full test 120.3s had no shared <code>CARGO_TARGET_DIR</code>; integrated shared-target build still reported 1m 54s. Warm incremental runs ~3.4s.</p>
+        </div>
+        <div class="why-card">
+          <div class="why-time">4m 01.9s</div>
+          <h3>Independent review (21.9%)</h3>
+          <p>40 assistant turns, 39 tool calls. Reasoning parts 170.8s (70.6% of review), tool calls only 27.6s, residual ~43.4s. Reviewer re-derived diff/Rune context and returned CLEAN; its cold temp-target cargo test was 0.6s and not a full build.</p>
+        </div>
+        <div class="why-card">
+          <div class="why-time">2m 35.3s</div>
+          <h3>Final verification + report (14.0%)</h3>
+          <p>155.3s after cleanup: integrated Cargo fmt/test 116.1s, headless/Rune checks ~6.2s including 2.69s replay, remaining ~32.9s final model/report/overhead. Handoff + integration/cleanup added only 19.8s total (1.8%).</p>
+        </div>
+      </div>
+
+      <div class="callout ok">
+        <strong>Bottom line.</strong> <span class="badge derived">Derived synthesis</span> The functional math edit is a few lines; the 18m 25.7s is the serial critical path of a careful coding-agent workflow. Orchestrator planning and dispatch (~1m 25s) plus worker context/API research (~3m 31s) came before the first edit. Edits were followed by broad dual-path tests/docs, two ~2-minute Cargo waits, a 4m 02s independent review dominated by reviewer reasoning, and 2m 35s of integrated verification and reporting. Headless replay was cheap (~6&ndash;11s total) and incremental Cargo tests were ~3.4s once warm, while cold/shared-target builds and model turns dominated.
+      </div>
+    </section>
+
+    <!-- 08 Recommendations -->
+    <section class="section" id="recommendations" aria-labelledby="recommendations-title">
+      <div class="section-head">
+        <span class="section-num" aria-hidden="true">08</span>
+        <div>
+          <p class="kicker">Recommendations</p>
+          <h2 id="recommendations-title">Five trace-driven proposals to shorten script-only fix cycles without weakening assurance</h2>
+        </div>
+      </div>
+      <p class="intro">All recommendations are <span class="badge proposal">Proposal</span> proposals with expected effects <span class="badge derived">Derived</span> reasoned from the trace evidence; none of the savings below were measured in this audit. Priority key: <strong>P1</strong> = highest expected leverage; <strong>P2</strong> = workflow refinement. None were applied here; this is a report-only artifact.</p>
+
+      <div class="rec-list">
+        <article class="rec">
+          <div class="rec-prio"><span class="prio-badge">P1</span><span class="badge proposal">Proposal</span></div>
+          <div>
+            <h3>File-watched or disk-loaded workspace controller in development; embedded for release</h3>
+            <p><span class="label">Trace evidence.</span> Wheel policy lives in <code>scripts/workspace/init.js</code> but is embedded into the host at build time. A script-only policy change still triggered Rust rebuild/test turns: worker 603.8s over 57 turns including Cargo 130.6s, and integrated Cargo gate 116.1s (22.3% of total wall).</p>
+            <p><span class="label">Proposal.</span> In development builds, load the workspace controller from disk or watch/reload it; retain the embedded controller as the release path so shipped behavior stays self-contained.</p>
+            <p><span class="label">Expected effect (not measured).</span> JS-only wheel-policy iterations could use headless replay plus controller/fallback parity checks with a prebuilt host binary and no Rust compile cycle; release builds keep the embedded path and full gate.</p>
+          </div>
+        </article>
+
+        <article class="rec">
+          <div class="rec-prio"><span class="prio-badge">P1</span><span class="badge proposal">Proposal</span></div>
+          <div>
+            <h3>Standardize a shared warm <code>CARGO_TARGET_DIR</code>, and avoid duplicate full builds when the integrated commit is unchanged</h3>
+            <p><span class="label">Trace evidence.</span> Worker&rsquo;s first full test ran in the worktree default target without a shared <code>CARGO_TARGET_DIR</code> (120.3s tool span). Integrated verification used shared <code>/home/han/.cache/hippocompass-m1-target</code> and still paid a 116.1s Cargo tool span, with Cargo reporting a 1m 54s build. Warm incremental worker runs afterward cost ~3.4s each. Because the workflow is serial, duplicate builds sit directly on the critical path.</p>
+            <p><span class="label">Proposal.</span> Set the same warm shared target for worker, reviewer, and integration. When a conflict-free fast-forward leaves the commit/tree bit-identical, reuse prior test evidence or scope the final gate to the delta where policy permits; otherwise profile linker/build-cache options because a shared target alone did not remove the ~2-minute build.</p>
+            <p><span class="label">Expected effect (not measured).</span> Avoid cold worktree builds and duplicate full compilation of an unchanged commit, while preserving required final verification evidence.</p>
+          </div>
+        </article>
+
+        <article class="rec">
+          <div class="rec-prio"><span class="prio-badge">P1</span><span class="badge proposal">Proposal</span></div>
+          <div>
+            <h3>Add a lighter fast path for tiny script-only fixes: prebuilt host, headless replay/parity harness, targeted tests</h3>
+            <p><span class="label">Trace evidence.</span> Headless verification was cheap: ~6.2s for the orchestrator&rsquo;s final headless/Rune tool calls (including a 2.69s 12-pair replay ending at zoom 1.0) and ~11.1s worker headless-related tooling, versus 116&ndash;120s full Cargo runs. The headless replay exercised the real host controller path with explicit <code>"precise": false</code>.</p>
+            <p><span class="label">Proposal.</span> Document and support a fast path for JS-only changes using a prebuilt host binary with <code>--script</code> wheel replay (explicit <code>"precise": false</code>), empty-tree check, controller/fallback parity tests, and targeted Rust tests. Reserve the full 54-test Cargo suite for Rust changes and the final gate; keep cancellation/parity regressions in the fast suite.</p>
+            <p><span class="label">Expected effect (not measured).</span> Remove most worker/integrated Cargo wait for pure script-policy edits while retaining behavioral proof and full final checks.</p>
+          </div>
+        </article>
+
+        <article class="rec">
+          <div class="rec-prio"><span class="prio-badge p2">P2</span><span class="badge proposal">Proposal</span></div>
+          <div>
+            <h3>Keep independent review, but give the reviewer a scoped package and warm target</h3>
+            <p><span class="label">Trace evidence.</span> Review cost 241.9s (4m 01.9s; 21.9% of total wall) over 40 assistant turns. Captured reasoning was 170.8s (70.6% of review), session/startup/gaps ~43.4s, and tool calls only 27.6s across 39 calls. The reviewer&rsquo;s cold temp-target offline cargo test (<code>/tmp/opencode/review-hc-wheel-target</code>) finished in 0.6s and was not a full verification build; final verification then cost 116.1s.</p>
+            <p><span class="label">Proposal.</span> Keep a fresh independent reviewer, but hand off the baseline&rarr;head diff, changed-file summary, worker test/headless evidence, exact verification commands, and a warm shared target. Avoid cold temp-target setup.</p>
+            <p><span class="label">Expected effect (not measured).</span> Reduce context re-derivation and overhead while preserving independent judgment and a meaningful review check.</p>
+          </div>
+        </article>
+
+        <article class="rec">
+          <div class="rec-prio"><span class="prio-badge p2">P2</span><span class="badge proposal">Proposal</span></div>
+          <div>
+            <h3>Protect the duplicated factor contract with a fast parity check</h3>
+            <p><span class="label">Trace evidence.</span> <code>clamp(exp(dy / 200), 0.05, 20)</code> and the <code>0.1..=8.0</code> camera clamp exist in both <code>scripts/workspace/init.js</code> and <code>crates/host/src/input.rs</code>. Worker turns added controller/fallback parity, cancellation, clamp, non-finite, and reciprocity tests; the reviewer spent tool calls checking Rune <code>exp</code>/input behavior and parity; all 54 tests passed.</p>
+            <p><span class="label">Proposal.</span> Keep parity/reciprocity tests in the fast suite. If drift risk grows, generate or share the constants from a single spec; otherwise document this intentional script/minimal-fallback duplication beside both implementations.</p>
+            <p><span class="label">Expected effect (not measured).</span> Catch future JS/Rust divergence in seconds instead of only in a full integrated Cargo gate.</p>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- 09 Evidence appendix -->
+    <section class="section" id="evidence" aria-labelledby="evidence-title">
+      <div class="section-head">
+        <span class="section-num" aria-hidden="true">09</span>
+        <div>
+          <p class="kicker">Evidence appendix &amp; limitations</p>
+          <h2 id="evidence-title">OpenCode trace sources, Git corroboration, exact timestamps, and caveats</h2>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h3>Primary evidence: OpenCode execution traces <span class="badge measured">Read-only SQLite</span></h3>
+          <ul class="source-list">
+            <li><strong>Database:</strong> <code>~/.local/share/opencode/opencode.db</code> (SQLite, WAL), opened read-only. Tables: <code>session_v2</code>, <code>session_message</code>, <code>session_part</code>. <code>~/.local/share/opencode/log/opencode.log</code> exists; the DB was the evidence source used.</li>
+            <li><strong>Orchestrator:</strong> <code>ses_d66dab48bffeO4u0g45nwqTVKg</code> &mdash; session has later activity beyond this task; task-window metrics filter messages created 11:37:33.615&ndash;11:55:59.317, giving 19 assistant turns, 16 tool calls (14 <code>execute</code>, 2 <code>subagent</code>), 19 reasoning parts, 3 text parts.</li>
+            <li><strong>Worker (<code>build</code>):</strong> <code>ses_d642b49ccffepxyLmJDoiW5PH1</code>; created 11:38:58.503, idle 11:49:02.263; 64 session messages, 113 parts, 57 assistant turns, 56 <code>execute</code> calls, 56 reasoning parts, 1 text part.</li>
+            <li><strong>Reviewer (<code>reviewer</code>):</strong> <code>ses_d6421f06bffevDbRX5tnXGZhd5</code>; created 11:49:11.194, idle 11:53:13.127; 43 session messages, 80 parts, 40 assistant turns, 39 <code>execute</code> calls, 40 reasoning parts, 1 text part.</li>
+            <li><strong>Timing basis:</strong> wall-clock local time (+08:00) from <code>session_message</code>/<code>session_part</code> <code>time_created</code>/<code>time_updated</code> (ms epoch), assistant <code>time.created</code>/<code>firstToken</code>/<code>streamed</code>/<code>completed</code>, and recorded part durations. No token-level timing or pure network timing exists in this evidence.</li>
+            <li><strong>Observed tool outputs:</strong> Cargo/fmt/headless outputs and tool spans as captured in the trace (54 tests, layer tree, replay state and single-step values).</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <h3>Secondary corroboration: Git integration records <span class="badge measured">Git only</span></h3>
+          <ul class="source-list">
+            <li><strong>Repository root:</strong> <code>/home/han/Work/tries/2026-12-14-brain/hippocompass</code>; branch <code>exp/thin-host</code>.</li>
+            <li><strong>Baseline:</strong> <code>66861e32b79936217c0d41ef21e7e8da40dfee8b</code> &mdash; &ldquo;Fix workspace wheel fallback double application&rdquo; &mdash; <code>2026-12-22T11:15:33+08:00</code>.</li>
+            <li><strong>Fix head:</strong> <code>80bec974601449e34a4944468b046946cc286cc8</code> &mdash; &ldquo;Use symmetric exponential wheel zoom factor&rdquo; &mdash; author/commit date <code>2026-12-22T11:48:50+08:00</code>.</li>
+            <li><strong>Diff stat:</strong> <code>git show --stat 80bec97</code> &rarr; 12 files changed, 648 insertions(+), 34 deletions(-).</li>
+            <li><strong>Target integration corroboration:</strong> reflog target reset to <code>80bec97</code> at <code>2026-12-22T11:53:20+08:00</code>, matching the orchestrator integration tool window.</li>
+            <li><strong>Task worktree:</strong> <code>wheel-zoom-cancellation</code> under <code>/home/han/.local/share/opencode/worktree/8b8879/...</code>; created ~11:38:47, removed ~11:53:22 after integration.</li>
+            <li><strong>Use in audit:</strong> corroborates commit/reflog/worktree facts only. Timeline, phase shares, wait accounting, and recommendations come from the OpenCode trace.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="table-wrap table-wide" style="margin-top:14px;">
+        <table>
+          <caption>Table 8. Exact timestamp ledger, 2026-12-22 local time (+08:00). Primary source is the OpenCode trace; Git entries are marked as corroboration.</caption>
+          <thead>
+            <tr>
+              <th scope="col">Local time</th>
+              <th scope="col">Event</th>
+              <th scope="col">Source / relation</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td class="num">11:37:33.615</td><td>User bug report message created</td><td>Trace (<code>session_message</code> seq 3952); audit start / phase 1 start.</td></tr>
+            <tr><td class="num">11:37:33.635</td><td>Orchestrator first assistant turn created</td><td>Trace; reads controller, fallback, tests, docs; first tool completes 11:37:50.840.</td></tr>
+            <tr><td class="num">~11:38:47</td><td>Worktree created</td><td>Trace worktree-create turn 11:38:44.949; tool part starts 11:38:47.302 (~11:38:47); Git/worktree corroborates name <code>wheel-zoom-cancellation</code>.</td></tr>
+            <tr><td class="num">11:38:50.085</td><td>Worker <code>subagent</code> dispatch tool starts</td><td>Trace; 8.41s dispatch call.</td></tr>
+            <tr><td class="num">11:38:58.503</td><td>Worker session created</td><td>Trace; phase 1 ends / phase 2 begins. Orchestrator idles 11:39:01.562.</td></tr>
+            <tr><td class="num">11:42:29.723</td><td>Worker first edits</td><td>Trace tool part start; after 211.2s context/research.</td></tr>
+            <tr><td class="num">11:44:31.993</td><td>First full <code>cargo test</code> tool begins</td><td>Trace tool span; worktree default target, no shared <code>CARGO_TARGET_DIR</code>; 120.3s.</td></tr>
+            <tr><td class="num">11:46:32.311</td><td>First full test tool completes</td><td>Trace; post-test checks/refinements follow.</td></tr>
+            <tr><td class="num">11:48:50.071</td><td>Worker commit command starts</td><td>Trace tool part; Git confirms commit <code>80bec97</code> at 11:48:50+08:00.</td></tr>
+            <tr><td class="num">11:49:02.239</td><td>Worker final assistant message completes</td><td>Trace; session idle 11:49:02.263; phase 2 ends / phase 3 begins.</td></tr>
+            <tr><td class="num">11:49:07.099 / 09.723</td><td>Reviewer dispatch turn starts / <code>subagent</code> tool starts</td><td>Trace; dispatch turn starts 11:49:07.099, tool call 11:49:09.723 (1.48s) after status check.</td></tr>
+            <tr><td class="num">11:49:11.194</td><td>Reviewer session created</td><td>Trace; phase 3 ends / phase 4 begins. Orchestrator idles 11:49:14.185.</td></tr>
+            <tr><td class="num">11:53:13.106 / .127</td><td>Reviewer final message completes / session idle</td><td>Trace; final text <code>VERDICT: CLEAN</code> / &ldquo;Approved.&rdquo;; phase 4 ends / phase 5 begins.</td></tr>
+            <tr><td class="num">11:53:18.929</td><td>Integration script tool starts</td><td>Trace; rebase worktree, fast-forward target. Git reflog reset to <code>80bec97</code> at 11:53:20 corroborates.</td></tr>
+            <tr><td class="num">11:53:22.537</td><td>Worktree remove tool starts</td><td>Trace; 1.41s call; worktree removed ~11:53:22. Git/worktree corroborates cleanup.</td></tr>
+            <tr><td class="num">11:53:24.015</td><td>Orchestrator post-integration turn created</td><td>Trace; phase 5 ends / phase 6 begins.</td></tr>
+            <tr><td class="num">11:53:27.039</td><td>Integrated Cargo fmt/test tool starts</td><td>Trace; 116.07s tool wait, shared target <code>/home/han/.cache/hippocompass-m1-target</code>; 54 tests pass.</td></tr>
+            <tr><td class="num">11:55:47.856</td><td>Final headless 12-pair replay tool starts</td><td>Trace; 2.69s; final headless/Rune calls total ~6.2s; persisted <code>zoom = 1.0</code>, <code>center = [0.0, 0.0]</code>.</td></tr>
+            <tr><td class="num">11:55:50.581</td><td>Final orchestrator report turn created</td><td>Trace; completes 11:55:59.300; session idle 11:55:59.317 = audit end.</td></tr>
+            <tr class="total-row"><td class="num">11:37:33.615 &rarr; 11:55:59.317</td><td>Total measured wall span</td><td>Trace; exact 1,105.702s = 18m 25.7s.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h3>Limitations &amp; interpretation notes</h3>
+        <ol class="limits">
+          <li><strong>Trace-first, Git secondary.</strong> Key findings, timeline, phase shares, tool budgets, and recommendations are derived from local OpenCode SQLite traces (<code>session_v2</code>, <code>session_message</code>, <code>session_part</code>), read-only. Git commit/reflog records are used only to corroborate commit and integration facts. There was no independent stopwatch or clock-sync check.</li>
+          <li><strong>Trace spans, not pure latency.</strong> Reasoning, tool, and text durations are recorded wall-clock spans; assistant <code>firstToken</code>/<code>streamed</code>/<code>completed</code> fields are trace-derived message phases and overlap with part spans differently. They are not pure network, GPU, or token latency, and no tokens/sec, GPU timing, or separate model-API latency was available. Token columns are recorded output/reasoning sums only.</li>
+          <li><strong>Do not double-count ledgers.</strong> Worker/reviewer windows are nested inside the orchestrator&rsquo;s 1,105.7s window; neither session walls nor assistant message-duration sums across sessions are additive. The cross-session part ledger sums recorded reasoning/tool/text spans as additive captured time and places unallocated session/turn overhead (~89.1s) in a remaining-wall bucket; Table 7 is an independent assistant-message view and is not added to Table 6.</li>
+          <li><strong>Derived boundaries, shares, and categories.</strong> Phase boundaries use nearest recorded trace transitions. Percentages, minute conversions, grouped totals, and worker tool buckets (Cargo, edits, read/search, headless, git, other) are derived; buckets are inferred from recorded tool inputs, not separate timers. Rounding to 0.1 can cause 0.1 differences in summed sub-shares (noted in tables).</li>
+          <li><strong>Orchestrator scope filtering.</strong> The orchestrator session in the DB contains later activity beyond this task, including the request to create this audit. All orchestrator in-window metrics filter to messages created between 11:37:33.615 and 11:55:59.317; full-session token totals for the orchestrator were not used. Worker and reviewer sessions fall entirely inside the window.</li>
+          <li><strong>Serialization evidence.</strong> Session create/idle times, synthetic background-result events, idle gaps, and disjoint tool spans show serial execution with no worker/reviewer/test overlap. This is inferred from the trace, not from a concurrent profiler or scheduler log.</li>
+          <li><strong>Environment-specific builds.</strong> Cargo timings reflect this machine, target cache state, and commands invoked. Shared-target usage was observed and the integrated build still reported 1m 54s; no controlled benchmark of shared targets, linkers, or dev-mode hot reload was run. Recommendation savings are proposals, not measured results.</li>
+          <li><strong>Review and test scope.</strong> Evidence contains one independent review round with verdict CLEAN, a 54-test integrated run, and stated headless checks. The reviewer&rsquo;s 0.6s offline temp-target cargo test is explicitly not treated as a full verification build. No formal proof or broader runtime profiling is claimed.</li>
+          <li><strong>Report-only artifact.</strong> This audit changes no application code, tests, or other docs; <code>docs/reports/wheel-zoom-fix-audit.html</code> is the only file added. It records evidence as measured/derived above and does not alter the integrated fix at <code>80bec97</code>.</li>
+        </ol>
+      </div>
+    </section>
+
+  </main>
+
+  <footer class="footer">
+    <p>Report-only audit artifact &middot; Prepared 2026-12-22 (UTC+08:00) &middot; Fix commit <code>80bec97</code> on <code>exp/thin-host</code>.</p>
+    <p>Primary evidence: OpenCode local execution traces; Git used only as secondary integration corroboration. Self-contained HTML with inline CSS only; no external dependencies or scripts.</p>
+  </footer>
+
+</div>
+</body>
+</html>
