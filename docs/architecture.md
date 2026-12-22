@@ -6,11 +6,11 @@ This describes the implemented M1 host in `crates/host`, on `exp/thin-host`. It 
 
 - **Viewport owns runtime surface geometry:** `Viewport` (`viewport.rs`) holds only the logical-point surface size. It owns no content, layers, camera pose, or persisted state.
 - **View and `World` own layers and content:** `World` (`world.rs`) owns the optional mounted content unit; `view.rs` composes the native background/grid/content layers and routes raw wheel input to the workspace controller (or its minimal native fallback).
-- **Default workspace controller owns wheel policy:** `WorkspaceController` (`workspace.rs`) owns one embedded, non-rendering `Script` VM (`ScriptOptions::with_ui(false)`), separate from `World`, with `@app/camera`, `@app/config`, and controller-only `@app/input`. It has no render/lifecycle exports, never adds layers or elements, and is embedded from `scripts/workspace/init.js` at build time (no hot reload).
+- **Default workspace controller owns wheel policy:** `WorkspaceController` (`workspace.rs`) owns one disk-loaded, non-rendering `Script` VM (`ScriptOptions::with_ui(false)`), separate from `World`, with `@app/camera`, `@app/config`, and controller-only `@app/input`. It is loaded at startup from `paths.workspace` (default `scripts/workspace`, containing `init.js`; override `HIPPOCOMPASS_WORKSPACE` or `--workspace DIR`/`--workspace=DIR`, CLI wins over env), source-polled and hot-reloaded live. It has no render/lifecycle/hot-state exports or error card, never adds layers or elements, and remains invisible.
 - **Camera service contributes transform and editor commands:** `Camera` (`camera.rs`) is low-level pose only (world center + zoom). `CameraHandle` is the camera service/controller: it shares the `Rc<Viewport>`, exposes the canonical `ViewTransform` over viewport + pose, applies editor policy commands (pan, zoom-at-cursor, fit, focus, reset), handles persistence/drag state, and provides a continuous-input scope that defers normally-immediate commands during input dispatch. It never owns content, layers, or viewport size.
 - **One canonical transform:** `ViewTransform` (`viewport.rs`) is the single implementation of world<->viewport mapping and its exact inverse. Content placement, grid generation, visible-world queries, pointer/input mapping, and camera policy commands all go through it.
 
-Implementation tier policy for script-owned behavior, including the default workspace controller, is defined in [promotion.md](promotion.md): PsychoScript is the default live tier and promotion to native Rust is deliberate and evidence-driven. That model is **not yet applied**: the embedded controller (`scripts/workspace/init.js`) and the minimal native fallback (`view.rs`/`input.rs`) still coexist for workspace wheel policy.
+Implementation tier policy for script-owned behavior, including the default workspace controller, is defined in [promotion.md](promotion.md): PsychoScript is the default live tier and promotion to native Rust is deliberate and evidence-driven. That model is **not yet applied**: the disk-loaded, hot-reloaded controller (`scripts/workspace/init.js`) and the minimal native fallback (`view.rs`/`input.rs`) still coexist for workspace wheel policy.
 
 ## Native structure and runtime wiring
 
@@ -21,9 +21,9 @@ Implementation tier policy for script-owned behavior, including the default work
   - `setup`: `State::attach_waker` (attaches the app waker to the workspace controller and mounted content and remembers it for later content mounts);
   - `poll`: `State::poll(now, tx)`.
 - `State` owns `paths: Paths`, shared runtime `viewport: Rc<Viewport>`, shared native camera service `camera: Rc<CameraHandle>`, host-owned `World`, default invisible `workspace: WorkspaceController`, logical `EditorScene`, shared `ConfigStore`, log buffer, waker, cached last camera pose (center/zoom from the canonical view transform), and a dirty flag.
-- Construction order in `State::with_paths_and_viewport`: load generic config tolerantly, create the runtime `Viewport`, load persisted camera view state into a `CameraHandle` sharing that viewport, construct the default `WorkspaceController::load` from embedded `scripts/workspace/init.js` (always, even with `paths.tool == None`), create empty `World`, mount one `ContentUnit` only if `paths.tool` is set (construct/top-level, then optional `enter`, `ready`), then create `EditorScene::new(world.id())`.
+- Construction order in `State::with_paths_and_viewport`: load generic config tolerantly, create the runtime `Viewport`, load persisted camera view state into a `CameraHandle` sharing that viewport, construct the default `WorkspaceController::load` from `paths.workspace` (default `scripts/workspace`/`init.js`, loaded from disk at startup with live source polling; always, even with `paths.tool == None`), create empty `World`, mount one `ContentUnit` only if `paths.tool` is set (construct/top-level, then optional `enter`, `ready`), then create `EditorScene::new(world.id())`.
 - Module map:
-  - `paths`: repository-root defaults, env overrides, `--tool` parsing;
+  - `paths`: repository-root defaults, env overrides, `--tool`/`--workspace` parsing;
   - `viewport`: `Viewport` runtime surface geometry, canonical `ViewTransform` + exact inverse, `LayerTransform`, `Rect`;
   - `camera`: low-level `Camera` pose, `CameraHandle` service/controller policy commands, `ViewState`/`ViewStore` persistence;
   - `input`: wheel/magnify zoom-factor math (wheel factor used only by the minimal native fallback) plus drag facades;
@@ -31,7 +31,7 @@ Implementation tier policy for script-owned behavior, including the default work
   - `world`: `World`, `WorldId`, `EditorScene`, `WorldSpace` convention;
   - `config`: generic JSON config snapshot and tolerant live file scan;
   - `capabilities`: `@app/camera` and `@app/config` host modules/signals for content, plus controller-only `@app/input`;
-  - `workspace`: default invisible `WorkspaceController` (embedded source, `@app/input` delivery, startup/runtime error logging, config signal forwarding);
+  - `workspace`: default invisible `WorkspaceController` (disk-loaded source from `paths.workspace`, source polling/live reload swapping VM/listener, `@app/input` delivery, startup/directory/reload/runtime error logging, config signal forwarding);
   - `content`: mounted `ContentUnit`, source polling/hot reload, error cards, M1 lifecycle subset;
   - `view`: native Rune view, viewport sizing, layer/input wiring, raw wheel payload + minimal native fallback;
   - `lib`: `State`, `spec`, `poll`.
@@ -40,7 +40,7 @@ Implementation tier policy for script-owned behavior, including the default work
   2. With content mounted: `ContentUnit::poll_script(now, tx)` reconciles framework-initiated reloads (e.g. error-card Reload), then calls `Script::poll(now, tx)` for due tasks/timers.
   3. Camera pose changes (input, `@app/camera`, or script timers) mark rendered state dirty even with no content mounted.
   4. Scan the config file; a new valid document updates the snapshot, fires `config-changed` into the workspace controller (skipped without a listener, so no VM entry for the default controller) and into mounted content, and marks changed.
-  5. Poll content sources; a successful reload marks changed. The embedded workspace controller is not hot-reloaded.
+  5. Poll host-owned script source watchers for the disk-loaded workspace controller and mounted content (reload only when `Sources` actually changed). A distinct controller snapshot compiles and swaps the VM/top-level listener live while preserving camera pose/state/view; a failed compile/swap logs `workspace controller reload failed for <dir>: ...` and keeps the last-good VM live without retrying until a distinct edit. Successful controller or content reloads mark changed; in-memory controllers constructed from explicit sources are a no-op here.
   6. Request a light 200 ms periodic wake (`content::WATCH_INTERVAL`) through `tx.wake_after` so a real window notices file edits while idle. Idle polls do not enter either VM.
   - With no tool mounted, `World` stays empty and no content VM exists, but the host still polls the invisible workspace controller, keeps the config snapshot current, and arms the same periodic wake.
 
@@ -56,13 +56,14 @@ Implementation tier policy for script-owned behavior, including the default work
 With no tool mounted (`Paths::tool == None`), or after content is unmounted:
 
 - `World` stays empty; no `ContentUnit` or content VM is created.
-- One default invisible workspace-controller VM exists separately in `State::workspace` (never stored in `World`, `with_ui(false)`, no render/lifecycle exports). It owns default wheel input policy and never emits a layer or element.
+- One default invisible workspace-controller VM exists separately in `State::workspace` (never stored in `World`, `with_ui(false)`, no render/lifecycle/hot-state exports or error card). It is disk-loaded from `paths.workspace` (default `scripts/workspace/init.js`), source-polled/hot-reloaded live, owns default wheel input policy, and never emits a layer or element.
 - The view tree contains **exactly three keyed layers**:
   1. `editor.viewport` — clipped full-window viewport and native camera input target;
   2. `editor.background` — screen-space background fill;
   3. `editor.grid` — host-native adaptive world-space grid.
 - There are no text elements, labels, accessible names, focusable controls, panels, toolbars, HUD, minimaps, inspectors, menus, overlays, presets, content placeholders, or `editor.content` layer.
-- If the workspace controller fails to compile/start or a listener throws before changing the camera, the error is logged (`workspace controller failed to start: ...` on startup, runtime error via `on_log`), the view stays exactly three native layers (no error card for the controller), and the minimal native wheel fallback keeps input usable. If a listener already changed the camera before throwing, the fallback is skipped so the action is not applied twice.
+- A successful controller source reload swaps the VM/top-level listener live and preserves camera pose, persisted view state, and the native view; it has no lifecycle/hot-state calls and emits no error card. A reload compile/swap failure logs `workspace controller reload failed for <dir>: ...` and keeps the last-good VM/listener/policy live; the bad snapshot is recorded and not retried until a distinct source edit. An unreadable source directory logs once and keeps the old VM, and idle unchanged polls do not enter the controller VM.
+- If the workspace controller's source directory is missing/unreadable at startup or initial compile/start fails, the directory read error is logged when applicable plus `workspace controller failed to start: ...`, `is_live()` is false, and a runtime listener throw is logged via `on_log` with `dispatch_input` reporting false. The view stays exactly three native layers (no error card for the controller) and the minimal native wheel fallback keeps input usable; a later readable valid source can recover live during source polling. The fallback runs only when dispatch failed and the camera pose is unchanged, so a listener that changed the camera before throwing is not double-applied.
 - Window resizing updates the runtime `Viewport` surface size and all three native layer sizes only; it never changes camera pose and is never persisted as view state.
 
 Constants `VIEWPORT_KEY`, `BACKGROUND_KEY`, `GRID_KEY`, and `CONTENT_KEY` are defined in `view.rs`.

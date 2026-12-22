@@ -8,14 +8,15 @@ Status of the thin Rune host experiment on `exp/thin-host`. Checked items are im
 - [x] Host camera service: state, transforms, zoom-at-cursor, magnify zoom, primary drag pan, fit/focus/reset, clamping, immediate transform, plain-file view persistence; continuous-input scope so script camera commands coalesce during input.
 - [x] Adaptive world-aligned grid drawn in screen space; camera-independent screen-space background.
 - [x] Host-owned `World` record referenced by `EditorScene` (not a node); `WorldSpace` as coordinate convention only.
-- [x] Default invisible workspace-controller PsychoScript VM (`scripts/workspace/init.js`, embedded at build time, separate from `World`, no render/lifecycle/hot reload): owns wheel policy (plain vertical wheel zooms at cursor with a symmetric exponential factor so equal opposite deltas cancel; trackpad/touch/precise scroll, Shift/Alt, horizontal-dominant scroll pan), raw `@app/input` signal, controller-only capability boundary, logged failures, and minimal native fallback.
+- [x] Default invisible workspace-controller PsychoScript VM (`scripts/workspace/init.js`, loaded from disk from `scripts/workspace`, override `HIPPOCOMPASS_WORKSPACE`/`--workspace`, separate from `World`, `with_ui(false)`, no render/lifecycle/hot-state exports or error card): owns wheel policy (plain vertical wheel zooms at cursor with a symmetric exponential factor so equal opposite deltas cancel; trackpad/touch/precise scroll, Shift/Alt, horizontal-dominant scroll pan), raw `@app/input` signal, controller-only capability boundary, logged failures, and minimal native fallback.
+- [x] Live workspace-controller source polling/hot reload: distinct source edits swap the VM/top-level listener live while preserving camera pose, persisted state, and view; failed compile/swap reloads keep the last-good VM/policy live (bad snapshot not retried until a distinct edit); unreadable directories log once and keep any old VM; startup missing/unreadable/compile failure leaves the controller not live with the native fallback and a later valid source can recover live.
 - [x] Empty-workspace invariant: no tool means `World` empty and no content VM, one default invisible workspace controller VM (never renders), and exactly the three native layers (`editor.viewport`, `editor.background`, `editor.grid`), with no default nodes/panels/overlays/placeholders; controller failure still leaves three usable native layers.
 - [x] Explicit proof content unit in `scripts/proof` (`--tool scripts/proof` or `HIPPOCOMPASS_TOOL`), with world content keys, native spin loop, press counter, config label/accent/spin, and hot state.
-- [x] Host source polling hot reload with `saveHotState`/`loadHotState`, rerun of `enter`/`ready`, syntax-error retention and recovery, error-card Reload reconciliation, screen-space error cards, and `editor.content` lazy layer.
+- [x] Host source polling hot reload for mounted content with `saveHotState`/`loadHotState`, rerun of `enter`/`ready`, syntax-error retention and recovery, error-card Reload reconciliation, screen-space error cards, and `editor.content` lazy layer; the disk-loaded workspace controller reloads live from source without lifecycle/hot-state hooks or error card.
 - [x] Generic live config file reload (`config.json`, `HIPPOCOMPASS_CONFIG`) with last-good fallback; `@app/config` read-only `get()` + `changed` signal.
 - [x] Narrow `@app/camera` capability: `get`, `panBy`, `zoomAt`, `focusBounds`, `focusPoint`, `reset`.
 - [x] M1 lifecycle subset: construct/top-level, optional `saveHotState`/`loadHotState`, host-invoked optional `enter`/`ready` via `Script::query`, per-frame `Script::poll`, `exit` on unmount/shutdown; missing hooks are quiet no-ops.
-- [x] In-process test coverage (`cargo test -p hippocompass-host`) plus Rune headless verification workflow (`--tree`, `--snap`, `--script`).
+- [x] In-process test coverage (`cargo test -p hippocompass-host`), Rune headless verification workflow (`--tree`, `--snap`, `--script`), and isolated prebuilt-host fast checks (`scripts/dev/fast-content-check.py`: content and workspace-controller scenarios with a temp controller copy, never invoking Cargo).
 - [x] M1 documentation (`README.md`, `AGENTS.md`, `docs/`).
 
 ## Proposed next increment (not implemented): generic node/unit tree in `World`
@@ -31,7 +32,7 @@ This is a design candidate only; no generic node/unit code exists yet.
 
 ## Design/process model (not yet applied)
 
-- [Promotion model](promotion.md): PsychoScript is the default live implementation tier; promotion to native Rust is deliberate and evidence-driven, keeps one active implementation at a time, and retires/archives the replaced script rather than keeping a duplicate fallback. **Not yet applied:** the workspace wheel policy still uses the embedded `scripts/workspace/init.js` controller plus the minimal native fallback (`view.rs`/`input.rs`) with the duplicated exponential wheel factor and parity tests.
+- [Promotion model](promotion.md): PsychoScript is the default live implementation tier; promotion to native Rust is deliberate and evidence-driven, keeps one active implementation at a time, and retires/archives the replaced script rather than keeping a duplicate fallback. **Not yet applied:** the workspace wheel policy still uses the disk-loaded, hot-reloaded `scripts/workspace/init.js` controller plus the minimal native fallback (`view.rs`/`input.rs`) with the duplicated exponential wheel factor and parity tests.
 
 ## Deferred / next ideas
 

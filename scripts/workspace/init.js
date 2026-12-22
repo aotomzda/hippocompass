@@ -1,8 +1,9 @@
-// Hippocompass default workspace controller (embedded at build time; invisible, non-rendering).
+// Hippocompass default workspace controller (loaded from disk; invisible, non-rendering).
 //
 // This VM is separate from World/content units: it never renders an element or layer, has no
-// render/lifecycle exports, and is not hot-reloaded. It owns the default workspace wheel input
-// policy and talks to the native camera only through the narrow @app/camera capability.
+// render/lifecycle/hot-state exports, and is source-polled/hot-reloaded live when its source
+// directory changes. It owns the default workspace wheel input policy and talks to the native
+// camera only through the narrow @app/camera capability.
 const camera = require("@app/camera");
 const input = require("@app/input");
 

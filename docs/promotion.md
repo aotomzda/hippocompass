@@ -4,7 +4,7 @@ This is a project design/process model, not a description of completed cleanup. 
 
 ## Default live tier: PsychoScript
 
-PsychoScript is the real production and default live implementation tier for script-owned Hippocompass behavior, content, and policy. Mounted or embedded scripts are the production implementation, not prototypes or stand-ins for a future Rust rewrite; there is no separate dev-versus-release implementation split. Native Rust is reserved for host infrastructure and for mechanisms deliberately promoted under this model.
+PsychoScript is the real production and default live implementation tier for script-owned Hippocompass behavior, content, and policy. Mounted content scripts and disk-loaded, hot-reloaded workspace-controller scripts are the production implementation, not prototypes or stand-ins for a future Rust rewrite; there is no separate dev-versus-release implementation split. Native Rust is reserved for host infrastructure and for mechanisms deliberately promoted under this model.
 
 ## Promotion to native Rust
 
@@ -43,7 +43,7 @@ Archived examples are kept for reference and, where useful, tests or regression 
 
 This model is **not yet applied**. The default workspace wheel policy still uses both:
 
-- the embedded `scripts/workspace/init.js` `WorkspaceController` (embedded at build time, not hot-reloaded), and
+- the disk-loaded, hot-reloaded `scripts/workspace/init.js` `WorkspaceController` (loaded from `scripts/workspace` at startup; override `HIPPOCOMPASS_WORKSPACE`/`--workspace`; source-polled and hot-reloaded live with no render/lifecycle/hot-state exports), and
 - the minimal native fallback in `crates/host/src/view.rs` / `crates/host/src/input.rs`, with the same wheel policy, a duplicated exponential wheel factor, and parity tests.
 
 That coexistence is a known pre-promotion state, not a completed promotion. No promotion or no-duplicate cleanup is claimed to be implemented; this document does not change code or scripts to apply the model.
