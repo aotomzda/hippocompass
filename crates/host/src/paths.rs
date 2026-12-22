@@ -15,7 +15,8 @@
 //! Command-line extra arguments (unrecognized Rune flags, via `rune::extra_args()`) may also
 //! select the tool directory with `--tool DIR` or `--tool=DIR`; an explicit CLI value takes
 //! precedence over `HIPPOCOMPASS_TOOL`. With no tool selected the host mounts no content VM
-//! and renders the empty native workspace.
+//! (only the default invisible embedded workspace controller exists) and renders the native
+//! three-layer workspace.
 
 use std::env;
 use std::path::{Path, PathBuf};

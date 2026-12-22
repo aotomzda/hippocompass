@@ -1,7 +1,8 @@
 //! Native Rune view for the Hippocompass workspace.
 //!
-//! With no tool mounted, the tree contains exactly three structural layers, with no text,
-//! panels, toolbars, HUD, overlays, menus, or placeholder widgets:
+//! With no tool mounted, the tree contains exactly three structural layers, with no content
+//! VM, content layer, text, panels, toolbars, HUD, overlays, menus, or placeholder widgets
+//! (the default workspace controller VM is invisible and never emits UI):
 //!
 //! - `editor.viewport`: clipped full-window viewport and native camera input target
 //! - `editor.background`: screen-space, camera-independent background fill
@@ -10,6 +11,12 @@
 //! The viewport surface geometry (`Rc<Viewport>`) is set from the window size on every view
 //! build; the camera service supplies a canonical `ViewTransform` over that viewport, which
 //! grid generation, visible bounds, input, and content placement all share.
+//!
+//! Wheel input is delivered as a raw payload to the default workspace controller's
+//! `@app/input` signal under a camera continuous-input scope (so script camera commands are
+//! coalesced for persistence). If the controller is absent, failed, or does not handle the
+//! event, a minimal native fallback applies the same default wheel policy using direct camera
+//! commands. Drag and magnify remain native handlers.
 //!
 //! When a content unit is mounted in `World`, its cached script surface is added
 //! above the grid (and inside the clipped viewport) in a host-owned `editor.content` layer
@@ -20,6 +27,8 @@
 //! a render-time throw) stay in screen space instead of receiving the world camera transform,
 //! so they remain fully visible at any camera center/zoom.
 
+use std::rc::Rc;
+
 use rune::tok;
 use rune::{
     Anim, Cx, Drag, El, GesturePhase, MagnifyEvent, Phase, Spring, Transition, Tx, WheelEvent,
@@ -27,8 +36,9 @@ use rune::{
 };
 
 use crate::State;
+use crate::camera::CameraHandle;
 use crate::grid::grid_shape;
-use crate::input::wheel_is_zoom;
+use crate::input::wheel_zoom_factor;
 
 /// Stable key of the clipped full-window viewport.
 pub const VIEWPORT_KEY: &str = "editor.viewport";
@@ -121,17 +131,80 @@ fn on_drag(state: &mut State, drag: &mut Drag, tx: &mut Tx) {
 }
 
 fn on_wheel(state: &mut State, event: WheelEvent, tx: &mut Tx) -> bool {
-    let zoom_modifier = wheel_is_zoom(&event.mods, event.touch);
-    let changed = state
-        .camera
-        .apply_wheel(event.dx, event.dy, zoom_modifier, [event.x, event.y]);
-    if changed {
+    let camera = Rc::clone(&state.camera);
+    let before = camera.view_state();
+    let payload = wheel_input_payload(&event);
+    let workspace = &state.workspace;
+    let handled = camera.with_continuous_input(|| workspace.dispatch_input(&payload));
+    if !handled {
+        camera.with_continuous_input(|| fallback_wheel(&camera, &event));
+    }
+    if camera.view_state() != before {
         tx.instant();
     }
     if event.phase == GesturePhase::Ended {
-        state.camera.flush();
+        camera.flush();
     }
     true
+}
+
+/// Raw wheel payload delivered to the workspace controller's `@app/input` signal. Numeric
+/// fields are sanitized to finite JSON numbers.
+fn wheel_input_payload(event: &WheelEvent) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "wheel",
+        "x": finite(event.x),
+        "y": finite(event.y),
+        "dx": finite(event.dx),
+        "dy": finite(event.dy),
+        "mods": {
+            "shift": event.mods.shift,
+            "alt": event.mods.alt,
+            "ctrl": event.mods.ctrl,
+            "cmd": event.mods.cmd,
+            "logo": event.mods.logo,
+        },
+        "touch": event.touch,
+        "precise": event.precise,
+        "notch": event.notch,
+        "phase": match event.phase {
+            GesturePhase::Began => "began",
+            GesturePhase::Moved => "moved",
+            GesturePhase::Ended => "ended",
+        },
+        "cancelled": event.cancelled,
+        "momentum": event.momentum,
+    })
+}
+
+/// Minimal native fallback wheel policy used only when the default workspace controller is
+/// absent/failed or does not handle the event: pan for touch/precise, Shift/Alt, or
+/// horizontal-dominant deltas; otherwise zoom at the cursor with the default factor.
+/// Callers run this inside `CameraHandle::with_continuous_input`.
+fn fallback_wheel(camera: &CameraHandle, event: &WheelEvent) -> bool {
+    if event.cancelled {
+        return false;
+    }
+    let dx = finite(event.dx);
+    let dy = finite(event.dy);
+    if dx == 0.0 && dy == 0.0 {
+        return false;
+    }
+    let pan =
+        event.touch || event.precise || event.mods.shift || event.mods.alt || dx.abs() > dy.abs();
+    if pan {
+        camera.pan_by_screen_delta(dx, dy)
+    } else {
+        let factor = wheel_zoom_factor(dy);
+        if factor == 1.0 {
+            return false;
+        }
+        camera.zoom_at_screen([finite(event.x), finite(event.y)], factor)
+    }
+}
+
+fn finite(value: f32) -> f32 {
+    if value.is_finite() { value } else { 0.0 }
 }
 
 fn on_magnify(state: &mut State, event: MagnifyEvent, tx: &mut Tx) -> bool {
@@ -142,4 +215,67 @@ fn on_magnify(state: &mut State, event: MagnifyEvent, tx: &mut Tx) -> bool {
         state.camera.flush();
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{GesturePhase, Mods, WheelEvent};
+
+    #[test]
+    fn wheel_input_payload_has_raw_fields_and_finite_numbers() {
+        let mods = Mods {
+            shift: true,
+            alt: true,
+            ctrl: true,
+            cmd: true,
+            logo: true,
+        };
+        let event = WheelEvent::new(12.5, -8.25)
+            .at(300.25, 200.75)
+            .mods(mods)
+            .touch(true)
+            .precise(true)
+            .notch(true)
+            .phase(GesturePhase::Began)
+            .cancelled(true)
+            .momentum(true);
+        let payload = wheel_input_payload(&event);
+        assert_eq!(
+            payload,
+            serde_json::json!({
+                "kind": "wheel",
+                "x": 300.25,
+                "y": 200.75,
+                "dx": 12.5,
+                "dy": -8.25,
+                "mods": {
+                    "shift": true,
+                    "alt": true,
+                    "ctrl": true,
+                    "cmd": true,
+                    "logo": true,
+                },
+                "touch": true,
+                "precise": true,
+                "notch": true,
+                "phase": "began",
+                "cancelled": true,
+                "momentum": true,
+            })
+        );
+        for (phase, name) in [
+            (GesturePhase::Began, "began"),
+            (GesturePhase::Moved, "moved"),
+            (GesturePhase::Ended, "ended"),
+        ] {
+            let event = WheelEvent::new(0.0, 0.0).phase(phase);
+            assert_eq!(wheel_input_payload(&event)["phase"], name);
+        }
+        let weird = WheelEvent::new(f32::NAN, f32::INFINITY).at(f32::NEG_INFINITY, f32::NAN);
+        let payload = wheel_input_payload(&weird);
+        for key in ["x", "y", "dx", "dy"] {
+            assert_eq!(payload[key].as_f64(), Some(0.0), "{key} sanitized");
+        }
+    }
 }

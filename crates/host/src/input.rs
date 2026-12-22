@@ -1,35 +1,24 @@
-//! Pure input classification/factor math shared by the native Rune handlers and unit tests.
+//! Pure zoom-factor math shared by the script fallback/native input and unit tests, plus drag
+//! facades over the camera service.
 //!
-//! This module classifies plain wheel vs Ctrl/Cmd zoom (unless Alt/Option is held or the delta
-//! is a touch pan) and converts wheel/magnify deltas into zoom factors. Camera pan/zoom policy
-//! and viewport-delta math live in the camera service/controller (`camera.rs`) using the
-//! canonical `ViewTransform`; the drag facades below mirror the native view's drag lifecycle.
-
-use rune::Mods;
+//! Workspace wheel policy lives in the default workspace controller (`scripts/workspace/init.js`)
+//! and its minimal native fallback in `view.rs`. Camera pan/zoom and viewport-delta math live
+//! in the camera service/controller (`camera.rs`) using the canonical `ViewTransform`.
 
 use crate::camera::CameraHandle;
 
-/// Wheel points that correspond to a 100% zoom change for Ctrl/Cmd + wheel.
+/// Wheel points that correspond to a 100% zoom change in the default wheel factor.
 pub const WHEEL_ZOOM_POINTS_PER_UNIT: f32 = 200.0;
 /// Smallest multiplier accepted from a wheel delta.
 pub const WHEEL_ZOOM_FACTOR_MIN: f32 = 0.05;
 /// Largest multiplier accepted from a wheel delta.
 pub const WHEEL_ZOOM_FACTOR_MAX: f32 = 20.0;
 
-/// Whether a wheel event should zoom at the pointer rather than pan.
+/// Convert a wheel vertical delta into a zoom multiplier: `(1 + dy / 200).clamp(0.05, 20)`.
 ///
-/// Matches Rune's canvas convention and native wheel routing: Ctrl/Cmd + wheel zooms only for
-/// non-touch wheel input with Alt/Option not held. Alt-modified Ctrl/Cmd wheel arrives as a
-/// plain `WheelEvent` on native hosts (Rune excludes Alt from synthetic pinch), and touchscreen
-/// two-finger pans stay pans even if Ctrl/Cmd happens to be held.
-pub fn wheel_is_zoom(mods: &Mods, touch: bool) -> bool {
-    !touch && (mods.cmd || mods.ctrl) && !mods.alt
-}
-
-/// Convert a Ctrl/Cmd + wheel vertical delta into a zoom multiplier.
-///
-/// Positive `dy` (content moves down, wheel turned away from the user) zooms in, matching
-/// Rune's pinch-wheel convention. Non-finite or zero deltas produce `1.0` (no change).
+/// Used only by the minimal native fallback when the workspace controller cannot handle input
+/// (the default controller implements the same formula in script). Positive `dy` zooms in;
+/// non-finite or zero deltas produce `1.0` (no change).
 pub fn wheel_zoom_factor(dy: f32) -> f32 {
     if !dy.is_finite() {
         return 1.0;

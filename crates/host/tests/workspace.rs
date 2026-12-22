@@ -6,7 +6,6 @@ use hippocompass_host::grid::{
     LINE_WIDTH, MAX_LINES_PER_AXIS, MAX_SCREEN_SPACING, MIN_SCREEN_SPACING, grid_geometry,
     world_step,
 };
-use hippocompass_host::input::wheel_is_zoom;
 use hippocompass_host::view::{BACKGROUND_KEY, GRID_KEY, VIEWPORT_KEY};
 use hippocompass_host::viewport::ViewTransform;
 use hippocompass_host::world::World;
@@ -339,39 +338,74 @@ fn grid_pans_and_zooms_with_camera_and_background_stays_screen_space() {
 }
 
 #[test]
-fn native_wheel_and_magnify_input_drive_camera_and_redraw() {
+fn default_wheel_controller_and_native_magnify_drive_camera_and_redraw() {
     let temp = TempDir::new("wheel");
     let paths = temp.paths();
     let store = ViewStore::new(paths.state.clone());
     let state = State::with_paths(paths);
     let mut rt = Runtime::new(state, view, (960.0, 640.0), Env::new(true, 1.0));
     rt.frame(0.0);
+    let calls_before = rt.state.workspace.vm_calls();
 
-    // Plain wheel pans: event delta (0, -40) moves content up, so camera center y increases.
+    // Plain vertical wheel zooms at the cursor through the default script controller.
     let commits = rt.stats.commits;
-    rt.wheel_event(WheelEvent::new(0.0, -40.0).at(480.0, 320.0));
-    rt.frame(1.0 / 60.0);
-    let transform = rt.state.camera.view_transform();
-    let center = transform.center();
-    assert_close(center[0], 0.0, 1e-4, "plain wheel leaves x");
-    assert_close(center[1], 40.0, 1e-4, "plain wheel pans y");
-    assert_eq!(transform.zoom(), 1.0);
-    assert!(rt.stats.commits > commits, "wheel pan commits/redraws");
-    assert_close(store.load().center_y, 40.0, 1e-4, "wheel pan persisted");
-
-    // Horizontal wheel pans horizontally.
-    rt.wheel_event(WheelEvent::new(24.0, 0.0).at(480.0, 320.0));
-    rt.frame(1.0 / 60.0);
-    assert_close(
-        rt.state.camera.center()[0],
-        -24.0,
-        1e-4,
-        "plain wheel pans x",
-    );
-
-    // Cmd/Ctrl + wheel zooms at the cursor with anchor invariance.
-    let before = rt.state.camera.view_transform();
     let cursor = [640.0, 220.0];
+    let before = rt.state.camera.view_transform();
+    let world_before = before.viewport_to_world(cursor);
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]));
+    rt.frame(1.0 / 60.0);
+    let after = rt.state.camera.view_transform();
+    assert_close(
+        after.zoom(),
+        before.zoom() * 1.2,
+        1e-4,
+        "plain wheel zoom factor",
+    );
+    let world_after = after.viewport_to_world(cursor);
+    assert_close(
+        world_after[0],
+        world_before[0],
+        1e-2,
+        "plain wheel anchor x",
+    );
+    assert_close(
+        world_after[1],
+        world_before[1],
+        1e-2,
+        "plain wheel anchor y",
+    );
+    assert!(rt.stats.commits > commits, "wheel zoom commits/redraws");
+    assert_eq!(
+        rt.state.workspace.vm_calls(),
+        calls_before + 1,
+        "wheel event enters the workspace controller VM once"
+    );
+    assert_close(
+        store.load().zoom,
+        after.zoom(),
+        1e-4,
+        "wheel zoom persisted on frame",
+    );
+    assert!(!rt.state.camera.has_pending_persist());
+
+    // Negative dy zooms out at the cursor.
+    let before = rt.state.camera.view_transform();
+    let world_before = before.viewport_to_world(cursor);
+    rt.wheel_event(WheelEvent::new(0.0, -40.0).at(cursor[0], cursor[1]));
+    rt.frame(1.0 / 60.0);
+    let after = rt.state.camera.view_transform();
+    assert_close(
+        after.zoom(),
+        before.zoom() * 0.8,
+        1e-4,
+        "plain wheel zoom out factor",
+    );
+    let world_after = after.viewport_to_world(cursor);
+    assert_close(world_after[0], world_before[0], 1e-2, "zoom out anchor x");
+    assert_close(world_after[1], world_before[1], 1e-2, "zoom out anchor y");
+
+    // Cmd/Ctrl plain wheel still zooms at the pointer (same default policy).
+    let before = rt.state.camera.view_transform();
     let world_before = before.viewport_to_world(cursor);
     rt.wheel_event(
         WheelEvent::new(0.0, 40.0)
@@ -390,17 +424,12 @@ fn native_wheel_and_magnify_input_drive_camera_and_redraw() {
     assert_close(world_after[0], world_before[0], 1e-2, "cmd-wheel anchor x");
     assert_close(world_after[1], world_before[1], 1e-2, "cmd-wheel anchor y");
 
-    // Ctrl + wheel (Mods::ctrl) behaves the same.
     let before = rt.state.camera.view_transform();
     let world_before = before.viewport_to_world(cursor);
-    let ctrl = Mods {
-        ctrl: true,
-        ..Mods::NONE
-    };
     rt.wheel_event(
         WheelEvent::new(0.0, 40.0)
             .at(cursor[0], cursor[1])
-            .mods(ctrl),
+            .mods(Mods::CTRL),
     );
     rt.frame(1.0 / 60.0);
     let after = rt.state.camera.view_transform();
@@ -413,8 +442,74 @@ fn native_wheel_and_magnify_input_drive_camera_and_redraw() {
     let world_after = after.viewport_to_world(cursor);
     assert_close(world_after[0], world_before[0], 1e-2, "ctrl-wheel anchor x");
     assert_close(world_after[1], world_before[1], 1e-2, "ctrl-wheel anchor y");
+    assert_eq!(
+        rt.state.workspace.vm_calls(),
+        calls_before + 4,
+        "each wheel event enters the controller once"
+    );
 
-    // Trackpad/touch pinch reaches on_magnify and zooms at the pointer.
+    // Shift/Alt wheel pans instead of zooming.
+    let before = rt.state.camera.view_transform();
+    rt.wheel_event(
+        WheelEvent::new(0.0, -40.0)
+            .at(480.0, 320.0)
+            .mods(Mods::SHIFT),
+    );
+    rt.frame(1.0 / 60.0);
+    let after = rt.state.camera.view_transform();
+    assert_eq!(after.zoom(), before.zoom(), "shift wheel keeps zoom");
+    assert_close(
+        after.center()[0],
+        before.center()[0],
+        1e-4,
+        "shift wheel keeps x",
+    );
+    assert_close(
+        after.center()[1],
+        before.center()[1] + 40.0 / before.zoom(),
+        1e-3,
+        "shift wheel pans y",
+    );
+    assert_close(
+        store.load().center_y,
+        after.center()[1],
+        1e-4,
+        "shift wheel pan persisted",
+    );
+
+    // Trackpad/touch and precise scroll pan.
+    let before = rt.state.camera.view_transform();
+    rt.wheel_event(WheelEvent::new(0.0, -20.0).at(480.0, 320.0).touch(true));
+    rt.frame(1.0 / 60.0);
+    let after = rt.state.camera.view_transform();
+    assert_eq!(after.zoom(), before.zoom(), "touch wheel keeps zoom");
+    assert_close(
+        after.center()[1],
+        before.center()[1] + 20.0 / before.zoom(),
+        1e-3,
+        "touch wheel pans y",
+    );
+
+    let before = rt.state.camera.view_transform();
+    rt.wheel_event(WheelEvent::new(12.0, -8.0).at(480.0, 320.0).precise(true));
+    rt.frame(1.0 / 60.0);
+    let after = rt.state.camera.view_transform();
+    assert_eq!(after.zoom(), before.zoom(), "precise wheel keeps zoom");
+    assert_close(
+        after.center()[0],
+        before.center()[0] - 12.0 / before.zoom(),
+        1e-3,
+        "precise wheel pans x",
+    );
+    assert_close(
+        after.center()[1],
+        before.center()[1] + 8.0 / before.zoom(),
+        1e-3,
+        "precise wheel pans y",
+    );
+
+    // Trackpad/touch pinch reaches on_magnify (native, not the controller) and zooms at the pointer.
+    let controller_calls = rt.state.workspace.vm_calls();
     let before = rt.state.camera.view_transform();
     let cursor = [300.0, 420.0];
     let world_before = before.viewport_to_world(cursor);
@@ -444,8 +539,13 @@ fn native_wheel_and_magnify_input_drive_camera_and_redraw() {
     let world_after = after.viewport_to_world(cursor);
     assert_close(world_after[0], world_before[0], 1e-2, "magnify anchor x");
     assert_close(world_after[1], world_before[1], 1e-2, "magnify anchor y");
+    assert_eq!(
+        rt.state.workspace.vm_calls(),
+        controller_calls,
+        "magnify remains native input outside the controller"
+    );
 
-    // Native input never adds visible UI elements.
+    // Native input never adds visible UI elements and the controller never renders.
     assert_eq!(rt.elements().len(), 3);
     assert_eq!(
         rt.elements()
@@ -457,7 +557,7 @@ fn native_wheel_and_magnify_input_drive_camera_and_redraw() {
 }
 
 #[test]
-fn wheel_modifier_and_touch_classification_controls_zoom_vs_pan() {
+fn wheel_policy_modifiers_and_gesture_behavior() {
     let ctrl = Mods {
         ctrl: true,
         ..Mods::NONE
@@ -472,12 +572,6 @@ fn wheel_modifier_and_touch_classification_controls_zoom_vs_pan() {
         alt: true,
         ..Mods::NONE
     };
-    assert!(wheel_is_zoom(&Mods::CMD, false));
-    assert!(wheel_is_zoom(&ctrl, false));
-    assert!(!wheel_is_zoom(&ctrl_alt, false));
-    assert!(!wheel_is_zoom(&cmd_alt, false));
-    assert!(!wheel_is_zoom(&Mods::CMD, true));
-    assert!(!wheel_is_zoom(&ctrl, true));
 
     let temp = TempDir::new("wheel-mods");
     let paths = temp.paths();
@@ -486,24 +580,45 @@ fn wheel_modifier_and_touch_classification_controls_zoom_vs_pan() {
     let mut rt = Runtime::new(state, view, (960.0, 640.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    // Ctrl+Alt + wheel pans (Alt excludes synthetic pinch in Rune's native wheel routing).
+    // Shift + wheel pans.
+    rt.wheel_event(
+        WheelEvent::new(30.0, -50.0)
+            .at(480.0, 320.0)
+            .mods(Mods::SHIFT),
+    );
+    rt.frame(1.0 / 60.0);
+    let transform = rt.state.camera.view_transform();
+    let center = transform.center();
+    assert_eq!(transform.zoom(), 1.0, "Shift wheel must not zoom");
+    assert_close(center[0], -30.0, 1e-4, "Shift wheel pan x");
+    assert_close(center[1], 50.0, 1e-4, "Shift wheel pan y");
+
+    // Alt + wheel pans as well.
+    rt.wheel_event(WheelEvent::new(0.0, 20.0).at(480.0, 320.0).mods(Mods::ALT));
+    rt.frame(1.0 / 60.0);
+    let transform = rt.state.camera.view_transform();
+    let center = transform.center();
+    assert_eq!(transform.zoom(), 1.0, "Alt wheel must not zoom");
+    assert_close(center[0], -30.0, 1e-4, "Alt wheel leaves x");
+    assert_close(center[1], 30.0, 1e-4, "Alt wheel pans y");
+
+    // Ctrl/Cmd + Alt + wheel pans (Alt wins over Ctrl/Cmd).
     rt.wheel_event(WheelEvent::new(30.0, -50.0).at(480.0, 320.0).mods(ctrl_alt));
     rt.frame(1.0 / 60.0);
     let transform = rt.state.camera.view_transform();
     let center = transform.center();
     assert_eq!(transform.zoom(), 1.0, "Ctrl+Alt wheel must not zoom");
-    assert_close(center[0], -30.0, 1e-4, "Ctrl+Alt wheel pans x");
-    assert_close(center[1], 50.0, 1e-4, "Ctrl+Alt wheel pans y");
-    assert_close(store.load().center_x, -30.0, 1e-4, "Ctrl+Alt pan persisted");
+    assert_close(center[0], -60.0, 1e-4, "Ctrl+Alt wheel pans x");
+    assert_close(center[1], 80.0, 1e-4, "Ctrl+Alt wheel pans y");
+    assert_close(store.load().center_x, -60.0, 1e-4, "Ctrl+Alt pan persisted");
 
-    // Cmd+Alt + wheel pans as well.
     rt.wheel_event(WheelEvent::new(0.0, 20.0).at(480.0, 320.0).mods(cmd_alt));
     rt.frame(1.0 / 60.0);
     let transform = rt.state.camera.view_transform();
     let center = transform.center();
     assert_eq!(transform.zoom(), 1.0, "Cmd+Alt wheel must not zoom");
-    assert_close(center[0], -30.0, 1e-4, "Cmd+Alt wheel leaves x");
-    assert_close(center[1], 30.0, 1e-4, "Cmd+Alt wheel pans y");
+    assert_close(center[0], -60.0, 1e-4, "Cmd+Alt wheel leaves x");
+    assert_close(center[1], 60.0, 1e-4, "Cmd+Alt wheel pans y");
 
     // Touchscreen two-finger pans stay pans even with Cmd or Ctrl held.
     rt.wheel_event(
@@ -516,8 +631,8 @@ fn wheel_modifier_and_touch_classification_controls_zoom_vs_pan() {
     let transform = rt.state.camera.view_transform();
     let center = transform.center();
     assert_eq!(transform.zoom(), 1.0, "touch pan with Cmd must not zoom");
-    assert_close(center[0], -40.0, 1e-4, "Cmd+touch pan x");
-    assert_close(center[1], 50.0, 1e-4, "Cmd+touch pan y");
+    assert_close(center[0], -70.0, 1e-4, "Cmd+touch pan x");
+    assert_close(center[1], 80.0, 1e-4, "Cmd+touch pan y");
 
     rt.wheel_event(
         WheelEvent::new(0.0, 10.0)
@@ -529,10 +644,44 @@ fn wheel_modifier_and_touch_classification_controls_zoom_vs_pan() {
     let transform = rt.state.camera.view_transform();
     let center = transform.center();
     assert_eq!(transform.zoom(), 1.0, "touch pan with Ctrl must not zoom");
-    assert_close(center[0], -40.0, 1e-4, "Ctrl+touch pan leaves x");
-    assert_close(center[1], 40.0, 1e-4, "Ctrl+touch pan y");
+    assert_close(center[0], -70.0, 1e-4, "Ctrl+touch pan leaves x");
+    assert_close(center[1], 70.0, 1e-4, "Ctrl+touch pan y");
 
-    // Ctrl/Cmd + non-touch wheel still zooms at the pointer.
+    // Precise trackpad scroll pans even when mostly vertical.
+    rt.wheel_event(WheelEvent::new(12.0, -8.0).at(480.0, 320.0).precise(true));
+    rt.frame(1.0 / 60.0);
+    let transform = rt.state.camera.view_transform();
+    let center = transform.center();
+    assert_eq!(transform.zoom(), 1.0, "precise wheel must not zoom");
+    assert_close(center[0], -82.0, 1e-4, "precise pan x");
+    assert_close(center[1], 78.0, 1e-4, "precise pan y");
+
+    // Horizontal-dominant wheel pans.
+    rt.wheel_event(WheelEvent::new(24.0, -10.0).at(480.0, 320.0));
+    rt.frame(1.0 / 60.0);
+    let transform = rt.state.camera.view_transform();
+    let center = transform.center();
+    assert_eq!(transform.zoom(), 1.0, "horizontal wheel must not zoom");
+    assert_close(center[0], -106.0, 1e-4, "horizontal wheel pans x");
+    assert_close(center[1], 88.0, 1e-4, "horizontal wheel pans y");
+
+    // Cancelled and zero-delta wheel events are ignored.
+    let before = rt.state.camera.view_transform();
+    rt.wheel_event(
+        WheelEvent::new(0.0, 40.0)
+            .at(480.0, 320.0)
+            .phase(GesturePhase::Ended)
+            .cancelled(true),
+    );
+    rt.wheel_event(WheelEvent::new(0.0, 0.0).at(480.0, 320.0));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.camera.view_transform(),
+        before,
+        "cancelled and zero-delta wheel events change nothing"
+    );
+
+    // Ctrl/Cmd plain vertical wheel still zooms at the pointer.
     let cursor = [600.0, 240.0];
     let before = rt.state.camera.view_transform();
     let world_before = before.viewport_to_world(cursor);
@@ -549,6 +698,7 @@ fn wheel_modifier_and_touch_classification_controls_zoom_vs_pan() {
     assert_close(world_after[1], world_before[1], 1e-2, "zoom anchor y");
 
     let before = rt.state.camera.view_transform();
+    let world_before = before.viewport_to_world(cursor);
     rt.wheel_event(
         WheelEvent::new(0.0, 40.0)
             .at(cursor[0], cursor[1])
@@ -557,6 +707,10 @@ fn wheel_modifier_and_touch_classification_controls_zoom_vs_pan() {
     rt.frame(1.0 / 60.0);
     let after = rt.state.camera.view_transform();
     assert_close(after.zoom(), before.zoom() * 1.2, 1e-4, "Ctrl+wheel zooms");
+    let world_after = after.viewport_to_world(cursor);
+    assert_close(world_after[0], world_before[0], 1e-2, "ctrl zoom anchor x");
+    assert_close(world_after[1], world_before[1], 1e-2, "ctrl zoom anchor y");
+    assert_eq!(rt.elements().len(), 3);
 }
 
 #[test]
@@ -600,28 +754,90 @@ fn continuous_input_coalesces_view_persistence_and_gesture_end_flushes() {
     assert_close(after_drag.center_y, 5.0, 1e-3, "drag end persists y");
     assert_eq!(after_drag.zoom, 2.0);
 
-    // Several wheel events in one frame coalesce into one final persisted state after the frame.
+    // Several script-driven wheel zoom events queued in one frame are dispatched together and
+    // coalesce into one final persisted state after the frame; each controller @app/camera
+    // command defers during input dispatch and the frame writes once.
     let before_wheel_frame = std::fs::read_to_string(&paths.state).unwrap();
+    let zoom_before_wheel = rt.state.camera.zoom();
     for _ in 0..3 {
         rt.wheel_event(WheelEvent::new(0.0, -10.0).at(480.0, 320.0));
     }
     rt.frame(1.0 / 60.0);
+    let final_wheel_zoom = rt.state.camera.zoom();
     assert_close(
-        rt.state.camera.center()[1],
-        20.0,
-        1e-3,
-        "three wheel pans in one frame",
+        final_wheel_zoom,
+        zoom_before_wheel * 0.95 * 0.95 * 0.95,
+        1e-4,
+        "three wheel zooms in one frame",
     );
-    assert_eq!(
-        store.load().center_y,
-        20.0,
-        "frame flush persists final wheel state"
+    assert_close(
+        store.load().zoom,
+        final_wheel_zoom,
+        1e-4,
+        "frame flush persists final wheel state",
     );
     assert_ne!(
         std::fs::read_to_string(&paths.state).unwrap(),
         before_wheel_frame
     );
     assert!(!rt.state.camera.has_pending_persist());
+    let persisted: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&paths.state).unwrap()).unwrap();
+    assert_eq!(
+        persisted
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![
+            "center".to_owned(),
+            "schema_version".to_owned(),
+            "zoom".to_owned()
+        ],
+        "state JSON shape is unchanged"
+    );
+
+    // A phased wheel gesture ending in Ended persists the final wheel-applied state.
+    let before_end = std::fs::read_to_string(&paths.state).unwrap();
+    let zoom_before_end = rt.state.camera.zoom();
+    rt.wheel_event(
+        WheelEvent::new(0.0, 10.0)
+            .at(480.0, 320.0)
+            .phase(GesturePhase::Began),
+    );
+    rt.wheel_event(
+        WheelEvent::new(0.0, 10.0)
+            .at(480.0, 320.0)
+            .phase(GesturePhase::Moved),
+    );
+    rt.wheel_event(
+        WheelEvent::new(0.0, 0.0)
+            .at(480.0, 320.0)
+            .phase(GesturePhase::Ended),
+    );
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !rt.state.camera.has_pending_persist(),
+        "wheel Ended flushes pending script state"
+    );
+    assert_close(
+        rt.state.camera.zoom(),
+        zoom_before_end * 1.05 * 1.05,
+        1e-4,
+        "phased wheel zoom events apply",
+    );
+    assert_ne!(
+        std::fs::read_to_string(&paths.state).unwrap(),
+        before_end,
+        "wheel Ended persists the coalesced state"
+    );
+    assert_close(
+        store.load().zoom,
+        rt.state.camera.zoom(),
+        1e-4,
+        "gesture end persists final zoom",
+    );
 
     // Phased magnify events coalesce, and gesture end persists the final zoom.
     let zoom_before = rt.state.camera.zoom();
@@ -655,25 +871,20 @@ fn continuous_input_coalesces_view_persistence_and_gesture_end_flushes() {
     );
     assert!(!rt.state.camera.has_pending_persist());
 
-    // A discrete host command after deferred input persists immediately, even before a frame.
-    assert!(
-        rt.state
-            .camera
-            .apply_wheel(0.0, -20.0, false, [480.0, 320.0])
-    );
-    assert!(rt.state.camera.has_pending_persist());
-    let deferred_file = std::fs::read_to_string(&paths.state).unwrap();
+    // A direct discrete camera command outside input persists immediately, even before a frame.
+    let before_direct = std::fs::read_to_string(&paths.state).unwrap();
+    let zoom_before_direct = rt.state.camera.zoom();
     assert!(rt.state.camera.zoom_at_screen([300.0, 200.0], 2.0));
     assert!(!rt.state.camera.has_pending_persist());
     assert_ne!(
         std::fs::read_to_string(&paths.state).unwrap(),
-        deferred_file
+        before_direct
     );
     assert_close(
         store.load().zoom,
-        rt.state.camera.zoom().min(MAX_ZOOM),
+        (zoom_before_direct * 2.0).min(MAX_ZOOM),
         1e-4,
-        "discrete command persists full current state",
+        "discrete command persists full current state immediately",
     );
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.elements().len(), 3);
@@ -735,7 +946,7 @@ fn native_drag_pans_camera_cancels_and_redraws() {
 }
 
 #[test]
-fn host_camera_commands_persist_and_reload_without_script() {
+fn host_camera_commands_persist_and_reload_without_content() {
     let temp = TempDir::new("commands");
     let paths = temp.paths();
     let store = ViewStore::new(paths.state.clone());
@@ -831,9 +1042,14 @@ fn zero_size_viewport_does_not_panic_and_recovers_on_resize() {
     rt.wheel_event(WheelEvent::new(0.0, -20.0).at(320.0, 240.0));
     rt.frame(1.0 / 60.0);
     assert_close(
-        rt.state.camera.center()[1],
-        20.0,
+        rt.state.camera.zoom(),
+        0.9,
         1e-4,
-        "wheel after zero viewport",
+        "plain wheel zoom after zero viewport",
+    );
+    assert_eq!(
+        rt.state.camera.center(),
+        [0.0, 0.0],
+        "center-anchored wheel zoom keeps center"
     );
 }

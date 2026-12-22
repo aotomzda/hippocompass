@@ -9,11 +9,10 @@ use hippocompass_host::camera::{
     Camera, CameraHandle, MAX_ZOOM, MIN_ZOOM, Rect, VIEW_STATE_SCHEMA_VERSION, ViewState, ViewStore,
 };
 use hippocompass_host::input::{
-    drag_begin, drag_end, drag_move, magnify_zoom_factor, wheel_is_zoom, wheel_zoom_factor,
+    drag_begin, drag_end, drag_move, magnify_zoom_factor, wheel_zoom_factor,
 };
 use hippocompass_host::paths::Paths;
 use hippocompass_host::viewport::{ViewTransform, Viewport};
-use rune::Mods;
 
 fn test_handle(width: f32, height: f32) -> Rc<CameraHandle> {
     let viewport = Rc::new(Viewport::new(width, height));
@@ -447,7 +446,7 @@ fn persistence_roundtrip_and_fallbacks() {
     let broken = CameraHandle::from_store(Some(broken_store), Rc::new(Viewport::new(800.0, 600.0)));
     assert!(broken.pan_by_screen_delta(16.0, 0.0));
     assert_eq!(broken.center(), [-16.0, 0.0]);
-    assert!(broken.apply_wheel(0.0, 16.0, false, [0.0, 0.0]));
+    assert!(broken.apply_magnify(0.25, [0.0, 0.0]));
     assert!(broken.has_pending_persist());
     assert!(!broken.flush(), "failed flush reports failure");
     assert!(
@@ -630,35 +629,7 @@ fn view_transform_single_sources_inverse_layer_and_visible_rect() {
 
 #[test]
 fn input_math_and_handle_commands() {
-    // Wheel classification: Ctrl/Cmd zooms; Alt/Option or touch pans.
-    let ctrl = Mods {
-        ctrl: true,
-        ..Mods::NONE
-    };
-    let cmd_alt = Mods {
-        cmd: true,
-        alt: true,
-        ..Mods::NONE
-    };
-    let ctrl_alt = Mods {
-        ctrl: true,
-        alt: true,
-        ..Mods::NONE
-    };
-    assert!(wheel_is_zoom(&Mods::CMD, false));
-    assert!(wheel_is_zoom(&ctrl, false));
-    assert!(!wheel_is_zoom(&Mods::NONE, false));
-    assert!(!wheel_is_zoom(&Mods::SHIFT, false));
-    assert!(!wheel_is_zoom(&ctrl_alt, false), "Ctrl+Alt pans");
-    assert!(!wheel_is_zoom(&cmd_alt, false), "Cmd+Alt pans");
-    assert!(
-        !wheel_is_zoom(&Mods::CMD, true),
-        "touch pan with Cmd stays a pan"
-    );
-    assert!(
-        !wheel_is_zoom(&ctrl, true),
-        "touch pan with Ctrl stays a pan"
-    );
+    // Wheel zoom factor: (1 + dy / 200).clamp(0.05, 20); invalid/zero deltas are 1.
     assert_eq!(wheel_zoom_factor(0.0), 1.0);
     assert_eq!(wheel_zoom_factor(f32::NAN), 1.0);
     assert_eq!(wheel_zoom_factor(f32::INFINITY), 1.0);
@@ -708,18 +679,18 @@ fn input_math_and_handle_commands() {
     let bad_start = handle.begin_drag();
     assert!(bad_start.iter().all(|value| value.is_finite()));
 
-    // Plain wheel pans by the wheel delta; zoom modifier zooms at the cursor.
-    assert!(handle.apply_wheel(0.0, 40.0, false, [0.0, 0.0]));
+    // Discrete pan and zoom-at-cursor commands persist immediately.
+    assert!(handle.pan_by_screen_delta(0.0, 40.0));
     assert_eq!(handle.center(), [10.0, 0.0]);
     assert_eq!(handle.zoom(), 2.0);
 
     let cursor = [650.0, 150.0];
     let world_before = handle.viewport_to_world(cursor);
-    assert!(handle.apply_wheel(0.0, 40.0, true, cursor));
-    assert_close(handle.zoom(), 2.4, 1e-4, "ctrl-wheel zoom");
+    assert!(handle.zoom_at_screen(cursor, 1.2));
+    assert_close(handle.zoom(), 2.4, 1e-4, "zoom_at_screen factor");
     let world_after = handle.viewport_to_world(cursor);
-    assert_close(world_after[0], world_before[0], 1e-3, "ctrl-wheel anchor x");
-    assert_close(world_after[1], world_before[1], 1e-3, "ctrl-wheel anchor y");
+    assert_close(world_after[0], world_before[0], 1e-3, "zoom anchor x");
+    assert_close(world_after[1], world_before[1], 1e-3, "zoom anchor y");
 
     assert!(handle.apply_magnify(0.25, [100.0, 100.0]));
     assert_close(handle.zoom(), 3.0, 1e-4, "magnify zoom");
@@ -754,15 +725,12 @@ fn continuous_input_coalesces_persistence_and_flush_persists() {
     let baseline = std::fs::read_to_string(&paths.state).unwrap();
     assert!(!handle.has_pending_persist());
 
-    // Continuous wheel/magnify changes stay in memory until an explicit flush.
-    assert!(handle.apply_wheel(0.0, 40.0, false, [0.0, 0.0]));
-    assert_eq!(handle.center(), [10.0, 0.0]);
-    assert!(handle.has_pending_persist());
-    assert_eq!(std::fs::read_to_string(&paths.state).unwrap(), baseline);
-    assert!(handle.apply_wheel(0.0, 40.0, true, [650.0, 150.0]));
-    assert!(handle.has_pending_persist());
-    assert_eq!(std::fs::read_to_string(&paths.state).unwrap(), baseline);
+    // Continuous magnify changes stay in memory until an explicit flush.
     assert!(handle.apply_magnify(0.25, [100.0, 100.0]));
+    assert!(handle.has_pending_persist());
+    assert_eq!(std::fs::read_to_string(&paths.state).unwrap(), baseline);
+    assert_close(handle.zoom(), 2.5, 1e-4, "deferred zoom in memory");
+    assert!(handle.apply_magnify(0.2, [650.0, 150.0]));
     assert!(handle.has_pending_persist());
     assert_eq!(std::fs::read_to_string(&paths.state).unwrap(), baseline);
     assert_close(handle.zoom(), 3.0, 1e-4, "deferred zoom in memory");
@@ -816,11 +784,11 @@ fn continuous_input_coalesces_persistence_and_flush_persists() {
     assert_eq!(restored.center_y, start[1]);
 
     // A discrete command flushes pending deferred changes immediately as part of its write.
-    assert!(handle.apply_wheel(25.0, 0.0, false, [0.0, 0.0]));
+    assert!(handle.apply_magnify(0.25, [100.0, 100.0]));
     assert!(handle.has_pending_persist());
-    let pending_center = handle.center();
+    let pending_zoom = handle.zoom();
     let before_reset = std::fs::read_to_string(&paths.state).unwrap();
-    assert_ne!(store.load().center_x, pending_center[0]);
+    assert_ne!(store.load().zoom, pending_zoom);
     assert!(handle.reset());
     assert!(!handle.has_pending_persist());
     assert_ne!(std::fs::read_to_string(&paths.state).unwrap(), before_reset);

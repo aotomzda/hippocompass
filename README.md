@@ -2,11 +2,12 @@
 
 Hippocompass M1 is a **thin, generic native Rune host** for a 2D world-space workspace with an optional mounted **PsychoScript content unit**. It proves:
 
-- an empty workspace renders only native infrastructure and creates no script VM;
+- an empty workspace keeps `World` empty (no content VM) and renders only native infrastructure, while one default invisible workspace-controller PsychoScript VM owns workspace wheel input policy;
 - a native camera service drives pan/zoom-at-cursor/fit/focus/reset, with view state persisted in a plain local JSON file;
-- a screen-space background and adaptive world-aligned grid work without scripts;
+- a screen-space background and adaptive world-aligned grid work without content scripts;
+- a default embedded workspace controller (`scripts/workspace/init.js`) owns wheel policy (plain vertical wheel zooms at the cursor; trackpad/touch scroll, Shift/Alt, or horizontal-dominant scroll pans) with a minimal native fallback if the controller cannot handle input;
 - explicit content mounting, native UI rendering under the camera transform, hot reload with in-memory hot state, syntax-error retention/recovery, and framework error-card reload reconciliation;
-- generic live config reload and narrow host capabilities (`@app/camera`, `@app/config`).
+- generic live config reload and narrow host capabilities (`@app/camera`, `@app/config` for content; controller-only `@app/input`).
 
 Only `scripts/proof` provides proof content. The host and CLI never load a tool implicitly; mounting is always explicit via `--tool`/`HIPPOCOMPASS_TOOL`. (The opt-in dev launcher `packaging/hippocompass-dev-launch` is the one exception: it defaults to `--tool scripts/proof` when that entry exists; see [Launch from the desktop (dev)](#launch-from-the-desktop-dev).) Run commands from the repository root so relative paths such as `scripts/proof` resolve; default config/state paths are rooted at the repository root.
 
@@ -18,7 +19,7 @@ Only `scripts/proof` provides proof content. The host and CLI never load a tool 
 cargo run -p hippocompass-host
 ```
 
-The tree is exactly `editor.viewport` containing `editor.background` and `editor.grid`; there is no script VM, content layer, panel, toolbar, HUD, or overlay.
+The tree is exactly `editor.viewport` containing `editor.background` and `editor.grid`; `World` is empty and there is no content VM, content layer, panel, toolbar, HUD, or overlay. One default invisible workspace-controller VM (`scripts/workspace/init.js`, embedded at build time) owns wheel input policy and never renders.
 
 ### Mount the proof content unit
 
@@ -28,11 +29,11 @@ cargo run -p hippocompass-host -- --tool scripts/proof
 HIPPOCOMPASS_TOOL=scripts/proof cargo run -p hippocompass-host
 ```
 
-`--tool DIR` and `--tool=DIR` are accepted (explicit CLI wins over `HIPPOCOMPASS_TOOL=`; empty env values are ignored). Host/CLI mounting is always explicit; only the opt-in dev desktop wrapper below defaults to proof content when present. Plain wheel pans, Ctrl/Cmd + wheel (without Alt/Option) zooms at the pointer, trackpad magnify/pinch zooms at the pointer, and primary drag pans. The proof card has a **Press proof** button that increments its counter, a native spinning accent tile, and a label configured by `config.json`.
+`--tool DIR` and `--tool=DIR` are accepted (explicit CLI wins over `HIPPOCOMPASS_TOOL=`; empty env values are ignored). Host/CLI mounting is always explicit; only the opt-in dev desktop wrapper below defaults to proof content when present. Plain vertical wheel zooms at the cursor (negative `dy` zooms out, positive zooms in); trackpad/touch or precise scroll, Shift/Alt-modified wheel, and horizontal-dominant wheel pan; Ctrl/Cmd plain vertical wheel still zooms at the pointer; trackpad magnify/pinch zooms at the pointer; primary drag pans. If the workspace controller cannot handle input (compile failure or listener error), a minimal native fallback applies the same default wheel policy so the workspace stays usable. The proof card has a **Press proof** button that increments its counter, a native spinning accent tile, and a label configured by `config.json`.
 
 ### Hot reload
 
-Edit `scripts/proof/init.js` while the host is running. The host polls the source directory on each frame (with a 200 ms periodic wake in a real window) and reloads when its source snapshot changes (script files and `.json` files under the tool directory, excluding `.d.ts`).
+Edit `scripts/proof/init.js` while the host is running. The host polls the source directory on each frame (with a 200 ms periodic wake in a real window) and reloads when its source snapshot changes (script files and `.json` files under the tool directory, excluding `.d.ts`). The default workspace controller is embedded from `scripts/workspace/init.js` at build time and is not hot-reloaded; rebuild to change it.
 
 - The new VM runs top-level code, then `loadHotState(saved)` if the old VM exported `saveHotState`; the host then reruns optional `enter` and `ready` in order. `exit` is not called on reload.
 - Hot state (in the proof, `{ presses }`) and the camera are preserved across successful reloads.
@@ -54,7 +55,7 @@ A valid change updates the label, accent color, and native spin loop immediately
 
 Default location: `state/workspace-view.json` at the repository root (gitignored). It stores only the schema version, camera center, and zoom (`{"schema_version":1,"center":[x,y],"zoom":z}`); viewport size is runtime-only and never persisted. Override with `HIPPOCOMPASS_STATE`.
 
-Discrete camera commands persist immediately; continuous input (wheel, magnify, drag) coalesces writes and flushes at frame/gesture end (drag Up flushes). Writes go through a sibling temp file and rename. A missing state file falls back silently to center `(0, 0)`, zoom `1`; unreadable or invalid state falls back to the same defaults with a stderr notice.
+Discrete camera commands persist immediately; continuous input (wheel through the controller or native fallback, magnify, drag) coalesces writes and flushes at frame/gesture end (drag Up and wheel Ended flush). Camera commands issued through `@app/camera` during wheel input dispatch are coalesced as continuous input; direct `@app/camera` commands outside input persist immediately. Writes go through a sibling temp file and rename. A missing state file falls back silently to center `(0, 0)`, zoom `1`; unreadable or invalid state falls back to the same defaults with a stderr notice.
 
 ## Launch from the desktop (dev)
 
@@ -95,7 +96,7 @@ cargo run -p hippocompass-host -- --tool scripts/proof --snap /tmp/hippocompass.
 # Replay timestamped input events headlessly; can be paired with --tree/--snap
 cargo run -p hippocompass-host -- --tool scripts/proof --script /tmp/hippocompass-events.json --tree /tmp/hippocompass-after.json
 
-# Empty workspace check: only the three native layers
+# Empty workspace check: only the three native layers (invisible controller, no content VM)
 cargo run -p hippocompass-host -- --tree /tmp/empty-tree.json
 ```
 

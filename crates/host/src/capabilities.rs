@@ -1,15 +1,21 @@
-//! Narrow host capabilities exposed to mounted PsychoScript content.
+//! Narrow host capabilities exposed to PsychoScript VMs.
 //!
 //! Setup only registers modules, host signals, and synchronous host functions; it never
 //! runs user lifecycle code or schedules timers. Every VM boot/reload gets fresh bindings
 //! over the shared host camera and config store.
 //!
+//! Content units receive only:
 //! - `@app/camera`: `get()` (narrow plain snapshot from the canonical view transform),
 //!   `panBy(dx, dy)` (screen-point delta), `zoomAt(screenX, screenY, factor)`,
 //!   `focusBounds(x, y, w, h, padding?)`, `focusPoint(x, y, zoom?)`, `reset()`.
 //!   Commands are camera-service policy commands and return a boolean changed flag.
 //! - `@app/config`: `get()` (current JSON snapshot) and the `changed` host signal fired by
 //!   the host on valid config edits. No setters.
+//!
+//! The default workspace controller additionally receives the controller-only module:
+//! - `@app/input`: `events`, a host signal (`workspace-input`) fired by the native view with
+//!   raw viewport input payloads. `Script::fire` skips VM entry/data conversion when no
+//!   listener is connected. Content units never receive this module.
 
 use std::rc::Rc;
 
@@ -24,9 +30,35 @@ pub const CAMERA_MODULE: &str = "@app/camera";
 pub const CONFIG_MODULE: &str = "@app/config";
 /// Host signal fired into mounted content when config.json changes to valid JSON.
 pub const CONFIG_CHANGED_SIGNAL: &str = "config-changed";
+/// Capability module name for raw workspace-controller input events.
+pub const INPUT_MODULE: &str = "@app/input";
+/// Host signal name for raw viewport input delivered to the workspace controller.
+pub const INPUT_SIGNAL: &str = "workspace-input";
 
-/// Register `@app/camera` and `@app/config` for one VM boot.
+/// Register `@app/camera` and `@app/config` for one mounted content VM boot.
 pub(crate) fn register(
+    host: &mut Host<'_>,
+    camera: &Rc<CameraHandle>,
+    config: &Rc<ConfigStore>,
+) -> JsResult<()> {
+    register_camera_and_config(host, camera, config)
+}
+
+/// Register `@app/camera`, `@app/config`, and the controller-only `@app/input` module for one
+/// workspace-controller VM boot. Mounted content units keep the narrower `register` set.
+pub(crate) fn register_workspace(
+    host: &mut Host<'_>,
+    camera: &Rc<CameraHandle>,
+    config: &Rc<ConfigStore>,
+) -> JsResult<()> {
+    register_camera_and_config(host, camera, config)?;
+    let input_signal = host.signal(INPUT_SIGNAL)?;
+    let input_module = build_input_module(host, input_signal);
+    host.register_module(INPUT_MODULE, input_module);
+    Ok(())
+}
+
+fn register_camera_and_config(
     host: &mut Host<'_>,
     camera: &Rc<CameraHandle>,
     config: &Rc<ConfigStore>,
@@ -37,6 +69,13 @@ pub(crate) fn register(
     host.register_module(CAMERA_MODULE, camera_module);
     host.register_module(CONFIG_MODULE, config_module);
     Ok(())
+}
+
+fn build_input_module(host: &mut Host<'_>, events_signal: Val) -> Val {
+    let ctx = host.ctx();
+    let module = ctx.new_object(1);
+    ctx.obj_set_str(module, "events", events_signal);
+    module
 }
 
 fn build_camera_module(host: &mut Host<'_>, camera: Rc<CameraHandle>) -> Val {

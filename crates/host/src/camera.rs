@@ -289,6 +289,9 @@ pub struct CameraHandle {
     dirty: Cell<bool>,
     /// True between drag Down and drag Up; per-frame flushes wait for drag Up.
     drag_active: Cell<bool>,
+    /// Nesting depth of `with_continuous_input` scopes; while > 0 even normally-immediate
+    /// commands defer persistence into `dirty`.
+    continuous_depth: Cell<u32>,
 }
 
 impl CameraHandle {
@@ -300,6 +303,7 @@ impl CameraHandle {
             store,
             dirty: Cell::new(false),
             drag_active: Cell::new(false),
+            continuous_depth: Cell::new(0),
         })
     }
 
@@ -417,13 +421,29 @@ impl CameraHandle {
             change(&mut camera)
         };
         if changed {
-            if immediate {
+            if immediate && self.continuous_depth.get() == 0 {
                 self.persist_now_logged();
             } else if self.store.is_some() {
                 self.dirty.set(true);
             }
         }
         changed
+    }
+
+    /// Run `f` in a continuous-input scope: while active, even normally-immediate camera
+    /// commands (`@app/camera` calls made by a script during input dispatch) defer persistence
+    /// into the coalesced pending flag instead of writing immediately. Nesting is supported.
+    pub(crate) fn with_continuous_input<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct Guard<'a>(&'a Cell<u32>);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get().saturating_sub(1));
+            }
+        }
+        let _guard = Guard(&self.continuous_depth);
+        self.continuous_depth
+            .set(self.continuous_depth.get().saturating_add(1));
+        f()
     }
 
     /// Apply a discrete camera command and persist it immediately.
@@ -593,20 +613,8 @@ impl CameraHandle {
         self.apply(Self::reset_camera)
     }
 
-    /// Plain wheel pans by `(dx, dy)`; Ctrl/Cmd + wheel zooms at `cursor` using
-    /// `input::wheel_zoom_factor(dy)`. Continuous-input changes are deferred until a
-    /// coalesced frame flush or gesture-end flush.
-    pub fn apply_wheel(&self, dx: f32, dy: f32, zoom_modifier: bool, cursor: [f32; 2]) -> bool {
-        if zoom_modifier {
-            let factor = crate::input::wheel_zoom_factor(dy);
-            self.apply_deferred(|camera| self.zoom_camera(camera, cursor, factor))
-        } else {
-            self.apply_deferred(|camera| self.pan_camera(camera, dx, dy))
-        }
-    }
-
-    /// Magnify pinch delta at `cursor`: zooms by `1 + delta`. Persistence is deferred like
-    /// wheel input until a coalesced flush or gesture end.
+    /// Magnify pinch delta at `cursor`: zooms by `1 + delta`. Persistence is deferred
+    /// continuous input until a coalesced flush or gesture end.
     pub fn apply_magnify(&self, delta: f32, cursor: [f32; 2]) -> bool {
         match crate::input::magnify_zoom_factor(delta) {
             Some(factor) => self.apply_deferred(|camera| self.zoom_camera(camera, cursor, factor)),
@@ -657,5 +665,56 @@ impl CameraHandle {
         self.drag_active.set(false);
         self.flush();
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn continuous_input_scope_defers_immediate_commands_until_flush() {
+        let dir =
+            std::env::temp_dir().join(format!("hippocompass-camera-scope-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let state_path = dir.join("workspace-view.json");
+        let store = ViewStore::new(state_path.clone());
+        let viewport = Rc::new(Viewport::new(800.0, 600.0));
+        let handle = CameraHandle::from_store(Some(store.clone()), Rc::clone(&viewport));
+        assert!(handle.focus_point([10.0, 20.0], Some(2.0)));
+        let baseline = fs::read_to_string(&state_path).unwrap();
+
+        // Inside nested continuous-input scopes, normally-immediate commands defer to dirty.
+        let zoom_before = handle.zoom();
+        handle.with_continuous_input(|| {
+            assert!(handle.zoom_at_screen([400.0, 300.0], 1.5));
+            assert!(handle.with_continuous_input(|| handle.pan_by_screen_delta(20.0, 0.0)));
+            assert!(handle.has_pending_persist());
+            assert_eq!(fs::read_to_string(&state_path).unwrap(), baseline);
+        });
+        assert_close_camera(handle.zoom(), zoom_before * 1.5, "deferred zoom in memory");
+        assert!(handle.has_pending_persist());
+        assert_eq!(fs::read_to_string(&state_path).unwrap(), baseline);
+
+        // Flush persists the coalesced state once; a later discrete command persists directly.
+        assert!(handle.flush());
+        assert!(!handle.has_pending_persist());
+        let flushed = store.load();
+        assert_eq!(flushed.zoom, handle.zoom());
+        let after_flush = fs::read_to_string(&state_path).unwrap();
+        assert_ne!(after_flush, baseline);
+        assert!(handle.focus_point([0.0, 0.0], Some(1.0)));
+        assert!(!handle.has_pending_persist());
+        assert_ne!(fs::read_to_string(&state_path).unwrap(), after_flush);
+        assert_eq!(store.load(), ViewState::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[track_caller]
+    fn assert_close_camera(actual: f32, expected: f32, label: &str) {
+        assert!(
+            (actual - expected).abs() <= 1e-4,
+            "{label}: expected {expected}, got {actual}"
+        );
     }
 }

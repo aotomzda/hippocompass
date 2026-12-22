@@ -1,0 +1,621 @@
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use common::{TempDir, assert_close, assert_rect_close};
+use hippocompass_host::camera::{MAX_ZOOM, MIN_ZOOM, ViewStore};
+use hippocompass_host::content::WATCH_INTERVAL;
+use hippocompass_host::paths::Paths;
+use hippocompass_host::view::{BACKGROUND_KEY, CONTENT_KEY, GRID_KEY, VIEWPORT_KEY};
+use hippocompass_host::workspace::WorkspaceController;
+use hippocompass_host::{State, poll, view};
+use rune::{Env, GesturePhase, MagnifyEvent, Mods, Runtime, Tx, WheelEvent};
+use rune_psychoscript::Sources;
+use serde_json::Value;
+
+fn write_config(path: &Path, text: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, text).unwrap();
+}
+
+fn paths_with_tool(temp: &TempDir, tool: PathBuf) -> Paths {
+    let mut paths = temp.paths();
+    paths.tool = Some(tool);
+    paths
+}
+
+fn runtime(state: State, width: f32, height: f32) -> Runtime<State> {
+    let mut rt = Runtime::new(state, view, (width, height), Env::new(true, 1.0));
+    rt.poll = Some(poll);
+    rt
+}
+
+fn assert_native_empty_view(rt: &Runtime<State>, label: &str) {
+    let elements = rt.elements();
+    let keys: Vec<String> = elements
+        .iter()
+        .filter_map(|element| element.key.clone())
+        .collect();
+    assert_eq!(
+        keys.len(),
+        3,
+        "{label}: expected exactly three native layers: {keys:?}"
+    );
+    for expected in [VIEWPORT_KEY, BACKGROUND_KEY, GRID_KEY] {
+        assert!(
+            keys.iter().any(|key| key == expected),
+            "{label}: missing {expected}"
+        );
+    }
+    assert!(
+        !keys.iter().any(|key| key == CONTENT_KEY),
+        "{label}: no content layer without mounted content"
+    );
+    assert!(
+        elements
+            .iter()
+            .all(|element| element.text.is_none() && element.label.is_none() && !element.focusable),
+        "{label}: native empty workspace must have no text/labels/focusable controls"
+    );
+    let viewport = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some(VIEWPORT_KEY))
+        .unwrap();
+    assert!(viewport.clips, "{label}: viewport stays clipped");
+    assert_rect_close(viewport.rect, [0.0, 0.0, 960.0, 640.0], 0.01);
+}
+
+fn install_controller(state: &mut State, source: &str) {
+    state.workspace = WorkspaceController::from_sources(
+        Rc::clone(&state.camera),
+        state.config_store(),
+        state.log_buffer(),
+        Sources::single(source),
+    );
+}
+
+fn assert_zoom_anchor(
+    rt: &Runtime<State>,
+    before: hippocompass_host::viewport::ViewTransform,
+    cursor: [f32; 2],
+    expected_zoom: f32,
+    label: &str,
+) {
+    let after = rt.state.camera.view_transform();
+    assert_close(after.zoom(), expected_zoom, 1e-4, label);
+    let world_before = before.viewport_to_world(cursor);
+    let world_after = after.viewport_to_world(cursor);
+    assert_close(world_after[0], world_before[0], 2e-2, label);
+    assert_close(world_after[1], world_before[1], 2e-2, label);
+}
+
+#[test]
+fn default_controller_is_live_invisible_and_idle_work_does_not_enter_it() {
+    let temp = TempDir::new("workspace-default");
+    let paths = temp.paths();
+    write_config(&paths.config, "{\"n\":1}\n");
+    let state = State::with_paths(paths.clone());
+    assert!(state.workspace.is_live());
+    assert!(!state.workspace.is_error());
+    assert!(state.workspace.error().is_none());
+    assert!(state.world.is_empty());
+    assert!(state.world.content().is_none());
+    assert!(
+        state
+            .logs()
+            .iter()
+            .all(|line| !line.contains("workspace controller failed to start")),
+        "default embedded controller must start without errors: {:?}",
+        state.logs()
+    );
+    assert_eq!(
+        state.workspace.metrics().renders,
+        0,
+        "the workspace controller never renders"
+    );
+    let calls = state.workspace.vm_calls();
+
+    let mut rt = runtime(state, 960.0, 640.0);
+    rt.frame(0.0);
+    assert_native_empty_view(&rt, "empty workspace");
+    assert_eq!(
+        rt.state.workspace.vm_calls(),
+        calls,
+        "initial render must not enter the workspace controller VM"
+    );
+
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(
+        rt.state.workspace.vm_calls(),
+        calls,
+        "idle frames must not enter the workspace controller VM"
+    );
+    assert_eq!(rt.state.workspace.metrics().renders, 0);
+
+    let mut tx = Tx::default();
+    assert!(
+        !poll(&mut rt.state, 0.5, &mut tx),
+        "unchanged config and idle controller/camera poll false"
+    );
+    assert_eq!(rt.state.workspace.vm_calls(), calls);
+    assert!(
+        tx.wakes.iter().any(|wake| *wake == WATCH_INTERVAL),
+        "poll keeps the 200 ms periodic file-watch wake armed"
+    );
+
+    // A valid config change updates the snapshot but does not enter the controller VM because
+    // the default controller registers no config listener.
+    let mut tx = Tx::default();
+    write_config(&paths.config, "{\"n\":2}\n");
+    assert!(
+        poll(&mut rt.state, 1.0, &mut tx),
+        "valid config change marks changed"
+    );
+    assert_eq!(rt.state.config()["n"], 2);
+    assert_eq!(
+        rt.state.workspace.vm_calls(),
+        calls,
+        "valid config change must not enter a controller without a config listener"
+    );
+    rt.frame(1.0 / 60.0);
+    assert_native_empty_view(&rt, "after config change");
+    assert_eq!(rt.state.workspace.vm_calls(), calls);
+}
+
+#[test]
+fn raw_wheel_input_payload_and_input_module_shape() {
+    let temp = TempDir::new("workspace-input-payload");
+    let paths = temp.paths();
+    write_config(&paths.config, "{\"n\":7}\n");
+    let mut state = State::with_paths(paths);
+    install_controller(
+        &mut state,
+        r#"
+const input = require("@app/input");
+const config = require("@app/config");
+console.log("input-shape:" + typeof input.events.Connect + ":" + typeof input.events.Once + ":" + typeof input.events.Wait);
+console.log("input-config:" + config.get().n);
+input.events.Connect((event) => {
+  console.log("input-event:" + JSON.stringify(event));
+});
+module.exports = {};
+"#,
+    );
+    assert!(state.workspace.is_live());
+    let mut rt = runtime(state, 960.0, 640.0);
+    rt.frame(0.0);
+    let logs = rt.state.logs();
+    assert!(
+        logs.iter()
+            .any(|line| line == "input-shape:function:function:function"),
+        "controller receives @app/input events signal: {logs:?}"
+    );
+    assert!(
+        logs.iter().any(|line| line == "input-config:7"),
+        "@app/config remains available to the controller: {logs:?}"
+    );
+
+    let mods = Mods {
+        shift: true,
+        cmd: true,
+        alt: true,
+        ctrl: true,
+        logo: true,
+    };
+    rt.wheel_event(
+        WheelEvent::new(12.5, -8.25)
+            .at(300.25, 200.75)
+            .mods(mods)
+            .precise(true)
+            .momentum(true),
+    );
+    rt.frame(1.0 / 60.0);
+    let line = rt
+        .state
+        .logs()
+        .into_iter()
+        .find(|line| line.starts_with("input-event:"))
+        .unwrap_or_else(|| panic!("missing input-event log: {:?}", rt.state.logs()));
+    let payload: Value =
+        serde_json::from_str(line.trim_start_matches("input-event:")).expect("payload JSON");
+    assert_eq!(payload["kind"], "wheel");
+    assert_close(
+        payload["x"].as_f64().unwrap() as f32,
+        300.25,
+        1e-3,
+        "payload x",
+    );
+    assert_close(
+        payload["y"].as_f64().unwrap() as f32,
+        200.75,
+        1e-3,
+        "payload y",
+    );
+    assert_close(
+        payload["dx"].as_f64().unwrap() as f32,
+        12.5,
+        1e-3,
+        "payload dx",
+    );
+    assert_close(
+        payload["dy"].as_f64().unwrap() as f32,
+        -8.25,
+        1e-3,
+        "payload dy",
+    );
+    assert_eq!(payload["mods"]["shift"], true);
+    assert_eq!(payload["mods"]["alt"], true);
+    assert_eq!(payload["mods"]["ctrl"], true);
+    assert_eq!(payload["mods"]["cmd"], true);
+    assert_eq!(payload["mods"]["logo"], true);
+    assert_eq!(payload["touch"], false);
+    assert_eq!(payload["precise"], true);
+    assert_eq!(payload["phase"], "moved");
+    assert_eq!(payload["cancelled"], false);
+    assert_eq!(payload["momentum"], true);
+    assert!(payload["notch"].is_boolean());
+    // All numeric fields must be finite JSON numbers.
+    for key in ["x", "y", "dx", "dy"] {
+        assert!(payload[key].as_f64().is_some_and(f64::is_finite));
+    }
+    assert_eq!(rt.elements().len(), 3);
+}
+
+#[test]
+fn controller_compile_failure_logs_and_native_fallback_keeps_input_usable() {
+    let temp = TempDir::new("workspace-compile-fallback");
+    let paths = temp.paths();
+    write_config(&paths.config, "{}\n");
+    let mut state = State::with_paths(paths.clone());
+    install_controller(&mut state, "module.exports = { render() { const = ; } };");
+    assert!(!state.workspace.is_live());
+    assert!(state.workspace.is_error());
+    assert!(state.workspace.error().is_some());
+    assert_eq!(
+        state
+            .logs()
+            .iter()
+            .filter(|line| line.contains("workspace controller failed to start"))
+            .count(),
+        1,
+        "compile failure logs one clear host error: {:?}",
+        state.logs()
+    );
+    assert!(state.world.is_empty());
+    assert!(state.world.content().is_none());
+
+    let mut rt = runtime(state, 960.0, 640.0);
+    rt.frame(0.0);
+    assert_native_empty_view(&rt, "failed controller");
+    let store = ViewStore::new(paths.state.clone());
+
+    // Plain vertical wheel falls back to native zoom-at-cursor with the same default factor.
+    let cursor = [640.0, 220.0];
+    let before = rt.state.camera.view_transform();
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]));
+    rt.frame(1.0 / 60.0);
+    assert_zoom_anchor(&rt, before, cursor, before.zoom() * 1.2, "fallback zoom in");
+    assert_close(
+        store.load().zoom,
+        rt.state.camera.zoom(),
+        1e-4,
+        "fallback zoom persisted",
+    );
+    assert!(!rt.state.camera.has_pending_persist());
+    assert_eq!(rt.state.workspace.vm_calls(), 0);
+
+    let before = rt.state.camera.view_transform();
+    rt.wheel_event(WheelEvent::new(0.0, -40.0).at(cursor[0], cursor[1]));
+    rt.frame(1.0 / 60.0);
+    assert_zoom_anchor(
+        &rt,
+        before,
+        cursor,
+        before.zoom() * 0.8,
+        "fallback zoom out",
+    );
+
+    // Fallback pan rules mirror the default controller: Shift/Alt/touch/precise/horizontal pan.
+    let before = rt.state.camera.view_transform();
+    rt.wheel_event(
+        WheelEvent::new(0.0, -30.0)
+            .at(480.0, 320.0)
+            .mods(Mods::SHIFT),
+    );
+    rt.frame(1.0 / 60.0);
+    let after = rt.state.camera.view_transform();
+    assert_eq!(
+        after.zoom(),
+        before.zoom(),
+        "fallback shift wheel keeps zoom"
+    );
+    assert_close(
+        after.center()[1],
+        before.center()[1] + 30.0 / before.zoom(),
+        1e-3,
+        "fallback shift wheel pans y",
+    );
+
+    let before = rt.state.camera.view_transform();
+    rt.wheel_event(WheelEvent::new(0.0, -20.0).at(480.0, 320.0).touch(true));
+    rt.frame(1.0 / 60.0);
+    let after = rt.state.camera.view_transform();
+    assert_eq!(
+        after.zoom(),
+        before.zoom(),
+        "fallback touch wheel keeps zoom"
+    );
+    assert_close(
+        after.center()[1],
+        before.center()[1] + 20.0 / before.zoom(),
+        1e-3,
+        "fallback touch wheel pans y",
+    );
+
+    let before = rt.state.camera.view_transform();
+    rt.wheel_event(WheelEvent::new(24.0, -10.0).at(480.0, 320.0));
+    rt.frame(1.0 / 60.0);
+    let after = rt.state.camera.view_transform();
+    assert_eq!(
+        after.zoom(),
+        before.zoom(),
+        "fallback horizontal wheel keeps zoom"
+    );
+    assert_close(
+        after.center()[0],
+        before.center()[0] - 24.0 / before.zoom(),
+        1e-3,
+        "fallback horizontal wheel pans x",
+    );
+
+    // Native drag still works with a failed controller.
+    let before_drag = rt.state.camera.view_transform();
+    rt.pointer_move(480.0, 320.0);
+    rt.pointer_down(480.0, 320.0);
+    rt.pointer_move(520.0, 350.0);
+    rt.pointer_up(520.0, 350.0);
+    rt.frame(1.0 / 60.0);
+    let after_drag = rt.state.camera.view_transform();
+    assert_close(
+        after_drag.center()[0],
+        before_drag.center()[0] - 40.0 / before_drag.zoom(),
+        1e-3,
+        "fallback native drag pans x",
+    );
+    assert_close(
+        after_drag.center()[1],
+        before_drag.center()[1] - 30.0 / before_drag.zoom(),
+        1e-3,
+        "fallback native drag pans y",
+    );
+    assert_close(
+        store.load().center_x,
+        after_drag.center()[0],
+        1e-3,
+        "drag persisted",
+    );
+
+    // Native magnify still works with a failed controller.
+    let cursor = [300.0, 420.0];
+    let before = rt.state.camera.view_transform();
+    rt.magnify_event(
+        MagnifyEvent::new(0.25)
+            .at(cursor[0], cursor[1])
+            .phase(GesturePhase::Began),
+    );
+    rt.magnify_event(
+        MagnifyEvent::new(0.0)
+            .at(cursor[0], cursor[1])
+            .phase(GesturePhase::Ended),
+    );
+    rt.frame(1.0 / 60.0);
+    assert_zoom_anchor(
+        &rt,
+        before,
+        cursor,
+        before.zoom() * 1.25,
+        "fallback native magnify",
+    );
+
+    // Zoom clamps still apply in fallback.
+    for _ in 0..16 {
+        rt.wheel_event(WheelEvent::new(0.0, 1.0e9).at(cursor[0], cursor[1]));
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.camera.zoom(), MAX_ZOOM);
+    for _ in 0..16 {
+        rt.wheel_event(WheelEvent::new(0.0, -1.0e9).at(cursor[0], cursor[1]));
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.camera.zoom(), MIN_ZOOM);
+    assert_native_empty_view(&rt, "fallback after input");
+    assert!(rt.state.workspace.error().is_some());
+}
+
+#[test]
+fn controller_listener_throw_logs_and_falls_back_to_native_wheel() {
+    let temp = TempDir::new("workspace-listener-throw");
+    let paths = temp.paths();
+    write_config(&paths.config, "{}\n");
+    let mut state = State::with_paths(paths.clone());
+    install_controller(
+        &mut state,
+        r#"
+const input = require("@app/input");
+input.events.Connect(() => {
+  throw new Error("controller listener boom");
+});
+module.exports = {};
+"#,
+    );
+    assert!(state.workspace.is_live());
+    assert!(state.workspace.error().is_none());
+    let mut rt = runtime(state, 960.0, 640.0);
+    rt.frame(0.0);
+    assert_native_empty_view(&rt, "listener throw");
+
+    let store = ViewStore::new(paths.state.clone());
+    let cursor = [640.0, 220.0];
+    let before = rt.state.camera.view_transform();
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]));
+    rt.frame(1.0 / 60.0);
+    assert_zoom_anchor(
+        &rt,
+        before,
+        cursor,
+        before.zoom() * 1.2,
+        "listener throw falls back to native zoom",
+    );
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("controller listener boom")),
+        "listener exception must be logged, not swallowed: {:?}",
+        rt.state.logs()
+    );
+    assert_close(
+        store.load().zoom,
+        rt.state.camera.zoom(),
+        1e-4,
+        "fallback wheel persisted",
+    );
+    assert_eq!(rt.state.workspace.vm_calls() > 0, true);
+    assert_native_empty_view(&rt, "listener throw after wheel");
+}
+
+#[test]
+fn content_units_do_not_receive_app_input_capability() {
+    let temp = TempDir::new("content-no-input-cap");
+    let tool = temp.path().join("tool");
+    fs::create_dir_all(&tool).unwrap();
+    fs::write(
+        tool.join("init.js"),
+        r#"
+const input = require("@app/input");
+const ui = require("@rune/ui");
+module.exports = {
+  render() {
+    return ui.box({ key: "probe.world", w: 1, h: 1 }, []);
+  },
+  events() { return typeof input.events.Connect; },
+};
+"#,
+    )
+    .unwrap();
+    let paths = paths_with_tool(&temp, tool);
+    write_config(&paths.config, "{}\n");
+    let state = State::with_paths(paths);
+    assert!(
+        state.workspace.is_live(),
+        "controller still receives @app/input"
+    );
+    let content = state.world.content().expect("mounted content");
+    assert!(
+        content.error().is_some(),
+        "content VM must not be granted @app/input"
+    );
+    assert!(
+        state.logs().iter().any(|line| line.contains("@app/input")),
+        "content failure should mention the unavailable module: {:?}",
+        state.logs()
+    );
+    let mut rt = runtime(state, 960.0, 640.0);
+    rt.frame(0.0);
+    assert!(rt.presented("js-error").is_some());
+    assert!(
+        rt.presented(CONTENT_KEY).is_some(),
+        "mounted content layer holds the error card"
+    );
+    for key in [VIEWPORT_KEY, BACKGROUND_KEY, GRID_KEY] {
+        assert!(
+            rt.presented(key).is_some(),
+            "native layer {key} remains present"
+        );
+    }
+    assert!(
+        rt.elements().iter().any(|element| element
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("Stopped drawing"))),
+        "content error card is shown instead of content"
+    );
+}
+
+#[test]
+fn controller_config_listener_enters_vm_only_when_connected() {
+    let temp = TempDir::new("workspace-config-listener");
+    let paths = temp.paths();
+    write_config(&paths.config, "{\"n\":1}\n");
+    let mut state = State::with_paths(paths.clone());
+    install_controller(
+        &mut state,
+        r#"
+const config = require("@app/config");
+config.changed.Connect((next) => {
+  console.log("controller-config:" + next.n);
+});
+module.exports = {};
+"#,
+    );
+    let mut rt = runtime(state, 960.0, 640.0);
+    rt.frame(0.0);
+    let calls = rt.state.workspace.vm_calls();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.workspace.vm_calls(),
+        calls,
+        "unchanged config does not enter controller"
+    );
+
+    write_config(&paths.config, "{\"n\":2}\n");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line == "controller-config:2"),
+        "controller config listener receives valid config: {:?}",
+        rt.state.logs()
+    );
+    assert!(
+        rt.state.workspace.vm_calls() > calls,
+        "connected config listener enters controller VM on valid config change"
+    );
+    let calls_after = rt.state.workspace.vm_calls();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.workspace.vm_calls(),
+        calls_after,
+        "unchanged config stays idle"
+    );
+}
+
+#[test]
+fn shutdown_flushes_pending_camera_state() {
+    let temp = TempDir::new("workspace-shutdown-flush");
+    let paths = temp.paths();
+    write_config(&paths.config, "{}\n");
+    let mut state = State::with_paths(paths.clone());
+    assert!(state.workspace.is_live());
+    assert!(state.camera.apply_magnify(0.25, [100.0, 120.0]));
+    assert!(state.camera.has_pending_persist());
+    assert!(!paths.state.exists(), "continuous input defers file writes");
+    let zoom = state.camera.zoom();
+    state.shutdown();
+    assert!(!state.camera.has_pending_persist());
+    let saved = ViewStore::new(paths.state.clone()).load();
+    assert_close(
+        saved.zoom,
+        zoom,
+        1e-4,
+        "shutdown flush persists pending zoom",
+    );
+    assert_close(saved.zoom, 1.25, 1e-4, "shutdown persisted magnify result");
+}

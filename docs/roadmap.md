@@ -5,10 +5,11 @@ Status of the thin Rune host experiment on `exp/thin-host`. Checked items are im
 ## Milestone 1 — done
 
 - [x] Native shell/window spec (`Hippocompass`, default `960x640`) with clipped full-window viewport.
-- [x] Host camera service: state, transforms, plain-wheel pan, Ctrl/Cmd (not Alt) zoom-at-cursor, magnify zoom, primary drag pan, fit/focus/reset, clamping, immediate transform, plain-file view persistence.
+- [x] Host camera service: state, transforms, zoom-at-cursor, magnify zoom, primary drag pan, fit/focus/reset, clamping, immediate transform, plain-file view persistence; continuous-input scope so script camera commands coalesce during input.
 - [x] Adaptive world-aligned grid drawn in screen space; camera-independent screen-space background.
 - [x] Host-owned `World` record referenced by `EditorScene` (not a node); `WorldSpace` as coordinate convention only.
-- [x] Empty-workspace invariant: no tool means no VM and exactly the three native layers (`editor.viewport`, `editor.background`, `editor.grid`), with no default nodes/panels/overlays/placeholders.
+- [x] Default invisible workspace-controller PsychoScript VM (`scripts/workspace/init.js`, embedded at build time, separate from `World`, no render/lifecycle/hot reload): owns wheel policy (plain vertical wheel zooms at cursor; trackpad/touch/precise scroll, Shift/Alt, horizontal-dominant scroll pan), raw `@app/input` signal, controller-only capability boundary, logged failures, and minimal native fallback.
+- [x] Empty-workspace invariant: no tool means `World` empty and no content VM, one default invisible workspace controller VM (never renders), and exactly the three native layers (`editor.viewport`, `editor.background`, `editor.grid`), with no default nodes/panels/overlays/placeholders; controller failure still leaves three usable native layers.
 - [x] Explicit proof content unit in `scripts/proof` (`--tool scripts/proof` or `HIPPOCOMPASS_TOOL`), with world content keys, native spin loop, press counter, config label/accent/spin, and hot state.
 - [x] Host source polling hot reload with `saveHotState`/`loadHotState`, rerun of `enter`/`ready`, syntax-error retention and recovery, error-card Reload reconciliation, screen-space error cards, and `editor.content` lazy layer.
 - [x] Generic live config file reload (`config.json`, `HIPPOCOMPASS_CONFIG`) with last-good fallback; `@app/config` read-only `get()` + `changed` signal.
@@ -25,7 +26,7 @@ This is a design candidate only; no generic node/unit code exists yet.
 - Mutations are host-driven (attach, detach, reparent, replace); scripts do not mutate the tree directly.
 - Lifecycle: top-down `enter` when a node is attached, then bottom-up `ready` once the subtree is attached/prepared; detach/unmount invokes `exit` (and clean shutdown behavior mirrors the existing content-unit rules).
 - Reuse the viewport/camera contracts: `ViewTransform::layer_transform` for placement, `visible_world_rect` for culling, and `viewport_to_world`/`world_to_viewport` for picking. Do not duplicate transform arithmetic.
-- Keep the empty-workspace invariant: an empty tree still means no script VM and exactly `editor.viewport` / `editor.background` / `editor.grid`.
+- Keep the empty-workspace invariant: an empty tree still means no content VM (the default invisible workspace controller remains separate, renders nothing, and owns wheel policy/fallback) and exactly `editor.viewport` / `editor.background` / `editor.grid`.
 - Map the existing single mounted `ContentUnit` to one root node/unit attached to `World`; its current optional `enter`/`ready`/`exit` behavior remains the base case for the tree lifecycle.
 
 ## Deferred / next ideas

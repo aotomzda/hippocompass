@@ -174,13 +174,26 @@ fn replace_press_text(tool_dir: &Path, new_text: &str, base_source: &str) {
 }
 
 #[test]
-fn empty_workspace_without_tool_has_no_vm_or_content() {
+fn empty_workspace_without_tool_has_no_content_vm_or_ui() {
     let temp = TempDir::new("empty-no-tool");
     let paths = temp.paths();
     let mut state = State::with_paths(paths.clone());
+    // No content VM in World; one invisible default workspace controller VM exists separately.
     assert!(state.world.is_empty());
     assert!(!state.world.has_content());
     assert!(state.world.content().is_none());
+    assert!(state.workspace.is_live());
+    assert!(!state.workspace.is_error());
+    assert!(state.workspace.error().is_none());
+    assert!(
+        state
+            .logs()
+            .iter()
+            .all(|line| !line.contains("workspace controller failed to start")),
+        "default controller must start cleanly: {:?}",
+        state.logs()
+    );
+    let workspace_calls = state.workspace.vm_calls();
     assert!(
         state
             .logs()
@@ -191,6 +204,11 @@ fn empty_workspace_without_tool_has_no_vm_or_content() {
     );
     let mut tx = rune::Tx::default();
     assert!(!poll(&mut state, 0.0, &mut tx));
+    assert_eq!(
+        state.workspace.vm_calls(),
+        workspace_calls,
+        "idle poll must not enter the workspace controller VM"
+    );
     assert!(
         tx.wakes
             .iter()
@@ -226,12 +244,18 @@ fn empty_workspace_without_tool_has_no_vm_or_content() {
         "empty workspace must not emit text/controls"
     );
 
-    // File changes with no tool mounted never mount content; config snapshot stays live.
+    // File changes with no tool mounted never mount content; config snapshot stays live and
+    // the controller (which has no config listener) is not entered by valid config changes.
     write_config(&paths.config, &config_text("Ignored", "#ffffff", 1.0));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.elements().len(), 3);
     assert!(!rt.state.world.has_content());
     assert_eq!(rt.state.config()["proof"]["label"], "Ignored");
+    assert_eq!(
+        rt.state.workspace.vm_calls(),
+        workspace_calls,
+        "valid config change with no controller config listener must not enter its VM"
+    );
     assert!(
         rt.next_wake().is_some(),
         "no-content runtime should keep the periodic file-watch wake armed"
@@ -240,6 +264,7 @@ fn empty_workspace_without_tool_has_no_vm_or_content() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.elements().len(), 3);
     assert_eq!(log_count(&rt, "invalid config"), 1);
+    assert_eq!(rt.state.workspace.vm_calls(), workspace_calls);
     assert_eq!(
         rt.state
             .logs()
@@ -451,28 +476,40 @@ fn host_camera_moves_proof_content_without_entering_vm() {
     rt.invalidate();
     rt.frame(1.0 / 60.0);
     let calls_before = rt.state.world.content().unwrap().vm_calls();
+    let controller_calls_before = rt.state.workspace.vm_calls();
 
-    // Plain wheel pans content opposite the wheel delta without entering the VM.
-    let before = presented(&rt, "proof.press");
-    rt.wheel_event(WheelEvent::new(0.0, -40.0).at(480.0, 320.0));
+    // Plain vertical wheel zooms through the script controller while the content VM stays out
+    // of the loop (camera-only changes hit the content script surface memo).
+    let cursor = [640.0, 220.0];
+    let world_before = rt.state.camera.viewport_to_world(cursor);
+    let before_zoom = rt.state.camera.zoom();
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]));
     rt.frame(1.0 / 60.0);
-    let after = presented(&rt, "proof.press");
-    assert_close(after[0] - before[0], 0.0, 0.5, "pan keeps x");
+    let zoomed = rt.state.camera.view_transform();
+    assert_close(zoomed.zoom(), before_zoom * 1.2, 1e-3, "plain-wheel zoom");
+    let world_after = zoomed.viewport_to_world(cursor);
+    assert_close(world_after[0], world_before[0], 1e-2, "plain zoom anchor x");
+    assert_close(world_after[1], world_before[1], 1e-2, "plain zoom anchor y");
+    let zoomed_rect = presented(&rt, "proof.press");
+    assert_rect_close(zoomed_rect, expected_screen_rect(&rt, PRESS_WORLD), 1.0);
     assert_close(
-        after[1] - before[1],
-        -40.0,
+        zoomed_rect[2],
+        PRESS_WORLD[2] * zoomed.zoom(),
         0.5,
-        "pan moves content by wheel dy",
+        "press width scales with zoom",
     );
-    assert_rect_close(after, expected_screen_rect(&rt, PRESS_WORLD), 0.5);
     assert_eq!(
         rt.state.world.content().unwrap().vm_calls(),
         calls_before,
-        "host wheel pan must hit script view memo"
+        "wheel zoom must hit content script view memo"
+    );
+    assert_eq!(
+        rt.state.workspace.vm_calls(),
+        controller_calls_before + 1,
+        "plain wheel is handled by the workspace controller"
     );
 
-    // Ctrl/Cmd + wheel zooms around the cursor; transformed rect scales and stays anchored.
-    let cursor = [640.0, 220.0];
+    // Ctrl/Cmd + wheel still zooms around the cursor through the same controller policy.
     let world_before = rt.state.camera.viewport_to_world(cursor);
     let before_zoom = rt.state.camera.zoom();
     rt.wheel_event(
@@ -488,19 +525,45 @@ fn host_camera_moves_proof_content_without_entering_vm() {
     assert_close(world_after[1], world_before[1], 1e-2, "zoom anchor y");
     let zoomed_rect = presented(&rt, "proof.press");
     assert_rect_close(zoomed_rect, expected_screen_rect(&rt, PRESS_WORLD), 1.0);
+    assert_eq!(
+        rt.state.world.content().unwrap().vm_calls(),
+        calls_before,
+        "cmd wheel zoom must hit content script view memo"
+    );
+
+    // Shift + wheel pans content without entering the content VM.
+    let before_pan = presented(&rt, "proof.press");
+    rt.wheel_event(
+        WheelEvent::new(20.0, -30.0)
+            .at(480.0, 320.0)
+            .mods(Mods::SHIFT),
+    );
+    rt.frame(1.0 / 60.0);
+    let after_pan = presented(&rt, "proof.press");
     assert_close(
-        zoomed_rect[2],
-        PRESS_WORLD[2] * zoomed.zoom(),
+        after_pan[0] - before_pan[0],
+        20.0,
         0.5,
-        "press width scales with zoom",
+        "pan moves content x",
+    );
+    assert_close(
+        after_pan[1] - before_pan[1],
+        -30.0,
+        0.5,
+        "pan moves content y",
     );
     assert_eq!(
         rt.state.world.content().unwrap().vm_calls(),
         calls_before,
-        "host wheel zoom must hit script view memo"
+        "shift-wheel pan must hit content script view memo"
+    );
+    assert_eq!(
+        rt.state.workspace.vm_calls(),
+        controller_calls_before + 3,
+        "each wheel event enters the controller VM once"
     );
 
-    // Drag pans as well, still with no script entry; the state file updates on drag end.
+    // Drag pans as well, still with no content script entry; the state file updates on drag end.
     let store = ViewStore::new(paths.state.clone());
     let before_drag = presented(&rt, "proof.press");
     rt.pointer_move(20.0, 20.0);
@@ -620,6 +683,19 @@ module.exports = {
 
     assert!(query_bool(&rt, "pan"));
     assert_eq!(rt.state.camera.center(), [-30.0, 10.0]);
+    let saved = ViewStore::new(paths.state.clone()).load();
+    assert_close(
+        saved.center_x,
+        -30.0,
+        1e-4,
+        "direct pan persisted immediately",
+    );
+    assert_close(
+        saved.center_y,
+        10.0,
+        1e-4,
+        "direct pan persisted immediately",
+    );
     rt.frame(1.0 / 60.0);
     let moved = presented(&rt, "probe.box");
     let expected = rt.state.camera.world_to_viewport([0.0, 0.0]);
@@ -630,6 +706,8 @@ module.exports = {
     assert!(query_bool(&rt, "zoom"));
     assert_close(rt.state.camera.zoom(), 2.0, 1e-4, "zoomAt factor");
     assert_eq!(rt.state.camera.center(), [-30.0, 10.0]);
+    let saved = ViewStore::new(paths.state.clone()).load();
+    assert_close(saved.zoom, 2.0, 1e-4, "direct zoomAt persisted immediately");
     rt.frame(1.0 / 60.0);
     let zoomed = presented(&rt, "probe.box");
     assert_close(zoomed[2], 80.0, 0.5, "capability zoom scales content width");
@@ -838,9 +916,16 @@ fn proof_config_changes_label_accent_loop_without_reload() {
         "spin phase for 4s period",
     );
 
-    // Valid config change updates label, accent, and loop period with no script reload.
+    // Valid config change updates label, accent, and loop period with no script reload and does
+    // not enter the workspace controller VM (it has no config listener).
+    let workspace_calls = rt.state.workspace.vm_calls();
     write_config(&paths.config, &config_text("Second", "#f472b6", 2.0));
     rt.frame(0.0);
+    assert_eq!(
+        rt.state.workspace.vm_calls(),
+        workspace_calls,
+        "valid config change must not enter the workspace controller without a config listener"
+    );
     let label = element_text(&rt, "proof.label");
     assert!(label.contains("Second"), "label after config: {label}");
     assert!(
@@ -1109,6 +1194,7 @@ fn native_animation_and_idle_poll_frames_do_not_enter_vm() {
             .moving()
     );
     let calls_before = rt.state.world.content().unwrap().vm_calls();
+    let workspace_calls_before = rt.state.workspace.vm_calls();
     let logs_before = rt.state.logs().len();
     for _ in 0..120 {
         rt.frame(1.0 / 120.0);
@@ -1129,6 +1215,11 @@ fn native_animation_and_idle_poll_frames_do_not_enter_vm() {
         rt.state.world.content().unwrap().vm_calls(),
         calls_before,
         "idle animation frames and host file polling must not enter script VM"
+    );
+    assert_eq!(
+        rt.state.workspace.vm_calls(),
+        workspace_calls_before,
+        "idle animation frames and unchanged config must not enter the workspace controller VM"
     );
     assert_eq!(
         rt.state.logs().len(),

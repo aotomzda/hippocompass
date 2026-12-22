@@ -3,16 +3,18 @@
 //! Native infrastructure: the runtime viewport surface geometry and canonical world<->viewport
 //! transform (`viewport`), a host-owned camera service/controller (`camera`), an empty-or-mounted
 //! host `World` content record referenced by `EditorScene` (`world`), path resolution
-//! (`paths`), pure input classification/factor math (`input`), adaptive world-aligned grid
-//! geometry (`grid`), a generic JSON config store with live file watching (`config`), narrow
-//! host capabilities (`capabilities`), an optional mounted PsychoScript content unit with hot
+//! (`paths`), wheel/magnify zoom-factor math and drag facades (`input`), adaptive world-aligned
+//! grid geometry (`grid`), a generic JSON config store with live file watching (`config`), narrow
+//! host capabilities (`capabilities`), the default invisible workspace-controller VM owning
+//! wheel input policy (`workspace`), an optional mounted PsychoScript content unit with hot
 //! reload and the M1 lifecycle subset (`content`), and a Rune view (`view`) with a clipped
-//! viewport, screen-space background, host-native grid, and camera-transformed content above
-//! the grid.
+//! viewport, screen-space background, host-native grid, wheel dispatch/fallback, and
+//! camera-transformed content above the grid.
 //!
 //! Ownership boundaries: the viewport owns runtime surface geometry, the view and `World` own
 //! layers and content, and the camera service contributes only a view transform and editor
-//! commands. With no tool mounted (`Paths::tool == None`) the host creates no script VM and the
+//! commands. With no tool mounted (`Paths::tool == None`) `World` is empty and no content VM is
+//! created; one default invisible workspace-controller VM still owns wheel input policy, and the
 //! view emits only the viewport/background/grid layers.
 
 #![forbid(unsafe_code)]
@@ -26,6 +28,7 @@ pub mod input;
 pub mod paths;
 pub mod view;
 pub mod viewport;
+pub mod workspace;
 pub mod world;
 
 use std::cell::Cell;
@@ -39,6 +42,7 @@ use crate::config::{ConfigChange, ConfigStore, LogBuffer, new_log_buffer};
 use crate::content::ContentUnit;
 use crate::paths::Paths;
 use crate::viewport::Viewport;
+use crate::workspace::WorkspaceController;
 use crate::world::{EditorScene, World};
 
 /// Application title used by the root `AppSpec`.
@@ -48,9 +52,10 @@ pub const DEFAULT_SIZE: (f32, f32) = (960.0, 640.0);
 
 /// Host state for the thin Rune host.
 ///
-/// `config` is loaded before any content unit; when `paths.tool` is set, one content unit is
-/// mounted into `world` (constructed, then `enter`, then `ready`). The world record stays
-/// independent from the logical `EditorScene` reference.
+/// `config` is loaded before any script VM; the default invisible workspace controller is always
+/// constructed (embedded source, never stored in `world`, never renders UI). When `paths.tool` is
+/// set, one content unit is mounted into `world` (constructed, then `enter`, then `ready`). The
+/// world record stays independent from the logical `EditorScene` reference.
 pub struct State {
     /// Host-local config, state, and explicit tool paths.
     pub paths: Paths,
@@ -60,6 +65,8 @@ pub struct State {
     pub camera: Rc<CameraHandle>,
     /// Host-owned world runtime record and content (empty or holding one content unit).
     pub world: World,
+    /// Default invisible workspace-controller VM (separate from `World`; owns wheel policy).
+    pub workspace: WorkspaceController,
     /// Logical editor scene referencing the world record by id.
     pub scene: EditorScene,
     config: Rc<ConfigStore>,
@@ -95,6 +102,8 @@ impl State {
         let store = ViewStore::new(paths.state.clone());
         let viewport = Rc::new(Viewport::new(viewport_width, viewport_height));
         let camera = CameraHandle::from_store(Some(store), Rc::clone(&viewport));
+        let workspace =
+            WorkspaceController::load(Rc::clone(&camera), Rc::clone(&config), Rc::clone(&logs));
         let mut world = World::empty();
         if let Some(tool) = paths.tool.clone() {
             let content = ContentUnit::load(
@@ -112,6 +121,7 @@ impl State {
             viewport,
             camera,
             world,
+            workspace,
             scene,
             config,
             logs,
@@ -152,8 +162,10 @@ impl State {
         self.world.content()
     }
 
-    /// Attach the app waker to mounted content; content mounted later receives it too.
+    /// Attach the app waker to the workspace controller and mounted content; content mounted
+    /// later receives it too.
     pub fn attach_waker(&mut self, waker: Waker) {
+        self.workspace.set_waker(waker.clone());
         if let Some(content) = self.world.content() {
             content.set_waker(waker.clone());
         }
@@ -196,41 +208,46 @@ impl State {
         self.camera.flush();
     }
 
-    /// Per-frame poll for mounted content and file watchers. `now` is the frame clock in
-    /// seconds. Returns true when rendered state may have changed.
+    /// Per-frame poll for the workspace controller, mounted content, and file watchers. `now` is
+    /// the frame clock in seconds. Returns true when rendered state may have changed.
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         let mut changed = self.dirty.replace(false);
-        let Some(content) = self.world.content() else {
-            // Keep the generic config snapshot current even with no content mounted, and
-            // request the same light periodic poll wake so a real window notices edits.
-            if matches!(self.config.scan(), ConfigChange::Valid(_)) {
-                changed = true;
-            }
-            tx.wake_after(crate::content::WATCH_INTERVAL);
-            return changed;
-        };
 
-        // 1. Script due tasks/timers (does not enter the VM when idle).
-        if content.poll_script(now, tx) {
+        // 1. Workspace-controller due tasks/timers (does not enter the VM when idle).
+        if self.workspace.poll(now, tx) {
             changed = true;
         }
 
-        // Host camera changes (input or `@app/camera`) rerender the transform wrapper; the
-        // script surface memo stays hot when the script itself did not bump its version.
+        // 2. Mounted content due tasks/timers and external error-card reload reconciliation.
+        if let Some(content) = self.world.content()
+            && content.poll_script(now, tx)
+        {
+            changed = true;
+        }
+
+        // 3. Host camera changes (input or `@app/camera`) rerender the transform wrapper; the
+        // content script surface memo stays hot when the script itself did not bump its version.
         let camera = camera_pose(&self.camera);
         if camera != self.last_camera.get() {
             self.last_camera.set(camera);
             changed = true;
         }
 
-        // 2. Generic config scan: valid change updates the snapshot and fires the signal.
+        // 4. Generic config scan: valid change updates the snapshot and fires the signal into
+        // the workspace controller (skipped without a listener) and mounted content.
         if let ConfigChange::Valid(value) = self.config.scan() {
-            content.fire_config_changed(&value);
+            self.workspace.fire_config_changed(&value);
+            if let Some(content) = self.world.content() {
+                content.fire_config_changed(&value);
+            }
             changed = true;
         }
 
-        // 3. Host-owned script source watcher (reload only when Sources actually changed).
-        if content.poll_sources() {
+        // 5. Host-owned script source watcher for mounted content only (reload when Sources
+        // actually changed). The embedded workspace controller is not hot-reloaded.
+        if let Some(content) = self.world.content()
+            && content.poll_sources()
+        {
             changed = true;
         }
 
@@ -250,7 +267,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     view::view(state, cx)
 }
 
-/// Attach the app waker to mounted content (and remember it for content mounted later).
+/// Attach the app waker to the workspace controller and mounted content (and remember it for
+/// content mounted later).
 pub fn setup(state: &mut State, waker: Waker) {
     state.attach_waker(waker);
 }
@@ -261,7 +279,8 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
 }
 
 /// Build the root application spec: title `Hippocompass`, 960x640 default size, setup/poll
-/// wired for optional mounted content and the generic file watchers.
+/// wired for the default workspace controller, optional mounted content, and generic file
+/// watchers.
 pub fn spec() -> AppSpec<State> {
     let mut spec = AppSpec::new(APP_TITLE, DEFAULT_SIZE, init, view);
     spec.setup = Some(setup);
