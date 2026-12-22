@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Fast isolated headless checks for Hippocompass content and workspace controller.
+"""Fast isolated headless checks for Hippocompass content, native wheel default, and direct input hooks.
 
 Uses an already built host binary plus Rune's headless tooling flags. It never
 invokes Cargo, builds Rust, or touches the repository or user config/state: each
 scenario runs in a fresh temporary workspace under a TemporaryDirectory with
-copied proof content and workspace controller, temp config, and temp state.
+copied proof content, isolated temp config and state, and (for hook scenarios) a
+temp hooks root selected via HIPPOCOMPASS_HOOKS.
 
-The workspace controller is loaded from disk at host startup, so controller
-scenarios can edit the temp controller copy and verify live source reload
-without rebuilding the host.
+Hook scenarios write temp hook units and can edit the temp hook source to prove
+live source reload without rebuilding the host. Native and content scenarios
+mount no hooks.
 """
 
 from __future__ import annotations
@@ -29,14 +30,49 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 PROOF_DIR = REPO_ROOT / "scripts" / "proof"
-WORKSPACE_DIR = REPO_ROOT / "scripts" / "workspace"
 HOST_EXE = "hippocompass-host"
 
 EMPTY_WORKSPACE_KEYS = ("editor.viewport", "editor.background", "editor.grid")
-CONTROLLER_DENOM_SNIPPET = "WHEEL_POINTS_PER_ZOOM_UNIT = 200;"
-CONTROLLER_RELOADED_DENOM_SNIPPET = "WHEEL_POINTS_PER_ZOOM_UNIT = 100;"
 WHEEL_CURSOR = (640.0, 220.0)
 VIEWPORT_CENTER = (480.0, 320.0)
+
+HOOK_PASS_THROUGH_SOURCE = """module.exports = {
+  handleInput(event) {
+    return false;
+  },
+};
+"""
+HOOK_HANDLES_SOURCE = """const camera = require("@app/camera");
+
+module.exports = {
+  handleInput(event) {
+    camera.zoomAt(event.event.x, event.event.y, 2.0);
+    return true;
+  },
+};
+"""
+HOOK_STATEFUL_SOURCE = """const camera = require("@app/camera");
+
+let calls = 0;
+
+module.exports = {
+  handleInput(event) {
+    calls += 1;
+    if (calls === 1) return false;
+    camera.zoomAt(event.event.x, event.event.y, 2.0);
+    return true;
+  },
+};
+"""
+HOOK_ERROR_SOURCE = """const camera = require("@app/camera");
+
+module.exports = {
+  handleInput(event) {
+    camera.zoomAt(event.event.x, event.event.y, 2.0);
+    throw new Error("hook failed after mutating camera");
+  },
+};
+"""
 
 REQUIRED_PROOF_KEYS = (
     "editor.viewport",
@@ -69,7 +105,7 @@ class ScenarioFailure(Exception):
 class Workspace:
     root: Path
     tool: Path
-    controller: Path
+    hooks: Path | None
     config: Path
     state: Path
     events: Path
@@ -150,16 +186,22 @@ def proof_config(label: str, accent: str, spin_seconds: float) -> dict:
     }
 
 
-def create_workspace(ws_root: Path, *, label: str, accent: str, spin_seconds: float) -> Workspace:
+def create_workspace(
+    ws_root: Path,
+    *,
+    label: str,
+    accent: str,
+    spin_seconds: float,
+    hooks: bool = False,
+) -> Workspace:
     if not PROOF_DIR.is_dir():
         raise ScenarioFailure(f"proof content directory not found: {PROOF_DIR}")
-    if not WORKSPACE_DIR.is_dir():
-        raise ScenarioFailure(f"workspace controller directory not found: {WORKSPACE_DIR}")
     ws_root.mkdir(parents=True, exist_ok=False)
     tool = ws_root / "tool"
     shutil.copytree(PROOF_DIR, tool)
-    controller = ws_root / "controller"
-    shutil.copytree(WORKSPACE_DIR, controller)
+    hooks_root = ws_root / "hooks" if hooks else None
+    if hooks_root is not None:
+        hooks_root.mkdir()
     config = ws_root / "config.json"
     write_json_file(config, proof_config(label, accent, spin_seconds), ws_root)
     state = ws_root / "state" / "workspace-view.json"
@@ -169,7 +211,7 @@ def create_workspace(ws_root: Path, *, label: str, accent: str, spin_seconds: fl
     return Workspace(
         root=ws_root,
         tool=tool,
-        controller=controller,
+        hooks=hooks_root,
         config=config,
         state=state,
         events=events,
@@ -177,12 +219,54 @@ def create_workspace(ws_root: Path, *, label: str, accent: str, spin_seconds: fl
     )
 
 
+def write_hook_unit(
+    ws: Workspace,
+    unit_dir: str,
+    *,
+    hook_id: str,
+    priority: int,
+    source: str,
+    points: tuple = ("wheel",),
+) -> Path:
+    if ws.hooks is None:
+        raise ScenarioFailure("hook scenario workspace has no temp hooks root")
+    if not ws.hooks.is_dir():
+        raise ScenarioFailure(f"temp hooks root missing: {ws.hooks}")
+    if (
+        not isinstance(unit_dir, str)
+        or not unit_dir
+        or unit_dir in (".", "..")
+        or "/" in unit_dir
+        or "\\" in unit_dir
+    ):
+        raise ScenarioFailure(f"invalid hook unit directory name: {unit_dir!r}")
+    if not isinstance(hook_id, str) or not hook_id:
+        raise ScenarioFailure(f"invalid hook id: {hook_id!r}")
+    if isinstance(priority, bool) or not isinstance(priority, int):
+        raise ScenarioFailure(f"invalid hook priority: {priority!r}")
+    if not points or not all(isinstance(point, str) and point for point in points):
+        raise ScenarioFailure(f"invalid hook points: {points!r}")
+    unit = ws.hooks / unit_dir
+    unit.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "schema_version": 1,
+        "id": hook_id,
+        "priority": priority,
+        "points": list(points),
+    }
+    write_json_file(unit / "hook.json", manifest, ws.root)
+    write_atomic_text(unit / "init.js", source, ws.root)
+    return unit
+
+
 def isolated_env(ws: Workspace) -> dict:
     env = os.environ.copy()
     env.pop("HIPPOCOMPASS_TOOL", None)
+    env.pop("HIPPOCOMPASS_HOOKS", None)
     env["HIPPOCOMPASS_CONFIG"] = str(ws.config)
     env["HIPPOCOMPASS_STATE"] = str(ws.state)
-    env["HIPPOCOMPASS_WORKSPACE"] = str(ws.controller)
+    if ws.hooks is not None:
+        env["HIPPOCOMPASS_HOOKS"] = str(ws.hooks)
     return env
 
 
@@ -774,31 +858,31 @@ def scenario_source_reload(host_bin: Path, ws_root: Path) -> None:
     raise_if_failures([before_checker, final_checker])
 
 
-def scenario_controller_wheel_zoom(host_bin: Path, ws_root: Path) -> None:
+def scenario_native_wheel_zoom(host_bin: Path, ws_root: Path) -> None:
     ws = create_workspace(
-        ws_root, label="Controller wheel zoom", accent="#38bdf8", spin_seconds=7
+        ws_root, label="Native wheel zoom", accent="#38bdf8", spin_seconds=7
     )
     write_json_file(ws.events, [wheel_event(0.05, 40.0)], ws.root)
     run_static(
         host_bin,
         ws,
         ["--script", str(ws.events), "--tree", str(ws.tree)],
-        "controller-wheel-zoom",
+        "native-wheel-zoom",
     )
-    checker = empty_tree_checker(ws.tree, "controller-wheel-zoom")
+    checker = empty_tree_checker(ws.tree, "native-wheel-zoom")
     raise_if_failures([checker])
     expect_wheel_state(
         ws,
-        "controller-wheel-zoom",
-        math.exp(40.0 / 200.0),
+        "native-wheel-zoom",
+        math.exp(0.2),
         zoom_tolerance=1e-4,
         center_tolerance=1e-2,
     )
 
 
-def scenario_controller_wheel_cancel(host_bin: Path, ws_root: Path) -> None:
+def scenario_native_wheel_cancel(host_bin: Path, ws_root: Path) -> None:
     ws = create_workspace(
-        ws_root, label="Controller wheel cancel", accent="#38bdf8", spin_seconds=7
+        ws_root, label="Native wheel cancel", accent="#38bdf8", spin_seconds=7
     )
     events = []
     for index in range(8):
@@ -815,47 +899,175 @@ def scenario_controller_wheel_cancel(host_bin: Path, ws_root: Path) -> None:
         host_bin,
         ws,
         ["--script", str(ws.events), "--tree", str(ws.tree)],
-        "controller-wheel-cancel",
+        "native-wheel-cancel",
     )
-    checker = empty_tree_checker(ws.tree, "controller-wheel-cancel")
+    checker = empty_tree_checker(ws.tree, "native-wheel-cancel")
     raise_if_failures([checker])
     expect_wheel_state(
         ws,
-        "controller-wheel-cancel",
+        "native-wheel-cancel",
         1.0,
         zoom_tolerance=1e-4,
         center_tolerance=1e-3,
     )
 
 
-def scenario_controller_reload(host_bin: Path, ws_root: Path) -> None:
-    label, accent, spin = "Controller reload", "#38bdf8", 7
-    ws = create_workspace(ws_root, label=label, accent=accent, spin_seconds=spin)
-    controller_path = ws.controller / "init.js"
-    try:
-        original_source = controller_path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise ScenarioFailure(
-            f"controller-reload: could not read copied controller source "
-            f"{controller_path}: {exc}"
-        )
-    occurrences = original_source.count(CONTROLLER_DENOM_SNIPPET)
-    if occurrences != 1:
-        raise ScenarioFailure(
-            f"controller-reload: expected exactly one {CONTROLLER_DENOM_SNIPPET!r} in "
-            f"copied scripts/workspace/init.js, found {occurrences}; update "
-            "fast-content-check.py for the new controller contract"
-        )
-    reloaded_source = original_source.replace(
-        CONTROLLER_DENOM_SNIPPET, CONTROLLER_RELOADED_DENOM_SNIPPET, 1
+def scenario_hook_pass_through(host_bin: Path, ws_root: Path) -> None:
+    ws = create_workspace(
+        ws_root,
+        label="Hook pass through",
+        accent="#38bdf8",
+        spin_seconds=7,
+        hooks=True,
     )
+    write_hook_unit(
+        ws,
+        "pass",
+        hook_id="pass-through",
+        priority=0,
+        source=HOOK_PASS_THROUGH_SOURCE,
+    )
+    write_json_file(ws.events, [wheel_event(0.05, 40.0)], ws.root)
+    run_static(
+        host_bin,
+        ws,
+        ["--script", str(ws.events), "--tree", str(ws.tree)],
+        "hook-pass-through",
+    )
+    checker = empty_tree_checker(ws.tree, "hook-pass-through")
+    raise_if_failures([checker])
+    expect_wheel_state(
+        ws,
+        "hook-pass-through",
+        math.exp(0.2),
+        zoom_tolerance=1e-4,
+        center_tolerance=1e-2,
+    )
+
+
+def scenario_hook_handles(host_bin: Path, ws_root: Path) -> None:
+    ws = create_workspace(
+        ws_root,
+        label="Hook handles",
+        accent="#38bdf8",
+        spin_seconds=7,
+        hooks=True,
+    )
+    write_hook_unit(
+        ws,
+        "handles",
+        hook_id="handles",
+        priority=0,
+        source=HOOK_HANDLES_SOURCE,
+    )
+    write_json_file(ws.events, [wheel_event(0.05, 40.0)], ws.root)
+    run_static(
+        host_bin,
+        ws,
+        ["--script", str(ws.events), "--tree", str(ws.tree)],
+        "hook-handles",
+    )
+    checker = empty_tree_checker(ws.tree, "hook-handles")
+    raise_if_failures([checker])
+    expect_wheel_state(
+        ws,
+        "hook-handles",
+        2.0,
+        zoom_tolerance=1e-4,
+        center_tolerance=1e-2,
+    )
+
+
+def scenario_hook_stateful(host_bin: Path, ws_root: Path) -> None:
+    ws = create_workspace(
+        ws_root,
+        label="Hook stateful",
+        accent="#38bdf8",
+        spin_seconds=7,
+        hooks=True,
+    )
+    write_hook_unit(
+        ws,
+        "stateful",
+        hook_id="stateful",
+        priority=0,
+        source=HOOK_STATEFUL_SOURCE,
+    )
+    write_json_file(
+        ws.events,
+        [wheel_event(0.05, 40.0), wheel_event(0.15, 40.0)],
+        ws.root,
+    )
+    run_static(
+        host_bin,
+        ws,
+        ["--script", str(ws.events), "--tree", str(ws.tree)],
+        "hook-stateful",
+    )
+    checker = empty_tree_checker(ws.tree, "hook-stateful")
+    raise_if_failures([checker])
+    expect_wheel_state(
+        ws,
+        "hook-stateful",
+        math.exp(0.2) * 2.0,
+        zoom_tolerance=1e-4,
+        center_tolerance=1e-2,
+    )
+
+
+def scenario_hook_error_consumes(host_bin: Path, ws_root: Path) -> None:
+    ws = create_workspace(
+        ws_root,
+        label="Hook error consumes",
+        accent="#38bdf8",
+        spin_seconds=7,
+        hooks=True,
+    )
+    write_hook_unit(
+        ws,
+        "boom",
+        hook_id="boom",
+        priority=0,
+        source=HOOK_ERROR_SOURCE,
+    )
+    write_json_file(ws.events, [wheel_event(0.05, 40.0)], ws.root)
+    run_static(
+        host_bin,
+        ws,
+        ["--script", str(ws.events), "--tree", str(ws.tree)],
+        "hook-error-consumes",
+    )
+    checker = empty_tree_checker(ws.tree, "hook-error-consumes")
+    raise_if_failures([checker])
+    expect_wheel_state(
+        ws,
+        "hook-error-consumes",
+        2.0,
+        zoom_tolerance=1e-4,
+        center_tolerance=1e-2,
+    )
+
+
+def scenario_hook_reload(host_bin: Path, ws_root: Path) -> None:
+    label, accent, spin = "Hook reload", "#38bdf8", 7
+    ws = create_workspace(
+        ws_root, label=label, accent=accent, spin_seconds=spin, hooks=True
+    )
+    hook_dir = write_hook_unit(
+        ws,
+        "reloadable",
+        hook_id="reloadable",
+        priority=0,
+        source=HOOK_PASS_THROUGH_SOURCE,
+    )
+    hook_source_path = hook_dir / "init.js"
     write_json_file(
         ws.events,
         [
             wheel_event(0.05, 40.0),
             {"t": 0.25, "type": "mark", "name": "before"},
-            {"t": 0.50, "type": "mark", "name": "edit-controller"},
-            {"t": 0.95, "type": "mark", "name": "after-controller"},
+            {"t": 0.50, "type": "mark", "name": "edit-hook"},
+            {"t": 0.95, "type": "mark", "name": "after-hook"},
             wheel_event(1.05, -40.0),
             {"t": 1.25, "type": "mark", "name": "end"},
         ],
@@ -863,9 +1075,9 @@ def scenario_controller_reload(host_bin: Path, ws_root: Path) -> None:
     )
 
     def on_mark(mark: str) -> None:
-        if mark == "edit-controller":
-            # Temp file lives outside controller/ so the source watcher only sees init.js change.
-            write_atomic_text(controller_path, reloaded_source, ws.root)
+        if mark == "edit-hook":
+            # Temp file lives outside hooks/ so the source watcher only sees init.js change.
+            write_atomic_text(hook_source_path, HOOK_HANDLES_SOURCE, ws.root)
 
     run_realtime(
         host_bin,
@@ -883,26 +1095,27 @@ def scenario_controller_reload(host_bin: Path, ws_root: Path) -> None:
             "mark:end",
             "--realtime",
         ],
-        "controller-reload",
-        ["before", "edit-controller", "after-controller", "end"],
+        "hook-reload",
+        ["before", "edit-hook", "after-hook", "end"],
         on_mark,
     )
     before_checker = load_tree(
         tree_checkpoint_path(ws.tree, 0),
-        "controller-reload checkpoint (mark:before)",
+        "hook-reload checkpoint (mark:before)",
     )
     check_proof_core(before_checker, label_text(label, 0), accent)
     before_checker.expect("proof.press", "label", "Press proof")
     before_checker.rect_width("proof.card", 340.0 * math.exp(0.2), 0.25)
-    final_checker = load_tree(ws.tree, "controller-reload final (mark:end)")
+    expected_zoom = math.exp(0.2) * 2.0
+    final_checker = load_tree(ws.tree, "hook-reload final (mark:end)")
     check_proof_core(final_checker, label_text(label, 0), accent)
     final_checker.expect("proof.press", "label", "Press proof")
-    final_checker.rect_width("proof.card", 340.0 * math.exp(-0.2), 0.25)
+    final_checker.rect_width("proof.card", 340.0 * expected_zoom, 0.25)
     raise_if_failures([before_checker, final_checker])
     expect_wheel_state(
         ws,
-        "controller-reload",
-        math.exp(-0.2),
+        "hook-reload",
+        expected_zoom,
         zoom_tolerance=1e-4,
         center_tolerance=1e-2,
     )
@@ -930,19 +1143,39 @@ SCENARIOS = [
         scenario_source_reload,
     ),
     (
-        "controller-wheel-zoom",
-        "plain wheel zooms at cursor via disk-loaded temp controller and persists state",
-        scenario_controller_wheel_zoom,
+        "native-wheel-zoom",
+        "plain wheel zooms at cursor via native default and persists state (no hooks)",
+        scenario_native_wheel_zoom,
     ),
     (
-        "controller-wheel-cancel",
-        "equal opposite plain wheel pairs cancel with no persisted drift",
-        scenario_controller_wheel_cancel,
+        "native-wheel-cancel",
+        "equal opposite plain wheel pairs cancel through native default with no drift",
+        scenario_native_wheel_cancel,
     ),
     (
-        "controller-reload",
-        "live controller source reload applies new wheel policy without rebuild",
-        scenario_controller_reload,
+        "hook-pass-through",
+        "pass-through wheel hook lets native default run once and persists state",
+        scenario_hook_pass_through,
+    ),
+    (
+        "hook-handles",
+        "handled wheel hook mutates camera directly, skips native default, persists",
+        scenario_hook_handles,
+    ),
+    (
+        "hook-stateful",
+        "stateful hook passes first wheel to native default then handles second directly",
+        scenario_hook_stateful,
+    ),
+    (
+        "hook-error-consumes",
+        "hook error after camera mutation consumes event, skips default, keeps mutation",
+        scenario_hook_error_consumes,
+    ),
+    (
+        "hook-reload",
+        "live hook source reload changes wheel handling without rebuild (proof width/state)",
+        scenario_hook_reload,
     ),
 ]
 
@@ -951,8 +1184,9 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         prog="fast-content-check.py",
         description=(
-            "Fast isolated headless checks for Hippocompass content and workspace-controller "
-            "PsychoScript using a prebuilt host binary. Never invokes Cargo or builds Rust."
+            "Fast isolated headless checks for Hippocompass content, native wheel default, "
+            "and direct input hooks using a prebuilt host binary. Never invokes Cargo or "
+            "builds Rust."
         ),
         epilog=(
             "Host binary resolution: non-empty HIPPOCOMPASS_HOST_BIN (relative paths "
@@ -961,8 +1195,9 @@ def parse_args(argv=None):
             "resolves from the repository root), else "
             "<repo-root>/target/debug/hippocompass-host. Custom target triples need "
             "HIPPOCOMPASS_HOST_BIN. Scenarios run in fresh temporary workspaces with "
-            "copied proof content and workspace controller, isolated config/state, and "
-            "never touch repository or user state."
+            "copied proof content, isolated temp config/state, and temp hooks roots "
+            "selected via HIPPOCOMPASS_HOOKS for hook scenarios; they never touch "
+            "repository or user state."
         ),
     )
     parser.add_argument(
@@ -982,8 +1217,9 @@ def parse_args(argv=None):
 def main(argv=None) -> int:
     args = parse_args(argv)
     if args.list:
+        width = max(len(name) for name, _, _ in SCENARIOS)
         for name, description, _ in SCENARIOS:
-            print(f"{name:14} {description}")
+            print(f"{name:{width}}  {description}")
         return 0
 
     known_names = [name for name, _, _ in SCENARIOS]

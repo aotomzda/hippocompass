@@ -21,13 +21,16 @@ implementing the same behavior. The policy was promoted to native Rust as the si
 authoritative implementation:
 
 - Replacement: native default wheel policy `input::apply_wheel_default` in
-  `crates/host/src/input.rs`, called directly by `view::on_wheel` in
-  `crates/host/src/view.rs` inside `CameraHandle::with_continuous_input`.
+  `crates/host/src/input.rs`, called by `input_hooks::InputPipeline::dispatch_wheel`
+  (invoked from `view::on_wheel` in `crates/host/src/view.rs`) inside
+  `CameraHandle::with_continuous_input` after any mounted direct input hooks pass through.
 - Factor math: `input::wheel_zoom_factor` (`exp(dy / 200).clamp(0.05, 20)`).
 - Removed with the controller: the `WorkspaceController` VM/module, `State.workspace`,
   controller source polling/reload, `Paths.workspace`, `HIPPOCOMPASS_WORKSPACE`,
   `--workspace DIR`, and the controller-only `@app/input` capability/signal.
-- Optional future input hooks are not part of this archive and must not load this script.
+- Direct input hooks (`crates/host/src/input_hooks.rs`, opt-in `--hooks`/`HIPPOCOMPASS_HOOKS`)
+  are a separate optional extension; they never load this archived script and are not a
+  duplicate of the native default wheel policy.
 
 ## Original contract and behavior at retirement
 
@@ -57,8 +60,9 @@ authoritative implementation:
 ## Evidence pointers
 
 - [docs/architecture.md](../../../docs/architecture.md) and
-  [docs/scripting.md](../../../docs/scripting.md): architecture and host/script boundary
-  contracts that described the workspace-controller wheel path at retirement.
+  [docs/scripting.md](../../../docs/scripting.md): current architecture and host/script
+  boundary contracts (native default wheel policy and optional direct input hooks; the
+  workspace-controller wheel path is described here only as historical context).
 - Native wheel policy tests: `crates/host/tests/workspace.rs` and
   `crates/host/tests/input_default.rs`.
 - Former controller/fallback parity and error-path tests lived in
