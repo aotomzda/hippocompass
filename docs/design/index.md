@@ -31,4 +31,3 @@ None of these increments exist in the current host yet; the M1 docs linked above
 5. Add new node kinds only on concrete need; no node catalog.
 
 Cross-cutting constraints: thin generic host; 2D only; keep the canonical `ViewTransform`, camera, and persistence contracts; an empty workspace still has the default `RootScene` with native nodes and no content/tool nodes or script VM unless mounted (once increments 2 and 3 land). Current tests and contracts do not yet reflect this target.
-
