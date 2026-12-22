@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use common::{TempDir, assert_close, assert_rect_close, wheel_factor};
-use hippocompass_host::camera::{MAX_ZOOM, MIN_ZOOM, ViewStore};
+use hippocompass_host::camera::{MAX_ZOOM, MIN_ZOOM, ViewState, ViewStore};
 use hippocompass_host::content::WATCH_INTERVAL;
 use hippocompass_host::paths::Paths;
 use hippocompass_host::view::{BACKGROUND_KEY, CONTENT_KEY, GRID_KEY, VIEWPORT_KEY};
@@ -26,6 +26,26 @@ fn paths_with_tool(temp: &TempDir, tool: PathBuf) -> Paths {
     let mut paths = temp.paths();
     paths.tool = Some(tool);
     paths
+}
+
+fn write_workspace_source(dir: &Path, source: &str) {
+    fs::create_dir_all(dir).unwrap();
+    fs::write(dir.join("init.js"), source).unwrap();
+}
+
+/// Minimal live workspace-controller source: every raw wheel event zooms at the cursor by
+/// `factor`.
+fn zoom_controller_source(factor: f32) -> String {
+    format!(
+        r#"
+const input = require("@app/input");
+const camera = require("@app/camera");
+input.events.Connect((event) => {{
+  camera.zoomAt(event.x, event.y, {factor});
+}});
+module.exports = {{}};
+"#
+    )
 }
 
 fn runtime(state: State, width: f32, height: f32) -> Runtime<State> {
@@ -133,6 +153,16 @@ fn default_controller_is_live_invisible_and_idle_work_does_not_enter_it() {
     assert!(state.workspace.is_live());
     assert!(!state.workspace.is_error());
     assert!(state.workspace.error().is_none());
+    assert_eq!(
+        state.workspace.source_dir(),
+        Some(paths.workspace.as_path()),
+        "default controller loads from the temp workspace directory, not repo files"
+    );
+    assert_eq!(
+        state.workspace.reload_count(),
+        0,
+        "initial disk load is not a reload"
+    );
     assert!(state.world.is_empty());
     assert!(state.world.content().is_none());
     assert!(
@@ -140,7 +170,7 @@ fn default_controller_is_live_invisible_and_idle_work_does_not_enter_it() {
             .logs()
             .iter()
             .all(|line| !line.contains("workspace controller failed to start")),
-        "default embedded controller must start without errors: {:?}",
+        "default disk-loaded controller must start without errors: {:?}",
         state.logs()
     );
     assert_eq!(
@@ -219,6 +249,18 @@ module.exports = {};
 "#,
     );
     assert!(state.workspace.is_live());
+    assert_eq!(
+        state.workspace.source_dir(),
+        None,
+        "from_sources controllers are in-memory and watch no directory"
+    );
+    let calls = state.workspace.vm_calls();
+    assert!(
+        !state.workspace.poll_sources(),
+        "in-memory controller never polls or reloads from disk"
+    );
+    assert_eq!(state.workspace.vm_calls(), calls);
+    assert_eq!(state.workspace.reload_count(), 0);
     let mut rt = runtime(state, 960.0, 640.0);
     rt.frame(0.0);
     let logs = rt.state.logs();
@@ -996,4 +1038,538 @@ fn shutdown_flushes_pending_camera_state() {
         "shutdown flush persists pending zoom",
     );
     assert_close(saved.zoom, 1.25, 1e-4, "shutdown persisted magnify result");
+}
+
+#[test]
+fn disk_loaded_controller_hot_reloads_and_preserves_camera_and_view() {
+    let temp = TempDir::new("workspace-disk-reload");
+    let mut paths = temp.paths();
+    write_config(&paths.config, "{}\n");
+    let workspace_dir = temp.path().join("custom-workspace");
+    write_workspace_source(&workspace_dir, &zoom_controller_source(2.0));
+    paths.workspace = workspace_dir.clone();
+    assert_ne!(
+        workspace_dir,
+        hippocompass_host::paths::repo_root()
+            .join("scripts")
+            .join("workspace")
+    );
+
+    let state = State::with_paths(paths.clone());
+    assert!(state.workspace.is_live());
+    assert!(!state.workspace.is_error());
+    assert!(state.workspace.error().is_none());
+    assert_eq!(
+        state.workspace.source_dir(),
+        Some(workspace_dir.as_path()),
+        "controller loads from the configured workspace directory"
+    );
+    assert_eq!(state.workspace.reload_count(), 0);
+    assert!(state.world.is_empty());
+    assert!(state.world.content().is_none());
+
+    let mut rt = runtime(state, 960.0, 640.0);
+    rt.frame(0.0);
+    assert_native_empty_view(&rt, "disk-loaded custom controller");
+
+    let cursor = [640.0, 220.0];
+    let before = rt.state.camera.view_transform();
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]));
+    rt.frame(1.0 / 60.0);
+    assert_zoom_anchor(
+        &rt,
+        before,
+        cursor,
+        before.zoom() * 2.0,
+        "custom controller factor 2",
+    );
+    assert!(
+        rt.state.workspace.vm_calls() > 0,
+        "live custom controller handles wheel input"
+    );
+    let pose_before_reload = rt.state.camera.view_state();
+    let transform_before_reload = rt.state.camera.view_transform();
+    let saved_before_reload = ViewStore::new(paths.state.clone()).load();
+    assert_ne!(
+        pose_before_reload,
+        ViewState::default(),
+        "wheel input produced a non-default camera pose worth preserving"
+    );
+
+    // Unchanged source + config: scan/compare only, no VM entry, no reload.
+    let calls_after_wheel = rt.state.workspace.vm_calls();
+    let mut tx = Tx::default();
+    assert!(
+        !poll(&mut rt.state, 0.75, &mut tx),
+        "unchanged workspace source and config poll false"
+    );
+    assert_eq!(
+        rt.state.workspace.vm_calls(),
+        calls_after_wheel,
+        "unchanged source snapshot must not enter the controller VM"
+    );
+    assert_eq!(rt.state.workspace.reload_count(), 0);
+    assert_eq!(rt.state.camera.view_state(), pose_before_reload);
+
+    // Distinct source snapshot: live reload swaps VM/listener, keeps camera and view intact.
+    fs::write(workspace_dir.join("init.js"), zoom_controller_source(3.0)).unwrap();
+    let mut tx = Tx::default();
+    assert!(
+        poll(&mut rt.state, 1.0, &mut tx),
+        "successful workspace source reload marks changed"
+    );
+    assert!(rt.state.workspace.is_live());
+    assert!(!rt.state.workspace.is_error());
+    assert!(rt.state.workspace.error().is_none());
+    assert_eq!(rt.state.workspace.reload_count(), 1);
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .all(|line| !line.contains("workspace controller reload failed")),
+        "successful reload logs no reload failure: {:?}",
+        rt.state.logs()
+    );
+    assert_eq!(
+        rt.state.camera.view_state(),
+        pose_before_reload,
+        "reload preserves camera pose"
+    );
+    assert_eq!(
+        rt.state.camera.view_transform(),
+        transform_before_reload,
+        "reload preserves camera transform"
+    );
+    assert_eq!(
+        ViewStore::new(paths.state.clone()).load(),
+        saved_before_reload,
+        "reload does not rewrite persisted camera state"
+    );
+    rt.frame(1.0 / 60.0);
+    assert_native_empty_view(&rt, "after workspace controller reload");
+
+    let before = rt.state.camera.view_transform();
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]));
+    rt.frame(1.0 / 60.0);
+    assert_zoom_anchor(
+        &rt,
+        before,
+        cursor,
+        before.zoom() * 3.0,
+        "reloaded controller factor 3 replaces the old factor 2 listener",
+    );
+
+    let calls_after_reloaded_wheel = rt.state.workspace.vm_calls();
+    let mut tx = Tx::default();
+    assert!(
+        !poll(&mut rt.state, 1.5, &mut tx),
+        "unchanged reloaded source stays idle"
+    );
+    assert_eq!(rt.state.workspace.vm_calls(), calls_after_reloaded_wheel);
+    assert_eq!(rt.state.workspace.reload_count(), 1);
+    assert_eq!(rt.state.workspace.metrics().renders, 0);
+}
+
+#[test]
+fn controller_reload_compile_error_keeps_old_policy_and_recovers() {
+    let temp = TempDir::new("workspace-reload-error");
+    let mut paths = temp.paths();
+    write_config(&paths.config, "{}\n");
+    let workspace_dir = temp.path().join("custom-workspace");
+    write_workspace_source(&workspace_dir, &zoom_controller_source(2.0));
+    paths.workspace = workspace_dir.clone();
+
+    let state = State::with_paths(paths.clone());
+    assert!(state.workspace.is_live());
+    let mut rt = runtime(state, 960.0, 640.0);
+    rt.frame(0.0);
+    assert_native_empty_view(&rt, "initial live controller");
+
+    let cursor = [640.0, 220.0];
+    let before = rt.state.camera.view_transform();
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]));
+    rt.frame(1.0 / 60.0);
+    assert_zoom_anchor(&rt, before, cursor, before.zoom() * 2.0, "initial factor 2");
+
+    let reload_prefix = format!(
+        "hippocompass-host: workspace controller reload failed for {}: ",
+        workspace_dir.display()
+    );
+    let failure_count = |state: &State| {
+        state
+            .logs()
+            .iter()
+            .filter(|line| line.starts_with(&reload_prefix))
+            .count()
+    };
+
+    let pose_before_bad = rt.state.camera.view_state();
+    fs::write(
+        workspace_dir.join("init.js"),
+        "module.exports = { render() { const = ; } };",
+    )
+    .unwrap();
+    let mut tx = Tx::default();
+    assert!(
+        !poll(&mut rt.state, 1.0, &mut tx),
+        "failed reload marks nothing changed"
+    );
+    assert!(
+        rt.state.workspace.is_live(),
+        "failed reload keeps the old VM live"
+    );
+    assert!(
+        !rt.state.workspace.is_error(),
+        "failed reload is not a startup error state"
+    );
+    assert!(rt.state.workspace.error().is_none());
+    assert_eq!(rt.state.workspace.reload_count(), 0);
+    assert_eq!(
+        rt.state.camera.view_state(),
+        pose_before_bad,
+        "failed reload preserves camera pose"
+    );
+    assert_eq!(
+        failure_count(&rt.state),
+        1,
+        "failed reload logs once: {:?}",
+        rt.state.logs()
+    );
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.starts_with(&reload_prefix) && line.len() > reload_prefix.len()),
+        "reload failure includes an error summary: {:?}",
+        rt.state.logs()
+    );
+
+    // Old listener and policy remain active after the failed reload.
+    let before = rt.state.camera.view_transform();
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]));
+    rt.frame(1.0 / 60.0);
+    assert_zoom_anchor(
+        &rt,
+        before,
+        cursor,
+        before.zoom() * 2.0,
+        "old controller policy stays live after failed reload",
+    );
+
+    // Unchanged bad snapshot is not retried, re-logged, or VM-entered on idle polls.
+    let calls = rt.state.workspace.vm_calls();
+    let pose_while_bad = rt.state.camera.view_state();
+    for step in 0..3 {
+        let mut tx = Tx::default();
+        assert!(
+            !poll(&mut rt.state, 1.5 + f64::from(step), &mut tx),
+            "unchanged bad source poll stays false"
+        );
+    }
+    assert_eq!(
+        rt.state.workspace.vm_calls(),
+        calls,
+        "unchanged bad snapshot must not enter the VM"
+    );
+    assert_eq!(rt.state.workspace.reload_count(), 0);
+    assert_eq!(
+        failure_count(&rt.state),
+        1,
+        "unchanged bad snapshot is not re-logged"
+    );
+    assert_eq!(rt.state.camera.view_state(), pose_while_bad);
+
+    // Lower zoom so the recovered factor-3 step remains below MAX_ZOOM and exposes any
+    // double application from leftover listeners.
+    assert!(rt.state.camera.zoom_at_screen([480.0, 320.0], 0.5));
+    let pose_before_recovery = rt.state.camera.view_state();
+    assert_close(pose_before_recovery.zoom, 2.0, 1e-3, "pre-recovery zoom");
+
+    fs::write(workspace_dir.join("init.js"), zoom_controller_source(3.0)).unwrap();
+    let mut tx = Tx::default();
+    assert!(
+        poll(&mut rt.state, 3.0, &mut tx),
+        "distinct fixed source snapshot recovers live"
+    );
+    assert!(rt.state.workspace.is_live());
+    assert!(!rt.state.workspace.is_error());
+    assert!(rt.state.workspace.error().is_none());
+    assert_eq!(rt.state.workspace.reload_count(), 1);
+    assert_eq!(
+        failure_count(&rt.state),
+        1,
+        "successful recovery adds no reload failure"
+    );
+    assert_eq!(
+        rt.state.camera.view_state(),
+        pose_before_recovery,
+        "recovery preserves camera pose"
+    );
+
+    let before = rt.state.camera.view_transform();
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]));
+    rt.frame(1.0 / 60.0);
+    assert_zoom_anchor(
+        &rt,
+        before,
+        cursor,
+        before.zoom() * 3.0,
+        "recovered controller uses the new factor 3 listener",
+    );
+    assert_native_empty_view(&rt, "after reload recovery");
+}
+
+#[test]
+fn missing_workspace_directory_falls_back_then_recovers_from_disk() {
+    let temp = TempDir::new("workspace-missing-dir");
+    let mut paths = temp.paths();
+    write_config(&paths.config, "{}\n");
+    let workspace_dir = temp.path().join("missing-workspace");
+    paths.workspace = workspace_dir.clone();
+    assert!(!workspace_dir.exists());
+
+    let state = State::with_paths(paths.clone());
+    assert!(!state.workspace.is_live());
+    assert!(state.workspace.is_error());
+    assert!(state.workspace.error().is_some());
+    assert_eq!(state.workspace.source_dir(), Some(workspace_dir.as_path()));
+    assert_eq!(state.workspace.reload_count(), 0);
+    assert_eq!(state.workspace.sources(), Sources::new());
+    assert!(state.world.is_empty());
+    assert!(state.world.content().is_none());
+    let dir_prefix = format!(
+        "hippocompass-host: could not read workspace controller directory {}: ",
+        workspace_dir.display()
+    );
+    let logs = state.logs();
+    assert_eq!(
+        logs.iter()
+            .filter(|line| line.starts_with(&dir_prefix))
+            .count(),
+        1,
+        "missing directory error logs once: {logs:?}"
+    );
+    assert_eq!(
+        logs.iter()
+            .filter(|line| line.contains("workspace controller failed to start"))
+            .count(),
+        1,
+        "missing directory follows the startup failure path: {logs:?}"
+    );
+
+    let mut rt = runtime(state, 960.0, 640.0);
+    rt.frame(0.0);
+    assert_native_empty_view(&rt, "missing workspace controller");
+    let store = ViewStore::new(paths.state.clone());
+    let cursor = [640.0, 220.0];
+    let before = rt.state.camera.view_transform();
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]));
+    rt.frame(1.0 / 60.0);
+    assert_zoom_anchor(
+        &rt,
+        before,
+        cursor,
+        before.zoom() * wheel_factor(40.0),
+        "native fallback zoom with missing controller",
+    );
+    assert_eq!(
+        rt.state.workspace.vm_calls(),
+        0,
+        "failed startup enters no controller VM"
+    );
+    assert_close(
+        store.load().zoom,
+        rt.state.camera.zoom(),
+        1e-4,
+        "fallback zoom persisted",
+    );
+
+    // Unreadable directory during polling logs once per distinct message and stays fallback.
+    for step in 0..3 {
+        let mut tx = Tx::default();
+        assert!(!poll(&mut rt.state, 1.0 + f64::from(step), &mut tx));
+    }
+    let logs = rt.state.logs();
+    assert_eq!(
+        logs.iter()
+            .filter(|line| line.starts_with(&dir_prefix))
+            .count(),
+        1,
+        "unreadable directory error is not re-logged every poll: {logs:?}"
+    );
+    assert_eq!(rt.state.workspace.vm_calls(), 0);
+
+    let pose_before_recovery = rt.state.camera.view_state();
+    let transform_before_recovery = rt.state.camera.view_transform();
+    let saved_before_recovery = store.load();
+
+    write_workspace_source(&workspace_dir, &zoom_controller_source(2.0));
+    let mut tx = Tx::default();
+    assert!(
+        poll(&mut rt.state, 2.0, &mut tx),
+        "creating a valid workspace directory recovers live"
+    );
+    assert!(rt.state.workspace.is_live());
+    assert!(!rt.state.workspace.is_error());
+    assert!(rt.state.workspace.error().is_none());
+    assert_eq!(rt.state.workspace.reload_count(), 1);
+    assert_eq!(
+        rt.state.camera.view_state(),
+        pose_before_recovery,
+        "recovery preserves camera pose"
+    );
+    assert_eq!(
+        rt.state.camera.view_transform(),
+        transform_before_recovery,
+        "recovery preserves camera transform"
+    );
+    assert_eq!(
+        store.load(),
+        saved_before_recovery,
+        "recovery does not rewrite camera state"
+    );
+    let logs = rt.state.logs();
+    assert_eq!(
+        logs.iter()
+            .filter(|line| line.contains("workspace controller failed to start"))
+            .count(),
+        1,
+        "recovery adds no new startup failure log: {logs:?}"
+    );
+    rt.frame(1.0 / 60.0);
+    assert_native_empty_view(&rt, "after disk controller recovery");
+
+    let before = rt.state.camera.view_transform();
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]));
+    rt.frame(1.0 / 60.0);
+    assert_zoom_anchor(
+        &rt,
+        before,
+        cursor,
+        before.zoom() * 2.0,
+        "recovered controller policy applies once with no fallback double-apply",
+    );
+    assert!(
+        rt.state.workspace.vm_calls() > 0,
+        "recovered controller handles wheel input"
+    );
+
+    // The directory scan error was cleared when readable again: a later unreadable scan logs
+    // anew and keeps the live VM/policy intact.
+    fs::remove_dir_all(&workspace_dir).unwrap();
+    let mut tx = Tx::default();
+    assert!(!poll(&mut rt.state, 3.0, &mut tx));
+    let logs = rt.state.logs();
+    assert_eq!(
+        logs.iter()
+            .filter(|line| line.starts_with(&dir_prefix))
+            .count(),
+        2,
+        "directory error logs again after becoming unreadable following recovery: {logs:?}"
+    );
+    assert!(rt.state.workspace.is_live());
+    assert!(rt.state.workspace.error().is_none());
+    let before = rt.state.camera.view_transform();
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]));
+    rt.frame(1.0 / 60.0);
+    assert_zoom_anchor(
+        &rt,
+        before,
+        cursor,
+        before.zoom() * 2.0,
+        "old VM policy remains live while the directory is unreadable",
+    );
+}
+
+#[test]
+fn disk_controller_invalid_source_at_start_falls_back_then_recovers() {
+    let temp = TempDir::new("workspace-disk-start-error");
+    let mut paths = temp.paths();
+    write_config(&paths.config, "{}\n");
+    let workspace_dir = temp.path().join("broken-workspace");
+    fs::create_dir_all(&workspace_dir).unwrap();
+    let init = workspace_dir.join("init.js");
+    fs::write(&init, "module.exports = { render() { const = ; } };").unwrap();
+    paths.workspace = workspace_dir.clone();
+
+    let state = State::with_paths(paths.clone());
+    assert!(!state.workspace.is_live());
+    assert!(state.workspace.is_error());
+    assert!(state.workspace.error().is_some());
+    assert_eq!(state.workspace.reload_count(), 0);
+    let logs = state.logs();
+    assert_eq!(
+        logs.iter()
+            .filter(|line| line.contains("workspace controller failed to start"))
+            .count(),
+        1,
+        "invalid startup source logs once: {logs:?}"
+    );
+    assert!(
+        !logs
+            .iter()
+            .any(|line| line.contains("could not read workspace controller directory")),
+        "readable invalid directory logs no directory error: {logs:?}"
+    );
+
+    let mut rt = runtime(state, 960.0, 640.0);
+    rt.frame(0.0);
+    assert_native_empty_view(&rt, "invalid workspace source at startup");
+    let store = ViewStore::new(paths.state.clone());
+    let cursor = [640.0, 220.0];
+    let before = rt.state.camera.view_transform();
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]));
+    rt.frame(1.0 / 60.0);
+    assert_zoom_anchor(
+        &rt,
+        before,
+        cursor,
+        before.zoom() * wheel_factor(40.0),
+        "native fallback with startup compile failure",
+    );
+    assert_eq!(rt.state.workspace.vm_calls(), 0);
+    assert_close(
+        store.load().zoom,
+        rt.state.camera.zoom(),
+        1e-4,
+        "fallback zoom persisted",
+    );
+
+    let pose_before_recovery = rt.state.camera.view_state();
+    let calls = rt.state.workspace.vm_calls();
+    for step in 0..2 {
+        let mut tx = Tx::default();
+        assert!(!poll(&mut rt.state, 1.0 + f64::from(step), &mut tx));
+    }
+    assert_eq!(rt.state.workspace.vm_calls(), calls);
+    assert_eq!(rt.state.camera.view_state(), pose_before_recovery);
+
+    fs::write(&init, zoom_controller_source(3.0)).unwrap();
+    let mut tx = Tx::default();
+    assert!(
+        poll(&mut rt.state, 2.0, &mut tx),
+        "fixed source recovers from startup compile failure"
+    );
+    assert!(rt.state.workspace.is_live());
+    assert!(!rt.state.workspace.is_error());
+    assert!(rt.state.workspace.error().is_none());
+    assert_eq!(rt.state.workspace.reload_count(), 1);
+    assert_eq!(
+        rt.state.camera.view_state(),
+        pose_before_recovery,
+        "recovery preserves camera pose"
+    );
+    rt.frame(1.0 / 60.0);
+    assert_native_empty_view(&rt, "after startup failure recovery");
+
+    let before = rt.state.camera.view_transform();
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]));
+    rt.frame(1.0 / 60.0);
+    assert_zoom_anchor(
+        &rt,
+        before,
+        cursor,
+        before.zoom() * 3.0,
+        "recovered controller applies factor 3 once with no fallback double-apply",
+    );
 }

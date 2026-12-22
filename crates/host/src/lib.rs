@@ -53,9 +53,10 @@ pub const DEFAULT_SIZE: (f32, f32) = (960.0, 640.0);
 /// Host state for the thin Rune host.
 ///
 /// `config` is loaded before any script VM; the default invisible workspace controller is always
-/// constructed (embedded source, never stored in `world`, never renders UI). When `paths.tool` is
-/// set, one content unit is mounted into `world` (constructed, then `enter`, then `ready`). The
-/// world record stays independent from the logical `EditorScene` reference.
+/// constructed from `paths.workspace` (disk source with live reload, never stored in `world`,
+/// never renders UI). When `paths.tool` is set, one content unit is mounted into `world`
+/// (constructed, then `enter`, then `ready`). The world record stays independent from the logical
+/// `EditorScene` reference.
 pub struct State {
     /// Host-local config, state, and explicit tool paths.
     pub paths: Paths,
@@ -102,8 +103,12 @@ impl State {
         let store = ViewStore::new(paths.state.clone());
         let viewport = Rc::new(Viewport::new(viewport_width, viewport_height));
         let camera = CameraHandle::from_store(Some(store), Rc::clone(&viewport));
-        let workspace =
-            WorkspaceController::load(Rc::clone(&camera), Rc::clone(&config), Rc::clone(&logs));
+        let workspace = WorkspaceController::load(
+            paths.workspace.clone(),
+            Rc::clone(&camera),
+            Rc::clone(&config),
+            Rc::clone(&logs),
+        );
         let mut world = World::empty();
         if let Some(tool) = paths.tool.clone() {
             let content = ContentUnit::load(
@@ -243,8 +248,12 @@ impl State {
             changed = true;
         }
 
-        // 5. Host-owned script source watcher for mounted content only (reload when Sources
-        // actually changed). The embedded workspace controller is not hot-reloaded.
+        // 5. Host-owned script source watchers for the disk-loaded workspace controller and
+        // mounted content (reload only when Sources actually changed). In-memory controllers
+        // constructed from explicit sources are a no-op here.
+        if self.workspace.poll_sources() {
+            changed = true;
+        }
         if let Some(content) = self.world.content()
             && content.poll_sources()
         {

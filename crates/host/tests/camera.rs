@@ -809,6 +809,7 @@ fn continuous_input_coalesces_persistence_and_flush_persists() {
 #[test]
 fn paths_default_to_repo_root_and_accept_overrides() {
     let root = std::path::Path::new("/tmp/hippocompass-root");
+    let default_workspace = root.join("scripts").join("workspace");
     let defaults = Paths::for_root(root);
     assert_eq!(defaults.config, root.join("config.json"));
     assert_eq!(
@@ -816,6 +817,7 @@ fn paths_default_to_repo_root_and_accept_overrides() {
         root.join("state").join("workspace-view.json")
     );
     assert_eq!(defaults.tool, None);
+    assert_eq!(defaults.workspace, default_workspace);
 
     let resolved = Paths::resolve(
         root,
@@ -826,6 +828,22 @@ fn paths_default_to_repo_root_and_accept_overrides() {
     assert_eq!(resolved.config, PathBuf::from("/x/config.json"));
     assert_eq!(resolved.state, PathBuf::from("/x/state.json"));
     assert_eq!(resolved.tool, Some(PathBuf::from("/x/tool")));
+    assert_eq!(
+        resolved.workspace, default_workspace,
+        "resolve keeps the default workspace directory under root"
+    );
+
+    let resolved = Paths::resolve_with_workspace(
+        root,
+        Some(PathBuf::from("/x/config.json")),
+        Some(PathBuf::from("/x/state.json")),
+        Some(PathBuf::from("/x/tool")),
+        Some(PathBuf::from("/x/workspace")),
+    );
+    assert_eq!(resolved.config, PathBuf::from("/x/config.json"));
+    assert_eq!(resolved.state, PathBuf::from("/x/state.json"));
+    assert_eq!(resolved.tool, Some(PathBuf::from("/x/tool")));
+    assert_eq!(resolved.workspace, PathBuf::from("/x/workspace"));
 
     let repo = hippocompass_host::paths::repo_root();
     assert!(
@@ -834,4 +852,68 @@ fn paths_default_to_repo_root_and_accept_overrides() {
         repo.display()
     );
     assert_eq!(Paths::for_root(&repo).config, repo.join("config.json"));
+    assert_eq!(
+        Paths::for_root(&repo).workspace,
+        repo.join("scripts").join("workspace")
+    );
+}
+
+#[test]
+fn paths_cli_workspace_argument_parses_and_takes_precedence() {
+    let args = vec!["--workspace".to_owned(), "/tmp/workspace-a".to_owned()];
+    assert_eq!(
+        hippocompass_host::paths::parse_workspace_arg(&args),
+        Some(PathBuf::from("/tmp/workspace-a"))
+    );
+    let args = vec![
+        "--other".to_owned(),
+        "--tool=/tmp/tool-a".to_owned(),
+        "--workspace=/tmp/workspace-b".to_owned(),
+    ];
+    assert_eq!(
+        hippocompass_host::paths::parse_workspace_arg(&args),
+        Some(PathBuf::from("/tmp/workspace-b"))
+    );
+    assert_eq!(
+        hippocompass_host::paths::parse_tool_arg(&args),
+        Some(PathBuf::from("/tmp/tool-a"))
+    );
+    assert_eq!(
+        hippocompass_host::paths::parse_workspace_arg(&["--workspace".to_owned()]),
+        None
+    );
+    assert_eq!(
+        hippocompass_host::paths::parse_workspace_arg(&["--workspace=".to_owned()]),
+        None
+    );
+
+    let root = std::path::Path::new("/tmp/hippocompass-workspace-cli-root");
+    let paths = Paths::from_env_at_and_args(
+        root,
+        &[
+            "--tool".to_owned(),
+            "/tmp/cli-tool".to_owned(),
+            "--workspace".to_owned(),
+            "/tmp/cli-workspace".to_owned(),
+            "--tree".to_owned(),
+            "/tmp/tree.json".to_owned(),
+        ],
+    );
+    assert_eq!(paths.tool, Some(PathBuf::from("/tmp/cli-tool")));
+    assert_eq!(paths.workspace, PathBuf::from("/tmp/cli-workspace"));
+    assert_eq!(paths.config, root.join("config.json"));
+    assert_eq!(paths.state, root.join("state").join("workspace-view.json"));
+
+    // Without a --workspace argument the default directory under root stays active.
+    let paths = Paths::from_env_at_and_args(
+        root,
+        &[
+            "--tool".to_owned(),
+            "/tmp/cli-tool".to_owned(),
+            "--tree".to_owned(),
+            "/tmp/tree.json".to_owned(),
+        ],
+    );
+    assert_eq!(paths.tool, Some(PathBuf::from("/tmp/cli-tool")));
+    assert_eq!(paths.workspace, root.join("scripts").join("workspace"));
 }
