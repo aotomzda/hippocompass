@@ -439,7 +439,7 @@ fn controller_compile_failure_logs_and_native_fallback_keeps_input_usable() {
 }
 
 #[test]
-fn controller_listener_throw_logs_and_falls_back_to_native_wheel() {
+fn controller_listener_throw_before_action_logs_and_falls_back_to_native_wheel() {
     let temp = TempDir::new("workspace-listener-throw");
     let paths = temp.paths();
     write_config(&paths.config, "{}\n");
@@ -488,6 +488,143 @@ module.exports = {};
     );
     assert_eq!(rt.state.workspace.vm_calls() > 0, true);
     assert_native_empty_view(&rt, "listener throw after wheel");
+}
+
+#[test]
+fn controller_listener_that_logs_error_and_returns_applies_wheel_once() {
+    let temp = TempDir::new("workspace-listener-log-error");
+    let paths = temp.paths();
+    write_config(&paths.config, "{}\n");
+    let mut state = State::with_paths(paths.clone());
+    install_controller(
+        &mut state,
+        r#"
+const input = require("@app/input");
+const camera = require("@app/camera");
+input.events.Connect((event) => {
+  if (event.mods.shift) {
+    camera.panBy(event.dx, event.dy);
+  } else {
+    camera.zoomAt(event.x, event.y, 1.5);
+  }
+  console.error("controller logged recoverable error");
+});
+module.exports = {};
+"#,
+    );
+    assert!(state.workspace.is_live());
+    let mut rt = runtime(state, 960.0, 640.0);
+    rt.frame(0.0);
+    let store = ViewStore::new(paths.state.clone());
+
+    // Logging an error from a normally returning listener must not make dispatch look
+    // unhandled or trigger the native fallback on top of the listener's own zoom.
+    let cursor = [640.0, 220.0];
+    let before = rt.state.camera.view_transform();
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]));
+    rt.frame(1.0 / 60.0);
+    assert_zoom_anchor(
+        &rt,
+        before,
+        cursor,
+        before.zoom() * 1.5,
+        "listener zoom applies exactly once despite error log",
+    );
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("controller logged recoverable error")),
+        "listener error-level log must be forwarded: {:?}",
+        rt.state.logs()
+    );
+    assert_close(
+        store.load().zoom,
+        rt.state.camera.zoom(),
+        1e-4,
+        "single listener zoom persisted",
+    );
+
+    // The same applies to a panning listener: no fallback pan is added on top.
+    let before = rt.state.camera.view_transform();
+    rt.wheel_event(
+        WheelEvent::new(0.0, -20.0)
+            .at(480.0, 320.0)
+            .mods(Mods::SHIFT),
+    );
+    rt.frame(1.0 / 60.0);
+    let after = rt.state.camera.view_transform();
+    assert_eq!(after.zoom(), before.zoom(), "listener pan keeps zoom");
+    assert_close(
+        after.center()[1],
+        before.center()[1] + 20.0 / before.zoom(),
+        1e-3,
+        "listener pan applies exactly once despite error log",
+    );
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .filter(|line| line.contains("controller logged recoverable error"))
+            .count()
+            >= 2,
+        "each error-level listener log is forwarded: {:?}",
+        rt.state.logs()
+    );
+    assert_native_empty_view(&rt, "listener error log");
+}
+
+#[test]
+fn controller_listener_that_mutates_camera_then_throws_does_not_double_apply_fallback() {
+    let temp = TempDir::new("workspace-listener-throw-after-action");
+    let paths = temp.paths();
+    write_config(&paths.config, "{}\n");
+    let mut state = State::with_paths(paths.clone());
+    install_controller(
+        &mut state,
+        r#"
+const input = require("@app/input");
+const camera = require("@app/camera");
+input.events.Connect((event) => {
+  camera.zoomAt(event.x, event.y, 1.5);
+  throw new Error("listener failed after zoom");
+});
+module.exports = {};
+"#,
+    );
+    assert!(state.workspace.is_live());
+    let mut rt = runtime(state, 960.0, 640.0);
+    rt.frame(0.0);
+    let store = ViewStore::new(paths.state.clone());
+
+    // The listener changes the camera before throwing. Dispatch fails (fire returns false),
+    // but the camera pose already changed, so the native fallback must not apply a second zoom.
+    let cursor = [640.0, 220.0];
+    let before = rt.state.camera.view_transform();
+    rt.wheel_event(WheelEvent::new(0.0, 40.0).at(cursor[0], cursor[1]));
+    rt.frame(1.0 / 60.0);
+    assert_zoom_anchor(
+        &rt,
+        before,
+        cursor,
+        before.zoom() * 1.5,
+        "camera command before listener throw applies at most once",
+    );
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("listener failed after zoom")),
+        "listener exception must be logged: {:?}",
+        rt.state.logs()
+    );
+    assert_close(
+        store.load().zoom,
+        rt.state.camera.zoom(),
+        1e-4,
+        "single post-mutation zoom persisted",
+    );
+    assert_native_empty_view(&rt, "listener throw after action");
 }
 
 #[test]

@@ -15,11 +15,17 @@
 //! The default workspace controller additionally receives the controller-only module:
 //! - `@app/input`: `events`, a host signal (`workspace-input`) fired by the native view with
 //!   raw viewport input payloads. `Script::fire` skips VM entry/data conversion when no
-//!   listener is connected. Content units never receive this module.
+//!   listener is connected. `Connect`/`Once` wrap listener callbacks so a synchronous listener
+//!   exception is recorded as actual dispatch failure (while still rethrowing so Rune logs it
+//!   via `on_log`); normal returns, including error-level `console.error` calls, are not
+//!   failures. Content units never receive this module.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
-use rune_psychoscript::{Data, DirectArgs, Host, JsResult, Val};
+use rune_psychoscript::{
+    Data, DirectArgs, FnHandle, Host, HostCtx, JsError, JsResult, Val, ValHandle,
+};
 
 use crate::camera::{CameraHandle, Rect};
 use crate::config::ConfigStore;
@@ -50,10 +56,11 @@ pub(crate) fn register_workspace(
     host: &mut Host<'_>,
     camera: &Rc<CameraHandle>,
     config: &Rc<ConfigStore>,
+    input_failure: Rc<Cell<bool>>,
 ) -> JsResult<()> {
     register_camera_and_config(host, camera, config)?;
     let input_signal = host.signal(INPUT_SIGNAL)?;
-    let input_module = build_input_module(host, input_signal);
+    let input_module = build_input_module(host, input_signal, input_failure)?;
     host.register_module(INPUT_MODULE, input_module);
     Ok(())
 }
@@ -71,11 +78,80 @@ fn register_camera_and_config(
     Ok(())
 }
 
-fn build_input_module(host: &mut Host<'_>, events_signal: Val) -> Val {
+fn build_input_module(
+    host: &mut Host<'_>,
+    events_signal: Val,
+    input_failure: Rc<Cell<bool>>,
+) -> JsResult<Val> {
     let ctx = host.ctx();
     let module = ctx.new_object(1);
+    let signal_handle = ctx.pin_val(events_signal);
+    let connect = ctx
+        .obj_get_str(events_signal, "Connect")
+        .and_then(|value| ctx.pin_fn(value))
+        .ok_or_else(|| JsError::runtime("@app/input host signal has no Connect"))?;
+    let once = ctx
+        .obj_get_str(events_signal, "Once")
+        .and_then(|value| ctx.pin_fn(value))
+        .ok_or_else(|| JsError::runtime("@app/input host signal has no Once"))?;
+
+    let connect_failure = Rc::clone(&input_failure);
+    let connect_wrapper = ctx.new_local_fn("Connect", move |ctx, args: DirectArgs<'_>| {
+        wrapped_subscribe(
+            ctx,
+            connect,
+            signal_handle,
+            args,
+            Rc::clone(&connect_failure),
+        )
+    });
+    ctx.obj_set_str(events_signal, "Connect", connect_wrapper);
+
+    let once_wrapper = ctx.new_local_fn("Once", move |ctx, args: DirectArgs<'_>| {
+        wrapped_subscribe(ctx, once, signal_handle, args, Rc::clone(&input_failure))
+    });
+    ctx.obj_set_str(events_signal, "Once", once_wrapper);
+
     ctx.obj_set_str(module, "events", events_signal);
-    module
+    Ok(module)
+}
+
+/// Subscribe a listener through the original host signal subscription function, wrapping
+/// synchronous callback exceptions so `WorkspaceController::dispatch_input` can tell an actual
+/// listener failure from a normal return (including a listener that logs an error). The wrapper
+/// rethrows the original exception so Rune reports it through `on_log`.
+fn wrapped_subscribe(
+    ctx: &mut HostCtx<'_>,
+    subscribe: FnHandle,
+    signal: ValHandle,
+    args: DirectArgs<'_>,
+    input_failure: Rc<Cell<bool>>,
+) -> Result<Val, Val> {
+    let callback = args.get(0);
+    if !ctx.is_fn(callback) {
+        // Delegate invalid subscriptions so the host signal raises its standard error.
+        let sig = ctx.get_val(signal);
+        let subscribe = ctx.get_fn(subscribe);
+        return ctx.call_fn_val(subscribe, sig, &[callback]);
+    }
+    let callback_handle = ctx.pin_val(callback);
+    let wrapped = ctx.new_local_fn("inputListener", move |ctx, args: DirectArgs<'_>| {
+        let cb = ctx.get_val(callback_handle);
+        let mut call_args = Vec::with_capacity(args.len());
+        for index in 0..args.len() {
+            call_args.push(args.get(index));
+        }
+        match ctx.call_fn_val(cb, args.this(), &call_args) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                input_failure.set(true);
+                Err(error)
+            }
+        }
+    });
+    let sig = ctx.get_val(signal);
+    let subscribe = ctx.get_fn(subscribe);
+    ctx.call_fn_val(subscribe, sig, &[wrapped])
 }
 
 fn build_camera_module(host: &mut Host<'_>, camera: Rc<CameraHandle>) -> Val {

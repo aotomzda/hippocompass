@@ -14,9 +14,11 @@
 //!
 //! Wheel input is delivered as a raw payload to the default workspace controller's
 //! `@app/input` signal under a camera continuous-input scope (so script camera commands are
-//! coalesced for persistence). If the controller is absent, failed, or does not handle the
-//! event, a minimal native fallback applies the same default wheel policy using direct camera
-//! commands. Drag and magnify remain native handlers.
+//! coalesced for persistence). If dispatch reports false (controller absent/failed, unlistened,
+//! or listener threw) and the camera pose is still unchanged, a minimal native fallback applies
+//! the same default wheel policy using direct camera commands; a listener that already changed
+//! the camera before throwing does not get the fallback applied on top. Drag and magnify remain
+//! native handlers.
 //!
 //! When a content unit is mounted in `World`, its cached script surface is added
 //! above the grid (and inside the clipped viewport) in a host-owned `editor.content` layer
@@ -136,7 +138,7 @@ fn on_wheel(state: &mut State, event: WheelEvent, tx: &mut Tx) -> bool {
     let payload = wheel_input_payload(&event);
     let workspace = &state.workspace;
     let handled = camera.with_continuous_input(|| workspace.dispatch_input(&payload));
-    if !handled {
+    if !handled && camera.view_state() == before {
         camera.with_continuous_input(|| fallback_wheel(&camera, &event));
     }
     if camera.view_state() != before {
@@ -178,9 +180,9 @@ fn wheel_input_payload(event: &WheelEvent) -> serde_json::Value {
 }
 
 /// Minimal native fallback wheel policy used only when the default workspace controller is
-/// absent/failed or does not handle the event: pan for touch/precise, Shift/Alt, or
-/// horizontal-dominant deltas; otherwise zoom at the cursor with the default factor.
-/// Callers run this inside `CameraHandle::with_continuous_input`.
+/// absent/failed or does not handle the event and dispatch left the camera pose unchanged:
+/// pan for touch/precise, Shift/Alt, or horizontal-dominant deltas; otherwise zoom at the cursor
+/// with the default factor. Callers run this inside `CameraHandle::with_continuous_input`.
 fn fallback_wheel(camera: &CameraHandle, event: &WheelEvent) -> bool {
     if event.cancelled {
         return false;

@@ -12,14 +12,17 @@
 //! `hippocompass-host: workspace controller failed to start: ...`, the controller reports not
 //! live, and the native view falls back to a minimal wheel policy using direct camera commands.
 //! Script logs/runtime errors are forwarded to the shared host log buffer via `on_log`.
+//! `dispatch_input` returns true when a listener ran and returned normally (even after logging
+//! an error), false when not live/unlistened or when a listener threw. The `@app/input`
+//! `Connect`/`Once` wrappers observe synchronous callback exceptions while Rune still logs
+//! them via `on_log`; `Script::fire` itself reports whether a listener ran. The view runs its
+//! fallback only when dispatch failed and the camera pose is still unchanged.
 
 use std::cell::Cell;
 use std::rc::Rc;
 
 use rune::{Tx, Waker};
-use rune_psychoscript::{
-    Data, LogLevel, LogLine, Metrics, Script, ScriptError, ScriptOptions, Sources,
-};
+use rune_psychoscript::{Data, LogLine, Metrics, Script, ScriptError, ScriptOptions, Sources};
 
 use crate::camera::CameraHandle;
 use crate::capabilities::{self, CONFIG_CHANGED_SIGNAL, INPUT_SIGNAL};
@@ -35,9 +38,9 @@ pub const EMBEDDED_SOURCE: &str = include_str!("../../../scripts/workspace/init.
 pub struct WorkspaceController {
     script: Script,
     logs: LogBuffer,
-    /// Count of error-level lines forwarded through `on_log`; used to treat a listener error
-    /// during input dispatch as unhandled so the native fallback keeps input usable.
-    error_logs: Rc<Cell<u64>>,
+    /// Set by the `@app/input` listener wrapper when a callback throws synchronously; reset
+    /// before each input dispatch so only actual listener failures suppress handled status.
+    input_failure: Rc<Cell<bool>>,
 }
 
 impl WorkspaceController {
@@ -55,18 +58,22 @@ impl WorkspaceController {
         logs: LogBuffer,
         sources: Sources,
     ) -> Self {
-        let error_logs = Rc::new(Cell::new(0u64));
+        let input_failure = Rc::new(Cell::new(false));
         let setup_camera = Rc::clone(&camera);
         let setup_config = Rc::clone(&config);
+        let setup_failure = Rc::clone(&input_failure);
         let on_log_logs = Rc::clone(&logs);
-        let on_log_errors = Rc::clone(&error_logs);
         let options = ScriptOptions::new()
             .with_ui(false)
-            .setup(move |host| capabilities::register_workspace(host, &setup_camera, &setup_config))
-            .on_log(move |level: LogLevel, message: &str| {
-                if level == LogLevel::Error {
-                    on_log_errors.set(on_log_errors.get().saturating_add(1));
-                }
+            .setup(move |host| {
+                capabilities::register_workspace(
+                    host,
+                    &setup_camera,
+                    &setup_config,
+                    Rc::clone(&setup_failure),
+                )
+            })
+            .on_log(move |_level, message: &str| {
                 on_log_logs.borrow_mut().push(message.to_owned());
             });
         let script = Script::with_options(WORKSPACE_NAME, sources, options);
@@ -79,7 +86,7 @@ impl WorkspaceController {
         Self {
             script,
             logs,
-            error_logs,
+            input_failure,
         }
     }
 
@@ -129,16 +136,18 @@ impl WorkspaceController {
     }
 
     /// Deliver one raw viewport input event to the controller's `@app/input` signal. Returns
-    /// true when the controller fired a listener and handled the event without a listener
-    /// error; false when not live, unlistened, or a listener failed (errors are logged via
-    /// `on_log`), so the view can run its minimal native fallback.
+    /// true when `Script::fire` ran a listener and it returned normally; false when not live,
+    /// unlistened, or a listener threw synchronously (the listener error is logged via
+    /// `on_log`). The view runs its minimal native fallback only when this is false and
+    /// dispatch left the camera pose unchanged, so a normal listener that merely logs an error
+    /// never triggers a duplicate wheel action.
     pub fn dispatch_input(&self, payload: &serde_json::Value) -> bool {
         if !self.is_live() {
             return false;
         }
-        let errors_before = self.error_logs.get();
+        self.input_failure.set(false);
         let fired = self.script.fire(INPUT_SIGNAL, [Data::from_json(payload)]);
-        fired && self.error_logs.get() == errors_before
+        fired && !self.input_failure.get()
     }
 
     /// Deliver a valid config snapshot to the controller's `config-changed` signal if the
