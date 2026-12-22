@@ -39,7 +39,8 @@
 //!
 //! Hook units are not scene nodes (`RootScene`) and never render a layer or element; their scripts run with
 //! `ScriptOptions::with_ui(false)`, get only `@app/camera` + `@app/config` (never
-//! `@app/input`), have no render/lifecycle/hot-state exports, and are polled for due tasks/timers
+//! `@app/nodes`, `@app/tools`, or `@app/input`), have no render/lifecycle/hot-state exports,
+//! and are polled for due tasks/timers
 //! without entering the VM when idle. Source polling records the attempted snapshot before
 //! `Script::reload` so a failed reload keeps the last-good VM/manifest/state live without
 //! retrying the unchanged bad snapshot until a distinct edit; a successful reload swaps the VM

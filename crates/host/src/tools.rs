@@ -1,9 +1,9 @@
 //! Host-owned input/tool layer for the 2D workspace.
 //!
 //! The tool layer is a host-owned controller above the scene/viewport. It is **not** a scene
-//! node and is independent of node lifecycle. Tools are behaviors/controllers (native for now;
-//! scripted tools arrive with the later script capability increment) that read host state and
-//! issue camera/session commands.
+//! node and is independent of node lifecycle. Tools are behaviors/controllers (built-in native
+//! tools plus scripted tools registered from mounted content through `@app/tools`) that read
+//! host state and issue camera/session commands.
 //!
 //! Built-in native tools (all active by default, no catalog):
 //!
@@ -35,6 +35,7 @@
 //! keep it open; a primary mouse press outside the menu closes it.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fmt;
 use std::rc::Rc;
 
@@ -143,12 +144,25 @@ impl NativeTool {
     }
 }
 
-/// Plain descriptor of one registered tool (id, name, active enabled flag).
+/// Plain descriptor of one registered tool (id, name, active enabled flag, and scripted
+/// ownership metadata). Native tools have `scripted == false` and `None` owner/handler.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolDescriptor {
     pub id: ToolId,
     pub name: String,
     pub active: bool,
+    pub scripted: bool,
+    pub owner: Option<NodeId>,
+    pub handler: Option<String>,
+}
+
+/// Owned scripted tool metadata used by the input dispatchers (never a raw script handle).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScriptedToolInfo {
+    pub id: ToolId,
+    pub name: String,
+    pub owner: NodeId,
+    pub handler: String,
 }
 
 /// Error returned by tool/session operations. Rejected operations never mutate state.
@@ -157,6 +171,9 @@ pub enum ToolError {
     UnknownTool(ToolId),
     UnknownToolName(String),
     MissingNode(NodeId),
+    InvalidToolName(String),
+    DuplicateToolName(String),
+    InvalidToolHandler,
 }
 
 impl fmt::Display for ToolError {
@@ -165,6 +182,9 @@ impl fmt::Display for ToolError {
             Self::UnknownTool(id) => write!(f, "unknown tool {id}"),
             Self::UnknownToolName(name) => write!(f, "unknown tool {name:?}"),
             Self::MissingNode(id) => write!(f, "tool session node {id} does not exist"),
+            Self::InvalidToolName(name) => write!(f, "invalid tool name {name:?}"),
+            Self::DuplicateToolName(name) => write!(f, "duplicate tool name {name:?}"),
+            Self::InvalidToolHandler => f.write_str("tool handler export name must be non-empty"),
         }
     }
 }
@@ -323,18 +343,60 @@ impl MenuState {
     }
 }
 
+enum ToolSource {
+    Native(NativeTool),
+    Scripted { owner: NodeId, handler: String },
+}
+
 struct ToolEntry {
     id: ToolId,
-    name: &'static str,
-    native: Option<NativeTool>,
+    name: String,
+    source: ToolSource,
     active: bool,
+}
+
+impl ToolEntry {
+    fn descriptor(&self) -> ToolDescriptor {
+        match &self.source {
+            ToolSource::Native(_) => ToolDescriptor {
+                id: self.id,
+                name: self.name.clone(),
+                active: self.active,
+                scripted: false,
+                owner: None,
+                handler: None,
+            },
+            ToolSource::Scripted { owner, handler } => ToolDescriptor {
+                id: self.id,
+                name: self.name.clone(),
+                active: self.active,
+                scripted: true,
+                owner: Some(*owner),
+                handler: Some(handler.clone()),
+            },
+        }
+    }
+
+    fn scripted_info(&self) -> Option<ScriptedToolInfo> {
+        match &self.source {
+            ToolSource::Native(_) => None,
+            ToolSource::Scripted { owner, handler } => Some(ScriptedToolInfo {
+                id: self.id,
+                name: self.name.clone(),
+                owner: *owner,
+                handler: handler.clone(),
+            }),
+        }
+    }
 }
 
 struct ToolLayerData {
     tools: Vec<ToolEntry>,
+    next_tool_id: u64,
     session: EditorSession,
     menu: Option<MenuState>,
     logs: LogBuffer,
+    scripted_diagnostics: HashSet<(ToolId, String)>,
     revision: u64,
 }
 
@@ -354,7 +416,7 @@ impl fmt::Debug for ToolLayer {
                 &data
                     .tools
                     .iter()
-                    .map(|t| (t.id, t.name, t.active))
+                    .map(|t| (t.id, t.name.as_str(), t.active))
                     .collect::<Vec<_>>(),
             )
             .field("session", &data.session)
@@ -370,28 +432,30 @@ impl ToolLayer {
         let tools = vec![
             ToolEntry {
                 id: NAVIGATION_TOOL,
-                name: NAVIGATION_TOOL_NAME,
-                native: Some(NativeTool::Navigation),
+                name: NAVIGATION_TOOL_NAME.to_owned(),
+                source: ToolSource::Native(NativeTool::Navigation),
                 active: true,
             },
             ToolEntry {
                 id: MIDDLE_PAN_TOOL,
-                name: MIDDLE_PAN_TOOL_NAME,
-                native: Some(NativeTool::MiddlePan),
+                name: MIDDLE_PAN_TOOL_NAME.to_owned(),
+                source: ToolSource::Native(NativeTool::MiddlePan),
                 active: true,
             },
             ToolEntry {
                 id: HOLD_MENU_TOOL,
-                name: HOLD_MENU_TOOL_NAME,
-                native: Some(NativeTool::HoldMenu),
+                name: HOLD_MENU_TOOL_NAME.to_owned(),
+                source: ToolSource::Native(NativeTool::HoldMenu),
                 active: true,
             },
         ];
         Self(Rc::new(RefCell::new(ToolLayerData {
             tools,
+            next_tool_id: 4,
             session: EditorSession::default(),
             menu: None,
             logs,
+            scripted_diagnostics: HashSet::new(),
             revision: 1,
         })))
     }
@@ -402,11 +466,7 @@ impl ToolLayer {
             .borrow()
             .tools
             .iter()
-            .map(|entry| ToolDescriptor {
-                id: entry.id,
-                name: entry.name.to_owned(),
-                active: entry.active,
-            })
+            .map(ToolEntry::descriptor)
             .collect()
     }
 
@@ -417,11 +477,7 @@ impl ToolLayer {
             .tools
             .iter()
             .find(|entry| entry.id == id)
-            .map(|entry| ToolDescriptor {
-                id: entry.id,
-                name: entry.name.to_owned(),
-                active: entry.active,
-            })
+            .map(ToolEntry::descriptor)
     }
 
     /// Look up a registered tool descriptor by name.
@@ -431,20 +487,186 @@ impl ToolLayer {
             .tools
             .iter()
             .find(|entry| entry.name == name)
-            .map(|entry| ToolDescriptor {
-                id: entry.id,
-                name: entry.name.to_owned(),
-                active: entry.active,
-            })
+            .map(ToolEntry::descriptor)
     }
 
     /// Whether a built-in native tool is currently enabled (active flag).
     pub(crate) fn native_active(&self, native: NativeTool) -> bool {
+        self.0.borrow().tools.iter().any(|entry| {
+            matches!(&entry.source, ToolSource::Native(kind) if *kind == native) && entry.active
+        })
+    }
+
+    /// Register a scripted tool owned by `owner`. Names must be non-empty, unique, and within
+    /// the length limit; the handler export must be non-empty. Scripted tools are active by
+    /// default and receive monotonically allocated ids (never reused after removal).
+    pub fn register_scripted_tool(
+        &self,
+        owner: NodeId,
+        name: &str,
+        handler: &str,
+    ) -> Result<ToolId, ToolError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().count() > 64
+            || trimmed.chars().any(char::is_control)
+        {
+            return Err(ToolError::InvalidToolName(name.to_owned()));
+        }
+        let trimmed_handler = handler.trim();
+        if trimmed_handler.is_empty()
+            || trimmed_handler.chars().count() > 128
+            || trimmed_handler.chars().any(char::is_control)
+        {
+            return Err(ToolError::InvalidToolHandler);
+        }
+        let mut data = self.0.borrow_mut();
+        if data.tools.iter().any(|entry| entry.name == trimmed) {
+            return Err(ToolError::DuplicateToolName(trimmed.to_owned()));
+        }
+        let id = ToolId(data.next_tool_id);
+        data.next_tool_id = data.next_tool_id.saturating_add(1);
+        data.tools.push(ToolEntry {
+            id,
+            name: trimmed.to_owned(),
+            source: ToolSource::Scripted {
+                owner,
+                handler: trimmed_handler.to_owned(),
+            },
+            active: true,
+        });
+        Self::bump(&mut data);
+        Ok(id)
+    }
+
+    /// Active scripted tools in registration order.
+    pub(crate) fn active_scripted_tools(&self) -> Vec<ScriptedToolInfo> {
         self.0
             .borrow()
             .tools
             .iter()
-            .any(|entry| entry.native == Some(native) && entry.active)
+            .filter(|entry| entry.active)
+            .filter_map(ToolEntry::scripted_info)
+            .collect()
+    }
+
+    /// Scripted tool metadata by id (regardless of its active flag, for captured drags).
+    pub(crate) fn scripted_tool(&self, id: ToolId) -> Option<ScriptedToolInfo> {
+        self.0
+            .borrow()
+            .tools
+            .iter()
+            .find(|entry| entry.id == id)
+            .and_then(ToolEntry::scripted_info)
+    }
+
+    /// Ids of scripted tools currently owned by `owner` (registration order).
+    pub(crate) fn scripted_tool_ids_owned_by(&self, owner: NodeId) -> Vec<ToolId> {
+        self.0
+            .borrow()
+            .tools
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    &entry.source,
+                    ToolSource::Scripted { owner: tool_owner, .. } if *tool_owner == owner
+                )
+            })
+            .map(|entry| entry.id)
+            .collect()
+    }
+
+    /// Remove all scripted tools owned by `owner` (never native tools). Clears session capture
+    /// and active-tool selection if they referenced a removed tool. Returns removed count.
+    pub fn remove_scripted_tools_owned_by(&self, owner: NodeId) -> usize {
+        let mut data = self.0.borrow_mut();
+        let removed: HashSet<ToolId> = data
+            .tools
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    &entry.source,
+                    ToolSource::Scripted { owner: tool_owner, .. } if *tool_owner == owner
+                )
+            })
+            .map(|entry| entry.id)
+            .collect();
+        Self::finish_removal(&mut data, &removed)
+    }
+
+    /// Remove the exact scripted tool ids in `ids` (used for old-generation reload cleanup so
+    /// newly registered top-level tools survive). Returns removed count.
+    pub(crate) fn remove_scripted_tools_by_ids(&self, ids: &[ToolId]) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let target: HashSet<ToolId> = ids.iter().copied().collect();
+        let mut data = self.0.borrow_mut();
+        let removed: HashSet<ToolId> = data
+            .tools
+            .iter()
+            .filter(|entry| target.contains(&entry.id) && entry.scripted_info().is_some())
+            .map(|entry| entry.id)
+            .collect();
+        Self::finish_removal(&mut data, &removed)
+    }
+
+    fn finish_removal(data: &mut ToolLayerData, removed: &HashSet<ToolId>) -> usize {
+        if removed.is_empty() {
+            return 0;
+        }
+        let before = data.tools.len();
+        data.tools.retain(|entry| !removed.contains(&entry.id));
+        let count = before - data.tools.len();
+        if data
+            .session
+            .active_tool
+            .is_some_and(|id| removed.contains(&id))
+        {
+            let fallback = DEFAULT_ACTIVE_TOOL.filter(|id| {
+                !removed.contains(id) && data.tools.iter().any(|entry| entry.id == *id)
+            });
+            data.session.active_tool = fallback;
+        }
+        if data
+            .session
+            .capture
+            .is_some_and(|capture| removed.contains(&capture.tool))
+        {
+            data.session.capture = None;
+        }
+        data.scripted_diagnostics
+            .retain(|(tool, _)| !removed.contains(tool));
+        Self::bump(data);
+        count
+    }
+
+    /// Log a scripted tool handler diagnostic once per distinct message per tool.
+    pub(crate) fn report_scripted_tool_error(&self, id: ToolId, message: &str) {
+        let mut data = self.0.borrow_mut();
+        let Some(name) = data
+            .tools
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.name.clone())
+        else {
+            return;
+        };
+        let key = (id, message.to_owned());
+        if !data.scripted_diagnostics.insert(key) {
+            return;
+        }
+        data.logs.borrow_mut().push(format!(
+            "hippocompass-host: scripted tool {name} ({id}) handler error: {message}; treating as pass"
+        ));
+    }
+
+    /// Forget logged diagnostics for `id` after a successful handler call.
+    pub(crate) fn clear_scripted_tool_errors(&self, id: ToolId) {
+        self.0
+            .borrow_mut()
+            .scripted_diagnostics
+            .retain(|(tool, _)| *tool != id);
     }
 
     /// Monotonic host-visible revision bumped on every session/menu/tool change (used by
@@ -489,11 +711,7 @@ impl ToolLayer {
         let Some(entry) = data.tools.iter().find(|entry| entry.name == name) else {
             return Err(ToolError::UnknownToolName(name.to_owned()));
         };
-        let descriptor = ToolDescriptor {
-            id: entry.id,
-            name: entry.name.to_owned(),
-            active: entry.active,
-        };
+        let descriptor = entry.descriptor();
         if data.session.active_tool != Some(entry.id) {
             data.session.active_tool = Some(entry.id);
             Self::bump(&mut data);

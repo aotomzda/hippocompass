@@ -26,8 +26,10 @@
 //!   `Camera`, and `Controller` produce no rendered element; `Background`, `Grid` (omitted
 //!   from the view while `visible == false`), and `Content` carry their stable keys.
 //!
-//! Not implemented here (later increments): scripted node/tool capabilities and script-facing
-//! controller dispatch. The host input/tool layer lives in `tools` and is not a scene node.
+//! Script-facing node/controller capabilities (`@app/nodes`) and controller event dispatch
+//! live in `editor_api` and are registered only for mounted content VMs; this module owns the
+//! host-driven tree, lifecycle, controller commands, and event queue. The host input/tool layer
+//! lives in `tools` and is not a scene node.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -857,6 +859,70 @@ impl RootScene {
         std::mem::take(&mut self.controller_events)
     }
 
+    /// Controller node ids associated with `owner_content`: every controller owned by it
+    /// across the tree plus any controller descendants under the content node itself.
+    pub fn controllers_for_content(&self, owner_content: NodeId) -> Vec<NodeId> {
+        let mut ids = Vec::new();
+        let mut seen = HashSet::new();
+        for id in self.preorder_all() {
+            let owned = self.nodes.get(&id).is_some_and(|node| {
+                matches!(
+                    &node.state,
+                    NodeState::Controller(state) if state.owner_content == Some(owner_content)
+                )
+            });
+            if owned && seen.insert(id) {
+                ids.push(id);
+            }
+        }
+        if self.nodes.contains_key(&owner_content) {
+            for id in self.preorder_from(owner_content) {
+                if id == owner_content {
+                    continue;
+                }
+                let controller = self
+                    .nodes
+                    .get(&id)
+                    .is_some_and(|node| matches!(node.state, NodeState::Controller(_)));
+                if controller && seen.insert(id) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    }
+
+    /// Drop queued controller events that belong to the old generation after reload cleanup:
+    /// events for `removed` controllers plus any owner event whose controller node no longer
+    /// exists. Events for newly attached controllers of the same content node are kept.
+    pub fn purge_controller_events_after_cleanup(&mut self, owner: NodeId, removed: &[NodeId]) {
+        let removed: HashSet<NodeId> = removed.iter().copied().collect();
+        let Self {
+            controller_events,
+            nodes,
+            ..
+        } = self;
+        controller_events.retain(|event| {
+            if removed.contains(&event.controller) {
+                return false;
+            }
+            !(event.owner_content == Some(owner) && !nodes.contains_key(&event.controller))
+        });
+    }
+
+    /// Drop all queued controller events for `owner` and for controllers that no longer exist
+    /// (used on unmount/detach cleanup so no stale events reach a later content generation).
+    pub fn purge_controller_events_for_content(&mut self, owner: NodeId) {
+        let Self {
+            controller_events,
+            nodes,
+            ..
+        } = self;
+        controller_events.retain(|event| {
+            event.owner_content != Some(owner) && nodes.contains_key(&event.controller)
+        });
+    }
+
     pub fn snapshot(&self) -> SceneSnapshot {
         SceneSnapshot {
             world: self.world,
@@ -1068,8 +1134,9 @@ fn color_from_rgba(rgba: [f32; 4]) -> Color {
 
 /// Shareable handle to the always-present `RootScene` tree.
 ///
-/// `State`, the view, host tree operations, and (later) content node capabilities share this
-/// handle. All mutating operations are host-driven; there is no direct script mutation API yet.
+/// `State`, the view, host tree operations, and content capabilities (`editor_api`) share
+/// this handle. All mutating operations are host-driven; scripts get only the narrow capability
+/// operations bound to their own content-owned controllers, never raw node handles.
 #[derive(Clone)]
 pub struct SceneHandle(Rc<RefCell<RootScene>>);
 
@@ -1180,6 +1247,94 @@ impl SceneHandle {
 
     pub fn take_controller_events(&self) -> Vec<ControllerEvent> {
         self.0.borrow_mut().take_controller_events()
+    }
+
+    /// Controller node ids associated with `owner_content` (owned across the tree plus
+    /// controller descendants under the content node).
+    pub fn controllers_for_content(&self, owner_content: NodeId) -> Vec<NodeId> {
+        self.borrow().controllers_for_content(owner_content)
+    }
+
+    /// Remove only the controller ids in `allowed` that are associated with `owner_content`,
+    /// using the same order as `remove_controllers_for_content` (owned controllers across the
+    /// tree bottom-up, then controller descendants under the content node bottom-up). Used for
+    /// reload cleanup so old-generation controllers are removed while new-generation top-level
+    /// controllers attached during the new VM's boot are preserved.
+    pub fn remove_controllers_for_content_in(
+        &self,
+        owner_content: NodeId,
+        allowed: &[NodeId],
+    ) -> usize {
+        let allowed: HashSet<NodeId> = allowed.iter().copied().collect();
+        if allowed.is_empty() {
+            return 0;
+        }
+        let mut removed = 0;
+        loop {
+            let next = {
+                let scene = self.0.borrow();
+                scene.preorder_all().into_iter().rev().find(|id| {
+                    allowed.contains(id)
+                        && scene.nodes.get(id).is_some_and(|node| {
+                            matches!(
+                                &node.state,
+                                NodeState::Controller(state) if state.owner_content == Some(owner_content)
+                            )
+                        })
+                })
+            };
+            let Some(controller) = next else {
+                break;
+            };
+            match self.detach_core(controller, Some(controller)) {
+                Ok(_) => removed += 1,
+                Err(SceneError::MissingNode(_)) => continue,
+                Err(_) => break,
+            }
+        }
+        loop {
+            let next = {
+                let scene = self.0.borrow();
+                if !scene.nodes.contains_key(&owner_content) {
+                    None
+                } else {
+                    scene
+                        .preorder_from(owner_content)
+                        .into_iter()
+                        .rev()
+                        .find(|&id| {
+                            id != owner_content
+                                && allowed.contains(&id)
+                                && scene.nodes.get(&id).is_some_and(|node| {
+                                    matches!(node.state, NodeState::Controller(_))
+                                })
+                        })
+                }
+            };
+            let Some(controller) = next else {
+                break;
+            };
+            match self.detach_core(controller, Some(controller)) {
+                Ok(_) => removed += 1,
+                Err(SceneError::MissingNode(_)) => continue,
+                Err(_) => break,
+            }
+        }
+        removed
+    }
+
+    /// Drop queued controller events for the old generation after reload cleanup.
+    pub fn purge_controller_events_after_cleanup(&self, owner: NodeId, removed: &[NodeId]) {
+        self.0
+            .borrow_mut()
+            .purge_controller_events_after_cleanup(owner, removed);
+    }
+
+    /// Drop all queued controller events for `owner` and removed controllers.
+    pub fn purge_controller_events_for_content(&self, owner: NodeId) {
+        self.0
+            .borrow_mut()
+            .purge_controller_events_for_content(owner);
     }
 
     pub fn content_unit(&self) -> Option<Rc<ContentUnit>> {

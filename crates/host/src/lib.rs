@@ -1,5 +1,5 @@
-//! Hippocompass thin Rune host (Milestone 1 + Milestone 2 increments 1/2A scene/nodes and
-//! host input/tool layer).
+//! Hippocompass thin Rune host (Milestone 1 + Milestone 2 increments 1/2A/2B scene/nodes,
+//! host input/tool layer, and scripted node/controller/tool capabilities).
 //!
 //! Native infrastructure: the runtime viewport surface geometry and canonical world<->viewport
 //! transform (`viewport`), a host-owned camera service (`camera`), an id-only host `World`
@@ -31,6 +31,7 @@ pub mod camera;
 pub mod capabilities;
 pub mod config;
 pub mod content;
+pub mod editor_api;
 pub mod grid;
 pub mod input;
 pub mod input_hooks;
@@ -50,7 +51,7 @@ use rune::{
     WheelEvent,
 };
 
-use crate::camera::{CameraHandle, ViewStore};
+use crate::camera::{CameraHandle, ViewState, ViewStore};
 use crate::config::{ConfigChange, ConfigStore, LogBuffer, new_log_buffer};
 use crate::content::ContentUnit;
 use crate::input_hooks::InputPipeline;
@@ -114,10 +115,12 @@ fn camera_pose(camera: &CameraHandle) -> [f32; 3] {
 /// `ContentUnit::load` so the VM/capabilities know their owner content node id immediately;
 /// attaching the node runs the Content node enter/ready lifecycle (which invokes script
 /// `enter` then `ready`).
+#[allow(clippy::too_many_arguments)]
 fn mount_content_unit(
     root_scene: &SceneHandle,
     camera: &Rc<CameraHandle>,
     config: &Rc<ConfigStore>,
+    tools: &ToolLayer,
     logs: &LogBuffer,
     dir: PathBuf,
 ) -> Rc<ContentUnit> {
@@ -128,6 +131,7 @@ fn mount_content_unit(
         root_scene.downgrade_weak(),
         Rc::clone(camera),
         Rc::clone(config),
+        tools.clone(),
         Rc::clone(logs),
     ));
     let spec = NodeSpec::new(NodeState::Content(ContentState {
@@ -139,6 +143,7 @@ fn mount_content_unit(
             "hippocompass-host: could not attach content node: {error}"
         ));
     }
+    editor_api::drain_controller_events(root_scene);
     unit
 }
 
@@ -168,7 +173,7 @@ impl State {
         let root_scene = SceneHandle::new(world.id());
         let tools = ToolLayer::new(Rc::clone(&logs));
         if let Some(tool) = paths.tool.clone() {
-            mount_content_unit(&root_scene, &camera, &config, &logs, tool);
+            mount_content_unit(&root_scene, &camera, &config, &tools, &logs, tool);
         }
         let input = InputPipeline::new(
             paths.hooks.clone(),
@@ -243,28 +248,46 @@ impl State {
     /// and replaced on remount. Updates `paths.tool` and applies any attached waker.
     pub fn mount_content(&mut self, dir: impl Into<PathBuf>) -> bool {
         let dir = dir.into();
+        let old_content = self.root_scene.content_id();
         self.root_scene.detach_content();
+        if let Some(old_content) = old_content {
+            self.root_scene.remove_controllers_for_content(old_content);
+            self.tools.remove_scripted_tools_owned_by(old_content);
+            self.root_scene
+                .purge_controller_events_for_content(old_content);
+        }
+        self.drain_controller_events();
         let content = mount_content_unit(
             &self.root_scene,
             &self.camera,
             &self.config,
+            &self.tools,
             &self.logs,
             dir.clone(),
         );
         if let Some(waker) = &self.waker {
             content.set_waker(waker.clone());
         }
+        self.drain_controller_events();
         self.paths.tool = Some(dir);
         self.last_camera.set(camera_pose(&self.camera));
         self.dirty.set(true);
         true
     }
 
-    /// Explicitly unmount content (detaches the Content node, cleans up owned controllers, and
-    /// invokes optional `exit`); leaves the default RootScene intact. Returns whether any
-    /// content node was mounted.
+    /// Explicitly unmount content (detaches the Content node, cleans up owned controllers and
+    /// scripted tools, and invokes optional `exit`); leaves the default RootScene intact.
+    /// Returns whether any content node was mounted.
     pub fn unmount_content(&mut self) -> bool {
+        let old_content = self.root_scene.content_id();
         let had = self.root_scene.detach_content().is_some();
+        if let Some(old_content) = old_content {
+            self.root_scene.remove_controllers_for_content(old_content);
+            self.tools.remove_scripted_tools_owned_by(old_content);
+            self.root_scene
+                .purge_controller_events_for_content(old_content);
+        }
+        self.drain_controller_events();
         if had {
             self.paths.tool = None;
             self.dirty.set(true);
@@ -331,6 +354,17 @@ impl State {
             changed = true;
         }
 
+        // 6b. Deliver queued controller enter/ready/poll/exit events to the current content
+        // VM's `@app/nodes` `events` signal after node poll/config/source watchers. Events
+        // with no owner or a stale owner are dropped; no VM entry occurs without listeners.
+        // Listener callback changes show up in the camera/scene/tool checks below.
+        self.drain_controller_events();
+        let camera_after_events = camera_pose(&self.camera);
+        if camera_after_events != self.last_camera.get() {
+            self.last_camera.set(camera_after_events);
+            changed = true;
+        }
+
         // 7. Scene revision: tree/node state mutations (including controller cleanup during
         // content reload/unmount) invalidate the view.
         let revision = self.root_scene.revision();
@@ -392,57 +426,82 @@ impl State {
 
     /// Release any active input capture and return it. Releasing a native pan capture also
     /// ends the camera drag (cancelling back to the captured start center) so frame flushes
-    /// are not left deferred.
+    /// are not left deferred; releasing a scripted tool-drag capture flushes pending camera
+    /// state.
     pub fn release_capture(&mut self) -> Option<InputCapture> {
         let capture = self.tools.release_capture();
-        if let Some(capture) = capture
-            && capture.kind == CaptureKind::Pan
-        {
-            let start = capture.start_center.unwrap_or_else(|| self.camera.center());
-            self.camera.end_drag(start, 0.0, 0.0, true);
+        if let Some(capture) = capture {
+            match capture.kind {
+                CaptureKind::Pan => {
+                    let start = capture.start_center.unwrap_or_else(|| self.camera.center());
+                    self.camera.end_drag(start, 0.0, 0.0, true);
+                }
+                CaptureKind::ToolDrag => {
+                    self.camera.flush();
+                }
+            }
         }
         capture
     }
 
-    /// Navigation tool wheel dispatch: optional direct input hooks first, then the native
-    /// default policy only when the navigation tool is active and no hook consumed the event.
-    /// When navigation is inactive, hooks still run but there is no native fallback and no
-    /// duplicate policy. Persisted view state flushes on `GesturePhase::Ended`. Returns
-    /// whether the camera pose changed (for redraw).
+    /// Navigation tool wheel dispatch: active scripted tools first, then optional direct input
+    /// hooks and the native default policy only when the navigation tool is active and no
+    /// scripted tool/hook consumed the event. When navigation is inactive and scripted tools
+    /// pass, hooks still run with no native fallback. Scripted handlers run under the camera
+    /// continuous-input scope; persisted view state flushes on `GesturePhase::Ended`. Returns
+    /// whether redraw is needed (camera/scene/tool change or scripted consumption).
     pub fn handle_wheel(&mut self, event: &WheelEvent) -> bool {
-        let before = self.camera.view_state();
-        if self.tools.native_active(NativeTool::Navigation) {
-            self.input.dispatch_wheel(&self.camera, event);
-        } else {
-            self.input.dispatch_wheel_hooks_only(&self.camera, event);
+        let before_camera = self.camera.view_state();
+        let before_scene = self.root_scene.revision();
+        let before_tools = self.tools.revision();
+
+        let base_event = editor_api::wheel_tool_event(event);
+        let handled = self.camera.with_continuous_input(|| {
+            editor_api::dispatch_active_scripted_tools(&self.root_scene, &self.tools, &base_event)
+                .is_some()
+        });
+
+        if !handled {
+            if self.tools.native_active(NativeTool::Navigation) {
+                self.input.dispatch_wheel(&self.camera, event);
+            } else {
+                self.input.dispatch_wheel_hooks_only(&self.camera, event);
+            }
         }
         if event.phase == GesturePhase::Ended {
             self.camera.flush();
         }
-        self.camera.view_state() != before
+        self.drain_controller_events();
+        handled || self.changed_since(before_camera, before_scene, before_tools)
     }
 
-    /// Navigation tool magnify dispatch: native magnify zoom factor, coalesced persistence
-    /// flushed on `GesturePhase::Ended`. Inactive navigation does nothing (no fallback).
-    /// Returns whether the camera pose changed (for redraw).
+    /// Navigation tool magnify dispatch: active scripted tools first, then the native magnify
+    /// zoom factor, coalesced persistence flushed on `GesturePhase::Ended`. Inactive
+    /// navigation does nothing when no scripted tool consumes. Returns whether redraw is
+    /// needed (camera/scene/tool change or scripted consumption).
     pub fn handle_magnify(&mut self, event: &MagnifyEvent) -> bool {
-        let changed = if self.tools.native_active(NativeTool::Navigation) {
-            self.camera.apply_magnify(event.delta, [event.x, event.y])
-        } else {
-            false
-        };
+        let before_camera = self.camera.view_state();
+        let before_scene = self.root_scene.revision();
+        let before_tools = self.tools.revision();
+
+        let base_event = editor_api::magnify_tool_event(event);
+        let handled = self.camera.with_continuous_input(|| {
+            editor_api::dispatch_active_scripted_tools(&self.root_scene, &self.tools, &base_event)
+                .is_some()
+        });
+        if !handled && self.tools.native_active(NativeTool::Navigation) {
+            self.camera.apply_magnify(event.delta, [event.x, event.y]);
+        }
         if event.phase == GesturePhase::Ended {
             self.camera.flush();
         }
-        changed
+        self.drain_controller_events();
+        handled || self.changed_since(before_camera, before_scene, before_tools)
     }
 
-    /// Tool-layer drag dispatch. On Down, active tools handle first (later scripted tool
-    /// captures hook in here); the native middle-pan tool starts only for mouse middle-button
-    /// non-touch drags and stores the start camera center in `session.capture`. Move/Up route
-    /// to the captured tool even if tool/session state changes; Up releases the capture,
-    /// restores the start center when cancelled, and flushes persistence. Primary/right/other
-    /// buttons and touch/stylus/pen drags do not pan. Returns whether the camera pose changed.
+    /// Tool-layer drag dispatch (default x/y 0; view uses `handle_drag_event` with pointer
+    /// coordinates). See `handle_drag_event`.
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_drag(
         &mut self,
         button: PointerButton,
@@ -453,11 +512,50 @@ impl State {
         dy: f32,
         cancelled: bool,
     ) -> bool {
+        self.handle_drag_event(
+            button,
+            touch,
+            pointer_kind,
+            phase,
+            0.0,
+            0.0,
+            dx,
+            dy,
+            cancelled,
+        )
+    }
+
+    /// Tool-layer drag dispatch. On Down, active scripted tools handle first; the first
+    /// consuming tool sets `session.capture = ToolDrag(tool_id)` and consumes the event. While
+    /// capture is `ToolDrag`, Move/Up route only to the capturing tool (even if inactive) and
+    /// are consumed until Up releases the capture and flushes pending camera state. If no
+    /// scripted tool consumes Down, the native middle-pan tool starts only for mouse
+    /// middle-button non-touch drags and stores the start camera center in `session.capture`;
+    /// Move/Up route to the captured pan even if tool state changes, Up releases the capture,
+    /// restores the start center when cancelled, and flushes persistence. Primary/right/other
+    /// buttons and touch/stylus/pen drags do not pan. Returns whether redraw is needed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_drag_event(
+        &mut self,
+        button: PointerButton,
+        touch: bool,
+        pointer_kind: PointerKind,
+        phase: Phase,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+        cancelled: bool,
+    ) -> bool {
+        let before_camera = self.camera.view_state();
+        let before_scene = self.root_scene.revision();
+        let before_tools = self.tools.revision();
+
         if let Some(capture) = self.tools.capture() {
             match capture.kind {
-                crate::tools::CaptureKind::Pan => {
+                CaptureKind::Pan => {
                     let start = capture.start_center.unwrap_or_else(|| self.camera.center());
-                    match phase {
+                    return match phase {
                         Phase::Down => false,
                         Phase::Move => self.camera.drag_to(start, dx, dy),
                         Phase::Up => {
@@ -465,17 +563,70 @@ impl State {
                             self.tools.release_capture();
                             changed
                         }
-                    }
+                    };
                 }
-                crate::tools::CaptureKind::ToolDrag => {
+                CaptureKind::ToolDrag => {
+                    let base_event = editor_api::drag_tool_event(
+                        button,
+                        touch,
+                        pointer_kind,
+                        phase,
+                        x,
+                        y,
+                        dx,
+                        dy,
+                        cancelled,
+                    );
+                    self.camera.with_continuous_input(|| {
+                        if let Some(tool) = self.tools.scripted_tool(capture.tool) {
+                            editor_api::dispatch_scripted_tool(
+                                &self.root_scene,
+                                &self.tools,
+                                &tool,
+                                &base_event,
+                            );
+                        }
+                    });
                     if phase == Phase::Up {
                         self.tools.release_capture();
+                        self.camera.flush();
                     }
-                    false
+                    self.drain_controller_events();
+                    // Captured tool-drag events are consumed by the capture through Up.
+                    return true;
                 }
             }
-        } else if phase == Phase::Down
-            && button == PointerButton::Middle
+        }
+
+        if phase != Phase::Down {
+            return false;
+        }
+
+        let base_event = editor_api::drag_tool_event(
+            button,
+            touch,
+            pointer_kind,
+            phase,
+            x,
+            y,
+            dx,
+            dy,
+            cancelled,
+        );
+        let consumed_by = self.camera.with_continuous_input(|| {
+            editor_api::dispatch_active_scripted_tools(&self.root_scene, &self.tools, &base_event)
+        });
+        if let Some(tool_id) = consumed_by {
+            self.tools
+                .set_capture(Some(InputCapture::tool_drag(tool_id)));
+            self.drain_controller_events();
+            return true;
+        }
+
+        // Changes made by passing scripted handlers (camera/scene/tool state), measured before
+        // native pan capture bookkeeping bumps the tool revision.
+        let mut changed = self.changed_since(before_camera, before_scene, before_tools);
+        if button == PointerButton::Middle
             && !touch
             && pointer_kind == PointerKind::Mouse
             && self.tools.native_active(NativeTool::MiddlePan)
@@ -483,16 +634,25 @@ impl State {
             let start = self.camera.begin_drag();
             self.tools
                 .set_capture(Some(InputCapture::pan(MIDDLE_PAN_TOOL, start)));
-            false
-        } else {
-            false
+            self.drain_controller_events();
+            return changed;
         }
+        if self.tools.capture().is_none() {
+            // A passing scripted handler may have issued deferred camera commands on Down;
+            // persist them when no drag capture will flush later.
+            self.camera.flush();
+        }
+        self.drain_controller_events();
+        changed |= self.changed_since(before_camera, before_scene, before_tools);
+        changed
     }
 
-    /// Hold-menu tool long-press dispatch: a stationary primary mouse hold opens/repositions
-    /// the host menu at the pointer world point (`pointer` is viewport-local screen points).
-    /// Non-mouse pointer kinds and an inactive hold-menu tool open no menu. Returns whether
-    /// the menu changed (for redraw).
+    /// Hold-menu tool long-press dispatch: active scripted tools receive a `long_press` event
+    /// first; if one consumes it the host menu is skipped. Otherwise a stationary primary
+    /// mouse hold opens/repositions the host menu at the pointer world point (`pointer` is
+    /// viewport-local screen points). Non-mouse pointer kinds and an inactive hold-menu tool
+    /// (which also disables the viewport long-press gesture, so scripted long-press tools are
+    /// not called) are ignored. Returns whether redraw is needed.
     pub fn handle_long_press(&mut self, pointer: [f32; 2], pointer_kind: PointerKind) -> bool {
         if pointer_kind != PointerKind::Mouse
             || !pointer[0].is_finite()
@@ -501,8 +661,23 @@ impl State {
         {
             return false;
         }
+        let before_camera = self.camera.view_state();
+        let before_scene = self.root_scene.revision();
+        let before_tools = self.tools.revision();
+
+        let world = self.camera.viewport_to_world(pointer);
+        let base_event = editor_api::long_press_tool_event(pointer, world, pointer_kind);
+        let handled =
+            editor_api::dispatch_active_scripted_tools(&self.root_scene, &self.tools, &base_event)
+                .is_some();
+        self.drain_controller_events();
+        if handled {
+            return true;
+        }
         let anchor_world = self.camera.viewport_to_world(pointer);
-        self.tools.open_menu(&self.camera, anchor_world)
+        let menu_changed = self.tools.open_menu(&self.camera, anchor_world);
+        self.drain_controller_events();
+        menu_changed || self.changed_since(before_camera, before_scene, before_tools)
     }
 
     /// Passive `on_any_press` observer dispatch: when the host menu is open and a primary
@@ -537,6 +712,21 @@ impl State {
     /// closes the menu. Returns whether the menu changed.
     pub fn handle_menu_item(&mut self, index: usize) -> bool {
         self.tools.handle_menu_item(index)
+    }
+
+    fn drain_controller_events(&self) -> bool {
+        editor_api::drain_controller_events(&self.root_scene)
+    }
+
+    fn changed_since(
+        &self,
+        before_camera: ViewState,
+        before_scene: u64,
+        before_tools: u64,
+    ) -> bool {
+        self.camera.view_state() != before_camera
+            || self.root_scene.revision() != before_scene
+            || self.tools.revision() != before_tools
     }
 }
 

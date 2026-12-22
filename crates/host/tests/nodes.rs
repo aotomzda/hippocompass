@@ -1149,29 +1149,17 @@ fn content_node_mount_hot_reload_cleanup_unmount_and_remount() {
     let content = state.content().unwrap();
     assert_eq!(content.reload_count(), 1);
     assert_eq!(content.query("label", []).unwrap().as_str(), Some("v2"));
-    let events = scene.take_controller_events();
-    let exit_ids: Vec<NodeId> = events
-        .iter()
-        .filter(|event| event.phase == LifecyclePhase::Exit)
-        .map(|event| event.controller)
+    let trace_exit_ids: Vec<NodeId> = scene
+        .lifecycle_trace()
+        .into_iter()
+        .filter(|event| event.phase == LifecyclePhase::Exit && event.kind == NodeKind::Controller)
+        .map(|event| event.node)
         .collect();
-    assert_eq!(exit_ids, vec![owned_grid, owned_bg, content_child]);
+    assert_eq!(trace_exit_ids, vec![owned_grid, owned_bg, content_child]);
     assert!(
-        events
-            .iter()
-            .any(|event| event.controller == owned_bg && event.phase == LifecyclePhase::Poll),
-        "controllers were polled in tree order before reload cleanup: {events:?}"
+        scene.controller_events().is_empty(),
+        "State::poll drains or purges queued controller events"
     );
-    assert!(
-        events
-            .iter()
-            .filter(|event| event.phase == LifecyclePhase::Exit)
-            .filter(|event| event.controller != content_child)
-            .all(|event| event.owner_content == Some(content_id))
-    );
-    assert!(events.iter().any(|event| event.controller == content_child
-        && event.phase == LifecyclePhase::Exit
-        && event.owner_content.is_none()));
     assert!(scene.node(content_id).unwrap().lifecycle.ready);
     assert!(
         !scene
@@ -1418,12 +1406,13 @@ module.exports = {
     assert_eq!(log_count(&rt.state, "card:exit"), 0);
     assert!(scene.node(owned).is_none());
     assert!(scene.node(content_id).unwrap().lifecycle.ready);
-    let events = scene.take_controller_events();
     assert!(
-        events
+        scene
+            .lifecycle_trace()
             .iter()
-            .any(|event| { event.controller == owned && event.phase == LifecyclePhase::Exit })
+            .any(|event| event.node == owned && event.phase == LifecyclePhase::Exit)
     );
+    assert!(scene.controller_events().is_empty());
     assert!(rt.presented("probe.ok").is_some());
 }
 

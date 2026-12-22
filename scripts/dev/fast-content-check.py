@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast isolated headless checks for Hippocompass content, native input, host tool menu, and direct input hooks.
+"""Fast isolated headless checks for Hippocompass content, native input, host tool menu, direct input hooks, and M2 editor script capabilities.
 
 Uses an already built host binary plus Rune's headless tooling flags. It never
 invokes Cargo, builds Rust, or touches the repository or user config/state: each
@@ -12,7 +12,10 @@ middle-button drag pan) mount no tool or hooks; the hold-left-menu scenario moun
 proof content and drives a timed mouse hold / release / menu item tap to prove the
 host-owned menu, press suppression, and menu-item closing; hook scenarios write
 temp hook units and can edit the temp hook source to prove live source reload
-without rebuilding the host.
+without rebuilding the host. The node-controller and scripted-tool scenarios
+replace the copy's init.js with a temp script exercising @app/nodes controller
+commands (background fill override, grid hide/colors) and a scripted tool that
+consumes wheel input without moving the camera.
 """
 
 from __future__ import annotations
@@ -96,6 +99,52 @@ RETIRED_PROOF_MENU_KEYS = ("proof.surface", "proof.menu")
 # Default 960x640 viewport at camera center (0, 0), zoom 1: proof.press world rect
 # [-48, 10, 140, 56] centers at screen (502, 358).
 PROOF_PRESS_SCREEN = (502.0, 358.0)
+
+NODE_CONTROLLER_SOURCE = """const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+module.exports = {
+  render() {
+    return ui.box({ key: "probe.world", w: 1, h: 1 }, [
+      ui.box({ key: "probe.tile", pin: { left: 0, top: 0 }, w: 10, h: 10, fill: ui.hex("#60a5fa") }),
+    ]);
+  },
+  enter() {
+    const scene = nodes.list();
+    const bg = scene.nodes.find((node) => node.kind === "background");
+    const grid = scene.nodes.find((node) => node.kind === "grid");
+    const bgCtrl = nodes.attachController(bg.id, "harness-bg");
+    const gridCtrl = nodes.attachController(grid.id, "harness-grid");
+    nodes.command(bgCtrl, "setColor", [1, 0, 0, 1]);
+    nodes.command(gridCtrl, "setColors", {
+      minor: [1, 0, 0, 1],
+      major: { r: 0, g: 1, b: 0, a: 1 },
+    });
+    nodes.command(gridCtrl, "setVisible", false);
+  },
+};
+"""
+SCRIPTED_TOOL_SOURCE = """const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const tools = require("@app/tools");
+let bgCtrl = null;
+module.exports = {
+  render() {
+    return ui.box({ key: "probe.world", w: 1, h: 1 }, [
+      ui.box({ key: "probe.tile", pin: { left: 0, top: 0 }, w: 10, h: 10, fill: ui.hex("#60a5fa") }),
+    ]);
+  },
+  enter() {
+    tools.register("consume-wheel");
+    const bg = nodes.list().nodes.find((node) => node.kind === "background");
+    bgCtrl = nodes.attachController(bg.id, "consumer");
+  },
+  handleToolInput(ev) {
+    if (ev.kind !== "wheel") return false;
+    nodes.command(bgCtrl, "setColor", [0, 1, 0, 1]);
+    return { handled: true };
+  },
+};
+"""
 
 PRESS_LABEL_SNIPPET = 'label: "Press proof"'
 RELOADED_PRESS_LABEL_SNIPPET = 'label: "Press proof (reloaded)"'
@@ -596,6 +645,12 @@ class TreeChecker:
             self.failures.append(
                 f"{self.name}: expected no elements with key prefix 'js-error', "
                 f"actual keys {error_keys}"
+            )
+
+    def expect_absent(self, key: str) -> None:
+        if key in self.by_key:
+            self.failures.append(
+                f"{self.name}: elements[key={key}]: expected absent, actual present"
             )
 
     def expect_no_host_menu(self) -> None:
@@ -1195,6 +1250,66 @@ def scenario_hook_error_consumes(host_bin: Path, ws_root: Path) -> None:
     )
 
 
+def scenario_node_controller(host_bin: Path, ws_root: Path) -> None:
+    ws = create_workspace(
+        ws_root, label="Node controller", accent="#38bdf8", spin_seconds=7
+    )
+    write_atomic_text(ws.tool / "init.js", NODE_CONTROLLER_SOURCE, ws.root)
+    run_static(
+        host_bin,
+        ws,
+        ["--tool", str(ws.tool), "--tree", str(ws.tree)],
+        "node-controller",
+    )
+    checker = load_tree(ws.tree, "node-controller")
+    checker.require_keys(("editor.viewport", "editor.background", "editor.content"))
+    checker.expect_no_error_keys()
+    checker.expect("editor.background", "fill", "#ff0000ff")
+    checker.expect_absent("editor.grid")
+    raise_if_failures([checker])
+
+
+def scenario_scripted_tool(host_bin: Path, ws_root: Path) -> None:
+    ws = create_workspace(
+        ws_root, label="Scripted tool", accent="#38bdf8", spin_seconds=7
+    )
+    write_atomic_text(ws.tool / "init.js", SCRIPTED_TOOL_SOURCE, ws.root)
+    write_json_file(ws.events, [wheel_event(0.05, 40.0)], ws.root)
+    run_static(
+        host_bin,
+        ws,
+        [
+            "--tool",
+            str(ws.tool),
+            "--script",
+            str(ws.events),
+            "--tree",
+            str(ws.tree),
+        ],
+        "scripted-tool",
+    )
+    checker = load_tree(ws.tree, "scripted-tool")
+    checker.require_keys(("editor.viewport", "editor.background", "editor.content"))
+    checker.expect_no_error_keys()
+    checker.expect("editor.background", "fill", "#00ff00ff")
+    if ws.state.exists():
+        state = load_state(ws.state, "scripted-tool")
+        expect_close("scripted-tool: persisted zoom", 1.0, state["zoom"], 1e-4)
+        expect_close(
+            "scripted-tool: persisted center[0]",
+            0.0,
+            state["center"][0],
+            1e-3,
+        )
+        expect_close(
+            "scripted-tool: persisted center[1]",
+            0.0,
+            state["center"][1],
+            1e-3,
+        )
+    raise_if_failures([checker])
+
+
 def scenario_hold_left_menu(host_bin: Path, ws_root: Path) -> None:
     label, accent, spin = "Hold menu", "#38bdf8", 7
     ws = create_workspace(ws_root, label=label, accent=accent, spin_seconds=spin)
@@ -1379,6 +1494,16 @@ SCENARIOS = [
         scenario_native_middle_drag_pan,
     ),
     (
+        "node-controller",
+        "content @app/nodes controllers override background fill and hide grid via narrow commands",
+        scenario_node_controller,
+    ),
+    (
+        "scripted-tool",
+        "scripted @app/tools handler consumes wheel before native default with camera unchanged",
+        scenario_scripted_tool,
+    ),
+    (
         "hold-left-menu",
         "host hold-left menu opens on mouse hold, stays after release, suppresses the held press, and closes on item click",
         scenario_hold_left_menu,
@@ -1416,8 +1541,9 @@ def parse_args(argv=None):
         prog="fast-content-check.py",
         description=(
             "Fast isolated headless checks for Hippocompass content, native wheel default, "
-            "native middle-button drag pan, host hold-left menu, and direct input hooks "
-            "using a prebuilt host binary. Never invokes Cargo or builds Rust."
+            "native middle-button drag pan, host hold-left menu, direct input hooks, and "
+            "M2 @app/nodes/@app/tools script capabilities using a prebuilt host binary. "
+            "Never invokes Cargo or builds Rust."
         ),
         epilog=(
             "Host binary resolution: non-empty HIPPOCOMPASS_HOST_BIN (relative paths "

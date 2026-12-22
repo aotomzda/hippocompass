@@ -1,0 +1,834 @@
+//! Content-only editor script capabilities: `@app/nodes` and `@app/tools`.
+//!
+//! Mounted content VMs receive `@app/camera`, `@app/config`, and these two additional
+//! narrow capability modules. Input hook VMs never receive `@app/nodes` or `@app/tools`
+//! (they keep only `@app/camera` + `@app/config`), and `@app/input` remains retired.
+//!
+//! `@app/nodes` exposes plain JSON snapshots and narrow host-driven controller operations for
+//! the content's own `Controller` nodes (no raw handles, no arbitrary node mutation):
+//!
+//! - `root()` -> root node snapshot JSON, `get(id)` -> node snapshot JSON or null,
+//!   `list()` -> full scene snapshot JSON (`{world, root, revision, nodes}`).
+//! - `attachController(parentId, label?)` -> new controller node id or null. Only an existing
+//!   `Background` or `Grid` parent is accepted; the controller is owned by the current content
+//!   node and carries an optional sanitized/truncated label. Attaching runs the normal node
+//!   lifecycle and queues controller enter/ready events.
+//! - `removeController(controllerId)` -> boolean. Only controllers owned by the current
+//!   content node are removable; detaching runs the normal bottom-up exit lifecycle.
+//! - `command(controllerId, command, payload?)` -> boolean changed flag. Only controllers
+//!   owned by the current content node are accepted and the command is dispatched through the
+//!   existing `SceneHandle::apply_controller_command` narrow parent commands:
+//!   `setColor` (RGBA array or `{r,g,b,a}` object), `clearColor`, `setVisible` (boolean or
+//!   `{visible}`), `setColors` (`{minor, major}` each an RGBA array/object), `clearColors`.
+//!   Malformed payloads, wrong parent kinds, and non-owned/missing controllers return false.
+//! - `events` host signal (`node-event`): host fires `{phase, controller, ownerContent,
+//!   snapshot}` JSON after script calls return, in queue order (top-down enter, bottom-up
+//!   ready, per-frame poll, bottom-up exit). `Script::fire` never enters a VM without listeners.
+//!
+//! `@app/tools` exposes scripted tool registration and the editor session snapshot:
+//!
+//! - `register(name, handlerExportName?)` -> numeric tool id or null. Names are validated
+//!   (non-empty, unique, bounded) and the handler export defaults to `handleToolInput`;
+//!   registered tools are active by default and owned by the current content node.
+//! - `session()` -> JSON `{activeTool, activeTools, selectedNode, focusedNode, capture}`.
+//! - `selectNode(nodeId|null)` / `focusNode(nodeId|null)` -> boolean, validated through the
+//!   `RootScene` (missing nodes rejected, null clears).
+//!
+//! Scripted tool handlers are dispatched before hooks/native behavior for wheel, magnify,
+//! drag, and long-press points. The handler receives a JSON event with `kind`, `toolId`,
+//! `toolName`, and the raw point fields. A boolean `true` result or `{handled: true}` consumes
+//! the event; `false`, `{handled: false}`, `null`, and `undefined` pass it through. Any other
+//! result, handler query error, or missing handler logs a host diagnostic (once per distinct
+//! message per tool) and is treated as a pass without panicking.
+
+use std::rc::Rc;
+
+use rune::{MagnifyEvent, Phase, PointerButton, PointerKind, WheelEvent};
+use rune_psychoscript::{Data, Host, HostCtx, JsResult, Val};
+use serde_json::{Value, json};
+
+use crate::content::ContentUnit;
+use crate::scene::{
+    ControllerCommand, ControllerState, LifecyclePhase, NodeId, NodeKind, NodeSpec, NodeState,
+    NodeStateSnapshot, SceneHandle, WeakScene,
+};
+use crate::tools::{ToolDescriptor, ToolId, ToolLayer};
+
+/// Capability module name for host node tree snapshots and controller operations.
+pub const NODES_MODULE: &str = "@app/nodes";
+/// Capability module name for scripted tool registration and editor session snapshots.
+pub const TOOLS_MODULE: &str = "@app/tools";
+/// Host signal fired into mounted content for queued controller lifecycle/poll events.
+pub const NODE_EVENT_SIGNAL: &str = "node-event";
+/// Default scripted tool handler export name.
+pub const DEFAULT_TOOL_HANDLER: &str = "handleToolInput";
+
+/// Maximum controller label length in characters after sanitization.
+pub const MAX_CONTROLLER_LABEL_CHARS: usize = 64;
+/// Maximum tool name length in characters.
+pub const MAX_TOOL_NAME_CHARS: usize = 64;
+/// Maximum tool handler export name length in characters.
+pub const MAX_TOOL_HANDLER_CHARS: usize = 128;
+/// Maximum controller events processed in one drain loop (guards against event storms).
+const MAX_EVENTS_PER_DRAIN: usize = 4096;
+
+/// Register the content-only `@app/nodes` capability module plus its `node-event` signal.
+pub(crate) fn register_nodes_module(
+    host: &mut Host<'_>,
+    owner: NodeId,
+    weak_scene: &WeakScene,
+) -> JsResult<()> {
+    let node_event_signal = host.signal(NODE_EVENT_SIGNAL)?;
+    let module = build_nodes_module(host, owner, weak_scene.clone(), node_event_signal);
+    host.register_module(NODES_MODULE, module);
+    Ok(())
+}
+
+/// Register the content-only `@app/tools` capability module.
+pub(crate) fn register_tools_module(
+    host: &mut Host<'_>,
+    owner: NodeId,
+    weak_scene: &WeakScene,
+    tools: &ToolLayer,
+) -> JsResult<()> {
+    let module = build_tools_module(host, owner, weak_scene.clone(), tools.clone());
+    host.register_module(TOOLS_MODULE, module);
+    Ok(())
+}
+
+fn build_nodes_module(
+    host: &mut Host<'_>,
+    owner: NodeId,
+    weak_scene: WeakScene,
+    node_event_signal: Val,
+) -> Val {
+    let ctx = host.ctx();
+    let module = ctx.new_object(7);
+
+    let root_scene = weak_scene.clone();
+    let root = ctx.new_local_fn("root", move |ctx, _args| {
+        let value = match upgrade_scene(&root_scene) {
+            Some(scene) => scene
+                .node(scene.root_id())
+                .map(|snapshot| snapshot.to_json())
+                .unwrap_or(Value::Null),
+            None => Value::Null,
+        };
+        Ok(json_to_val(ctx, &value))
+    });
+    ctx.obj_set_str(module, "root", root);
+
+    let get_scene = weak_scene.clone();
+    let get = ctx.new_local_fn(
+        "get",
+        move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
+            let Some(id) = parse_node_id(args.get(0)) else {
+                return Ok(Val::Null);
+            };
+            let value = match upgrade_scene(&get_scene) {
+                Some(scene) => scene
+                    .node(id)
+                    .map(|snapshot| snapshot.to_json())
+                    .unwrap_or(Value::Null),
+                None => Value::Null,
+            };
+            Ok(json_to_val(ctx, &value))
+        },
+    );
+    ctx.obj_set_str(module, "get", get);
+
+    let list_scene = weak_scene.clone();
+    let list = ctx.new_local_fn("list", move |ctx, _args| {
+        let value = match upgrade_scene(&list_scene) {
+            Some(scene) => scene.snapshot().to_json(),
+            None => Value::Null,
+        };
+        Ok(json_to_val(ctx, &value))
+    });
+    ctx.obj_set_str(module, "list", list);
+
+    let attach_scene = weak_scene.clone();
+    let attach = ctx.new_local_fn(
+        "attachController",
+        move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
+            let Some(parent_id) = parse_node_id(args.get(0)) else {
+                return Ok(Val::Null);
+            };
+            let label_val = args.get(1);
+            let label = if label_val.is_nullish() {
+                None
+            } else {
+                let Some(raw) = ctx.as_str(label_val) else {
+                    return Ok(Val::Null);
+                };
+                sanitize_label(&raw)
+            };
+            let Some(scene) = upgrade_scene(&attach_scene) else {
+                return Ok(Val::Null);
+            };
+            if !content_can_mutate(&scene, owner) {
+                return Ok(Val::Null);
+            }
+            let Some(parent) = scene.node(parent_id) else {
+                return Ok(Val::Null);
+            };
+            if !matches!(parent.kind, NodeKind::Background | NodeKind::Grid) {
+                return Ok(Val::Null);
+            }
+            let spec = NodeSpec::new(NodeState::Controller(ControllerState {
+                owner_content: Some(owner),
+                label,
+            }));
+            match scene.attach(parent_id, spec) {
+                Ok(id) => Ok(Val::Num(id.0 as f64)),
+                Err(_) => Ok(Val::Null),
+            }
+        },
+    );
+    ctx.obj_set_str(module, "attachController", attach);
+
+    let remove_scene = weak_scene.clone();
+    let remove = ctx.new_local_fn(
+        "removeController",
+        move |_ctx, args: rune_psychoscript::DirectArgs<'_>| {
+            let Some(controller_id) = parse_node_id(args.get(0)) else {
+                return Ok(Val::Bool(false));
+            };
+            let Some(scene) = upgrade_scene(&remove_scene) else {
+                return Ok(Val::Bool(false));
+            };
+            if !content_can_mutate(&scene, owner) {
+                return Ok(Val::Bool(false));
+            }
+            if !controller_owned_by(&scene, controller_id, owner) {
+                return Ok(Val::Bool(false));
+            }
+            Ok(Val::Bool(scene.detach(controller_id).is_ok()))
+        },
+    );
+    ctx.obj_set_str(module, "removeController", remove);
+
+    let command_scene = weak_scene.clone();
+    let command = ctx.new_local_fn(
+        "command",
+        move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
+            let Some(controller_id) = parse_node_id(args.get(0)) else {
+                return Ok(Val::Bool(false));
+            };
+            let Some(name) = ctx.as_str(args.get(1)) else {
+                return Ok(Val::Bool(false));
+            };
+            let Some(scene) = upgrade_scene(&command_scene) else {
+                return Ok(Val::Bool(false));
+            };
+            if !content_can_mutate(&scene, owner) {
+                return Ok(Val::Bool(false));
+            }
+            if !controller_owned_by(&scene, controller_id, owner) {
+                return Ok(Val::Bool(false));
+            }
+            let payload = Data::from_val(ctx, args.get(2)).to_json();
+            let Some(parsed) = parse_controller_command(&name, &payload) else {
+                return Ok(Val::Bool(false));
+            };
+            match scene.apply_controller_command(controller_id, parsed) {
+                Ok(changed) => Ok(Val::Bool(changed)),
+                Err(_) => Ok(Val::Bool(false)),
+            }
+        },
+    );
+    ctx.obj_set_str(module, "command", command);
+
+    ctx.obj_set_str(module, "events", node_event_signal);
+    module
+}
+
+fn build_tools_module(
+    host: &mut Host<'_>,
+    owner: NodeId,
+    weak_scene: WeakScene,
+    tools: ToolLayer,
+) -> Val {
+    let ctx = host.ctx();
+    let module = ctx.new_object(4);
+
+    let register_scene = weak_scene.clone();
+    let register_tools = tools.clone();
+    let register = ctx.new_local_fn(
+        "register",
+        move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
+            let Some(raw_name) = ctx.as_str(args.get(0)) else {
+                return Ok(Val::Null);
+            };
+            let Some(name) = validate_tool_name(&raw_name) else {
+                return Ok(Val::Null);
+            };
+            let handler_val = args.get(1);
+            let handler = if handler_val.is_nullish() {
+                DEFAULT_TOOL_HANDLER.to_owned()
+            } else {
+                let Some(raw_handler) = ctx.as_str(handler_val) else {
+                    return Ok(Val::Null);
+                };
+                let Some(handler) = validate_tool_handler(&raw_handler) else {
+                    return Ok(Val::Null);
+                };
+                handler
+            };
+            let Some(scene) = upgrade_scene(&register_scene) else {
+                return Ok(Val::Null);
+            };
+            if !content_can_mutate(&scene, owner) {
+                return Ok(Val::Null);
+            }
+            match register_tools.register_scripted_tool(owner, &name, &handler) {
+                Ok(id) => Ok(Val::Num(id.0 as f64)),
+                Err(_) => Ok(Val::Null),
+            }
+        },
+    );
+    ctx.obj_set_str(module, "register", register);
+
+    let session_tools = tools.clone();
+    let session = ctx.new_local_fn("session", move |ctx, _args| {
+        let value = session_json(&session_tools);
+        Ok(json_to_val(ctx, &value))
+    });
+    ctx.obj_set_str(module, "session", session);
+
+    let select_scene = weak_scene.clone();
+    let select_tools = tools.clone();
+    let select_node = ctx.new_local_fn(
+        "selectNode",
+        move |_ctx, args: rune_psychoscript::DirectArgs<'_>| {
+            let target = match parse_optional_node_arg(args.get(0)) {
+                Ok(target) => target,
+                Err(()) => return Ok(Val::Bool(false)),
+            };
+            let Some(scene) = upgrade_scene(&select_scene) else {
+                return Ok(Val::Bool(false));
+            };
+            if !content_can_mutate(&scene, owner) {
+                return Ok(Val::Bool(false));
+            }
+            Ok(Val::Bool(select_tools.select_node(&scene, target).is_ok()))
+        },
+    );
+    ctx.obj_set_str(module, "selectNode", select_node);
+
+    let focus_scene = weak_scene.clone();
+    let focus_tools = tools.clone();
+    let focus_node = ctx.new_local_fn(
+        "focusNode",
+        move |_ctx, args: rune_psychoscript::DirectArgs<'_>| {
+            let target = match parse_optional_node_arg(args.get(0)) {
+                Ok(target) => target,
+                Err(()) => return Ok(Val::Bool(false)),
+            };
+            let Some(scene) = upgrade_scene(&focus_scene) else {
+                return Ok(Val::Bool(false));
+            };
+            if !content_can_mutate(&scene, owner) {
+                return Ok(Val::Bool(false));
+            }
+            Ok(Val::Bool(focus_tools.focus_node(&scene, target).is_ok()))
+        },
+    );
+    ctx.obj_set_str(module, "focusNode", focus_node);
+
+    module
+}
+
+fn upgrade_scene(weak: &WeakScene) -> Option<SceneHandle> {
+    SceneHandle::from_weak(weak)
+}
+
+/// Mutating content capabilities require the VM's owner node to be the current content node
+/// (or, during initial VM construction before the Content node is attached, no content node
+/// mounted and the preassigned owner id unused).
+fn content_can_mutate(scene: &SceneHandle, owner: NodeId) -> bool {
+    match scene.content_id() {
+        Some(current) => current == owner,
+        None => scene.node(owner).is_none(),
+    }
+}
+
+fn controller_owned_by(scene: &SceneHandle, controller: NodeId, owner: NodeId) -> bool {
+    scene.node(controller).is_some_and(|snapshot| {
+        snapshot.kind == NodeKind::Controller
+            && matches!(
+                snapshot.state,
+                NodeStateSnapshot::Controller {
+                    owner_content: Some(content),
+                    ..
+                } if content == owner
+            )
+    })
+}
+
+fn parse_node_id(val: Val) -> Option<NodeId> {
+    let id = val.as_i64()?;
+    if id < 0 {
+        return None;
+    }
+    Some(NodeId(id as u64))
+}
+
+/// Parse a nullable node id argument: `null`/`undefined` clears, a non-negative integer id
+/// selects, any other value is invalid.
+fn parse_optional_node_arg(val: Val) -> Result<Option<NodeId>, ()> {
+    if val.is_nullish() {
+        return Ok(None);
+    }
+    parse_node_id(val).map(Some).ok_or(())
+}
+
+fn sanitize_label(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut last_space = false;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !last_space && !out.is_empty() {
+                out.push(' ');
+                last_space = true;
+            }
+            continue;
+        }
+        if out.chars().count() >= MAX_CONTROLLER_LABEL_CHARS {
+            break;
+        }
+        out.push(ch);
+        last_space = false;
+    }
+    let trimmed = out.trim().to_owned();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn validate_tool_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_TOOL_NAME_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn validate_tool_handler(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_TOOL_HANDLER_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn parse_controller_command(name: &str, payload: &Value) -> Option<ControllerCommand> {
+    match name {
+        "setColor" => Some(ControllerCommand::SetColor(parse_color_json(payload)?)),
+        "clearColor" => Some(ControllerCommand::ClearColor),
+        "setVisible" => Some(ControllerCommand::SetVisible(parse_visible_json(payload)?)),
+        "setColors" => {
+            let object = payload.as_object()?;
+            let minor = object
+                .get("minor")
+                .or_else(|| object.get("minorColor"))
+                .and_then(parse_color_json)?;
+            let major = object
+                .get("major")
+                .or_else(|| object.get("majorColor"))
+                .and_then(parse_color_json)?;
+            Some(ControllerCommand::SetColors { minor, major })
+        }
+        "clearColors" => Some(ControllerCommand::ClearColors),
+        _ => None,
+    }
+}
+
+fn parse_visible_json(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(visible) => Some(*visible),
+        Value::Object(object) => object.get("visible").and_then(Value::as_bool),
+        _ => None,
+    }
+}
+
+fn parse_color_json(value: &Value) -> Option<[f32; 4]> {
+    match value {
+        Value::Array(items) => {
+            if items.len() != 4 {
+                return None;
+            }
+            Some([
+                finite_component(&items[0])?,
+                finite_component(&items[1])?,
+                finite_component(&items[2])?,
+                finite_component(&items[3])?,
+            ])
+        }
+        Value::Object(object) => {
+            let r = finite_component(object.get("r")?)?;
+            let g = finite_component(object.get("g")?)?;
+            let b = finite_component(object.get("b")?)?;
+            let a = match object.get("a") {
+                Some(Value::Null) | None => 1.0,
+                Some(value) => finite_component(value)?,
+            };
+            Some([r, g, b, a])
+        }
+        _ => None,
+    }
+}
+
+fn finite_component(value: &Value) -> Option<f32> {
+    let n = value.as_f64()?;
+    if !n.is_finite() {
+        return None;
+    }
+    let f = n as f32;
+    f.is_finite().then_some(f)
+}
+
+fn json_to_val(ctx: &mut HostCtx<'_>, value: &Value) -> Val {
+    Data::from_json(value).to_val(ctx)
+}
+
+/// JSON snapshot of the editor session plus active tool descriptors.
+fn session_json(tools: &ToolLayer) -> Value {
+    let session = tools.session();
+    let active_tools: Vec<Value> = tools
+        .list()
+        .iter()
+        .filter(|tool| tool.active)
+        .map(tool_descriptor_json)
+        .collect();
+    let capture = session.capture.map(|capture| {
+        let mut object = serde_json::Map::new();
+        object.insert("tool".to_owned(), json!(capture.tool.0));
+        object.insert(
+            "kind".to_owned(),
+            json!(match capture.kind {
+                crate::tools::CaptureKind::Pan => "pan",
+                crate::tools::CaptureKind::ToolDrag => "toolDrag",
+            }),
+        );
+        if let Some(center) = capture.start_center {
+            object.insert(
+                "startCenter".to_owned(),
+                json!([finite_f64(center[0]), finite_f64(center[1])]),
+            );
+        }
+        Value::Object(object)
+    });
+    json!({
+        "activeTool": session.active_tool.map(|id| id.0),
+        "activeTools": active_tools,
+        "selectedNode": session.selected_node.map(|id| id.0),
+        "focusedNode": session.focused_node.map(|id| id.0),
+        "capture": capture,
+    })
+}
+
+fn tool_descriptor_json(tool: &ToolDescriptor) -> Value {
+    json!({
+        "id": tool.id.0,
+        "name": tool.name,
+        "active": tool.active,
+        "scripted": tool.scripted,
+        "owner": tool.owner.map(|id| id.0),
+        "handler": tool.handler,
+    })
+}
+
+/// JSON payload fired on the `node-event` signal for one queued `ControllerEvent`.
+pub(crate) fn node_event_json(event: &crate::scene::ControllerEvent) -> Value {
+    json!({
+        "phase": event.phase.as_str(),
+        "controller": event.controller.0,
+        "ownerContent": event.owner_content.map(|id| id.0),
+        "snapshot": event.snapshot.to_json(),
+    })
+}
+
+/// Drain queued controller events to the current content VM's `node-event` signal.
+///
+/// Events with no owner, an unknown owner, or an owner that is not the currently mounted
+/// content node are dropped safely. Non-exit phases are dropped if their controller node no
+/// longer exists in the tree (poll events never accumulate for removed nodes); exit events are
+/// delivered while the owning content VM is still alive. Listener callbacks may attach/remove
+/// controllers; new events are picked up in bounded follow-up batches. `Script::fire` returns
+/// false without entering the VM when no listener is connected (so idle drain never enters a
+/// VM without listeners).
+pub(crate) fn drain_controller_events(scene: &SceneHandle) -> bool {
+    let mut fired_any = false;
+    let mut processed = 0usize;
+    while processed < MAX_EVENTS_PER_DRAIN {
+        let events = scene.take_controller_events();
+        if events.is_empty() {
+            break;
+        }
+        let mut fired_batch = false;
+        for event in events {
+            if processed >= MAX_EVENTS_PER_DRAIN {
+                break;
+            }
+            processed += 1;
+            let Some(owner) = event.owner_content else {
+                continue;
+            };
+            if event.phase != LifecyclePhase::Exit && scene.node(event.controller).is_none() {
+                continue;
+            }
+            let Some(content_id) = scene.content_id() else {
+                continue;
+            };
+            if content_id != owner {
+                continue;
+            }
+            let Some(unit) = scene.content_unit() else {
+                continue;
+            };
+            if unit.owner_node_id() != owner {
+                continue;
+            }
+            let payload = node_event_json(&event);
+            if unit.fire_node_event(&payload) {
+                fired_any = true;
+                fired_batch = true;
+            }
+        }
+        if !fired_batch {
+            break;
+        }
+    }
+    fired_any
+}
+
+/// Interpret a scripted tool handler result.
+///
+/// `Bool(true)` and `{handled: true}` consume; `Bool(false)`, `{handled: false}`, `Nil`
+/// (undefined/null) pass through. Any other shape is an invalid result (logged diagnostic,
+/// treated as pass by the dispatcher).
+pub(crate) fn interpret_tool_result(result: &Data) -> Result<bool, String> {
+    match result {
+        Data::Nil => Ok(false),
+        Data::Bool(value) => Ok(*value),
+        Data::Map(fields) => match fields.get("handled") {
+            Some(Data::Bool(value)) => Ok(*value),
+            Some(_) => Err("object handled field must be a boolean".to_owned()),
+            None => Err("object result must include a boolean handled field".to_owned()),
+        },
+        _ => Err("result must be a boolean or an object with a boolean handled field".to_owned()),
+    }
+}
+
+/// Call one scripted tool handler (active or capturing) and interpret its result. Errors,
+/// missing handlers, invalid results, and missing owner VMs log a host diagnostic once per
+/// distinct message per tool and are treated as a pass without panicking.
+pub(crate) fn dispatch_scripted_tool(
+    scene: &SceneHandle,
+    tools: &ToolLayer,
+    tool: &crate::tools::ScriptedToolInfo,
+    base_event: &Value,
+) -> bool {
+    let Some(unit) = resolve_owner_unit(scene, tool) else {
+        tools.report_scripted_tool_error(tool.id, "owner content is not mounted");
+        return false;
+    };
+    let event = with_tool_fields(base_event, tool);
+    match unit.call_tool_handler(&tool.handler, &event) {
+        Ok(result) => match interpret_tool_result(&result) {
+            Ok(handled) => {
+                tools.clear_scripted_tool_errors(tool.id);
+                handled
+            }
+            Err(reason) => {
+                tools.report_scripted_tool_error(
+                    tool.id,
+                    &format!("invalid handler result: {reason}"),
+                );
+                false
+            }
+        },
+        Err(error) => {
+            tools.report_scripted_tool_error(tool.id, &error.summary());
+            false
+        }
+    }
+}
+
+/// Dispatch a point event through active scripted tools in registration order. Returns the id
+/// of the first tool that consumed the event (boolean true or `{handled:true}`), or `None`
+/// when all tools passed.
+pub(crate) fn dispatch_active_scripted_tools(
+    scene: &SceneHandle,
+    tools: &ToolLayer,
+    base_event: &Value,
+) -> Option<ToolId> {
+    for tool in tools.active_scripted_tools() {
+        if dispatch_scripted_tool(scene, tools, &tool, base_event) {
+            return Some(tool.id);
+        }
+    }
+    None
+}
+
+fn resolve_owner_unit(
+    scene: &SceneHandle,
+    tool: &crate::tools::ScriptedToolInfo,
+) -> Option<Rc<ContentUnit>> {
+    if scene.content_id() != Some(tool.owner) {
+        return None;
+    }
+    let unit = scene.content_unit()?;
+    (unit.owner_node_id() == tool.owner).then_some(unit)
+}
+
+fn with_tool_fields(base_event: &Value, tool: &crate::tools::ScriptedToolInfo) -> Value {
+    let mut event = base_event.clone();
+    if let Some(object) = event.as_object_mut() {
+        object.insert("toolId".to_owned(), json!(tool.id.0));
+        object.insert("toolName".to_owned(), json!(tool.name));
+    }
+    event
+}
+
+/// Build the base JSON event for the wheel input point (tool fields added per handler call).
+pub(crate) fn wheel_tool_event(event: &WheelEvent) -> Value {
+    json!({
+        "kind": "wheel",
+        "x": finite_f64(event.x),
+        "y": finite_f64(event.y),
+        "dx": finite_f64(event.dx),
+        "dy": finite_f64(event.dy),
+        "mods": {
+            "shift": event.mods.shift,
+            "alt": event.mods.alt,
+            "ctrl": event.mods.ctrl,
+            "cmd": event.mods.cmd,
+            "logo": event.mods.logo,
+        },
+        "touch": event.touch,
+        "precise": event.precise,
+        "notch": event.notch,
+        "ticks": finite_option_f64(event.ticks),
+        "ticks_x": finite_option_f64(event.ticks_x),
+        "unrouted_dy": finite_option_f64(event.unrouted_dy),
+        "page": event.page,
+        "phase": gesture_phase_str(event.phase),
+        "cancelled": event.cancelled,
+        "momentum": event.momentum,
+    })
+}
+
+/// Build the base JSON event for the magnify input point.
+pub(crate) fn magnify_tool_event(event: &MagnifyEvent) -> Value {
+    json!({
+        "kind": "magnify",
+        "x": finite_f64(event.x),
+        "y": finite_f64(event.y),
+        "delta": finite_f64(event.delta),
+        "phase": gesture_phase_str(event.phase),
+        "cancelled": event.cancelled,
+        "wheel": event.wheel,
+        "ticks": finite_option_f64(event.ticks),
+    })
+}
+
+/// Build the base JSON event for one drag phase.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drag_tool_event(
+    button: PointerButton,
+    touch: bool,
+    pointer_kind: PointerKind,
+    phase: Phase,
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+    cancelled: bool,
+) -> Value {
+    json!({
+        "kind": "drag",
+        "phase": phase_str(phase),
+        "x": finite_f64(x),
+        "y": finite_f64(y),
+        "dx": finite_f64(dx),
+        "dy": finite_f64(dy),
+        "button": button_str(button),
+        "pointerKind": pointer_kind_str(pointer_kind),
+        "touch": touch,
+        "cancelled": cancelled,
+    })
+}
+
+/// Build the base JSON event for the long-press input point.
+pub(crate) fn long_press_tool_event(
+    pointer: [f32; 2],
+    world: [f32; 2],
+    pointer_kind: PointerKind,
+) -> Value {
+    json!({
+        "kind": "long_press",
+        "x": finite_f64(pointer[0]),
+        "y": finite_f64(pointer[1]),
+        "worldX": finite_f64(world[0]),
+        "worldY": finite_f64(world[1]),
+        "pointerKind": pointer_kind_str(pointer_kind),
+    })
+}
+
+fn gesture_phase_str(phase: rune::GesturePhase) -> &'static str {
+    match phase {
+        rune::GesturePhase::Began => "began",
+        rune::GesturePhase::Moved => "moved",
+        rune::GesturePhase::Ended => "ended",
+    }
+}
+
+fn phase_str(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Down => "down",
+        Phase::Move => "move",
+        Phase::Up => "up",
+    }
+}
+
+fn pointer_kind_str(kind: PointerKind) -> &'static str {
+    match kind {
+        PointerKind::Mouse => "mouse",
+        PointerKind::Touch => "touch",
+        PointerKind::Pen => "pen",
+    }
+}
+
+fn button_str(button: PointerButton) -> String {
+    match button {
+        PointerButton::Primary => "primary".to_owned(),
+        PointerButton::Secondary => "secondary".to_owned(),
+        PointerButton::Middle => "middle".to_owned(),
+        PointerButton::Back => "back".to_owned(),
+        PointerButton::Forward => "forward".to_owned(),
+        PointerButton::Other(number) => format!("other:{number}"),
+        _ => "other".to_owned(),
+    }
+}
+
+fn finite_f64(value: f32) -> f64 {
+    if value.is_finite() {
+        f64::from(value)
+    } else {
+        0.0
+    }
+}
+
+fn finite_option_f64(value: Option<f32>) -> Option<f64> {
+    value.and_then(|value| value.is_finite().then_some(f64::from(value)))
+}

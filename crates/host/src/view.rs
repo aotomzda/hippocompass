@@ -277,11 +277,13 @@ fn menu_padding_press(_state: &mut State, _tx: &mut Tx) {}
 fn menu_long_press(_state: &mut State, _event: PointerEvent, _tx: &mut Tx) {}
 
 fn on_drag(state: &mut State, drag: &mut Drag, tx: &mut Tx) {
-    if state.handle_drag(
+    if state.handle_drag_event(
         tx.button(),
         drag.touch(),
         drag.pointer_kind(),
         drag.phase,
+        drag.x,
+        drag.y,
         drag.dx,
         drag.dy,
         drag.cancelled(),
