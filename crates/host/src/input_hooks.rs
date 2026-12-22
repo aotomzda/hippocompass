@@ -22,7 +22,10 @@
 //! already-mounted unit keeps its current id against newly appearing duplicates, new
 //! directories claim free ids in lexicographic directory-name order, and later duplicates are
 //! skipped and logged once. An existing unit whose updated manifest collides keeps its
-//! last-good manifest instead of taking the duplicate id.
+//! last-good manifest instead of taking the duplicate id, and an existing unit's id change is
+//! only committed (releasing the old id and claiming the new one) after its reload succeeds;
+//! failed reloads or source-read errors keep the old id claimed and the old VM/manifest/state
+//! live, so a new directory can never mount a duplicate live id in the same or a later scan.
 //!
 //! Active wheel hooks run synchronously in ascending numeric `priority` then lexicographic
 //! `id` order. The first truthy result consumes the event and skips the native default; all
@@ -410,7 +413,7 @@ impl HookUnit {
         self.last_error_log_ms.set(Some(time_ms));
         let id = self.id();
         let mut message = format!(
-            "hippocompass-host: input hook {id} handleInput error on {point} event {sequence} (sequence {sequence}): {reason}; event consumed"
+            "hippocompass-host: input hook {id} handleInput error on {point} event {sequence}: {reason}; event consumed"
         );
         if suppressed > 0 {
             message.push_str(&format!(" (suppressed {suppressed} earlier errors)"));
@@ -724,112 +727,24 @@ impl InputPipeline {
             .borrow_mut()
             .retain(|dir, _| dirs.contains(dir));
 
-        let candidates = self.plan_scan(&dirs);
         let waker = self.waker.borrow().clone();
-        for candidate in candidates {
-            match candidate.plan {
-                ScanPlan::Existing {
-                    index,
-                    manifest,
-                    apply,
-                } => {
-                    if !apply {
-                        continue;
-                    }
-                    let unit = match self.units.borrow().get(index) {
-                        Some(unit) => Rc::clone(unit),
-                        None => continue,
-                    };
-                    let sources = match Sources::from_dir(&candidate.dir) {
-                        Ok(sources) => sources,
-                        Err(error) => {
-                            let message = format!(
-                                "hippocompass-host: could not read input hook directory {}: {error}",
-                                candidate.dir.display()
-                            );
-                            self.log_dir_error(&candidate.dir, message);
-                            continue;
-                        }
-                    };
-                    let manifest_changed = manifest != unit.manifest();
-                    let sources_changed = sources != *unit.last_sources.borrow();
-                    if sources_changed {
-                        // Record the attempted snapshot before reloading so a failing snapshot
-                        // is not retried every poll; the next distinct edit can recover.
-                        *unit.last_sources.borrow_mut() = sources.clone();
-                        match unit.script.reload(sources.clone()) {
-                            Ok(_) => {
-                                *unit.manifest.borrow_mut() = manifest;
-                                unit.live.set(true);
-                                unit.refresh_handler();
-                                self.clear_dir_error(&candidate.dir);
-                                changed = true;
-                            }
-                            Err(error) => {
-                                let id = manifest.id;
-                                self.logs.borrow_mut().push(format!(
-                                    "hippocompass-host: input hook {id} reload failed for {}: {}",
-                                    candidate.dir.display(),
-                                    error.summary()
-                                ));
-                                self.clear_dir_error(&candidate.dir);
-                            }
-                        }
-                    } else {
-                        if manifest_changed && unit.script.sources() == sources {
-                            *unit.manifest.borrow_mut() = manifest;
-                            changed = true;
-                        }
-                        self.clear_dir_error(&candidate.dir);
-                    }
-                }
-                ScanPlan::New { manifest } => {
-                    let sources = match Sources::from_dir(&candidate.dir) {
-                        Ok(sources) => sources,
-                        Err(error) => {
-                            let message = format!(
-                                "hippocompass-host: could not read input hook directory {}: {error}",
-                                candidate.dir.display()
-                            );
-                            self.log_dir_error(&candidate.dir, message);
-                            continue;
-                        }
-                    };
-                    let unit = HookUnit::start(
-                        candidate.dir.clone(),
-                        manifest,
-                        sources,
-                        &self.camera,
-                        &self.config,
-                        &self.logs,
-                        waker.as_ref(),
-                    );
-                    self.units.borrow_mut().push(unit);
-                    self.clear_dir_error(&candidate.dir);
-                    changed = true;
-                }
-            }
-        }
-        changed
-    }
-
-    fn plan_scan(&self, dirs: &[PathBuf]) -> Vec<ScanCandidate> {
-        let mut candidates = Vec::new();
-        // Claim every already-mounted unit's current id first, so a newly appearing directory
-        // with the same id cannot displace an existing unit; new dirs and id changes then claim
-        // free ids in deterministic lexicographic directory-name order.
-        let mut claimed: HashMap<String, PathBuf> = HashMap::new();
-        let existing_units: Vec<(usize, PathBuf, HookManifest)> = self
+        let existing_by_dir: HashMap<PathBuf, Rc<HookUnit>> = self
             .units
             .borrow()
             .iter()
-            .enumerate()
-            .filter(|(_, unit)| dirs.contains(&unit.dir))
-            .map(|(index, unit)| (index, unit.dir.clone(), unit.manifest()))
+            .map(|unit| (unit.dir.clone(), Rc::clone(unit)))
             .collect();
-        for (_, dir, old) in &existing_units {
-            if claimed.contains_key(&old.id) {
-                let first = claimed.get(&old.id).cloned().unwrap_or_default();
+        let mut existing_dirs: Vec<PathBuf> = existing_by_dir.keys().cloned().collect();
+        existing_dirs.sort();
+
+        // Claim actual last-good ids before any decision. Existing units are reconciled first,
+        // and an id change is only committed (old id released, new id claimed) after the unit's
+        // new manifest/reload succeeds. Failed reloads and source-read errors keep the old id
+        // claimed so another directory can never mount a duplicate live id.
+        let mut claimed: HashMap<String, PathBuf> = HashMap::new();
+        for dir in &existing_dirs {
+            let old = existing_by_dir[dir].manifest();
+            if let Some(first) = claimed.get(&old.id) {
                 let message = format!(
                     "hippocompass-host: duplicate input hook id \"{}\" at {}; already mounted from {}; keeping last-good manifest",
                     old.id,
@@ -838,96 +753,151 @@ impl InputPipeline {
                 );
                 self.log_dir_error(dir, message);
             } else {
-                claimed.insert(old.id.clone(), dir.clone());
+                claimed.insert(old.id, dir.clone());
             }
         }
 
-        for dir in dirs {
-            let existing = existing_units
-                .iter()
-                .find(|(_, candidate_dir, _)| candidate_dir == dir)
-                .map(|(index, _, old)| (*index, old.clone()));
-            let parsed = read_hook_manifest(dir);
-            match (existing, parsed) {
-                (Some((index, old)), Ok(manifest)) => {
-                    if manifest.id != old.id {
-                        let old_owned = claimed.get(&old.id).is_some_and(|owner| owner == dir);
-                        let new_taken = claimed.get(&manifest.id).is_some_and(|owner| owner != dir);
-                        if new_taken {
-                            let first = claimed.get(&manifest.id).cloned().unwrap_or_default();
-                            let message = format!(
-                                "hippocompass-host: duplicate input hook id \"{}\" at {}; already mounted from {}; keeping last-good manifest",
-                                manifest.id,
-                                dir.display(),
-                                first.display()
-                            );
-                            self.log_dir_error(dir, message);
-                            candidates.push(ScanCandidate {
-                                dir: dir.clone(),
-                                plan: ScanPlan::Existing {
-                                    index,
-                                    manifest: old,
-                                    apply: false,
-                                },
-                            });
-                            continue;
-                        }
-                        if old_owned {
-                            claimed.remove(&old.id);
-                        }
-                        claimed.insert(manifest.id.clone(), dir.clone());
-                    }
-                    candidates.push(ScanCandidate {
-                        dir: dir.clone(),
-                        plan: ScanPlan::Existing {
-                            index,
-                            manifest,
-                            apply: true,
-                        },
-                    });
-                }
-                (Some((index, old)), Err(error)) => {
+        for dir in &dirs {
+            let Some(unit) = existing_by_dir.get(dir) else {
+                continue;
+            };
+            let old = unit.manifest();
+            let manifest = match read_hook_manifest(dir) {
+                Ok(manifest) => manifest,
+                Err(error) => {
                     let message = format!(
                         "hippocompass-host: input hook manifest error (invalid or missing) at {}: {error}; keeping last-good manifest",
                         manifest_path(dir).display()
                     );
                     self.log_dir_error(dir, message);
-                    candidates.push(ScanCandidate {
-                        dir: dir.clone(),
-                        plan: ScanPlan::Existing {
-                            index,
-                            manifest: old,
-                            apply: false,
-                        },
-                    });
+                    continue;
                 }
-                (None, Ok(manifest)) => {
-                    if let Some(first) = claimed.get(&manifest.id) {
-                        let message = format!(
-                            "hippocompass-host: duplicate input hook id \"{}\" at {}; hook skipped (already mounted from {})",
-                            manifest.id,
-                            dir.display(),
-                            first.display()
-                        );
-                        self.log_dir_error(dir, message);
-                        continue;
+            };
+            let id_changed = manifest.id != old.id;
+            if id_changed
+                && let Some(first) = claimed.get(&manifest.id)
+                && first != dir
+            {
+                let message = format!(
+                    "hippocompass-host: duplicate input hook id \"{}\" at {}; already mounted from {}; keeping last-good manifest",
+                    manifest.id,
+                    dir.display(),
+                    first.display()
+                );
+                self.log_dir_error(dir, message);
+                continue;
+            }
+            let sources = match Sources::from_dir(dir) {
+                Ok(sources) => sources,
+                Err(error) => {
+                    let message = format!(
+                        "hippocompass-host: could not read input hook directory {}: {error}",
+                        dir.display()
+                    );
+                    self.log_dir_error(dir, message);
+                    continue;
+                }
+            };
+            let manifest_changed = manifest != old;
+            let sources_changed = sources != *unit.last_sources.borrow();
+            if sources_changed {
+                // Record the attempted snapshot before reloading so a failing snapshot is not
+                // retried every poll; the next distinct edit can recover.
+                *unit.last_sources.borrow_mut() = sources.clone();
+                match unit.script.reload(sources.clone()) {
+                    Ok(_) => {
+                        if id_changed {
+                            if claimed.get(&old.id).is_some_and(|owner| owner == dir) {
+                                claimed.remove(&old.id);
+                            }
+                            claimed.insert(manifest.id.clone(), dir.clone());
+                        }
+                        if manifest_changed {
+                            *unit.manifest.borrow_mut() = manifest;
+                        }
+                        unit.live.set(true);
+                        unit.refresh_handler();
+                        self.clear_dir_error(dir);
+                        changed = true;
                     }
-                    claimed.insert(manifest.id.clone(), dir.clone());
-                    candidates.push(ScanCandidate {
-                        dir: dir.clone(),
-                        plan: ScanPlan::New { manifest },
-                    });
+                    Err(error) => {
+                        let id = manifest.id;
+                        self.logs.borrow_mut().push(format!(
+                            "hippocompass-host: input hook {id} reload failed for {}: {}",
+                            dir.display(),
+                            error.summary()
+                        ));
+                        self.clear_dir_error(dir);
+                    }
                 }
-                (None, Err(error)) => {
+            } else {
+                if manifest_changed && unit.script.sources() == sources {
+                    if id_changed {
+                        if claimed.get(&old.id).is_some_and(|owner| owner == dir) {
+                            claimed.remove(&old.id);
+                        }
+                        claimed.insert(manifest.id.clone(), dir.clone());
+                    }
+                    *unit.manifest.borrow_mut() = manifest;
+                    changed = true;
+                }
+                self.clear_dir_error(dir);
+            }
+        }
+
+        // Validate/mount new directories only after existing units settled, against the actual
+        // post-reconciliation id ownership.
+        for dir in &dirs {
+            if existing_by_dir.contains_key(dir) {
+                continue;
+            }
+            let manifest = match read_hook_manifest(dir) {
+                Ok(manifest) => manifest,
+                Err(error) => {
                     let message = format!(
                         "hippocompass-host: input hook manifest error (invalid or missing) at {}: {error}; hook skipped",
                         manifest_path(dir).display()
                     );
                     self.log_dir_error(dir, message);
+                    continue;
                 }
+            };
+            if let Some(first) = claimed.get(&manifest.id) {
+                let message = format!(
+                    "hippocompass-host: duplicate input hook id \"{}\" at {}; hook skipped (already mounted from {})",
+                    manifest.id,
+                    dir.display(),
+                    first.display()
+                );
+                self.log_dir_error(dir, message);
+                continue;
             }
+            let sources = match Sources::from_dir(dir) {
+                Ok(sources) => sources,
+                Err(error) => {
+                    let message = format!(
+                        "hippocompass-host: could not read input hook directory {}: {error}",
+                        dir.display()
+                    );
+                    self.log_dir_error(dir, message);
+                    continue;
+                }
+            };
+            claimed.insert(manifest.id.clone(), dir.clone());
+            let unit = HookUnit::start(
+                dir.clone(),
+                manifest,
+                sources,
+                &self.camera,
+                &self.config,
+                &self.logs,
+                waker.as_ref(),
+            );
+            self.units.borrow_mut().push(unit);
+            self.clear_dir_error(dir);
+            changed = true;
         }
-        candidates
+        changed
     }
 
     fn log_dir_error(&self, dir: &Path, message: String) {
@@ -943,22 +913,6 @@ impl InputPipeline {
     fn clear_dir_error(&self, dir: &Path) {
         self.diagnostics.borrow_mut().remove(dir);
     }
-}
-
-enum ScanPlan {
-    Existing {
-        index: usize,
-        manifest: HookManifest,
-        apply: bool,
-    },
-    New {
-        manifest: HookManifest,
-    },
-}
-
-struct ScanCandidate {
-    dir: PathBuf,
-    plan: ScanPlan,
 }
 
 fn manifest_path(dir: &Path) -> PathBuf {
@@ -1021,6 +975,10 @@ fn build_wheel_envelope(stamp: EventStamp, event: &WheelEvent, camera: &CameraHa
             "touch": event.touch,
             "precise": event.precise,
             "notch": event.notch,
+            "ticks": finite_option_f64(event.ticks),
+            "ticks_x": finite_option_f64(event.ticks_x),
+            "unrouted_dy": finite_option_f64(event.unrouted_dy),
+            "page": event.page,
             "phase": phase,
             "cancelled": event.cancelled,
             "momentum": event.momentum,
@@ -1051,4 +1009,8 @@ fn finite_f64(value: f32) -> f64 {
     } else {
         0.0
     }
+}
+
+fn finite_option_f64(value: Option<f32>) -> Option<f64> {
+    value.and_then(|value| value.is_finite().then_some(f64::from(value)))
 }

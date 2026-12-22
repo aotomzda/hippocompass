@@ -401,6 +401,10 @@ module.exports = {
         WheelEvent::new(0.0, 40.0)
             .at(cursor[0], cursor[1])
             .mods(mods)
+            .ticks(Some(3.0))
+            .ticks_x(Some(-2.0))
+            .unrouted_dy(Some(40.0))
+            .page(true)
             .time(Some(2.5)),
     );
     rt.frame(1.0 / 60.0);
@@ -437,6 +441,10 @@ module.exports = {
     assert_eq!(event["touch"], false);
     assert_eq!(event["precise"], false);
     assert_eq!(event["notch"], false);
+    assert_json_close(&event["ticks"], 3.0, 1e-5, "event.ticks");
+    assert_json_close(&event["ticks_x"], -2.0, 1e-5, "event.ticks_x");
+    assert_json_close(&event["unrouted_dy"], 40.0, 1e-5, "event.unrouted_dy");
+    assert_eq!(event["page"], true);
     assert_eq!(event["phase"], "moved");
     assert_eq!(event["cancelled"], false);
     assert_eq!(event["momentum"], false);
@@ -510,6 +518,17 @@ module.exports = {
         2500.0,
         "time_ms clamps to last emitted instead of moving backwards"
     );
+    // Optional raw wheel fields serialize as null when absent; page defaults false.
+    let second_event = &envelopes[1]["event"];
+    for key in ["ticks", "ticks_x", "unrouted_dy"] {
+        assert!(
+            second_event
+                .get(key)
+                .is_some_and(serde_json::Value::is_null),
+            "absent optional raw field {key} must be present as null: {second_event:?}"
+        );
+    }
+    assert_eq!(second_event["page"], false);
 
     // Config change into a hook with no config.changed listener does not enter its VM.
     let hook = rt.state.input.hook("pass").expect("hook still mounted");
@@ -943,8 +962,12 @@ module.exports = {
         .find(|line| line.contains("input hook boom") && line.contains("handleInput error"))
         .unwrap_or_else(|| panic!("missing hook error diagnostic: {logs:?}"));
     assert!(
-        diagnostic.contains("event 1"),
-        "diagnostic has sequence: {diagnostic}"
+        diagnostic.contains("event 1:"),
+        "diagnostic has sequence once: {diagnostic}"
+    );
+    assert!(
+        !diagnostic.contains("(sequence"),
+        "diagnostic does not duplicate the sequence: {diagnostic}"
     );
     assert!(
         diagnostic.contains("boom"),
@@ -2145,7 +2168,12 @@ module.exports = {
     assert!(!state.input.poll(4.0, &mut tx));
     state.input.dispatch_wheel(
         &camera,
-        &WheelEvent::new(f32::NAN, f32::INFINITY).at(f32::NAN, f32::NEG_INFINITY),
+        &WheelEvent::new(f32::NAN, f32::INFINITY)
+            .at(f32::NAN, f32::NEG_INFINITY)
+            .ticks(Some(f32::NAN))
+            .ticks_x(Some(f32::INFINITY))
+            .unrouted_dy(Some(f32::NEG_INFINITY))
+            .page(false),
     );
     let envelopes = json_logs(&state, "stamp:");
     assert_eq!(envelopes.len(), 5);
@@ -2159,6 +2187,14 @@ module.exports = {
             "non-finite raw field {key} sanitized to finite 0"
         );
     }
+    for key in ["ticks", "ticks_x", "unrouted_dy"] {
+        assert!(
+            last["event"][key].is_null(),
+            "non-finite optional raw field {key} sanitized to null: {:?}",
+            last["event"]
+        );
+    }
+    assert_eq!(last["event"]["page"], false);
     for path in [
         &last["context"]["viewport"]["width"],
         &last["context"]["viewport"]["height"],
@@ -2379,5 +2415,301 @@ module.exports = {
         factor * factor * factor,
         1e-4,
         "false passes",
+    );
+}
+
+#[test]
+fn failed_existing_id_change_keeps_old_id_claimed_against_new_dir_until_fixed() {
+    let temp = TempDir::new("id-change-failure-duplicate");
+    let root = temp.path().join("hooks");
+    let a_dir = write_hook_unit(
+        &root,
+        "a-dir",
+        &manifest_json("a", 10, &["wheel"]),
+        r#"
+const camera = require("@app/camera");
+module.exports = {
+  handleInput(event) {
+    console.log("a-old:ran:" + event.sequence);
+    camera.zoomAt(event.event.x, event.event.y, 2.0);
+    return true;
+  },
+};
+"#,
+    );
+    let paths = hooks_paths(&temp, root.clone());
+    write_config(&paths.config, "{}\n");
+    let state = State::with_paths(paths);
+    assert_eq!(state.input.hook_count(), 1);
+    assert_eq!(state.input.hook_ids(), vec!["a"]);
+    let mut rt = runtime(state, 960.0, 640.0);
+    rt.frame(0.0);
+    let cursor = [480.0, 320.0];
+
+    // Edit existing a-dir to id "b" while breaking its JS (reload fails) and add a new c-dir
+    // claiming the old id "a" in the same scan. The failed reload must keep id "a" claimed and
+    // the old VM/manifest/state live, so c-dir is rejected as a duplicate instead of mounting
+    // a second live unit with id "a".
+    fs::write(
+        a_dir.join(HOOK_MANIFEST_FILE),
+        manifest_json("b", 10, &["wheel"]),
+    )
+    .unwrap();
+    fs::write(
+        a_dir.join("init.js"),
+        "module.exports = { handleInput(event) { const = ; } };",
+    )
+    .unwrap();
+    let c_dir = write_hook_unit(
+        &root,
+        "c-dir",
+        &manifest_json("a", 20, &["wheel"]),
+        r#"
+const camera = require("@app/camera");
+module.exports = {
+  handleInput(event) {
+    console.log("c-dir:ran:" + event.sequence);
+    camera.zoomAt(event.event.x, event.event.y, 5.0);
+    return true;
+  },
+};
+"#,
+    );
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.input.hook_count(),
+        1,
+        "no duplicate live unit mounts"
+    );
+    assert_eq!(rt.state.input.hook_ids(), vec!["a"], "old id stays mounted");
+    assert!(rt.state.input.hook("a").is_some());
+    assert!(rt.state.input.hook("b").is_none());
+    {
+        let hook = rt.state.input.hook("a").unwrap();
+        assert_eq!(hook.source_dir(), a_dir.as_path());
+        assert_eq!(hook.manifest().id, "a", "old manifest retained");
+        assert!(hook.is_live() && hook.is_dispatchable());
+    }
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("input hook b reload failed for"))
+    );
+    assert_eq!(log_count(&rt.state, "duplicate input hook id"), 1);
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("duplicate input hook id")
+                && line.contains("c-dir")
+                && line.contains("a-dir"))
+    );
+
+    // Idle polls do not retry or duplicate the diagnostic; the old VM handles dispatch.
+    let log_len = rt.state.logs().len();
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(
+        rt.state.logs().len(),
+        log_len,
+        "failure diagnostics log once"
+    );
+    rt.wheel_event(
+        WheelEvent::new(0.0, 20.0)
+            .at(cursor[0], cursor[1])
+            .time(Some(1.0)),
+    );
+    rt.frame(1.0 / 60.0);
+    assert_eq!(log_count(&rt.state, "a-old:ran:1"), 1);
+    assert_eq!(log_count(&rt.state, "c-dir:ran"), 0);
+    assert_close(rt.state.camera.zoom(), 2.0, 1e-4, "old VM handles input");
+
+    // Fixing a-dir's source lets its id change to "b" commit (releasing "a"), after which the
+    // formerly colliding c-dir mounts cleanly as id "a" with no duplicate ids.
+    fs::write(
+        a_dir.join("init.js"),
+        r#"
+const camera = require("@app/camera");
+module.exports = {
+  handleInput(event) {
+    console.log("a-fixed:ran:" + event.sequence);
+    camera.zoomAt(event.event.x, event.event.y, 3.0);
+    return true;
+  },
+};
+"#,
+    )
+    .unwrap();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.input.hook_count(),
+        2,
+        "old id becomes free and c-dir mounts"
+    );
+    assert_eq!(
+        rt.state.input.hook_ids(),
+        vec!["b", "a"],
+        "dispatch order is priority then id with unique ids"
+    );
+    let ids: std::collections::HashSet<String> = rt
+        .state
+        .input
+        .hooks()
+        .iter()
+        .map(|hook| hook.id())
+        .collect();
+    assert_eq!(ids.len(), 2, "no duplicate mounted hook ids");
+    {
+        let hook = rt.state.input.hook("b").unwrap();
+        assert_eq!(hook.source_dir(), a_dir.as_path());
+        assert_eq!(hook.manifest().id, "b");
+        assert!(hook.is_live() && hook.is_dispatchable());
+    }
+    {
+        let hook = rt.state.input.hook("a").unwrap();
+        assert_eq!(hook.source_dir(), c_dir.as_path());
+        assert_eq!(hook.manifest().id, "a");
+        assert!(hook.is_live() && hook.is_dispatchable());
+    }
+    assert_eq!(
+        log_count(&rt.state, "duplicate input hook id"),
+        1,
+        "no new duplicate diagnostic after the id frees up"
+    );
+    assert!(rt.state.camera.focus_point([0.0, 0.0], Some(1.0)));
+    rt.frame(1.0 / 60.0);
+    rt.wheel_event(
+        WheelEvent::new(0.0, 20.0)
+            .at(cursor[0], cursor[1])
+            .time(Some(1.1)),
+    );
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        log_count(&rt.state, "a-fixed:ran:2"),
+        1,
+        "rekeyed existing unit has dispatch priority 10"
+    );
+    assert_eq!(
+        log_count(&rt.state, "c-dir:ran"),
+        0,
+        "new c-dir (priority 20) is mounted but short-circuited by b"
+    );
+    assert_close(
+        rt.state.camera.zoom(),
+        3.0,
+        1e-4,
+        "rekeyed existing unit handles with new behavior",
+    );
+}
+
+#[test]
+fn existing_id_rotation_collision_keeps_last_good_ids_and_recovers_when_free() {
+    let temp = TempDir::new("id-rotation-collision");
+    let root = temp.path().join("hooks");
+    let a_dir = write_hook_unit(
+        &root,
+        "a-dir",
+        &manifest_json("a", 10, &["wheel"]),
+        r#"
+const camera = require("@app/camera");
+module.exports = {
+  handleInput(event) {
+    console.log("rot:a:" + event.sequence);
+    camera.zoomAt(event.event.x, event.event.y, 2.0);
+    return true;
+  },
+};
+"#,
+    );
+    let b_dir = write_hook_unit(
+        &root,
+        "b-dir",
+        &manifest_json("b", 20, &["wheel"]),
+        r#"
+module.exports = {
+  handleInput() {
+    console.log("rot:b");
+    return false;
+  },
+};
+"#,
+    );
+    let paths = hooks_paths(&temp, root);
+    write_config(&paths.config, "{}\n");
+    let state = State::with_paths(paths);
+    assert_eq!(state.input.hook_ids(), vec!["a", "b"]);
+    let mut rt = runtime(state, 960.0, 640.0);
+    rt.frame(0.0);
+    let cursor = [480.0, 320.0];
+
+    // Existing a-dir rotates its manifest id to "b" while existing b-dir still owns "b": the
+    // collision is rejected, a-dir keeps last-good id "a", and both units stay unique/live.
+    fs::write(
+        a_dir.join(HOOK_MANIFEST_FILE),
+        manifest_json("b", 10, &["wheel"]),
+    )
+    .unwrap();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.input.hook_count(), 2);
+    assert_eq!(rt.state.input.hook_ids(), vec!["a", "b"]);
+    assert_eq!(
+        rt.state.input.hook("a").unwrap().source_dir(),
+        a_dir.as_path()
+    );
+    assert_eq!(
+        rt.state.input.hook("b").unwrap().source_dir(),
+        b_dir.as_path()
+    );
+    assert_eq!(log_count(&rt.state, "duplicate input hook id"), 1);
+    let log_len = rt.state.logs().len();
+    for _ in 0..2 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.logs().len(), log_len, "collision logs once");
+    rt.wheel_event(
+        WheelEvent::new(0.0, 20.0)
+            .at(cursor[0], cursor[1])
+            .time(Some(1.0)),
+    );
+    rt.frame(1.0 / 60.0);
+    assert_eq!(log_count(&rt.state, "rot:a:1"), 1);
+    assert_close(
+        rt.state.camera.zoom(),
+        2.0,
+        1e-4,
+        "a-dir keeps old policy live",
+    );
+
+    // Removing b-dir frees id "b"; the next scan commits a-dir's pending id rotation to "b".
+    fs::remove_dir_all(&b_dir).unwrap();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.input.hook_count(), 1);
+    assert_eq!(rt.state.input.hook_ids(), vec!["b"]);
+    assert!(rt.state.input.hook("a").is_none());
+    assert_eq!(
+        rt.state.input.hook("b").unwrap().source_dir(),
+        a_dir.as_path()
+    );
+    assert_eq!(
+        log_count(&rt.state, "duplicate input hook id"),
+        1,
+        "previous duplicate line remains only once"
+    );
+    assert!(rt.state.camera.focus_point([0.0, 0.0], Some(1.0)));
+    rt.frame(1.0 / 60.0);
+    rt.wheel_event(
+        WheelEvent::new(0.0, 20.0)
+            .at(cursor[0], cursor[1])
+            .time(Some(1.1)),
+    );
+    rt.frame(1.0 / 60.0);
+    assert_eq!(log_count(&rt.state, "rot:a:2"), 1);
+    assert_close(
+        rt.state.camera.zoom(),
+        2.0,
+        1e-4,
+        "rotated unit keeps VM state",
     );
 }
