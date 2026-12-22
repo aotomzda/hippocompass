@@ -12,11 +12,16 @@ const DEFAULT_SPIN_SECONDS = 4;
 
 const HOLD_MS = 350;
 const HOLD_CANCEL_POINTS = 6;
-// Finite workspace hold surface half-extent in world units. Content scripts have no global
-// pointer hook, so primary holds are captured only within this +/-1,000,000 world range.
+const PRESS_CLICK_SLOP = 4;
+// The hold surface is re-centered on the camera's rendered center each render, keeping a finite
+// SURFACE_HALF extent. This content-only workaround covers the visible workspace at render time
+// plus +/-1,000,000 world units of later camera pan/zoom; a camera moved wholly beyond that
+// range without a script re-render cannot be hit because content scripts have no global input hook.
 const SURFACE_HALF = 1000000;
 const PRESS_LEFT = -48;
 const PRESS_TOP = 10;
+const PRESS_WIDTH = 140;
+const PRESS_HEIGHT = 56;
 
 // Placeholder menu metrics in screen points; at open time they are divided by the camera zoom
 // so the menu has the same on-screen size at any zoom, then clamped to the visible workspace.
@@ -37,6 +42,10 @@ let hold = null;
 let holdToken = 0;
 let menu = null;
 let suppressPress = false;
+let pressGesture = null;
+// Exact origin of the rendered proof.surface element, stored at render time for drag mapping.
+let surfaceOriginX = -SURFACE_HALF;
+let surfaceOriginY = -SURFACE_HALF;
 
 function isFiniteNumber(value) {
   return typeof value === "number" && isFinite(value);
@@ -127,11 +136,53 @@ function openMenuAt(pointerX, pointerY) {
   return { left, top, w, h, zoom };
 }
 
-function beginHold(worldX, worldY, fromPress) {
+function dismissMenu() {
   clearHold();
-  // A new primary press closes any open menu and starts a fresh hold cycle.
   menu = null;
   suppressPress = false;
+  pressGesture = null;
+}
+
+function trackPressMove(e) {
+  if (!pressGesture || !e) return;
+  const dx = isFiniteNumber(e.dx) ? e.dx : 0;
+  const dy = isFiniteNumber(e.dy) ? e.dy : 0;
+  if (Math.abs(dx) > PRESS_CLICK_SLOP || Math.abs(dy) > PRESS_CLICK_SLOP) {
+    pressGesture.moved = true;
+  }
+}
+
+function finishPressGesture(e) {
+  const gesture = pressGesture;
+  pressGesture = null;
+  const cancelled = !!(e && e.cancelled);
+  const inside =
+    !cancelled &&
+    !!e &&
+    isFiniteNumber(e.x) &&
+    isFiniteNumber(e.y) &&
+    e.x >= 0 &&
+    e.x <= PRESS_WIDTH &&
+    e.y >= 0 &&
+    e.y <= PRESS_HEIGHT;
+  const moved = !!(gesture && gesture.moved);
+  if (gesture && gesture.menuOpened) {
+    // The hold menu opened from this press: suppress that gesture's button activation only.
+    // Rune queues onPress right after onDrag Up, and only for an inside, unmoved release.
+    suppressPress = inside && !moved;
+    return;
+  }
+  if (inside && moved) {
+    // Adding onDrag makes Rune treat per-axis travel past its 4pt mouse click slop as a drag
+    // and suppress onPress; baseline proof.press (no onDrag) still pressed on release inside.
+    presses += 1;
+  }
+  suppressPress = false;
+}
+
+function beginHold(worldX, worldY, fromPress) {
+  dismissMenu();
+  if (fromPress) pressGesture = { moved: false, menuOpened: false };
   holdToken += 1;
   const token = holdToken;
   hold = { token, timer: null, x: worldX, y: worldY, fromPress };
@@ -139,22 +190,22 @@ function beginHold(worldX, worldY, fromPress) {
     if (!hold || hold.token !== token) return;
     hold.timer = null;
     menu = openMenuAt(hold.x, hold.y);
-    if (fromPress) suppressPress = true;
+    if (fromPress && pressGesture) pressGesture.menuOpened = true;
   }, HOLD_MS);
 }
 
 // Shared primary-button hold handler for proof.surface and proof.press. Drag e.x/e.y are
 // element-local layout/world coordinates, so pointer world = element origin + (e.x, e.y);
-// e.dx/e.dy are cumulative window points used for the 6pt cancel threshold.
+// e.dx/e.dy are cumulative window points used for the 6pt hold cancel threshold.
 function handleHoldDrag(e, originX, originY, fromPress) {
   if (!e) return;
   if (e.phase === "down") {
     beginHold(originX + e.x, originY + e.y, fromPress);
     return;
   }
-  if (!hold) return;
+  if (fromPress && e.phase === "move") trackPressMove(e);
   if (e.phase === "move") {
-    if (hold.timer !== null) {
+    if (hold && hold.timer !== null) {
       const dx = isFiniteNumber(e.dx) ? e.dx : 0;
       const dy = isFiniteNumber(e.dy) ? e.dy : 0;
       if (dx * dx + dy * dy > HOLD_CANCEL_POINTS * HOLD_CANCEL_POINTS) {
@@ -167,13 +218,16 @@ function handleHoldDrag(e, originX, originY, fromPress) {
     return;
   }
   if (e.phase === "up") {
+    if (fromPress) trackPressMove(e);
     // Early release or cancellation drops the pending timer; an opened menu stays open.
     clearHold();
+    if (fromPress) finishPressGesture(e);
   }
 }
 
 function onSurfaceDrag(e) {
-  handleHoldDrag(e, -SURFACE_HALF, -SURFACE_HALF, false);
+  // Map through the stored rendered origin; the camera may pan after the element was laid out.
+  handleHoldDrag(e, surfaceOriginX, surfaceOriginY, false);
 }
 
 function onPressDrag(e) {
@@ -208,8 +262,7 @@ function renderMenu(open, accent, panel, ink) {
         justify: "center",
         onPress() {
           console.log(logLine);
-          clearHold();
-          menu = null;
+          dismissMenu();
         },
       },
       [ui.text(label, { size: textSize, weight: "semibold", color: ink })],
@@ -237,6 +290,11 @@ function renderMenu(open, accent, panel, ink) {
 
 function render(view) {
   settings = sanitize(config.get());
+  const cameraInfo = camera.get();
+  const centerX = cameraInfo && isFiniteNumber(cameraInfo.centerX) ? cameraInfo.centerX : 0;
+  const centerY = cameraInfo && isFiniteNumber(cameraInfo.centerY) ? cameraInfo.centerY : 0;
+  surfaceOriginX = centerX - SURFACE_HALF;
+  surfaceOriginY = centerY - SURFACE_HALF;
   const accent = ui.hex(settings.accent);
   const panel = ui.hex("#0f172a");
   const ink = ui.hex("#f8fafc");
@@ -244,7 +302,7 @@ function render(view) {
     ui.box({
       key: "proof.surface",
       role: "none",
-      pin: { left: -SURFACE_HALF, top: -SURFACE_HALF },
+      pin: { left: surfaceOriginX, top: surfaceOriginY },
       w: 2 * SURFACE_HALF,
       h: 2 * SURFACE_HALF,
       onDrag: onSurfaceDrag,
@@ -274,8 +332,8 @@ function render(view) {
         role: "button",
         label: "Press proof",
         pin: { left: PRESS_LEFT, top: PRESS_TOP },
-        w: 140,
-        h: 56,
+        w: PRESS_WIDTH,
+        h: PRESS_HEIGHT,
         radius: 12,
         fill: accent,
         align: "center",
@@ -316,9 +374,7 @@ function ready() {
 }
 
 function exit() {
-  clearHold();
-  menu = null;
-  suppressPress = false;
+  dismissMenu();
   console.log("proof:exit");
 }
 
