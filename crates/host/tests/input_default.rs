@@ -9,7 +9,7 @@ use hippocompass_host::input::apply_wheel_default;
 use hippocompass_host::view::{BACKGROUND_KEY, GRID_KEY, VIEWPORT_KEY};
 use hippocompass_host::viewport::{ViewTransform, Viewport};
 use hippocompass_host::{State, view};
-use rune::{Env, GesturePhase, MagnifyEvent, Mods, Runtime, WheelEvent};
+use rune::{Env, GesturePhase, MagnifyEvent, Mods, PointerButton, Runtime, WheelEvent};
 
 fn test_handle(width: f32, height: f32) -> Rc<CameraHandle> {
     let viewport = Rc::new(Viewport::new(width, height));
@@ -406,31 +406,31 @@ fn native_wheel_default_on_empty_workspace_handles_zoom_pan_clamp_drag_and_magni
         "horizontal wheel pans x",
     );
 
-    // Native drag still works.
+    // Native middle-button drag still pans.
     let before_drag = rt.state.camera.view_transform();
     rt.pointer_move(480.0, 320.0);
-    rt.pointer_down(480.0, 320.0);
+    rt.button_down(480.0, 320.0, PointerButton::Middle);
     rt.pointer_move(520.0, 350.0);
-    rt.pointer_up(520.0, 350.0);
+    rt.button_up(520.0, 350.0, PointerButton::Middle);
     rt.frame(1.0 / 60.0);
     let after_drag = rt.state.camera.view_transform();
     assert_close(
         after_drag.center()[0],
         before_drag.center()[0] - 40.0 / before_drag.zoom(),
         1e-3,
-        "native drag pans x",
+        "native middle drag pans x",
     );
     assert_close(
         after_drag.center()[1],
         before_drag.center()[1] - 30.0 / before_drag.zoom(),
         1e-3,
-        "native drag pans y",
+        "native middle drag pans y",
     );
     assert_close(
         store.load().center_x,
         after_drag.center()[0],
         1e-3,
-        "drag persisted",
+        "middle drag persisted",
     );
 
     // Native magnify still works.

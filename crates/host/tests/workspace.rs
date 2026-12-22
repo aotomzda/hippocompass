@@ -10,7 +10,7 @@ use hippocompass_host::view::{BACKGROUND_KEY, GRID_KEY, VIEWPORT_KEY};
 use hippocompass_host::viewport::ViewTransform;
 use hippocompass_host::world::World;
 use hippocompass_host::{State, view};
-use rune::{Env, GesturePhase, MagnifyEvent, Mods, Runtime, WheelEvent};
+use rune::{Env, GesturePhase, MagnifyEvent, Mods, PointerButton, Runtime, WheelEvent};
 
 fn rect_of(rt: &Runtime<State>, key: &str) -> [f32; 4] {
     rt.elements()
@@ -806,9 +806,9 @@ fn continuous_input_coalesces_view_persistence_and_gesture_end_flushes() {
     rt.frame(1.0 / 60.0);
     assert_eq!(std::fs::read_to_string(&paths.state).unwrap(), baseline);
 
-    // During a drag, frame commits update memory but do not write the view file.
+    // During a middle-button drag, frame commits update memory but do not write the view file.
     rt.pointer_move(480.0, 320.0);
-    rt.pointer_down(480.0, 320.0);
+    rt.button_down(480.0, 320.0, PointerButton::Middle);
     rt.pointer_move(520.0, 350.0);
     rt.frame(1.0 / 60.0);
     let center = rt.state.camera.center();
@@ -822,8 +822,8 @@ fn continuous_input_coalesces_view_persistence_and_gesture_end_flushes() {
     );
     assert_eq!(store.load(), baseline_state);
 
-    // Drag Up flushes the final center.
-    rt.pointer_up(520.0, 350.0);
+    // Middle-button drag Up flushes the final center.
+    rt.button_up(520.0, 350.0, PointerButton::Middle);
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.camera.has_pending_persist());
     let after_drag = store.load();
@@ -1128,7 +1128,7 @@ fn equal_opposite_wheel_within_frame_and_gesture_cancel_and_coalesce_persistence
 }
 
 #[test]
-fn native_drag_pans_camera_cancels_and_redraws() {
+fn middle_drag_pans_camera_cancels_and_redraws() {
     let temp = TempDir::new("drag");
     let paths = temp.paths();
     let store = ViewStore::new(paths.state.clone());
@@ -1142,23 +1142,36 @@ fn native_drag_pans_camera_cancels_and_redraws() {
 
     let commits = rt.stats.commits;
     rt.pointer_move(480.0, 320.0);
-    rt.pointer_down(480.0, 320.0);
+    rt.button_down(480.0, 320.0, PointerButton::Middle);
     rt.pointer_move(520.0, 350.0);
-    rt.pointer_up(520.0, 350.0);
+    rt.button_up(520.0, 350.0, PointerButton::Middle);
     rt.frame(1.0 / 60.0);
     let transform = rt.state.camera.view_transform();
     let center = transform.center();
-    assert_close(center[0], -20.0, 1e-3, "drag pan x = -40 / zoom");
-    assert_close(center[1], -15.0, 1e-3, "drag pan y = -30 / zoom");
+    assert_close(center[0], -20.0, 1e-3, "middle drag pan x = -40 / zoom");
+    assert_close(center[1], -15.0, 1e-3, "middle drag pan y = -30 / zoom");
     assert_eq!(transform.zoom(), 2.0);
-    assert!(rt.stats.commits > commits, "drag pan commits/redraws");
-    assert_close(store.load().center_x, -20.0, 1e-3, "drag pan x persisted");
-    assert_close(store.load().center_y, -15.0, 1e-3, "drag pan y persisted");
+    assert!(
+        rt.stats.commits > commits,
+        "middle drag pan commits/redraws"
+    );
+    assert_close(
+        store.load().center_x,
+        -20.0,
+        1e-3,
+        "middle drag pan x persisted",
+    );
+    assert_close(
+        store.load().center_y,
+        -15.0,
+        1e-3,
+        "middle drag pan y persisted",
+    );
 
-    // A cancelled drag restores the center captured on Down.
+    // A cancelled middle-button drag restores the center captured on Down.
     let start = rt.state.camera.center();
     rt.pointer_move(480.0, 320.0);
-    rt.pointer_down(480.0, 320.0);
+    rt.button_down(480.0, 320.0, PointerButton::Middle);
     rt.pointer_move(580.0, 420.0);
     rt.frame(1.0 / 60.0);
     assert_ne!(rt.state.camera.center(), start);

@@ -8,7 +8,7 @@ use hippocompass_host::camera::ViewStore;
 use hippocompass_host::paths::{Paths, repo_root};
 use hippocompass_host::view::{BACKGROUND_KEY, CONTENT_KEY, GRID_KEY, VIEWPORT_KEY};
 use hippocompass_host::{State, poll, view};
-use rune::{Color, Env, Mods, Runtime, WheelEvent};
+use rune::{Color, Env, Mods, PointerButton, Runtime, WheelEvent};
 use rune_psychoscript::{Data, LogLevel};
 use serde_json::json;
 
@@ -332,6 +332,23 @@ fn proof_mount_lifecycle_render_click_and_exit() {
     assert!(label.contains("presses 1"), "label after click: {label}");
     assert_eq!(log_count(&rt, "proof:exit"), 0);
 
+    // A middle click on the same control neither presses it nor pans the camera.
+    let center_before = rt.state.camera.center();
+    let (x, y) = rt.find("proof.press").expect("find proof.press");
+    rt.pointer_move(x, y);
+    rt.button_down(x, y, PointerButton::Middle);
+    rt.button_up(x, y, PointerButton::Middle);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        element_text(&rt, "proof.label").contains("presses 1"),
+        "middle click must not trigger onPress"
+    );
+    assert_eq!(
+        rt.state.camera.center(),
+        center_before,
+        "middle click on content must not pan"
+    );
+
     // Explicit shutdown logs exit once and returns to the native-only tree.
     let log_handle = rt.state.log_buffer();
     rt.state.shutdown();
@@ -544,14 +561,15 @@ fn host_camera_moves_proof_content_without_entering_vm() {
         "shift-wheel pan must hit content script view memo"
     );
 
-    // Drag pans as well, still with no content script entry; the state file updates on drag end.
+    // Middle-button drag pans as well, still with no content script entry; the state file
+    // updates on drag end.
     let store = ViewStore::new(paths.state.clone());
     let before_drag = presented(&rt, "proof.press");
     rt.pointer_move(20.0, 20.0);
-    rt.pointer_down(20.0, 20.0);
+    rt.button_down(20.0, 20.0, PointerButton::Middle);
     rt.pointer_move(60.0, 40.0);
     rt.frame(1.0 / 60.0);
-    rt.pointer_up(60.0, 40.0);
+    rt.button_up(60.0, 40.0, PointerButton::Middle);
     rt.frame(1.0 / 60.0);
     let after_drag = presented(&rt, "proof.press");
     assert_close(

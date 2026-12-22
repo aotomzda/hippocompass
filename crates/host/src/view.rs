@@ -16,8 +16,13 @@
 //! continuous-input scope (so camera changes are coalesced for persistence); if no hook consumes
 //! the event, the native default `input::apply_wheel_default` runs once. The render is
 //! invalidated when the camera pose changes, and `GesturePhase::Ended` flushes pending view
-//! state. With no hooks root configured no hook VM exists and wheel input is native. Drag and
-//! magnify are native handlers.
+//! state. With no hooks root configured no hook VM exists and wheel input is native.
+//!
+//! Native drag handling pans only on a mouse middle-button hold-drag: the viewport opts into
+//! `PointerButton::Middle`, Rune captures the held button through release/cancel, and drag Up
+//! flushes pending view state. Primary drags are reserved for content/interaction and do not
+//! pan; right/secondary and other buttons do not pan; touch and stylus/pen drags do not pan.
+//! Pinch magnify and the wheel/native policy are unchanged.
 //!
 //! When a content unit is mounted in `World`, its cached script surface is added
 //! above the grid (and inside the clipped viewport) in a host-owned `editor.content` layer
@@ -30,8 +35,8 @@
 
 use rune::tok;
 use rune::{
-    Anim, Cx, Drag, El, GesturePhase, MagnifyEvent, Phase, Spring, Transition, Tx, WheelEvent,
-    canvas, col, el,
+    Anim, Cx, Drag, El, GesturePhase, MagnifyEvent, Phase, PointerButton, PointerKind, Spring,
+    Transition, Tx, WheelEvent, canvas, col, el,
 };
 
 use crate::State;
@@ -69,6 +74,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .clip_rounded(0.0)
+        .pointer_buttons([PointerButton::Middle])
         .on_drag(on_drag)
         .on_wheel(on_wheel)
         .on_magnify(on_magnify)
@@ -98,12 +104,22 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
 
     // Continuous camera input marks view state dirty; flush coalesced changes at most once per
-    // view build. Active drags are skipped here and flushed on drag Up in `CameraHandle`.
+    // view build. Active middle-button pan drags are skipped here and flushed on drag Up in
+    // `CameraHandle`.
     state.camera.flush_frame();
     viewport
 }
 
 fn on_drag(state: &mut State, drag: &mut Drag, tx: &mut Tx) {
+    // Only a mouse middle-button hold-drag pans the camera. Primary drags belong to
+    // content/interaction, right/secondary and other buttons are not opted in, and
+    // touch/stylus/pen drags never pan.
+    if tx.button() != PointerButton::Middle
+        || drag.touch()
+        || drag.pointer_kind() != PointerKind::Mouse
+    {
+        return;
+    }
     match drag.phase {
         Phase::Down => {
             let start = state.camera.begin_drag();

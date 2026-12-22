@@ -80,7 +80,8 @@ pub fn magnify_zoom_factor(delta: f32) -> Option<f32> {
     }
 }
 
-/// Host-side command facade mirroring the Rune view's drag lifecycle for tests/tools.
+/// Host-side command facade mirroring the Rune view's middle-button pan drag lifecycle for
+/// tests/tools.
 pub fn drag_begin(camera: &CameraHandle) -> [f32; 2] {
     camera.begin_drag()
 }

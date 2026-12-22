@@ -9,7 +9,8 @@
 //! content unit with hot reload and the M1 lifecycle subset (`content`), an optional direct
 //! input hook pipeline (`input_hooks`) with invisible hook VMs that run before the native wheel
 //! default, and a Rune view (`view`) with a clipped viewport, screen-space background,
-//! host-native grid, wheel/drag/magnify input, and camera-transformed content above the grid.
+//! host-native grid, wheel/middle-drag/magnify input, and camera-transformed content above the
+//! grid.
 //!
 //! Ownership boundaries: the viewport owns runtime surface geometry, the view and `World` own
 //! layers and content, and the camera service contributes only a view transform and editor

@@ -287,7 +287,7 @@ pub struct CameraHandle {
     store: Option<ViewStore>,
     /// Deferred continuous-input changes not yet written to `store`.
     dirty: Cell<bool>,
-    /// True between drag Down and drag Up; per-frame flushes wait for drag Up.
+    /// True between middle-button pan drag Down and drag Up; per-frame flushes wait for drag Up.
     drag_active: Cell<bool>,
     /// Nesting depth of `with_continuous_input` scopes; while > 0 even normally-immediate
     /// commands defer persistence into `dirty`.
@@ -392,7 +392,7 @@ impl CameraHandle {
     }
 
     /// Coalesced per-frame flush used by the native view: writes at most once per frame, and
-    /// leaves an active drag pending until drag Up flushes the final state.
+    /// leaves an active middle-button pan drag pending until drag Up flushes the final state.
     pub fn flush_frame(&self) -> bool {
         if self.drag_active.get() {
             return false;
@@ -622,8 +622,8 @@ impl CameraHandle {
         }
     }
 
-    /// Capture the camera center for the start of a drag and mark the drag active (per-frame
-    /// flushes are deferred until `end_drag`).
+    /// Capture the camera center for the start of a middle-button pan drag and mark the drag
+    /// active (per-frame flushes are deferred until `end_drag`).
     pub fn begin_drag(&self) -> [f32; 2] {
         self.drag_active.set(true);
         self.camera.borrow().center()
@@ -654,8 +654,9 @@ impl CameraHandle {
         self.apply_deferred(|camera| self.drag_camera(camera, start_center, dx, dy))
     }
 
-    /// Finish a drag: cancelled drags restore `start_center`; otherwise apply the final pan.
-    /// Always ends the active drag and flushes the final view state if changes are pending.
+    /// Finish a middle-button pan drag: cancelled drags restore `start_center`; otherwise apply
+    /// the final pan. Always ends the active drag and flushes the final view state if changes are
+    /// pending.
     pub fn end_drag(&self, start_center: [f32; 2], dx: f32, dy: f32, cancelled: bool) -> bool {
         let changed = if cancelled {
             self.apply_deferred(|camera| Self::set_camera_center(camera, start_center))
