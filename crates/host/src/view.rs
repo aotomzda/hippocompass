@@ -209,9 +209,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                                 state_version,
                                 own_script,
                             ),
-                            None => {
-                                unit.render_element(&*cx, id, &export, &props, state_version)
-                            }
+                            None => unit.render_element(&*cx, id, &export, &props, state_version),
                         }
                     }
                     None => {

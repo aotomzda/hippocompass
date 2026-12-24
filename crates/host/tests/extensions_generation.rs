@@ -1327,7 +1327,10 @@ fn node_runtime_reload_rollback_and_unmount_cleanup() {
     rt.frame(0.0);
     let v1 = log_json(&rt.state, "gen-v1-enter:");
     let old_card = NodeId(v1["card"].as_u64().unwrap());
-    assert_eq!(scene.node(old_card).map(|node| node.kind), Some(NodeKind::Element));
+    assert_eq!(
+        scene.node(old_card).map(|node| node.kind),
+        Some(NodeKind::Element)
+    );
     assert_eq!(gen_log_count(&rt.state, "node-card-enter"), 1);
     assert_eq!(gen_log_count(&rt.state, "node-card-ready"), 1);
     let before_render = gen_log_count(&rt.state, "node-card-render:");
@@ -1346,11 +1349,17 @@ fn node_runtime_reload_rollback_and_unmount_cleanup() {
     let _ = fs::remove_file(tool.join("node_card.js"));
     rt.frame(2.0 / 60.0);
     assert_eq!(rt.state.content().unwrap().reload_count(), 1);
-    assert!(scene.node(old_card).is_none(), "old generation element removed");
+    assert!(
+        scene.node(old_card).is_none(),
+        "old generation element removed"
+    );
     assert!(gen_log_count(&rt.state, "node-card-exit") >= 1);
     let v2 = log_json(&rt.state, "gen-v2-enter:");
     let timer_node = NodeId(v2["timer"].as_u64().unwrap());
-    assert_eq!(scene.node(timer_node).map(|node| node.kind), Some(NodeKind::Element));
+    assert_eq!(
+        scene.node(timer_node).map(|node| node.kind),
+        Some(NodeKind::Element)
+    );
     assert_eq!(gen_log_count(&rt.state, "node-timer-enter"), 1);
     assert_eq!(gen_log_count(&rt.state, "node-timer-ready"), 1);
     // New node VM uses the new sources: timer JS module loaded in its node VM.
@@ -1362,7 +1371,12 @@ fn node_runtime_reload_rollback_and_unmount_cleanup() {
     // Failed reload keeps the last-good Element, node VM, pause/groups, and rendered state;
     // candidate Element/node VM is rolled back.
     assert_eq!(
-        query_data(&rt.state, "setKeep", vec![Data::Integer(timer_node.0 as i64)]).to_json(),
+        query_data(
+            &rt.state,
+            "setKeep",
+            vec![Data::Integer(timer_node.0 as i64)]
+        )
+        .to_json(),
         json!(true)
     );
     let timer_state = scene.node(timer_node).unwrap().state.to_json();
@@ -1373,10 +1387,18 @@ fn node_runtime_reload_rollback_and_unmount_cleanup() {
     write_tool_file(&tool, "node_scope.js", GEN_NODE_SCOPE_SOURCE);
     rt.frame(4.0 / 60.0);
     assert_eq!(rt.state.content().unwrap().reload_count(), 1);
-    assert!(rt.state.logs().iter().any(|line| line.contains("content reload failed")));
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("content reload failed"))
+    );
     let v3 = log_json(&rt.state, "gen-v3-candidate:");
     let bad = NodeId(v3["bad"].as_u64().unwrap());
-    assert!(scene.node(bad).is_none(), "candidate node removed on rollback");
+    assert!(
+        scene.node(bad).is_none(),
+        "candidate node removed on rollback"
+    );
     assert!(gen_log_count(&rt.state, "node-scope-exit") >= 1);
     assert!(scene.node(timer_node).is_some(), "last-good node preserved");
     let after_fail_state = scene.node(timer_node).unwrap().state.to_json();
@@ -1388,17 +1410,30 @@ fn node_runtime_reload_rollback_and_unmount_cleanup() {
         .into_iter()
         .filter_map(|element| element.key)
         .collect();
-    assert!(keys.iter().any(|key| key == &format!("editor.node.{}", timer_node.0)));
-    assert!(!keys.iter().any(|key| key == &format!("editor.node.{}", bad.0)));
+    assert!(
+        keys.iter()
+            .any(|key| key == &format!("editor.node.{}", timer_node.0))
+    );
+    assert!(
+        !keys
+            .iter()
+            .any(|key| key == &format!("editor.node.{}", bad.0))
+    );
     assert!(scene.controller_events().is_empty());
 
     // Unmount removes all owned Elements/node VMs and exits awake VMs once; no node VM runs
     // after unmount. Pause/groups live only in memory (never durable state).
-    assert!(!paths.state.exists(), "runtime pause/groups must not persist state");
+    assert!(
+        !paths.state.exists(),
+        "runtime pause/groups must not persist state"
+    );
     let exits_before = gen_log_count(&rt.state, "node-timer-exit");
     assert!(rt.state.unmount_content());
     assert!(gen_element_nodes(&rt.state).is_empty());
-    assert_eq!(gen_log_count(&rt.state, "node-timer-exit"), exits_before + 1);
+    assert_eq!(
+        gen_log_count(&rt.state, "node-timer-exit"),
+        exits_before + 1
+    );
     let logs_after_unmount = rt.state.logs().len();
     let mut tx = rune::Tx::default();
     let _ = poll(&mut rt.state, 5.0, &mut tx);
@@ -1448,7 +1483,11 @@ module.exports = {
     let mut tx = rune::Tx::default();
     let _ = poll(&mut rt.state, 0.1, &mut tx);
     let _ = poll(&mut rt.state, 0.2, &mut tx);
-    assert_eq!(rt.state.logs().len(), logs, "no live node VM work after failed initial start");
+    assert_eq!(
+        rt.state.logs().len(),
+        logs,
+        "no live node VM work after failed initial start"
+    );
     assert!(scene.content_id().is_some());
     assert!(scene.node(scene.content_id().unwrap()).is_some());
 }
@@ -1506,7 +1545,11 @@ module.exports = {
     let mut tx = rune::Tx::default();
     let _ = poll(&mut rt.state, 0.1, &mut tx);
     let _ = poll(&mut rt.state, 0.2, &mut tx);
-    assert_eq!(rt.state.logs().len(), logs, "no live node VM work after failed start");
+    assert_eq!(
+        rt.state.logs().len(),
+        logs,
+        "no live node VM work after failed start"
+    );
     assert!(scene.content_id().is_some());
 }
 
@@ -1566,6 +1609,10 @@ module.exports = {
     let mut tx = rune::Tx::default();
     let _ = poll(&mut rt.state, 0.1, &mut tx);
     let _ = poll(&mut rt.state, 0.2, &mut tx);
-    assert_eq!(rt.state.logs().len(), log_len, "no live nested VMs after failed start");
+    assert_eq!(
+        rt.state.logs().len(),
+        log_len,
+        "no live nested VMs after failed start"
+    );
     assert!(scene.content_id().is_some());
 }

@@ -714,7 +714,10 @@ impl NodeStateSnapshot {
             } => {
                 let mut object = serde_json::Map::new();
                 object.insert("kind".to_owned(), serde_json::json!("element"));
-                object.insert("ownerContent".to_owned(), serde_json::json!(owner_content.0));
+                object.insert(
+                    "ownerContent".to_owned(),
+                    serde_json::json!(owner_content.0),
+                );
                 object.insert("export".to_owned(), serde_json::json!(export));
                 object.insert("props".to_owned(), props.clone());
                 object.insert("pause".to_owned(), pause_json(pause));
@@ -1466,7 +1469,11 @@ impl RootScene {
                         continue;
                     }
                     let own_script = state.script.is_some();
-                    let node_vm = if own_script { Some(id) } else { script_ancestor };
+                    let node_vm = if own_script {
+                        Some(id)
+                    } else {
+                        script_ancestor
+                    };
                     if own_script {
                         child_script = Some(id);
                     }
@@ -1561,10 +1568,7 @@ impl RootScene {
     fn remove_subtree_nodes(
         &mut self,
         preorder: &[NodeId],
-    ) -> (
-        Option<Rc<ContentUnit>>,
-        Vec<(NodeId, Rc<NodeRuntime>)>,
-    ) {
+    ) -> (Option<Rc<ContentUnit>>, Vec<(NodeId, Rc<NodeRuntime>)>) {
         let Some(target) = preorder.first().copied() else {
             return (None, Vec::new());
         };
@@ -1837,10 +1841,7 @@ impl SceneHandle {
     }
 
     /// Publish host-derived Element runtime status updates.
-    pub fn apply_element_runtimes(
-        &self,
-        updates: &[(NodeId, ElementRuntimeState)],
-    ) -> bool {
+    pub fn apply_element_runtimes(&self, updates: &[(NodeId, ElementRuntimeState)]) -> bool {
         self.0.borrow_mut().apply_element_runtimes(updates)
     }
 

@@ -64,8 +64,8 @@ use crate::scene::{
     ManualPause, NodeId, NodeKind, NodeSpec, NodeState, NodeStateSnapshot, PauseMode, SceneHandle,
     WeakScene,
 };
-use crate::viewport::Rect;
 use crate::tools::{NAVIGATION_TOOL, ToolDescriptor, ToolId, ToolLayer};
+use crate::viewport::Rect;
 
 /// Capability module name for host node tree snapshots and controller operations.
 pub const NODES_MODULE: &str = "@app/nodes";
@@ -416,8 +416,7 @@ fn build_nodes_module(
                 AttachElementOptions::default()
             } else {
                 let payload = Data::from_val(ctx, options_val).to_json();
-                let Some(parsed) =
-                    parse_attach_options(&payload, &node_runtime_value.sources())
+                let Some(parsed) = parse_attach_options(&payload, &node_runtime_value.sources())
                 else {
                     return Ok(Val::Null);
                 };
@@ -775,12 +774,7 @@ fn build_nodes_module(
             }
             let mut changed = false;
             for id in matched {
-                changed |= node_runtime_value.pause_element(
-                    &scene,
-                    &pause_group_runtime,
-                    id,
-                    mode,
-                );
+                changed |= node_runtime_value.pause_element(&scene, &pause_group_runtime, id, mode);
             }
             Ok(Val::Bool(changed))
         },
@@ -818,11 +812,7 @@ fn build_nodes_module(
             }
             let mut changed = false;
             for id in matched {
-                changed |= node_runtime_value.resume_element(
-                    &scene,
-                    &resume_group_runtime,
-                    id,
-                );
+                changed |= node_runtime_value.resume_element(&scene, &resume_group_runtime, id);
             }
             Ok(Val::Bool(changed))
         },
@@ -860,11 +850,7 @@ fn build_nodes_module(
             }
             let mut changed = false;
             for id in matched {
-                changed |= node_runtime_value.wake_element(
-                    &scene,
-                    &wake_group_runtime,
-                    id,
-                );
+                changed |= node_runtime_value.wake_element(&scene, &wake_group_runtime, id);
             }
             Ok(Val::Bool(changed))
         },

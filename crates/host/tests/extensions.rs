@@ -6,8 +6,8 @@ use std::path::Path;
 use common::TempDir;
 use hippocompass_host::paths::Paths;
 use hippocompass_host::scene::{
-    ControllerState, ElementPause, ElementRuntimeState, ElementState, ManualPause, NodeId, NodeKind,
-    NodeSpec, NodeState, NodeStateSnapshot, PauseMode, generated_node_key,
+    ControllerState, ElementPause, ElementRuntimeState, ElementState, ManualPause, NodeId,
+    NodeKind, NodeSpec, NodeState, NodeStateSnapshot, PauseMode, generated_node_key,
 };
 use hippocompass_host::tools::{CaptureKind, NAVIGATION_TOOL, ToolId};
 use hippocompass_host::view::{BACKGROUND_KEY, CONTENT_KEY, GRID_KEY};
@@ -1126,7 +1126,11 @@ fn element_capability_ops_rendering_world_space_and_memoization() {
     assert_eq!(root_snapshot.key, generated_node_key(root_el));
     assert_eq!(
         root_snapshot.state,
-        default_element_state(content_id, "renderCard".to_owned(), json!({"color": "#ff0000", "w": 30, "h": 20}))
+        default_element_state(
+            content_id,
+            "renderCard".to_owned(),
+            json!({"color": "#ff0000", "w": 30, "h": 20})
+        )
     );
     assert_eq!(
         root_snapshot.state.to_json(),
@@ -1178,7 +1182,11 @@ fn element_capability_ops_rendering_world_space_and_memoization() {
     assert_eq!(scene.revision(), revision);
     assert_eq!(
         scene.node(root_el).unwrap().state,
-        default_element_state(content_id, "renderCard".to_owned(), json!({"color": "#ff0000", "w": 30, "h": 20}))
+        default_element_state(
+            content_id,
+            "renderCard".to_owned(),
+            json!({"color": "#ff0000", "w": 30, "h": 20})
+        )
     );
 
     // First rendered frame renders every Element export in tree order with props.
@@ -1266,7 +1274,11 @@ fn element_capability_ops_rendering_world_space_and_memoization() {
     assert!(scene.revision() > revision);
     assert_eq!(
         scene.node(root_el).unwrap().state,
-        default_element_state(content_id, "renderAlt".to_owned(), json!({"color": "#ff0000", "w": 30, "h": 20}))
+        default_element_state(
+            content_id,
+            "renderAlt".to_owned(),
+            json!({"color": "#ff0000", "w": 30, "h": 20})
+        )
     );
     let revision = scene.revision();
     assert_eq!(
@@ -1952,7 +1964,12 @@ const NODE_CARD_SOURCE: &str = include_str!("fixtures/node_card.js");
 const NODE_TIMER_SOURCE: &str = include_str!("fixtures/node_timer.js");
 const NODE_BROKEN_SOURCE: &str = include_str!("fixtures/node_broken.js");
 
-fn write_content_with_fixture(dir: &Path, source: &str, fixture_name: Option<&str>, fixture: Option<&str>) {
+fn write_content_with_fixture(
+    dir: &Path,
+    source: &str,
+    fixture_name: Option<&str>,
+    fixture: Option<&str>,
+) {
     fs::create_dir_all(dir).expect("create content dir");
     fs::write(dir.join("init.js"), source).expect("write init.js");
     if let (Some(name), Some(body)) = (fixture_name, fixture) {
@@ -2046,7 +2063,12 @@ module.exports = {
 fn element_state_options_validation_snapshots_and_set_element_revisions() {
     let temp = TempDir::new("ext-element-state");
     let tool = temp.path().join("tool");
-    write_content_with_fixture(&tool, ELEMENT_STATE_SCRIPT, Some("node_card.js"), Some(NODE_CARD_SOURCE));
+    write_content_with_fixture(
+        &tool,
+        ELEMENT_STATE_SCRIPT,
+        Some("node_card.js"),
+        Some(NODE_CARD_SOURCE),
+    );
     let paths = paths_with_tool(&temp, &tool);
     fs::write(&paths.config, "{}\n").unwrap();
     let state = State::with_paths(paths);
@@ -2070,7 +2092,10 @@ fn element_state_options_validation_snapshots_and_set_element_revisions() {
     assert_eq!(element_count, 3);
 
     let valid_snap = scene.node(valid).expect("valid snapshot");
-    assert_eq!(valid_snap.bounds, Some(Rect::new(-50.0, -40.0, 100.0, 80.0)));
+    assert_eq!(
+        valid_snap.bounds,
+        Some(Rect::new(-50.0, -40.0, 100.0, 80.0))
+    );
     assert_eq!(
         valid_snap.state,
         NodeStateSnapshot::Element {
@@ -2099,7 +2124,10 @@ fn element_state_options_validation_snapshots_and_set_element_revisions() {
         json!({"mode": "render", "timeoutMs": 250.0, "manual": "none"})
     );
     assert_eq!(valid_json["groups"], json!(["alpha", "beta"]));
-    assert!(valid_json.get("script").is_none(), "script omitted when none");
+    assert!(
+        valid_json.get("script").is_none(),
+        "script omitted when none"
+    );
     assert_eq!(
         valid_json["runtime"],
         json!({
@@ -2207,9 +2235,15 @@ fn element_state_options_validation_snapshots_and_set_element_revisions() {
         json!(false)
     );
     assert_eq!(query_with_id(&rt.state, "setUnknown", valid), json!(false));
-    assert_eq!(query_with_id(&rt.state, "setBadBounds", valid), json!(false));
+    assert_eq!(
+        query_with_id(&rt.state, "setBadBounds", valid),
+        json!(false)
+    );
     assert_eq!(query_with_id(&rt.state, "setBadPause", valid), json!(false));
-    assert_eq!(query_with_id(&rt.state, "setBadGroups", valid), json!(false));
+    assert_eq!(
+        query_with_id(&rt.state, "setBadGroups", valid),
+        json!(false)
+    );
     assert_eq!(scene.revision(), revision);
     assert_eq!(
         element_render_state_version(&rt.state, defaults),
@@ -2382,7 +2416,10 @@ fn element_visibility_timeouts_culling_and_manual_group_pause_ops() {
             effective_mode: PauseMode::Off,
         }
     );
-    assert_eq!(element_runtime(&rt.state, visible_render).effective_mode, PauseMode::Off);
+    assert_eq!(
+        element_runtime(&rt.state, visible_render).effective_mode,
+        PauseMode::Off
+    );
     assert_eq!(
         element_runtime(&rt.state, offscreen_render),
         ElementRuntimeState {
@@ -2468,9 +2505,16 @@ fn element_visibility_timeouts_culling_and_manual_group_pause_ops() {
     let before_culled_frame = rt.state.logs().len();
     rt.frame(0.2);
     let new_logs: Vec<String> = rt.state.logs()[before_culled_frame..].to_vec();
-    for tag in ["offscreenRender", "offscreenFull", "childOfFull", "offscreenDelayed"] {
+    for tag in [
+        "offscreenRender",
+        "offscreenFull",
+        "childOfFull",
+        "offscreenDelayed",
+    ] {
         assert!(
-            !new_logs.iter().any(|line| line.contains(&format!("render-plain:{tag}"))),
+            !new_logs
+                .iter()
+                .any(|line| line.contains(&format!("render-plain:{tag}"))),
             "culled export {tag} must not run: {new_logs:?}"
         );
     }
@@ -2479,8 +2523,16 @@ fn element_visibility_timeouts_culling_and_manual_group_pause_ops() {
         .into_iter()
         .filter_map(|element| element.key)
         .collect();
-    assert!(!keys.iter().any(|key| key == &generated_node_key(offscreen_full)));
-    assert!(!keys.iter().any(|key| key == &generated_node_key(child_of_full)));
+    assert!(
+        !keys
+            .iter()
+            .any(|key| key == &generated_node_key(offscreen_full))
+    );
+    assert!(
+        !keys
+            .iter()
+            .any(|key| key == &generated_node_key(child_of_full))
+    );
 
     // Becoming visible via bounds update resumes foreground immediately (offline full auto
     // pause clears) and bumps revision.
@@ -2606,7 +2658,10 @@ fn element_visibility_timeouts_culling_and_manual_group_pause_ops() {
     );
     assert!(scene.revision() > revision);
     assert_eq!(element_pause(&rt.state, g1).manual, ManualPause::Full);
-    assert_eq!(element_runtime(&rt.state, g1).effective_mode, PauseMode::Full);
+    assert_eq!(
+        element_runtime(&rt.state, g1).effective_mode,
+        PauseMode::Full
+    );
     assert!(element_runtime(&rt.state, g1).logic_paused);
     assert_eq!(
         element_runtime(&rt.state, g2).effective_mode,
@@ -2652,11 +2707,20 @@ fn element_visibility_timeouts_culling_and_manual_group_pause_ops() {
     );
     let background = scene.background_id();
     let revision = scene.revision();
-    assert_eq!(query_with_id(&rt.state, "pauseElement", background), json!(false));
-    assert_eq!(query_with_id(&rt.state, "pauseElement", NodeId(99999)), json!(false));
+    assert_eq!(
+        query_with_id(&rt.state, "pauseElement", background),
+        json!(false)
+    );
+    assert_eq!(
+        query_with_id(&rt.state, "pauseElement", NodeId(99999)),
+        json!(false)
+    );
     assert_eq!(query_with_id(&rt.state, "resumeElement", g1), json!(true));
     assert_eq!(element_pause(&rt.state, g1).manual, ManualPause::None);
-    assert_eq!(element_runtime(&rt.state, g1).effective_mode, PauseMode::Off);
+    assert_eq!(
+        element_runtime(&rt.state, g1).effective_mode,
+        PauseMode::Off
+    );
     assert_eq!(query_with_id(&rt.state, "resumeElement", g1), json!(false));
     assert_eq!(scene.revision() > revision, true);
 
@@ -2671,7 +2735,10 @@ fn element_visibility_timeouts_culling_and_manual_group_pause_ops() {
     assert_eq!(runtime.effective_mode, PauseMode::Full);
     assert!(runtime.background_wake);
     assert!(!runtime.logic_paused);
-    assert!(runtime.render_culled, "manual full wake keeps rendering held");
+    assert!(
+        runtime.render_culled,
+        "manual full wake keeps rendering held"
+    );
     assert_eq!(element_pause(&rt.state, g1).manual, ManualPause::Full);
     let revision = scene.revision();
     assert_eq!(query_with_id(&rt.state, "wakeElement", g1), json!(false));
@@ -2690,7 +2757,12 @@ fn element_visibility_timeouts_culling_and_manual_group_pause_ops() {
     // matching members (no group ownership/pause coupling).
     let revision = scene.revision();
     assert_eq!(
-        query_data(&rt.state, "pauseGroup", vec![Data::from(" alpha "), Data::from("render")]).to_json(),
+        query_data(
+            &rt.state,
+            "pauseGroup",
+            vec![Data::from(" alpha "), Data::from("render")]
+        )
+        .to_json(),
         json!(true)
     );
     assert!(scene.revision() > revision);
@@ -2704,20 +2776,40 @@ fn element_visibility_timeouts_culling_and_manual_group_pause_ops() {
     assert_eq!(element_pause(&rt.state, g3).manual, ManualPause::None);
     let revision = scene.revision();
     assert_eq!(
-        query_data(&rt.state, "pauseGroup", vec![Data::from("alpha"), Data::from("render")]).to_json(),
+        query_data(
+            &rt.state,
+            "pauseGroup",
+            vec![Data::from("alpha"), Data::from("render")]
+        )
+        .to_json(),
         json!(false)
     );
     assert_eq!(scene.revision(), revision);
     assert_eq!(
-        query_data(&rt.state, "pauseGroup", vec![Data::from("missing"), Data::from("full")]).to_json(),
+        query_data(
+            &rt.state,
+            "pauseGroup",
+            vec![Data::from("missing"), Data::from("full")]
+        )
+        .to_json(),
         json!(false)
     );
     assert_eq!(
-        query_data(&rt.state, "pauseGroup", vec![Data::from("   "), Data::from("full")]).to_json(),
+        query_data(
+            &rt.state,
+            "pauseGroup",
+            vec![Data::from("   "), Data::from("full")]
+        )
+        .to_json(),
         json!(false)
     );
     assert_eq!(
-        query_data(&rt.state, "pauseGroup", vec![Data::from("alpha"), Data::from("off")]).to_json(),
+        query_data(
+            &rt.state,
+            "pauseGroup",
+            vec![Data::from("alpha"), Data::from("off")]
+        )
+        .to_json(),
         json!(false)
     );
     assert_eq!(
@@ -2748,7 +2840,10 @@ fn element_visibility_timeouts_culling_and_manual_group_pause_ops() {
         query_data(&rt.state, "resumeGroup", vec![Data::from("beta")]).to_json(),
         json!(true)
     );
-    assert_eq!(element_runtime(&rt.state, g1).effective_mode, PauseMode::Off);
+    assert_eq!(
+        element_runtime(&rt.state, g1).effective_mode,
+        PauseMode::Off
+    );
 }
 
 const NODE_SCOPE_SOURCE: &str = include_str!("fixtures/node_scope.js");
@@ -2819,7 +2914,12 @@ module.exports = {
 fn scripted_node_vm_render_child_dispatch_lifecycle_config_and_boot_failure() {
     let temp = TempDir::new("ext-node-card");
     let tool = temp.path().join("tool");
-    write_content_with_fixture(&tool, NODE_CARD_CONTENT_SCRIPT, Some("node_card.js"), Some(NODE_CARD_SOURCE));
+    write_content_with_fixture(
+        &tool,
+        NODE_CARD_CONTENT_SCRIPT,
+        Some("node_card.js"),
+        Some(NODE_CARD_SOURCE),
+    );
     fs::write(tool.join("node_broken.js"), NODE_BROKEN_SOURCE).expect("write broken fixture");
     let paths = paths_with_tool(&temp, &tool);
     fs::write(&paths.config, "{}\n").unwrap();
@@ -2842,11 +2942,14 @@ fn scripted_node_vm_render_child_dispatch_lifecycle_config_and_boot_failure() {
         .state
         .logs()
         .into_iter()
-        .filter(|line| {
-            line.contains(&format!("node element node#{} failed to start:", broken.0))
-        })
+        .filter(|line| line.contains(&format!("node element node#{} failed to start:", broken.0)))
         .collect();
-    assert_eq!(boot_logs.len(), 1, "one boot diagnostic: {:?}", rt.state.logs());
+    assert_eq!(
+        boot_logs.len(),
+        1,
+        "one boot diagnostic: {:?}",
+        rt.state.logs()
+    );
     assert!(boot_logs[0].chars().count() <= 256);
     assert!(scene.node(card).is_some());
     assert!(scene.node(broken).is_some());
@@ -2863,7 +2966,8 @@ fn scripted_node_vm_render_child_dispatch_lifecycle_config_and_boot_failure() {
     assert!(keys.iter().any(|key| key == &generated_node_key(child)));
     assert!(keys.iter().any(|key| key == &generated_node_key(broken)));
     assert!(
-        keys.iter().any(|key| key.starts_with(&format!("js:node:{}:", card.0))),
+        keys.iter()
+            .any(|key| key.starts_with(&format!("js:node:{}:", card.0))),
         "node VM render surface present: {keys:?}"
     );
     assert!(
@@ -2899,7 +3003,11 @@ fn scripted_node_vm_render_child_dispatch_lifecycle_config_and_boot_failure() {
     rt.frame(3.0 / 60.0);
     assert_eq!(log_count(&rt.state, "node-card-render:"), card_renders);
     assert_eq!(log_count(&rt.state, "node-child-render:"), child_renders);
-    assert_eq!(rt.state.logs().len(), logs_before_steady, "failed exports are not retried/re-logged");
+    assert_eq!(
+        rt.state.logs().len(),
+        logs_before_steady,
+        "failed exports are not retried/re-logged"
+    );
     assert_eq!(log_count(&rt.state, "node-card-enter"), 1);
     assert_eq!(log_count(&rt.state, "node-card-ready"), 1);
 
@@ -2940,9 +3048,17 @@ fn scripted_node_vm_render_child_dispatch_lifecycle_config_and_boot_failure() {
             .into_iter()
             .filter(|line| line.contains(&format!("element node#{}", child.0)))
             .collect();
-        assert_eq!(diagnostics.len(), 1, "one diagnostic for {child:?}: {:?}", rt.state.logs());
+        assert_eq!(
+            diagnostics.len(),
+            1,
+            "one diagnostic for {child:?}: {:?}",
+            rt.state.logs()
+        );
         assert!(diagnostics[0].chars().count() <= 256);
-        assert!(diagnostics[0].contains(needle), "diagnostic {diagnostics:?} should contain {needle}");
+        assert!(
+            diagnostics[0].contains(needle),
+            "diagnostic {diagnostics:?} should contain {needle}"
+        );
         assert!(keys.iter().any(|key| key == &generated_node_key(child)));
     }
     assert_eq!(log_count(&rt.state, "content-boom-render"), 0);
@@ -2956,7 +3072,11 @@ fn scripted_node_vm_render_child_dispatch_lifecycle_config_and_boot_failure() {
             .into_iter()
             .filter(|line| line.contains(&format!("element node#{}", child.0)))
             .collect();
-        assert_eq!(diagnostics.len(), 1, "diagnostics not repeated for {child:?}");
+        assert_eq!(
+            diagnostics.len(),
+            1,
+            "diagnostics not repeated for {child:?}"
+        );
     }
 
     // Config changes deliver to awake node VMs; a logic-paused node VM gets no config-call
@@ -2964,7 +3084,12 @@ fn scripted_node_vm_render_child_dispatch_lifecycle_config_and_boot_failure() {
     let config_path = paths.config.clone();
     fs::write(&config_path, "{\"value\":1}\n").unwrap();
     rt.frame(5.0 / 60.0);
-    assert!(rt.state.logs().iter().any(|line| line.contains("node-card-config:") && line.contains("\"value\":1")));
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("node-card-config:") && line.contains("\"value\":1"))
+    );
     let config_before_pause = log_count(&rt.state, "node-card-config:");
     assert_eq!(query_json(&rt.state, "pauseCard"), json!(true));
     fs::write(&config_path, "{\"value\":2}\n").unwrap();
@@ -2977,7 +3102,10 @@ fn scripted_node_vm_render_child_dispatch_lifecycle_config_and_boot_failure() {
     // Full logic pause also culls rendering and suppresses child render.
     let card_renders_before_pause_frame = log_count(&rt.state, "node-card-render:");
     rt.frame(7.0 / 60.0);
-    assert_eq!(log_count(&rt.state, "node-card-render:"), card_renders_before_pause_frame);
+    assert_eq!(
+        log_count(&rt.state, "node-card-render:"),
+        card_renders_before_pause_frame
+    );
     let keys: Vec<String> = rt
         .elements()
         .into_iter()
@@ -2989,13 +3117,20 @@ fn scripted_node_vm_render_child_dispatch_lifecycle_config_and_boot_failure() {
     // Now awake again; a new config change is delivered with the current value.
     fs::write(&config_path, "{\"value\":3}\n").unwrap();
     rt.frame(8.0 / 60.0);
-    assert!(rt.state.logs().iter().any(|line| line.contains("node-card-config:") && line.contains("\"value\":3")));
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("node-card-config:") && line.contains("\"value\":3"))
+    );
 
     // Node lifecycle exit on reparent: exit then enter/ready under the new parent.
     let previous_exit = log_count(&rt.state, "node-card-exit");
     let previous_enter = log_count(&rt.state, "node-card-enter");
     let previous_ready = log_count(&rt.state, "node-card-ready");
-    scene.reparent(card, scene.root_id()).expect("reparent card");
+    scene
+        .reparent(card, scene.root_id())
+        .expect("reparent card");
     assert_eq!(log_count(&rt.state, "node-card-exit"), previous_exit + 1);
     assert_eq!(log_count(&rt.state, "node-card-enter"), previous_enter + 1);
     assert_eq!(log_count(&rt.state, "node-card-ready"), previous_ready + 1);
@@ -3045,18 +3180,31 @@ module.exports = {
   info() { return ids; },
 };
 "##;
-    write_content_with_fixture(&tool, script, Some("node_scope.js"), Some(NODE_SCOPE_SOURCE));
+    write_content_with_fixture(
+        &tool,
+        script,
+        Some("node_scope.js"),
+        Some(NODE_SCOPE_SOURCE),
+    );
     let paths = paths_with_tool(&temp, &tool);
     fs::write(&paths.config, "{}\n").unwrap();
     let state = State::with_paths(paths.clone());
     let scene = state.root_scene.clone();
     let mut rt = runtime(state);
     rt.frame(0.0);
-    let outside = NodeId(query_json(&rt.state, "attachOutside")["outside"].as_u64().unwrap());
+    let outside = NodeId(
+        query_json(&rt.state, "attachOutside")["outside"]
+            .as_u64()
+            .unwrap(),
+    );
     fs::write(&paths.config, format!("{{\"outsideId\":{}}}\n", outside.0)).unwrap();
     let mut tx = rune::Tx::default();
     let _ = poll(&mut rt.state, 0.01, &mut tx);
-    let scoped = NodeId(query_json(&rt.state, "attachScoped")["scoped"].as_u64().unwrap());
+    let scoped = NodeId(
+        query_json(&rt.state, "attachScoped")["scoped"]
+            .as_u64()
+            .unwrap(),
+    );
     let reported = log_json(&rt.state, "node-scope-enter:");
     assert_eq!(reported["selfId"], json!(scoped.0));
     assert_eq!(reported["rootKind"], json!("element"));
@@ -3084,8 +3232,16 @@ module.exports = {
     assert_eq!(reported["pauseGroupEmpty"], json!(false));
     assert_eq!(reported["setRootProps"], json!(true));
     assert_eq!(reported["setRootScript"], json!(false));
-    let child = NodeId(log_json(&rt.state, "node-scope-child:")["childId"].as_u64().unwrap());
-    let grand = NodeId(log_json(&rt.state, "node-scope-grand:")["grandChild"].as_u64().unwrap());
+    let child = NodeId(
+        log_json(&rt.state, "node-scope-child:")["childId"]
+            .as_u64()
+            .unwrap(),
+    );
+    let grand = NodeId(
+        log_json(&rt.state, "node-scope-grand:")["grandChild"]
+            .as_u64()
+            .unwrap(),
+    );
     assert_eq!(scene.parent(child), Some(scoped));
     assert_eq!(scene.parent(grand), Some(child));
     assert_eq!(
@@ -3117,7 +3273,12 @@ module.exports = {
             .iter()
             .any(|line| line.contains("node-scope-render:") && line.contains("from-node"))
     );
-    assert!(rt.state.logs().iter().any(|line| line.contains("node-scope-child-render:")));
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("node-scope-child-render:"))
+    );
     assert!(scene.node(outside).is_some());
 
     // Removing the scope root from content exits and disposes its VM (node scope cannot).
@@ -3166,7 +3327,12 @@ module.exports = {
 fn node_vm_frozen_timers_pause_resume_and_background_wake_requiesce() {
     let temp = TempDir::new("ext-node-timers");
     let tool = temp.path().join("tool");
-    write_content_with_fixture(&tool, NODE_TIMER_CONTENT_SCRIPT, Some("node_timer.js"), Some(NODE_TIMER_SOURCE));
+    write_content_with_fixture(
+        &tool,
+        NODE_TIMER_CONTENT_SCRIPT,
+        Some("node_timer.js"),
+        Some(NODE_TIMER_SOURCE),
+    );
     fs::write(tool.join("node_onetime.js"), NODE_ONETIME_SOURCE).expect("write onetime fixture");
     let paths = paths_with_tool(&temp, &tool);
     fs::write(&paths.config, "{}\n").unwrap();
@@ -3281,7 +3447,12 @@ module.exports = {
 fn scripted_node_vm_paused_lifecycle_defers_exports_and_skips_exit_on_paused_detach() {
     let temp = TempDir::new("ext-node-paused-lifecycle");
     let tool = temp.path().join("tool");
-    write_content_with_fixture(&tool, PAUSED_LIFECYCLE_SCRIPT, Some("node_card.js"), Some(NODE_CARD_SOURCE));
+    write_content_with_fixture(
+        &tool,
+        PAUSED_LIFECYCLE_SCRIPT,
+        Some("node_card.js"),
+        Some(NODE_CARD_SOURCE),
+    );
     let paths = paths_with_tool(&temp, &tool);
     fs::write(&paths.config, "{}\n").unwrap();
     let state = State::with_paths(paths);
@@ -3289,14 +3460,10 @@ fn scripted_node_vm_paused_lifecycle_defers_exports_and_skips_exit_on_paused_det
     let mut rt = runtime(state);
     rt.frame(0.0);
     let first = NodeId(
-        query_data(
-            &rt.state,
-            "attachPaused",
-            vec![Data::from("#0000ff")],
-        )
-        .to_json()
-        .as_u64()
-        .unwrap(),
+        query_data(&rt.state, "attachPaused", vec![Data::from("#0000ff")])
+            .to_json()
+            .as_u64()
+            .unwrap(),
     );
     assert_eq!(log_count(&rt.state, "node-card-enter"), 0);
     assert_eq!(log_count(&rt.state, "node-card-ready"), 0);
@@ -3429,14 +3596,19 @@ fn unbounded_child_does_not_pin_offscreen_parent_auto_pause() {
         })
         .collect();
     for id in [parent, child, child_render] {
-        assert!(!rendered.contains(&id), "{id:?} must be culled: {rendered:?}");
+        assert!(
+            !rendered.contains(&id),
+            "{id:?} must be culled: {rendered:?}"
+        );
     }
     let before = rt.state.logs().len();
     rt.frame(1.0 / 60.0);
     let new_logs: Vec<String> = rt.state.logs()[before..].to_vec();
     for tag in ["parent", "child", "childRender"] {
         assert!(
-            !new_logs.iter().any(|line| line.contains(&format!("plain-render:{tag}"))),
+            !new_logs
+                .iter()
+                .any(|line| line.contains(&format!("plain-render:{tag}"))),
             "{tag} must not render while culled: {new_logs:?}"
         );
     }
@@ -3621,7 +3793,12 @@ module.exports = {
 fn ancestor_background_wake_stays_until_scripted_descendant_pending_work_or_window() {
     let temp = TempDir::new("ext-ancestor-wake");
     let tool = temp.path().join("tool");
-    write_content_with_fixture(&tool, ANCESTOR_WAKE_SCRIPT, Some("node_onetime.js"), Some(NODE_ONETIME_SOURCE));
+    write_content_with_fixture(
+        &tool,
+        ANCESTOR_WAKE_SCRIPT,
+        Some("node_onetime.js"),
+        Some(NODE_ONETIME_SOURCE),
+    );
     let paths = paths_with_tool(&temp, &tool);
     fs::write(&paths.config, "{}\n").unwrap();
     let mut state = State::with_paths(paths);

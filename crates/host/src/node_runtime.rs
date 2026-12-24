@@ -335,9 +335,9 @@ impl NodeRuntime {
         let mut subtree_visible = vec![false; snapshots.len()];
         for (i, node) in snapshots.iter().enumerate() {
             if matches!(node.state, NodeStateSnapshot::Element { .. }) {
-                let own_visible = node.bounds.is_some_and(|bounds| {
-                    rects_intersect_positive(bounds, visible_rect)
-                });
+                let own_visible = node
+                    .bounds
+                    .is_some_and(|bounds| rects_intersect_positive(bounds, visible_rect));
                 subtree_visible[i] = own_visible;
             }
         }
@@ -389,9 +389,7 @@ impl NodeRuntime {
                         let elapsed_ms = ((now - since).max(0.0)) * 1000.0;
                         pr.auto_pause = match config.mode {
                             PauseMode::Off => PauseMode::Off,
-                            PauseMode::Render
-                                if elapsed_ms >= config.timeout_ms =>
-                            {
+                            PauseMode::Render if elapsed_ms >= config.timeout_ms => {
                                 PauseMode::Render
                             }
                             PauseMode::Full if elapsed_ms >= config.timeout_ms => PauseMode::Full,
@@ -449,8 +447,8 @@ impl NodeRuntime {
                 } => {
                     let effective = parent_eff.strongest(existing.effective_mode);
                     eff_pause.insert(node.id, effective);
-                    let background_wake = effective == PauseMode::Full
-                        && (parent_bg || existing.background_wake);
+                    let background_wake =
+                        effective == PauseMode::Full && (parent_bg || existing.background_wake);
                     eff_bg.insert(node.id, background_wake);
                     manual_hold.insert(node.id, parent_manual);
                 }
@@ -583,8 +581,7 @@ impl NodeRuntime {
         let sources = self.sources.borrow().clone().entry(script_path);
         let suppress_log: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let on_log_suppress = Rc::clone(&suppress_log);
-        let log_capture: Rc<RefCell<Option<Vec<(LogLevel, String)>>>> =
-            Rc::new(RefCell::new(None));
+        let log_capture: Rc<RefCell<Option<Vec<(LogLevel, String)>>>> = Rc::new(RefCell::new(None));
         let on_log_capture = Rc::clone(&log_capture);
         let on_log_logs = Rc::clone(&self.logs);
         let setup_camera = Rc::clone(&self.camera);
@@ -858,8 +855,7 @@ impl NodeRuntime {
                 }
                 let wake_since = pr.effective_wake_since.unwrap_or(now);
                 let has_window = config.mode != PauseMode::Off || config.timeout_ms > 0.0;
-                let window_elapsed =
-                    has_window && now >= wake_since + config.timeout_ms / 1000.0;
+                let window_elapsed = has_window && now >= wake_since + config.timeout_ms / 1000.0;
                 let pending = subtree_pending[i];
                 let keep_wake = if !pr.wake_poll_served {
                     // Give the wake one tick/poll opportunity before quiescing.
@@ -965,17 +961,16 @@ impl NodeRuntime {
         let Some(snapshot) = scene.node(id) else {
             return false;
         };
-        let NodeStateSnapshot::Element {
-            pause, runtime, ..
-        } = &snapshot.state
-        else {
+        let NodeStateSnapshot::Element { pause, runtime, .. } = &snapshot.state else {
             return false;
         };
         let manual_was = pause.manual != ManualPause::None;
         let effective_bg = runtime.background_wake;
-        let state_wake = self.pause.borrow().get(&id).is_some_and(|pr| {
-            pr.background_wake || pr.wake_suppressed || pr.foreground_wake
-        });
+        let state_wake = self
+            .pause
+            .borrow()
+            .get(&id)
+            .is_some_and(|pr| pr.background_wake || pr.wake_suppressed || pr.foreground_wake);
         if !manual_was && !effective_bg && !state_wake {
             return false;
         }
@@ -1309,4 +1304,3 @@ fn node_memo_version(vm_id: u64, script_version: u64, state_version: u64) -> u64
     .rotate_left(23)
         ^ vm_id.wrapping_mul(0x94D0_49BB_1331_11EB)
 }
-
