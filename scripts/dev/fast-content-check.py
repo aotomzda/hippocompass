@@ -8,9 +8,10 @@ copied proof content, isolated temp config and state, and (for hook scenarios) a
 temp hooks root selected via HIPPOCOMPASS_HOOKS.
 
 Content scenarios mount proof content (two scripted card root Elements whose node
-VMs attach plain spinner/press/label children) and cover baseline rendering of
-both cards, independent press taps, live config reload for both cards, and live
-source reload of the copied card.js node script without rebuilding the host;
+VMs attach plain spinner/press/label/stopwatch/background-toggle/sync children)
+and cover baseline rendering of both cards and their bottom controls, independent
+press taps, live config reload for both cards, and live source reload of the
+copied card.js node script without rebuilding the host;
 native scenarios (wheel default and mouse middle-button drag pan) mount no tool or
 hooks; the hold-left-menu scenario mounts proof content and drives a timed mouse
 hold / release / menu item tap to prove the host-owned menu, press suppression,
@@ -29,6 +30,7 @@ import json
 import math
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -95,6 +97,9 @@ REQUIRED_ORIGINAL_PROOF_KEYS = (
     "proof.spinner",
     "proof.press",
     "proof.label",
+    "proof.stopwatch",
+    "proof.toggle",
+    "proof.sync",
 )
 
 PROOF_COPY_KEYS = (
@@ -103,17 +108,27 @@ PROOF_COPY_KEYS = (
     "proof.copy.spinner",
     "proof.copy.press",
     "proof.copy.label",
+    "proof.copy.stopwatch",
+    "proof.copy.toggle",
+    "proof.copy.sync",
 )
 
 REQUIRED_PROOF_KEYS = REQUIRED_ORIGINAL_PROOF_KEYS + PROOF_COPY_KEYS
 
-# (world, card, (spinner, press, label)) keys for each scripted card root, in
-# pre-order: original card first, then the copy below it.
+# (world, card, (spinner, press, label, stopwatch, toggle, sync)) keys for each
+# scripted card root, in pre-order: original card first, then the copy below it.
 PROOF_CARD_KEYS = (
     (
         "proof.world",
         "proof.card",
-        ("proof.spinner", "proof.press", "proof.label"),
+        (
+            "proof.spinner",
+            "proof.press",
+            "proof.label",
+            "proof.stopwatch",
+            "proof.toggle",
+            "proof.sync",
+        ),
     ),
     (
         "proof.copy.world",
@@ -122,9 +137,14 @@ PROOF_CARD_KEYS = (
             "proof.copy.spinner",
             "proof.copy.press",
             "proof.copy.label",
+            "proof.copy.stopwatch",
+            "proof.copy.toggle",
+            "proof.copy.sync",
         ),
     ),
 )
+
+STOPWATCH_TEXT_RE = re.compile(r"^\d+:\d{2}\.\d$")
 
 MENU_KEYS = ("editor.menu", "editor.menu.item1", "editor.menu.item2")
 MENU_ITEM_LABELS = ("Placeholder item 1", "Placeholder item 2")
@@ -807,6 +827,31 @@ class TreeChecker:
         self.expect(key, "role", "button")
         self.expect(key, "label", expected_label)
 
+    def expect_rect(self, key: str, expected: tuple, tolerance: float) -> None:
+        element = self.element(key)
+        if element is None:
+            return
+        rect = element.get("rect")
+        if (
+            not isinstance(rect, list)
+            or len(rect) != 4
+            or not all(is_finite_number(value) for value in rect)
+        ):
+            self.failures.append(
+                f"{self.name}: elements[key={key}].rect: "
+                f"expected 4 finite numbers, actual {rect!r}"
+            )
+            return
+        for index, name in enumerate(("x", "y", "width", "height")):
+            failure = close_failure(
+                f"{self.name}: elements[key={key}].rect[{index}] {name}",
+                expected[index],
+                rect[index],
+                tolerance,
+            )
+            if failure is not None:
+                self.failures.append(failure)
+
     def rect_width(self, key: str, expected: float, tolerance: float) -> None:
         element = self.element(key)
         if element is None:
@@ -826,6 +871,30 @@ class TreeChecker:
             f"{self.name}: elements[key={key}].rect[2] width",
             expected,
             rect[2],
+            tolerance,
+        )
+        if failure is not None:
+            self.failures.append(failure)
+
+    def rect_height(self, key: str, expected: float, tolerance: float) -> None:
+        element = self.element(key)
+        if element is None:
+            return
+        rect = element.get("rect")
+        if (
+            not isinstance(rect, list)
+            or len(rect) != 4
+            or not all(is_finite_number(value) for value in rect)
+        ):
+            self.failures.append(
+                f"{self.name}: elements[key={key}].rect: "
+                f"expected 4 finite numbers, actual {rect!r}"
+            )
+            return
+        failure = close_failure(
+            f"{self.name}: elements[key={key}].rect[3] height",
+            expected,
+            rect[3],
             tolerance,
         )
         if failure is not None:
@@ -1021,6 +1090,43 @@ def _check_press_text_child(checker: TreeChecker, press_key: str) -> None:
             )
 
 
+def _check_text_child(checker: TreeChecker, parent_key: str, expected_text: str) -> None:
+    parent = checker.by_key.get(parent_key)
+    if not isinstance(parent, dict) or not isinstance(parent.get("path"), str):
+        return
+    parent_path = parent["path"]
+    matching = [
+        element
+        for element in checker.elements
+        if isinstance(element, dict)
+        and isinstance(element.get("path"), str)
+        and element["path"].startswith(parent_path + "/")
+        and element.get("role") == "text"
+        and element.get("text") == expected_text
+    ]
+    if len(matching) != 1:
+        checker.failures.append(
+            f"{checker.name}: {parent_key} expected exactly one {expected_text!r} "
+            f"text child, actual {len(matching)}"
+        )
+
+
+def _check_stopwatch_text(checker: TreeChecker, key: str) -> None:
+    element = checker.by_key.get(key)
+    if not isinstance(element, dict):
+        return
+    if element.get("role") != "text":
+        checker.failures.append(
+            f"{checker.name}: {key} role expected 'text', "
+            f"actual {element.get('role')!r}"
+        )
+    text = element.get("text")
+    if not isinstance(text, str) or not STOPWATCH_TEXT_RE.fullmatch(text):
+        checker.failures.append(
+            f"{checker.name}: {key} text expected M:SS.t format, actual {text!r}"
+        )
+
+
 def _check_proof_card(
     checker: TreeChecker,
     world_key: str,
@@ -1064,10 +1170,20 @@ def _check_proof_card(
             )
         export_paths.add(child_export_path)
 
-    spinner_key, press_key, _label_key = child_keys
+    spinner_key, press_key, _label_key, stopwatch_key, toggle_key, sync_key = (
+        child_keys
+    )
     checker.expect(spinner_key, "fill", expected_color)
     checker.expect(press_key, "fill", expected_color)
+    checker.expect(toggle_key, "fill", expected_color)
+    checker.expect(sync_key, "fill", expected_color)
+    checker.expect(press_key, "role", "button")
+    checker.expect_button(toggle_key, "Background logic")
+    checker.expect_button(sync_key, "Sync time")
     _check_press_text_child(checker, press_key)
+    _check_text_child(checker, toggle_key, "BG logic OFF")
+    _check_text_child(checker, sync_key, "Sync")
+    _check_stopwatch_text(checker, stopwatch_key)
     return card_wrappers
 
 
@@ -1079,6 +1195,7 @@ def check_proof_core(
     copy_presses: int,
     *,
     copy_visible: bool = True,
+    default_view: bool = True,
 ) -> None:
     required_keys = (
         REQUIRED_PROOF_KEYS if copy_visible else REQUIRED_ORIGINAL_PROOF_KEYS
@@ -1104,7 +1221,7 @@ def check_proof_core(
         and isinstance(element.get("key"), str)
         and element["key"].startswith("editor.node.")
     ]
-    expected_wrapper_count = 8 if copy_visible else 4
+    expected_wrapper_count = 14 if copy_visible else 7
     if len(actual_wrappers) != expected_wrapper_count:
         checker.failures.append(
             f"{checker.name}: expected exactly {expected_wrapper_count} "
@@ -1114,7 +1231,7 @@ def check_proof_core(
     seen_wrappers = set()
     expected_wrapper_order = []
     card_defs = PROOF_CARD_KEYS if copy_visible else PROOF_CARD_KEYS[:1]
-    for world_key, card_key, child_keys in card_defs:
+    for card_index, (world_key, card_key, child_keys) in enumerate(card_defs):
         card_wrappers = _check_proof_card(
             checker,
             world_key,
@@ -1125,6 +1242,17 @@ def check_proof_core(
         )
         if card_wrappers is not None:
             expected_wrapper_order.extend(card_wrappers)
+        if default_view:
+            stopwatch_key, toggle_key, sync_key = child_keys[3:6]
+            card_offset = 184.0 if card_index == 1 else 0.0
+            checker.expect_rect(card_key, (310.0, 272.0 + card_offset, 340.0, 164.0), 0.5)
+            checker.expect_rect(
+                stopwatch_key, (348.0, 396.0 + card_offset, 100.0, 24.0), 0.5
+            )
+            checker.expect_rect(
+                toggle_key, (458.0, 394.0 + card_offset, 96.0, 30.0), 0.5
+            )
+            checker.expect_rect(sync_key, (564.0, 394.0 + card_offset, 76.0, 30.0), 0.5)
 
     if len(actual_wrappers) == expected_wrapper_count:
         if (
@@ -1193,6 +1321,8 @@ def scenario_baseline(host_bin: Path, ws_root: Path) -> None:
     check_proof_core(checker, label, accent, 0, 0)
     for key in ("proof.press", "proof.copy.press"):
         checker.expect_button(key, "Press proof")
+    for key in ("proof.stopwatch", "proof.copy.stopwatch"):
+        checker.expect(key, "text", "0:00.0")
     raise_if_failures([checker])
 
 
@@ -1777,17 +1907,19 @@ def scenario_hook_reload(host_bin: Path, ws_root: Path) -> None:
         tree_checkpoint_path(ws.tree, 0),
         "hook-reload checkpoint (mark:before)",
     )
-    check_proof_core(before_checker, label, accent, 0, 0)
+    check_proof_core(before_checker, label, accent, 0, 0, default_view=False)
     for key in ("proof.press", "proof.copy.press"):
         before_checker.expect_button(key, "Press proof")
     before_checker.rect_width("proof.card", 340.0 * math.exp(0.2), 0.25)
+    before_checker.rect_height("proof.card", 164.0 * math.exp(0.2), 0.25)
     expected_zoom = math.exp(0.2) * 2.0
     final_checker = load_tree(ws.tree, "hook-reload final (mark:end)")
     # The final zoom culls the lower copy card under its Element bounds, so only
     # the original card's wrappers are rendered.
-    check_proof_core(final_checker, label, accent, 0, 0, copy_visible=False)
+    check_proof_core(final_checker, label, accent, 0, 0, copy_visible=False, default_view=False)
     final_checker.expect_button("proof.press", "Press proof")
     final_checker.rect_width("proof.card", 340.0 * expected_zoom, 0.25)
+    final_checker.rect_height("proof.card", 164.0 * expected_zoom, 0.25)
     raise_if_failures([before_checker, final_checker])
     expect_wheel_state(
         ws,
@@ -1801,7 +1933,7 @@ def scenario_hook_reload(host_bin: Path, ws_root: Path) -> None:
 SCENARIOS = [
     (
         "baseline",
-        "isolated proof mount renders both card scenes (original + copy), labels, buttons, and accent",
+        "isolated proof mount renders both 14-Element card scenes (original + copy), labels, buttons, bottom controls, and accent",
         scenario_baseline,
     ),
     (
@@ -1811,12 +1943,12 @@ SCENARIOS = [
     ),
     (
         "config-reload",
-        "live config edit updates both cards' label/accent and preserves both press counts",
+        "live config edit updates both cards' label/accent and controls and preserves both press counts",
         scenario_config_reload,
     ),
     (
         "source-reload",
-        "live card.js source reload replaces both cards' press labels and preserves both press counts",
+        "live card.js source reload replaces both cards' press labels and preserves both press counts and controls",
         scenario_source_reload,
     ),
     (

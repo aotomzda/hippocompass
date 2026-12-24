@@ -1,25 +1,29 @@
 // Hippocompass proof content (main scene with content hot state and config sync).
 // The proof card is a reusable scene blueprint (cardScene/attachCard): enter() instances it twice
 // under the mounted Content node as scripted Element roots (card.js node VMs). Each card root
-// attaches its plain child Elements (spinner, press button, label) in its own enter(); the host
-// provides @app/camera, @app/config, and content-only @app/nodes, owns input gestures, and handles
-// hot reload + config changes without reloading this script.
+// attaches its plain child Elements (spinner, press, label, stopwatch, background toggle, sync) in
+// its own enter(); the host provides @app/camera, @app/config, @app/signals, and content-only
+// @app/nodes, owns input gestures, and handles hot reload + config changes without reloading this
+// script. The content VM declares the per-root "time-sync" signal and the cross-card connections.
 const ui = require("@rune/ui");
 const camera = require("@app/camera");
 const config = require("@app/config");
 const nodes = require("@app/nodes");
+const signals = require("@app/signals");
 
 const DEFAULT_LABEL = "Hippocompass";
 const DEFAULT_ACCENT = "#4ade80";
 const DEFAULT_SPIN_SECONDS = 4;
-const COPY_OFFSET_Y = 152;
+const COPY_OFFSET_Y = 184;
 
 const cardScene = {
   export: "renderCard",
   script: "card.js",
-  pause: { mode: "full", timeoutMs: 0 },
+  pause(instance) {
+    return { mode: instance.backgroundLogic ? "render" : "full", timeoutMs: 0 };
+  },
   bounds(offsetY) {
-    return { x: -170, y: offsetY - 48, width: 340, height: 132 };
+    return { x: -170, y: offsetY - 48, width: 340, height: 164 };
   },
   groups(slot) {
     return ["proof-cards", slot === "original" ? "proof-original" : "proof-copy"];
@@ -28,6 +32,10 @@ const cardScene = {
 
 let presses = 0;
 let copyPresses = 0;
+let stopwatchMs = 0;
+let copyStopwatchMs = 0;
+let backgroundLogic = false;
+let copyBackgroundLogic = false;
 let originalRootId = null;
 let copyRootId = null;
 
@@ -73,6 +81,11 @@ function sanitizeCount(value, fallback) {
   return fallback;
 }
 
+function sanitizeFlag(value, fallback) {
+  if (typeof value === "boolean") return value;
+  return fallback;
+}
+
 let settings = sanitize(config.get());
 
 function propsObject(snapshot) {
@@ -80,6 +93,23 @@ function propsObject(snapshot) {
   const props = snapshot.state.props;
   if (props && typeof props === "object") return props;
   return {};
+}
+
+function findChildProps(root, exportName) {
+  if (!root || !Array.isArray(root.children)) return null;
+  const stack = [];
+  for (const child of root.children) stack.push(child);
+  while (stack.length > 0) {
+    const id = stack.pop();
+    const snapshot = nodes.get(id);
+    if (!snapshot || !snapshot.state) continue;
+    const props = propsObject(snapshot);
+    if (props && snapshot.state.export === exportName) return props;
+    if (Array.isArray(snapshot.children)) {
+      for (const child of snapshot.children) stack.push(child);
+    }
+  }
+  return null;
 }
 
 function syncCard(rootId) {
@@ -126,6 +156,20 @@ function syncCard(rootId) {
           label: settings.label,
         },
       });
+    } else if (props && snapshot.state.export === "renderBackgroundToggle") {
+      nodes.setElement(id, {
+        props: {
+          ...props,
+          accent: settings.accent,
+        },
+      });
+    } else if (props && snapshot.state.export === "renderSync") {
+      nodes.setElement(id, {
+        props: {
+          ...props,
+          accent: settings.accent,
+        },
+      });
     }
     if (Array.isArray(snapshot.children)) {
       for (const child of snapshot.children) stack.push(child);
@@ -149,6 +193,8 @@ function attachCard(contentId, instance) {
     prefix: instance.prefix,
     offsetY: instance.offsetY,
     initialPresses: instance.initialPresses,
+    initialStopwatchMs: instance.initialStopwatchMs,
+    initialBackgroundLogic: instance.initialBackgroundLogic,
     label: settings.label,
     accent: settings.accent,
     spinSeconds: settings.spinSeconds,
@@ -156,7 +202,7 @@ function attachCard(contentId, instance) {
   return nodes.attachElement(contentId, cardScene.export, rootProps, {
     script: cardScene.script,
     bounds: cardScene.bounds(instance.offsetY),
-    pause: cardScene.pause,
+    pause: cardScene.pause(instance),
     groups: cardScene.groups(instance.slot),
   });
 }
@@ -180,13 +226,23 @@ function enter() {
     prefix: "proof.",
     offsetY: 0,
     initialPresses: presses,
+    initialStopwatchMs: stopwatchMs,
+    initialBackgroundLogic: backgroundLogic,
   });
   copyRootId = attachCard(content.id, {
     slot: "copy",
     prefix: "proof.copy.",
     offsetY: COPY_OFFSET_Y,
     initialPresses: copyPresses,
+    initialStopwatchMs: copyStopwatchMs,
+    initialBackgroundLogic: copyBackgroundLogic,
   });
+  if (originalRootId !== null && copyRootId !== null) {
+    signals.declareSignal(originalRootId, "time-sync");
+    signals.declareSignal(copyRootId, "time-sync");
+    signals.connect(originalRootId, "time-sync", copyRootId, "onTimeSync");
+    signals.connect(copyRootId, "time-sync", originalRootId, "onTimeSync");
+  }
 }
 
 function ready() {
@@ -202,21 +258,52 @@ function saveHotState() {
     const root = nodes.get(originalRootId);
     const props = propsObject(root);
     if (props) presses = sanitizeCount(props.initialPresses, presses);
+    const stopwatchProps = findChildProps(root, "renderStopwatch");
+    if (stopwatchProps) {
+      stopwatchMs = sanitizeCount(stopwatchProps.elapsedMs, stopwatchMs);
+    }
+    const toggleProps = findChildProps(root, "renderBackgroundToggle");
+    if (toggleProps) {
+      backgroundLogic = sanitizeFlag(toggleProps.enabled, backgroundLogic);
+    }
   }
   if (copyRootId !== null) {
     const root = nodes.get(copyRootId);
     const props = propsObject(root);
     if (props) copyPresses = sanitizeCount(props.initialPresses, copyPresses);
+    const stopwatchProps = findChildProps(root, "renderStopwatch");
+    if (stopwatchProps) {
+      copyStopwatchMs = sanitizeCount(stopwatchProps.elapsedMs, copyStopwatchMs);
+    }
+    const toggleProps = findChildProps(root, "renderBackgroundToggle");
+    if (toggleProps) {
+      copyBackgroundLogic = sanitizeFlag(toggleProps.enabled, copyBackgroundLogic);
+    }
   }
-  return { presses, copyPresses };
+  return {
+    presses,
+    copyPresses,
+    stopwatchMs,
+    copyStopwatchMs,
+    backgroundLogic,
+    copyBackgroundLogic,
+  };
 }
 
 function loadHotState(saved) {
   presses = 0;
   copyPresses = 0;
+  stopwatchMs = 0;
+  copyStopwatchMs = 0;
+  backgroundLogic = false;
+  copyBackgroundLogic = false;
   if (saved && typeof saved === "object") {
     presses = sanitizeCount(saved.presses, 0);
     copyPresses = sanitizeCount(saved.copyPresses, 0);
+    stopwatchMs = sanitizeCount(saved.stopwatchMs, 0);
+    copyStopwatchMs = sanitizeCount(saved.copyStopwatchMs, 0);
+    backgroundLogic = sanitizeFlag(saved.backgroundLogic, false);
+    copyBackgroundLogic = sanitizeFlag(saved.copyBackgroundLogic, false);
   }
 }
 
