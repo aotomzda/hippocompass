@@ -26,7 +26,7 @@ cargo run -p hippocompass-host -- --tool scripts/proof
 HIPPOCOMPASS_TOOL=scripts/proof cargo run -p hippocompass-host
 ```
 
-`--tool DIR` and `--tool=DIR` are accepted; explicit CLI wins over `HIPPOCOMPASS_TOOL`, and empty env values are ignored. The proof mounts as a `Content` node under `RootScene` after the default native nodes.
+`--tool DIR` and `--tool=DIR` are accepted; explicit CLI wins over `HIPPOCOMPASS_TOOL`, and empty env values are ignored. The proof mounts as a `Content` node under `RootScene` after the default native nodes. Its visual is one content-owned `Element` node attached under the `Content` node in `enter()`, rendered by the `renderProof` export from `{label, accent, spinSeconds, presses}` props; the content `render(view)` returns an empty `@rune/ui` root, and the `proof.*` keys, geometry, roles, labels, and native spin loop are unchanged.
 
 The proof card has a **Press proof** button that increments its counter, a native spinning accent tile, and a label configured by `config.json`. A stationary primary-mouse hold (350 ms, at most 6 pt movement) anywhere in the workspace, including over the button, opens the host-owned placeholder menu (`editor.menu`); releasing keeps it open and suppresses the held proof press. Item clicks log `tool:menu:item1`/`tool:menu:item2` and close the menu; an outside primary press closes it passively. The proof renders no `proof.surface` or `proof.menu`.
 
@@ -38,9 +38,9 @@ Input follows the native host rules: plain vertical wheel zooms at the cursor, t
 
 Edit `scripts/proof/init.js` while the host is running. The host polls the tool source directory each frame (with a 200 ms periodic wake in a real window) and reloads when its source snapshot changes (script files and `.json` files under the directory, excluding `.d.ts`).
 
-- The mounted content is a real `Content` node; `ContentUnit::load` does not auto-run `enter`/`ready`. Node lifecycle drives script `enter`/`ready` on attach and `exit` on unmount/detach (never on reload). `RootScene`, default nodes, and the `Content` node keep their ids across reloads.
-- The new VM runs top-level code, then `loadHotState(saved)` if the old VM exported `saveHotState`. A successful reload commits the new generation (removing old-generation controllers, elements, scripted tools, and stale queued controller/element events, then rerunning `enter`/`ready`). `exit` is not called on reload. Hot state (in the proof, `{ presses }`) and camera state survive successful reloads.
-- Failed reloads and failed error-card candidates roll back candidate controllers/elements/tools/events, `Background`/`Grid` state, editor session, and candidate camera pose without persisting; when a last-good generation exists it stays live. Failed initial starts attach the `Content` node in error-card state with `script_live = false` (`enter`/`ready` do not run); a fixed source reload recovers. Bad snapshots are not retried until a distinct source edit.
+- The mounted content is a real `Content` node; `ContentUnit::load` does not auto-run `enter`/`ready`. Node lifecycle drives script `enter`/`ready` on attach and `exit` on unmount/detach (never on reload). Unmount/detach removes the content-owned `Element` before content `exit`. `RootScene`, default nodes, and the `Content` node keep their ids across reloads.
+- The new VM runs top-level code, then `loadHotState(saved)` if the old VM exported `saveHotState`. A successful reload commits the new generation (removing old-generation controllers, elements, scripted tools, and stale queued controller/element events, then rerunning `enter`/`ready`). `exit` is not called on reload. The proof's `Element` is removed with the old generation and reattached by the next `enter()` with the carried press count (new node id/key). Hot state (in the proof, `{ presses }`) and camera state survive successful reloads.
+- Failed reloads and failed error-card candidates roll back candidate controllers/elements/tools/events, `Background`/`Grid` state, editor session, and candidate camera pose without persisting; when a last-good generation exists it stays live (including its `Element`). Failed initial starts attach the `Content` node in error-card state with `script_live = false` (`enter`/`ready` do not run, no `Element` exists); a fixed source reload recovers. Bad snapshots are not retried until a distinct source edit.
 - Syntax/compile errors log `content reload failed` and keep the old VM/content live. Error cards render in screen space; the card's **Reload** button reconciles through the same commit/rollback accounting. Optional lifecycle/hot-state exports are quiet no-ops when absent.
 
 Full reload and generation transaction rules: [Scripting: Reload generation transactions](docs/scripting.md#reload-generation-transactions).
@@ -82,7 +82,7 @@ Edit `config.json` at the repository root (outside the script directory) while r
 - `proof.accent`: `#RRGGBB` or `#RRGGBBAA`, default `"#4ade80"`;
 - `proof.spinSeconds`: positive finite number clamped to `0.25..=60`, default `4`.
 
-A valid change updates label, accent, and native spin loop immediately without reloading the script (press count/lifecycle preserved). Invalid or unreadable JSON keeps the last good config and logs once per distinct bad text; a missing/invalid file at startup warns and starts from `{}`. Override with `HIPPOCOMPASS_CONFIG`. Valid changes also fire `config.changed` into content/hook listeners (no listener means no VM entry). See [Scripting: `@app/config` capability](docs/scripting.md#appconfig-capability).
+A valid change updates the proof Element's `label`, `accent`, and `spinSeconds` props via `@app/nodes.setElement` (and therefore the native spin loop) immediately without reloading the script (press count/lifecycle preserved). Invalid or unreadable JSON keeps the last good config and logs once per distinct bad text; a missing/invalid file at startup warns and starts from `{}`. Override with `HIPPOCOMPASS_CONFIG`. Valid changes also fire `config.changed` into content/hook listeners (no listener means no VM entry). See [Scripting: `@app/config` capability](docs/scripting.md#appconfig-capability).
 
 ### Persisted workspace view state
 
@@ -115,7 +115,7 @@ Caveats: the wrapper needs a working Cargo/Rust toolchain and expects the checko
 cargo test -p hippocompass-host
 ```
 
-The in-process suite currently has 122 tests: integration tests across `camera`, `content`, `extensions`, `extensions_tools`, `extensions_generation`, `input_default`, `input_gestures`, `input_hooks`, `nodes`, `tools`, and `workspace`, plus the camera unit test.
+The in-process suite currently has 123 tests: integration tests across `camera`, `content`, `extensions`, `extensions_tools`, `extensions_generation`, `input_default`, `input_gestures`, `input_hooks`, `nodes`, `tools`, and `workspace`, plus the camera unit test.
 
 Rune's headless tooling flags work with the host; combine them with `--tool scripts/proof` (or `HIPPOCOMPASS_TOOL`) for proof content:
 

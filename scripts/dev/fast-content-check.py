@@ -745,6 +745,31 @@ class TreeChecker:
                 f"actual indices {later_index} <= {earlier_index}"
             )
 
+    def expect_order(self, earlier: str, later: str) -> None:
+        def index_of(key: str):
+            for index, element in enumerate(self.elements):
+                if isinstance(element, dict) and element.get("key") == key:
+                    return index
+            return None
+
+        earlier_index = index_of(earlier)
+        later_index = index_of(later)
+        if earlier_index is None:
+            self.failures.append(
+                f"{self.name}: missing element {earlier} for order check"
+            )
+            return
+        if later_index is None:
+            self.failures.append(
+                f"{self.name}: missing element {later} for order check"
+            )
+            return
+        if later_index <= earlier_index:
+            self.failures.append(
+                f"{self.name}: expected {later} after {earlier}, "
+                f"actual indices {later_index} <= {earlier_index}"
+            )
+
     def rect_width(self, key: str, expected: float, tolerance: float) -> None:
         element = self.element(key)
         if element is None:
@@ -839,6 +864,79 @@ def check_proof_core(checker: TreeChecker, expected_label: str, accent: str) -> 
     checker.expect("proof.card", "borderColor", expected_color)
     checker.expect("proof.spinner", "fill", expected_color)
     checker.expect("proof.press", "fill", expected_color)
+
+    all_keys = set(checker.by_key)
+    wrapper_keys = sorted(
+        key for key in all_keys if key.startswith("editor.node.")
+    )
+    if len(wrapper_keys) != 1:
+        checker.failures.append(
+            f"{checker.name}: expected exactly one 'editor.node.' Element wrapper key, "
+            f"actual {wrapper_keys!r}"
+        )
+        wrapper_key = None
+    else:
+        wrapper_key = wrapper_keys[0]
+    for earlier, later in (
+        ("editor.content", "js:content:render"),
+        ("proof.world", "proof.card"),
+        ("proof.card", "proof.spinner"),
+        ("proof.spinner", "proof.press"),
+        ("proof.press", "proof.label"),
+    ):
+        checker.expect_order(earlier, later)
+    if wrapper_key is not None:
+        export_key = f"js:content:element-{wrapper_key[len('editor.node.'):]}"
+        checker.expect_order("js:content:render", wrapper_key)
+        checker.expect_order(wrapper_key, export_key)
+        checker.expect_order(export_key, "proof.world")
+        wrapper = checker.element(wrapper_key)
+        export = checker.element(export_key)
+        if isinstance(wrapper, dict) and isinstance(export, dict):
+            wrapper_path = wrapper.get("path")
+            export_path = export.get("path")
+            if not isinstance(wrapper_path, str) or not isinstance(export_path, str):
+                checker.failures.append(
+                    f"{checker.name}: Element wrapper/export paths expected strings, "
+                    f"actual {wrapper_path!r}/{export_path!r}"
+                )
+            else:
+                expected_export_path = f"{wrapper_path}/{export_key}"
+                if export_path != expected_export_path:
+                    checker.failures.append(
+                        f"{checker.name}: Element export path expected "
+                        f"{expected_export_path!r}, actual {export_path!r}"
+                    )
+                for key in (
+                    "proof.world",
+                    "proof.card",
+                    "proof.spinner",
+                    "proof.press",
+                    "proof.label",
+                ):
+                    element = checker.by_key.get(key)
+                    path = element.get("path") if isinstance(element, dict) else None
+                    if not isinstance(path, str) or not path.startswith(export_path + "/"):
+                        checker.failures.append(
+                            f"{checker.name}: {key} path expected under {export_path + '/'!r}, "
+                            f"actual {path!r}"
+                        )
+
+    render = checker.by_key.get("js:content:render")
+    if isinstance(render, dict) and isinstance(render.get("path"), str):
+        render_path = render["path"]
+        descendants = sorted(
+            str(element.get("key") or element.get("path"))
+            for element in checker.elements
+            if isinstance(element, dict)
+            and isinstance(element.get("path"), str)
+            and element["path"].startswith(render_path + "/")
+        )
+        if descendants:
+            checker.failures.append(
+                f"{checker.name}: js:content:render expected no descendant elements, "
+                f"actual {descendants!r}"
+            )
 
 
 def raise_if_failures(checkers) -> None:

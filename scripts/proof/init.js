@@ -1,11 +1,13 @@
-// Hippocompass proof content (plain @rune/ui, mounted as a world content unit).
-// Everything is positioned in world coordinates under the host camera transform; the host
-// provides @app/camera and @app/config, renders the surface above the grid, owns global input
-// gestures (including the hold-left host menu), and handles hot reload + config changes without
-// touching this file.
+// Hippocompass proof content (PsychoScript content with one content-owned Element node).
+// The element is attached under the mounted Content node in enter() with the renderProof export;
+// everything is positioned in world coordinates under the host camera transform. The host
+// provides @app/camera, @app/config, and content-only @app/nodes, renders the surface above the
+// grid, owns global input gestures (including the hold-left host menu), and handles hot reload +
+// config changes without touching this file.
 const ui = require("@rune/ui");
 const camera = require("@app/camera");
 const config = require("@app/config");
+const nodes = require("@app/nodes");
 
 const DEFAULT_LABEL = "Hippocompass";
 const DEFAULT_ACCENT = "#4ade80";
@@ -17,6 +19,7 @@ const PRESS_WIDTH = 140;
 const PRESS_HEIGHT = 56;
 
 let presses = 0;
+let elementId = null;
 
 function isHexColor(s) {
   if (typeof s !== "string") return false;
@@ -55,13 +58,28 @@ function sanitize(raw) {
 
 let settings = sanitize(config.get());
 
+function currentProps() {
+  return {
+    label: settings.label,
+    accent: settings.accent,
+    spinSeconds: settings.spinSeconds,
+    presses,
+  };
+}
+
+function syncElement() {
+  if (elementId !== null) {
+    nodes.setElement(elementId, { props: currentProps() });
+  }
+}
+
 config.changed.Connect((next) => {
   settings = sanitize(next);
+  syncElement();
 });
 
-function render(view) {
-  settings = sanitize(config.get());
-  const accent = ui.hex(settings.accent);
+function renderProof(view, props) {
+  const accent = ui.hex(props.accent);
   const panel = ui.hex("#0f172a");
   const ink = ui.hex("#f8fafc");
   return ui.box({ w: 1, h: 1 }, [
@@ -83,7 +101,7 @@ function render(view) {
         h: 56,
         radius: 14,
         fill: accent,
-        loop: "spin:" + settings.spinSeconds,
+        loop: "spin:" + props.spinSeconds,
       }),
       ui.box(
         {
@@ -99,11 +117,12 @@ function render(view) {
           justify: "center",
           onPress() {
             presses += 1;
+            syncElement();
           },
         },
         [ui.text("Press", { size: 16, weight: "semibold", color: panel })],
       ),
-      ui.text(settings.label + " \u00b7 presses " + presses, {
+      ui.text(props.label + " \u00b7 presses " + props.presses, {
         key: "proof.label",
         pin: { left: -132, top: -30 },
         w: 280,
@@ -116,8 +135,15 @@ function render(view) {
   ]);
 }
 
+function render(view) {
+  return ui.box({ w: 1, h: 1 }, []);
+}
+
 function enter() {
   console.log("proof:enter");
+  settings = sanitize(config.get());
+  const content = nodes.list().nodes.find((node) => node.kind === "content");
+  elementId = content ? nodes.attachElement(content.id, "renderProof", currentProps()) : null;
 }
 
 function ready() {
@@ -143,6 +169,7 @@ function loadHotState(saved) {
 
 module.exports = {
   render,
+  renderProof,
   enter,
   ready,
   exit,

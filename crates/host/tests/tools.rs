@@ -6,7 +6,7 @@ use std::path::Path;
 use common::{TempDir, assert_close, assert_rect_close};
 use hippocompass_host::camera::ViewStore;
 use hippocompass_host::paths::{Paths, repo_root};
-use hippocompass_host::scene::NodeId;
+use hippocompass_host::scene::{NodeId, NodeKind, NodeStateSnapshot, generated_node_key};
 use hippocompass_host::tools::{
     CaptureKind, DEFAULT_ACTIVE_TOOL, HOLD_MENU_TOOL, HOLD_MENU_TOOL_NAME, InputCapture,
     MENU_CONTAINER_LABEL, MENU_HEIGHT_PT, MENU_ITEM_LABELS, MENU_ITEM1_ACTION, MENU_ITEM1_KEY,
@@ -1380,6 +1380,7 @@ fn proof_mount_has_host_and_proof_keys_without_script_menu_workaround() {
         BACKGROUND_KEY,
         GRID_KEY,
         CONTENT_KEY,
+        "js:content:render",
         "proof.world",
         "proof.card",
         "proof.spinner",
@@ -1391,6 +1392,70 @@ fn proof_mount_has_host_and_proof_keys_without_script_menu_workaround() {
             "missing {expected}: {all:?}"
         );
     }
+
+    // One content-owned Element node under the Content node renders the proof visual; the
+    // view order is editor.content, js:content:render, wrapper, export root, proof.world.
+    let content_id = rt.state.root_scene.content_id().expect("content node");
+    let element_nodes: Vec<_> = rt
+        .state
+        .root_scene
+        .nodes()
+        .into_iter()
+        .filter(|node| node.kind == NodeKind::Element)
+        .collect();
+    assert_eq!(
+        element_nodes.len(),
+        1,
+        "expected one content-owned Element node: {element_nodes:?}"
+    );
+    let element_node = &element_nodes[0];
+    assert_eq!(element_node.parent, Some(content_id));
+    assert_eq!(element_node.key, generated_node_key(element_node.id));
+    let NodeStateSnapshot::Element {
+        owner_content,
+        export,
+        props,
+    } = &element_node.state
+    else {
+        panic!("expected element state, got {:?}", element_node.state);
+    };
+    assert_eq!(*owner_content, content_id);
+    assert_eq!(export, "renderProof");
+    assert_eq!(
+        props.get("label").and_then(|value| value.as_str()),
+        Some("Tool test")
+    );
+    assert_eq!(
+        props.get("accent").and_then(|value| value.as_str()),
+        Some("#4ade80")
+    );
+    assert_eq!(
+        props.get("spinSeconds").and_then(|value| value.as_f64()),
+        Some(4.0)
+    );
+    assert_eq!(
+        props.get("presses").and_then(|value| value.as_u64()),
+        Some(0)
+    );
+    let wrapper_key = generated_node_key(element_node.id);
+    let export_key = format!("js:content:element-{}", element_node.id.0);
+    let index_of = |key: &str| {
+        all.iter()
+            .position(|candidate| candidate == key)
+            .unwrap_or_else(|| panic!("missing {key}: {all:?}"))
+    };
+    assert_eq!(
+        all.iter()
+            .filter(|key| key.starts_with("editor.node."))
+            .count(),
+        1,
+        "exactly one Element wrapper key: {all:?}"
+    );
+    assert!(index_of(CONTENT_KEY) < index_of("js:content:render"));
+    assert!(index_of("js:content:render") < index_of(&wrapper_key));
+    assert!(index_of(&wrapper_key) < index_of(&export_key));
+    assert!(index_of(&export_key) < index_of("proof.world"));
+
     assert!(
         !all.iter()
             .any(|key| key == "proof.surface" || key == "proof.menu"),

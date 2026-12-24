@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use common::{TempDir, assert_close, assert_rect_close, wheel_factor};
 use hippocompass_host::camera::ViewStore;
 use hippocompass_host::paths::{Paths, repo_root};
+use hippocompass_host::scene::{
+    NodeId, NodeKind, NodeSnapshot, NodeStateSnapshot, generated_node_key,
+};
 use hippocompass_host::view::{BACKGROUND_KEY, CONTENT_KEY, GRID_KEY, VIEWPORT_KEY};
 use hippocompass_host::{State, poll, view};
 use rune::{Color, Env, Mods, PointerButton, Runtime, WheelEvent};
@@ -79,6 +82,164 @@ fn element_text(rt: &Runtime<State>, key: &str) -> String {
         .unwrap_or_else(|| panic!("missing element {key}; logs: {:?}", rt.state.logs()))
         .text
         .unwrap_or_default()
+}
+
+fn keys(rt: &Runtime<State>) -> Vec<String> {
+    rt.elements()
+        .into_iter()
+        .filter_map(|element| element.key)
+        .collect()
+}
+
+fn key_index(rt: &Runtime<State>, key: &str) -> usize {
+    keys(rt)
+        .iter()
+        .position(|candidate| candidate == key)
+        .unwrap_or_else(|| panic!("missing element {key}; keys={:?}", keys(rt)))
+}
+
+fn element_nodes(state: &State) -> Vec<NodeSnapshot> {
+    state
+        .root_scene
+        .nodes()
+        .into_iter()
+        .filter(|node| node.kind == NodeKind::Element)
+        .collect()
+}
+
+fn assert_single_proof_element(
+    state: &State,
+    label: &str,
+    accent: &str,
+    spin_seconds: f32,
+    presses: u64,
+) -> NodeId {
+    let content_id = state.root_scene.content_id().expect("content node");
+    let elements = element_nodes(state);
+    assert_eq!(
+        elements.len(),
+        1,
+        "expected exactly one content-owned Element node: {elements:?}"
+    );
+    let element = &elements[0];
+    assert_eq!(
+        state.root_scene.order(),
+        vec![
+            state.root_scene.root_id(),
+            state.root_scene.camera_id(),
+            state.root_scene.background_id(),
+            state.root_scene.grid_id(),
+            content_id,
+            element.id,
+        ],
+        "RootScene pre-order must be root, camera, background, grid, content, element"
+    );
+    assert_eq!(element.parent, Some(content_id));
+    assert_eq!(element.key, generated_node_key(element.id));
+    assert!(
+        element.lifecycle.entered && element.lifecycle.ready,
+        "element lifecycle must be entered/ready: {:?}",
+        element.lifecycle
+    );
+    let NodeStateSnapshot::Element {
+        owner_content,
+        export,
+        props,
+    } = &element.state
+    else {
+        panic!("expected element state, got {:?}", element.state);
+    };
+    assert_eq!(*owner_content, content_id);
+    assert_eq!(export, "renderProof");
+    assert_eq!(
+        props.as_object().map(|object| object.len()),
+        Some(4),
+        "element props must be {{label, accent, spinSeconds, presses}}: {props}"
+    );
+    assert_eq!(
+        props.get("label").and_then(|value| value.as_str()),
+        Some(label)
+    );
+    assert_eq!(
+        props.get("accent").and_then(|value| value.as_str()),
+        Some(accent)
+    );
+    let spin = props
+        .get("spinSeconds")
+        .and_then(|value| value.as_f64())
+        .unwrap_or(f64::NAN) as f32;
+    assert_close(spin, spin_seconds, 1e-4, "element props spinSeconds");
+    assert_eq!(
+        props.get("presses").and_then(|value| value.as_u64()),
+        Some(presses)
+    );
+    let state_json = element.state.to_json();
+    assert_eq!(state_json["kind"], "element");
+    assert_eq!(state_json["ownerContent"], content_id.0);
+    assert_eq!(state_json["export"], "renderProof");
+    assert_eq!(&state_json["props"], props);
+    element.id
+}
+
+fn assert_proof_view_layout(rt: &Runtime<State>, element_id: NodeId) {
+    let elements = rt.elements();
+    let wrapper_key = generated_node_key(element_id);
+    let export_key = format!("js:content:element-{}", element_id.0);
+    assert_eq!(
+        keys(rt)
+            .iter()
+            .filter(|key| key.starts_with("editor.node."))
+            .count(),
+        1,
+        "exactly one Element wrapper key"
+    );
+    assert!(key_index(rt, CONTENT_KEY) < key_index(rt, "js:content:render"));
+    assert!(key_index(rt, "js:content:render") < key_index(rt, &wrapper_key));
+    assert!(key_index(rt, &wrapper_key) < key_index(rt, &export_key));
+    assert!(key_index(rt, &export_key) < key_index(rt, "proof.world"));
+    assert!(key_index(rt, "proof.world") < key_index(rt, "proof.card"));
+    assert!(key_index(rt, "proof.card") < key_index(rt, "proof.spinner"));
+    assert!(key_index(rt, "proof.spinner") < key_index(rt, "proof.press"));
+    assert!(key_index(rt, "proof.press") < key_index(rt, "proof.label"));
+
+    let render = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("js:content:render"))
+        .expect("content render surface");
+    let render_prefix = format!("{}/", render.path);
+    assert!(
+        elements
+            .iter()
+            .all(|element| !element.path.starts_with(&render_prefix)),
+        "js:content:render inline surface must be empty"
+    );
+    let wrapper = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some(wrapper_key.as_str()))
+        .expect("element wrapper");
+    let export = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some(export_key.as_str()))
+        .expect("element export root");
+    assert_eq!(export.path, format!("{}/{}", wrapper.path, export_key));
+    for key in [
+        "proof.world",
+        "proof.card",
+        "proof.spinner",
+        "proof.press",
+        "proof.label",
+    ] {
+        let proof = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"));
+        assert!(
+            proof.path.starts_with(&format!("{}/", export.path)),
+            "{key} must render under the Element export root: {}",
+            proof.path
+        );
+    }
+    assert_rect_close(presented(rt, &wrapper_key), presented(rt, CONTENT_KEY), 0.5);
 }
 
 fn log_count(rt: &Runtime<State>, needle: &str) -> usize {
@@ -296,6 +457,8 @@ fn proof_mount_lifecycle_render_click_and_exit() {
     for key in ["proof.world", "proof.spinner", "proof.press", "proof.label"] {
         assert!(rt.presented(key).is_some(), "missing proof element {key}");
     }
+    let element_id = assert_single_proof_element(&rt.state, "Milestone 1", "#4ade80", 4.0, 0);
+    assert_proof_view_layout(&rt, element_id);
     assert_eq!(element(&rt, "proof.press").role, "button");
     assert_eq!(
         element(&rt, "proof.press").label.as_deref(),
@@ -329,6 +492,11 @@ fn proof_mount_lifecycle_render_click_and_exit() {
     click_press(&mut rt);
     let label = element_text(&rt, "proof.label");
     assert!(label.contains("presses 1"), "label after click: {label}");
+    assert_eq!(
+        label, "Milestone 1 \u{00b7} presses 1",
+        "preserved inner proof.label key"
+    );
+    assert_single_proof_element(&rt.state, "Milestone 1", "#4ade80", 4.0, 1);
     assert_eq!(log_count(&rt, "proof:exit"), 0);
 
     // A middle click on the same control neither presses it nor pans the camera.
@@ -353,6 +521,10 @@ fn proof_mount_lifecycle_render_click_and_exit() {
     rt.state.shutdown();
     assert!(rt.state.content().is_none());
     assert!(!rt.state.unmount_content());
+    assert!(
+        element_nodes(&rt.state).is_empty(),
+        "shutdown must remove the content-owned Element node"
+    );
     let logs = rt.state.logs();
     assert_eq!(logs.iter().filter(|l| *l == "proof:exit").count(), 1);
     let exit_index = logs.iter().position(|l| l == "proof:exit").unwrap();
@@ -382,6 +554,54 @@ fn proof_mount_lifecycle_render_click_and_exit() {
 }
 
 #[test]
+fn proof_visual_is_single_content_owned_element_node() {
+    let temp = TempDir::new("proof-element");
+    let tool = proof_dir(&temp);
+    let paths = paths_with_tool(&temp, tool);
+    write_config(&paths.config, &config_text("Element", "#4ade80", 4.0));
+    let state = State::with_paths(paths);
+    let content_id = state.root_scene.content_id().expect("content node");
+    let mut rt = runtime(state, 960.0, 640.0);
+    rt.frame(0.0);
+
+    // One content-owned Element is attached under the Content node with host-generated key,
+    // entered/ready lifecycle, and plain-data props snapshot.
+    let element_id = assert_single_proof_element(&rt.state, "Element", "#4ade80", 4.0, 0);
+    assert_eq!(rt.state.root_scene.parent(element_id), Some(content_id));
+
+    // The content surface stays mounted and empty; the proof visual renders only through the
+    // Element wrapper and memoized export root in tree/view order.
+    assert_proof_view_layout(&rt, element_id);
+    let elements = rt.elements();
+    let content_surface = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some(CONTENT_KEY))
+        .expect("content layer");
+    let render = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("js:content:render"))
+        .expect("render surface");
+    assert_eq!(
+        render.path,
+        format!("{}/js:content:render", content_surface.path),
+        "content render surface stays under editor.content"
+    );
+
+    // Proof geometry and hit-testing are unchanged under the world-space Element wrapper.
+    assert_rect_close(
+        presented(&rt, "proof.press"),
+        expected_screen_rect(&rt, PRESS_WORLD),
+        0.5,
+    );
+    click_press(&mut rt);
+    assert_eq!(
+        element_text(&rt, "proof.label"),
+        "Element \u{00b7} presses 1"
+    );
+    assert_single_proof_element(&rt.state, "Element", "#4ade80", 4.0, 1);
+}
+
+#[test]
 fn host_camera_moves_proof_content_without_entering_vm() {
     let temp = TempDir::new("camera-content");
     let tool = proof_dir(&temp);
@@ -390,6 +610,8 @@ fn host_camera_moves_proof_content_without_entering_vm() {
     let state = State::with_paths(paths.clone());
     let mut rt = runtime(state, 960.0, 640.0);
     rt.frame(0.0);
+    let element_id = assert_single_proof_element(&rt.state, "Milestone 1", "#4ade80", 4.0, 0);
+    assert_proof_view_layout(&rt, element_id);
 
     // World -> screen transform matches camera math for world-pinned proof children.
     assert_rect_close(
@@ -499,6 +721,11 @@ fn host_camera_moves_proof_content_without_entering_vm() {
         0.5,
         "press width scales with zoom",
     );
+    assert_rect_close(
+        presented(&rt, &generated_node_key(element_id)),
+        presented(&rt, CONTENT_KEY),
+        0.5,
+    );
     assert_eq!(
         rt.state.content().unwrap().vm_calls(),
         calls_before,
@@ -602,6 +829,11 @@ fn host_camera_moves_proof_content_without_entering_vm() {
     assert_rect_close(
         presented(&rt, "proof.press"),
         expected_screen_rect(&rt, PRESS_WORLD),
+        0.5,
+    );
+    assert_rect_close(
+        presented(&rt, &generated_node_key(element_id)),
+        presented(&rt, CONTENT_KEY),
         0.5,
     );
     assert_eq!(
@@ -961,6 +1193,7 @@ fn proof_config_changes_label_accent_loop_without_reload() {
     rt.frame(0.0);
     click_press(&mut rt);
     assert!(element_text(&rt, "proof.label").contains("presses 1"));
+    assert_single_proof_element(&rt.state, "Milestone 1", "#4ade80", 4.0, 1);
     assert_eq!(element(&rt, "proof.spinner").fill, color_hex("#4ade80"));
 
     // Spin period 4s: phase advances 1/4 cycle per second.
@@ -987,12 +1220,14 @@ fn proof_config_changes_label_accent_loop_without_reload() {
         label.contains("presses 1"),
         "press count preserved: {label}"
     );
+    assert_eq!(label, "Second \u{00b7} presses 1");
     assert_eq!(element(&rt, "proof.spinner").fill, color_hex("#f472b6"));
     assert_eq!(
         element(&rt, "proof.card").border_color,
         Some(color_hex("#f472b6"))
     );
     assert_eq!(element(&rt, "proof.press").fill, color_hex("#f472b6"));
+    assert_single_proof_element(&rt.state, "Second", "#f472b6", 2.0, 1);
     assert_eq!(rt.state.content().unwrap().reload_count(), 0);
     assert_eq!(rt.state.content().unwrap().metrics().reloads, 0);
     assert_eq!(log_count(&rt, "proof:enter"), 1);
@@ -1048,11 +1283,13 @@ fn proof_config_changes_label_accent_loop_without_reload() {
     assert!(label.contains("Recovered"), "recovered label: {label}");
     assert!(label.contains("presses 1"));
     assert_eq!(element(&rt, "proof.spinner").fill, color_hex("#a78bfa"));
+    assert_single_proof_element(&rt.state, "Recovered", "#a78bfa", 1.0, 1);
     assert_eq!(rt.state.content().unwrap().reload_count(), 0);
     assert_eq!(log_count(&rt, "proof:enter"), 1);
     assert_eq!(log_count(&rt, "proof:ready"), 1);
     click_press(&mut rt);
     assert!(element_text(&rt, "proof.label").contains("presses 2"));
+    assert_single_proof_element(&rt.state, "Recovered", "#a78bfa", 1.0, 2);
 }
 
 #[test]
@@ -1068,6 +1305,8 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
     click_press(&mut rt);
     click_press(&mut rt);
     assert!(element_text(&rt, "proof.label").contains("presses 2"));
+    let old_element_id = assert_single_proof_element(&rt.state, "Hot", "#4ade80", 4.0, 2);
+    let content_id = rt.state.root_scene.content_id().expect("content node");
 
     // Change camera, then reload; camera and persisted view stay put.
     rt.wheel_event(WheelEvent::new(0.0, -40.0).at(480.0, 320.0));
@@ -1100,6 +1339,17 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
         element_text(&rt, "proof.label").contains("presses 2"),
         "hot state must carry press count: {}",
         element_text(&rt, "proof.label")
+    );
+    let new_element_id = assert_single_proof_element(&rt.state, "Hot", "#4ade80", 4.0, 2);
+    assert_ne!(new_element_id, old_element_id);
+    assert!(
+        rt.state.root_scene.node(old_element_id).is_none(),
+        "successful reload removes the old-generation Element"
+    );
+    assert_eq!(
+        rt.state.root_scene.parent(new_element_id),
+        Some(content_id),
+        "new-generation Element reattaches under the same Content node"
     );
     assert_eq!(
         rt.state.camera.view_transform(),
@@ -1146,9 +1396,15 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
         "bad snapshot must not retry/log repeatedly"
     );
     assert_eq!(rt.state.content().unwrap().reload_count(), 1);
-    // The old VM is still live and clickable during the failed state.
+    // The old VM and its Element stay live and clickable during the failed state.
+    let live_after_failure = assert_single_proof_element(&rt.state, "Hot", "#4ade80", 4.0, 2);
+    assert_eq!(live_after_failure, new_element_id);
     click_press(&mut rt);
     assert!(element_text(&rt, "proof.label").contains("presses 3"));
+    assert_eq!(
+        assert_single_proof_element(&rt.state, "Hot", "#4ade80", 4.0, 3),
+        new_element_id
+    );
 
     // Fixing the file reloads and carries the latest hot state (3 presses).
     replace_press_text(&tool, "Fixed", &base_source);
@@ -1167,6 +1423,12 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
         "hot state carried from old VM: {}",
         element_text(&rt, "proof.label")
     );
+    let fixed_element_id = assert_single_proof_element(&rt.state, "Hot", "#4ade80", 4.0, 3);
+    assert_ne!(fixed_element_id, new_element_id);
+    assert!(
+        rt.state.root_scene.node(new_element_id).is_none(),
+        "failed-generation Element removed after recovery reload"
+    );
     assert_eq!(log_count(&rt, "proof:enter"), 3);
     assert_eq!(log_count(&rt, "proof:ready"), 3);
     assert_eq!(log_count(&rt, "proof:exit"), 0);
@@ -1174,6 +1436,10 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
 
     rt.state.unmount_content();
     assert_eq!(log_count(&rt, "proof:exit"), 1);
+    assert!(
+        element_nodes(&rt.state).is_empty(),
+        "unmount must remove the content-owned Element"
+    );
 }
 
 #[test]
@@ -1213,6 +1479,10 @@ fn initial_compile_failure_shows_error_card_and_recovers() {
         rt.elements().iter().any(|e| e.text.is_some()),
         "error card should render text"
     );
+    assert!(
+        element_nodes(&rt.state).is_empty(),
+        "failed initial start runs no enter() and attaches no Element"
+    );
     assert_eq!(log_count(&rt, "proof:enter"), 0);
     assert_eq!(log_count(&rt, "proof:ready"), 0);
 
@@ -1228,6 +1498,7 @@ fn initial_compile_failure_shows_error_card_and_recovers() {
     assert_eq!(log_count(&rt, "proof:ready"), 1);
     assert_eq!(log_count(&rt, "proof:exit"), 0);
     assert!(element_text(&rt, "proof.label").contains("Recovery"));
+    assert_single_proof_element(&rt.state, "Recovery", "#4ade80", 4.0, 0);
 }
 
 #[test]

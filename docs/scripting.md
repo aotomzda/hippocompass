@@ -96,30 +96,37 @@ Invoked synchronously once per raw ordered input event (currently `wheel`) when 
 
 ## Proof contract (`scripts/proof/init.js`)
 
-The proof content requires `@rune/ui`, `@app/camera`, and `@app/config` (it does not require `@app/nodes`/`@app/tools`), and exports `render`, optional lifecycle hooks `enter`/`ready`/`exit`, hot-state hooks `saveHotState`/`loadHotState`, and test/helper queries `cameraInfo()` (returns `camera.get()`) and `configInfo()` (returns `config.get()`).
+The proof content requires `@rune/ui`, `@app/camera`, `@app/config`, and content-only `@app/nodes`, and exports `render`, the Element render export `renderProof`, optional lifecycle hooks `enter`/`ready`/`exit`, hot-state hooks `saveHotState`/`loadHotState`, and test/helper queries `cameraInfo()` (returns `camera.get()`) and `configInfo()` (returns `config.get()`).
+
+The whole proof visual is one content-owned `Element` node attached under the mounted `Content` node (the `nodes.list()` node with kind `"content"`): `enter()` calls `nodes.attachElement(content.id, "renderProof", { label, accent, spinSeconds, presses })` and keeps the returned element id in module state. Top-level code does not attach (the `Content` node is not attached yet); reload and error-card recovery reattach the Element in the next `enter()`. The host generates the Element key (`editor.node.{id}`) and its snapshot state is `{ ownerContent, export: "renderProof", props }`. The `Content` node's own `render(view)` stays exported and returns an empty healthy `@rune/ui` root (`ui.box({ w: 1, h: 1 }, [])`, no key), so the host keeps the `editor.content` wrapper and `js:content:render` surface while the visual comes only from the Element's memoized `renderProof(view, props)` export.
+
+`renderProof(view, props)` returns the world-space `@rune/ui` tree: a `1 x 1` root wrapper containing `proof.world` (`1 x 1`), `proof.card`, `proof.spinner`, `proof.press`, and `proof.label`, driven by `props`:
 
 World-space rendered keys (all positioned in world coordinates under the host camera transform):
 
 - `proof.world`: `1 x 1` root wrapper.
 - `proof.card`: `340 x 132` card at world pin `(-170, -48)`, radius 16, dark fill `#0f172a`, border in the configured accent.
 - `proof.spinner`: `56 x 56` accent tile at world pin `(-132, 10)` with Rune's native `loop: "spin:" + spinSeconds` animation (no script timer).
-- `proof.press`: `140 x 56` accent button at world pin `(-48, 10)`, role `button`, label `"Press proof"`, centered text `"Press"`. `onPress` increments script-state `presses`.
+- `proof.press`: `140 x 56` accent button at world pin `(-48, 10)`, role `button`, label `"Press proof"`, centered text `"Press"`. `onPress` increments module-state `presses` and syncs the Element props through `nodes.setElement` while the element exists.
 - `proof.label`: text at world pin `(-132, -30)`, width 280, showing `"${label} · presses ${presses}"`.
+
+`renderProof` reads accent, spin period, label, and press count from `props`, so world pins, sizes, keys, roles, labels, and Rune's native spin loop are unchanged; world placement uses the canonical layer transform, so screen rects and hit-testing are unchanged.
 
 The proof has no `proof.surface` or `proof.menu`: the host owns global input gestures and renders the hold-left menu as `editor.menu`/`editor.menu.item1`/`editor.menu.item2` when opened. A quick click on the proof button still increments `presses`; a stationary mouse hold over the proof button opens the host menu and suppresses that held proof press.
 
 Config usage inside the proof:
 
-- Reads `config.get()` and sanitizes with defaults `label = "Hippocompass"`, `accent = "#4ade80"`, `spinSeconds = 4`.
+- Reads `config.get()` at top-level and in `enter()` and sanitizes with defaults `label = "Hippocompass"`, `accent = "#4ade80"`, `spinSeconds = 4`.
 - `proof.label` must be a non-empty string; it is truncated to 80 characters.
 - `proof.accent` must be a 7- or 9-character hex color (`#RRGGBB` or `#RRGGBBAA`).
 - `proof.spinSeconds` must be a finite positive number; it is clamped to `0.25..=60`.
-- Subscribes with `config.changed.Connect((next) => { settings = sanitize(next); })` and also re-reads `config.get()` during `render`. A valid config change updates label, accent (spinner, card border, press button), and spin period without a script reload, preserving the press count.
+- Subscribes with `config.changed.Connect((next) => { settings = sanitize(next); syncElement(); })`, where `syncElement()` calls `nodes.setElement(elementId, { props: { label, accent, spinSeconds, presses } })` while the element exists. A valid config change updates label, accent (spinner, card border, press button), and spin period without a script reload, preserving the press count.
 
 Lifecycle and hot state in the proof:
 
-- `enter()` logs `proof:enter`, `ready()` logs `proof:ready`, `exit()` logs `proof:exit`.
-- `saveHotState()` returns `{ presses }`; `loadHotState(saved)` restores `presses` only when `saved.presses` is a finite number `>= 0` (floored). On reload the press count survives; on fresh mount it starts at 0. Explicit unmount/shutdown logs `proof:exit` once.
+- `enter()` logs `proof:enter`, refreshes sanitized settings, and attaches the Element under the `Content` node; if the content node is unexpectedly missing it leaves the element id null without throwing. `ready()` logs `proof:ready`, `exit()` logs `proof:exit`.
+- `saveHotState()` returns `{ presses }`; `loadHotState(saved)` restores `presses` only when `saved.presses` is a finite number `>= 0` (floored) before `enter()` attaches the Element. On reload the press count survives; on fresh mount it starts at 0.
+- A successful reload or error-card recovery removes the old-generation Element and the next `enter()` attaches one new-generation Element (new node id/key) with the current props; a failed reload keeps the last-good Element live; a failed initial start runs no `enter()` so no Element exists and the error card remains; explicit unmount/shutdown/detach removes the owned Element before content `exit`, which logs `proof:exit` once.
 
 ## Node and tool capabilities (content only)
 
@@ -259,4 +266,4 @@ See [architecture.md](architecture.md) for the Viewport/Camera boundary, canonic
 - No ambient OS, filesystem, network, or process host APIs are exposed. Mounted content units receive `@app/camera`, `@app/config`, and content-only `@app/nodes`/`@app/tools` (alongside Rune's built-in `@rune/ui` and JS/timer/console environment); input hook units receive only `@app/camera` and `@app/config` with UI nodes disabled (`with_ui(false)`), never receive `@app/nodes`/`@app/tools`, and `@app/input` is retired. Local content source/config files, the tool source directory, the optional hooks root, and node state changes are accessed by the host from explicitly configured paths or narrow capabilities, not via a script filesystem API.
 - Rune's default script limits apply and are not overridden by the host: **250 ms per-entry CPU/watchdog slice** and **64 MiB reachable heap limit** (plus Rune's default per-poll work budget).
 - Not implemented / deferred: 3D nodes/navigation/tools; node/tool catalog, additional node kinds beyond the generic `Element`, or extra tools; arbitrary script node mutation or general node serialize/undo; pause/resume and fixed-step control; multiple content nodes/children worlds; `Script::watch` watchers and VM snapshot/pause; live coding-agent wiring or no-reload live execution of agent-authored UI; tool selection UI/shortcut system/custom or scripted menu items (native tools/menu labels/items are fixed); scripted long-press dispatch while native `hold-menu` is inactive; separate gameplay/runtime input layer; input hook points beyond `wheel`; time-windowed scripted tool diagnostics (lifetime dedup per tool+message, cleared after a successful call); auto-pruning selection/focus on general host node detach (only content generation cleanup prunes missing refs); broader controller parent commands beyond the narrow `Background`/`Grid` set; idempotent controller commands return `false` changed flag.
-- Not exposed or relied on in the M1/M2 host/script contract: `onWheel` script props, `paintOrder`, portals, live transforms, and 3D. The proof stays within plain `@rune/ui` world-space primitives, `@app/camera`, and `@app/config`; hook units stay within `@app/camera` and `@app/config`; content-only `@app/nodes`/`@app/tools` are narrow capability modules.
+- Not exposed or relied on in the M1/M2 host/script contract: `onWheel` script props, `paintOrder`, portals, live transforms, and 3D. The proof stays within plain `@rune/ui` world-space primitives, `@app/camera`, `@app/config`, and content-only `@app/nodes` for its Element node; hook units stay within `@app/camera` and `@app/config`; content-only `@app/nodes`/`@app/tools` are narrow capability modules.
