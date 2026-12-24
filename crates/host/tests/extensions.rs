@@ -29,7 +29,10 @@ fn default_element_state(owner_content: NodeId, export: String, props: Value) ->
         },
         groups: Vec::new(),
         script: None,
-        runtime: ElementRuntimeState::default(),
+        runtime: ElementRuntimeState {
+            visible: false,
+            ..ElementRuntimeState::default()
+        },
     }
 }
 
@@ -1135,7 +1138,7 @@ fn element_capability_ops_rendering_world_space_and_memoization() {
             "pause": {"mode": "off", "timeoutMs": 0.0, "manual": "none"},
             "groups": [],
             "runtime": {
-                "visible": true,
+                "visible": false,
                 "renderCulled": false,
                 "logicPaused": false,
                 "backgroundWake": false,
@@ -2119,7 +2122,10 @@ fn element_state_options_validation_snapshots_and_set_element_revisions() {
             pause: ElementPause::default(),
             groups: Vec::new(),
             script: None,
-            runtime: ElementRuntimeState::default(),
+            runtime: ElementRuntimeState {
+                visible: false,
+                ..ElementRuntimeState::default()
+            },
         }
     );
     let scripted_snap = scene.node(scripted).expect("scripted snapshot");
@@ -2369,7 +2375,7 @@ fn element_visibility_timeouts_culling_and_manual_group_pause_ops() {
     assert_eq!(
         element_runtime(&rt.state, no_bounds),
         ElementRuntimeState {
-            visible: true,
+            visible: false,
             render_culled: false,
             logic_paused: false,
             background_wake: false,
@@ -3338,4 +3344,361 @@ fn scripted_node_vm_paused_lifecycle_defers_exports_and_skips_exit_on_paused_det
     assert_eq!(query_with_id(&rt.state, "remove", second), json!(true));
     assert_eq!(log_count(&rt.state, "node-card-enter"), 1);
     assert_eq!(log_count(&rt.state, "node-card-exit"), 0);
+}
+
+const UNBOUNDED_CHILD_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+let ids = {};
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderPlain(view, props) {
+    console.log("plain-render:" + ((props && props.tag) || "?"));
+    return ui.box({ w: 2, h: 2 });
+  },
+  attachAll() {
+    const bg = nodes.list().nodes.find((n) => n.kind === "background");
+    ids.parent = nodes.attachElement(bg.id, "renderPlain", { tag: "parent" }, {
+      bounds: { x: 6000, y: 6000, width: 10, height: 10 },
+      pause: { mode: "full", timeoutMs: 0 },
+    });
+    ids.child = nodes.attachElement(ids.parent, "renderPlain", { tag: "child" });
+    ids.childRender = nodes.attachElement(ids.parent, "renderPlain", { tag: "childRender" }, {
+      pause: { mode: "render", timeoutMs: 0 },
+    });
+    return ids;
+  },
+};
+"##;
+
+#[test]
+fn unbounded_child_does_not_pin_offscreen_parent_auto_pause() {
+    let temp = TempDir::new("ext-unbounded-child");
+    let tool = temp.path().join("tool");
+    write_content(&tool, UNBOUNDED_CHILD_SCRIPT);
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let scene = state.root_scene.clone();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let ids = query_json(&rt.state, "attachAll");
+    let parent = NodeId(ids["parent"].as_u64().unwrap());
+    let child = NodeId(ids["child"].as_u64().unwrap());
+    let child_render = NodeId(ids["childRender"].as_u64().unwrap());
+
+    // Known subtree visibility is false for the off-screen bounded parent even though its
+    // unbounded children are present (unbounded means unknown, not known-visible).
+    assert_eq!(
+        element_runtime(&rt.state, parent),
+        ElementRuntimeState {
+            visible: false,
+            render_culled: true,
+            logic_paused: true,
+            background_wake: false,
+            effective_mode: PauseMode::Full,
+        }
+    );
+    assert_eq!(
+        element_runtime(&rt.state, child),
+        ElementRuntimeState {
+            visible: false,
+            render_culled: true,
+            logic_paused: true,
+            background_wake: false,
+            effective_mode: PauseMode::Full,
+        }
+    );
+    assert_eq!(
+        element_runtime(&rt.state, child_render),
+        ElementRuntimeState {
+            visible: false,
+            render_culled: true,
+            logic_paused: true,
+            background_wake: false,
+            effective_mode: PauseMode::Full,
+        }
+    );
+    let rendered: Vec<NodeId> = scene
+        .borrow()
+        .render_nodes()
+        .into_iter()
+        .filter_map(|node| match node {
+            hippocompass_host::scene::RenderNode::Element { id, .. } => Some(id),
+            _ => None,
+        })
+        .collect();
+    for id in [parent, child, child_render] {
+        assert!(!rendered.contains(&id), "{id:?} must be culled: {rendered:?}");
+    }
+    let before = rt.state.logs().len();
+    rt.frame(1.0 / 60.0);
+    let new_logs: Vec<String> = rt.state.logs()[before..].to_vec();
+    for tag in ["parent", "child", "childRender"] {
+        assert!(
+            !new_logs.iter().any(|line| line.contains(&format!("plain-render:{tag}"))),
+            "{tag} must not render while culled: {new_logs:?}"
+        );
+    }
+}
+
+const ELEMENT_POLL_WAKE_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+nodes.events.Connect((ev) => {
+  if (ev.phase === "poll" && ev.snapshot && ev.snapshot.state && ev.snapshot.state.kind === "element") {
+    console.log("element-poll:" + ev.controller + ":" + ev.snapshot.state.runtime.backgroundWake + ":" + ev.snapshot.state.runtime.logicPaused);
+  }
+});
+let ids = {};
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderPlain(view, props) { return ui.box({ w: 2, h: 2 }); },
+  attachAll() {
+    const bg = nodes.list().nodes.find((n) => n.kind === "background");
+    ids.windowed = nodes.attachElement(bg.id, "renderPlain", {}, {
+      bounds: { x: 6000, y: 6000, width: 10, height: 10 },
+      pause: { mode: "full", timeoutMs: 500 },
+    });
+    ids.immediate = nodes.attachElement(bg.id, "renderPlain", {}, {
+      bounds: { x: 7000, y: 7000, width: 10, height: 10 },
+      pause: { mode: "full", timeoutMs: 0 },
+    });
+    return ids;
+  },
+  wake(id) { return nodes.wakeElement(id); },
+  snapshot(id) { return nodes.get(id); },
+};
+"##;
+
+fn element_poll_count(state: &State, id: NodeId) -> usize {
+    state
+        .logs()
+        .iter()
+        .filter(|line| line.contains(&format!("element-poll:{}:", id.0)))
+        .count()
+}
+
+fn element_runtime_json(state: &State, id: NodeId) -> Value {
+    let snapshot = state.root_scene.node(id).expect("element snapshot");
+    snapshot.state.to_json()["runtime"].clone()
+}
+
+#[test]
+fn non_scripted_element_background_wake_delivers_poll_events_and_honors_window() {
+    let temp = TempDir::new("ext-element-poll-wake");
+    let tool = temp.path().join("tool");
+    write_content(&tool, ELEMENT_POLL_WAKE_SCRIPT);
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let mut state = State::with_paths(paths);
+    let ids = query_json(&state, "attachAll");
+    let windowed = NodeId(ids["windowed"].as_u64().unwrap());
+    let immediate = NodeId(ids["immediate"].as_u64().unwrap());
+    let mut tx = rune::Tx::default();
+    let _ = poll(&mut state, 0.0, &mut tx);
+    let _ = poll(&mut state, 0.6, &mut tx);
+    assert_eq!(
+        element_runtime_json(&state, windowed)["logicPaused"],
+        json!(true)
+    );
+    assert_eq!(
+        element_runtime_json(&state, immediate)["logicPaused"],
+        json!(true)
+    );
+    let windowed_base = element_poll_count(&state, windowed);
+    let immediate_base = element_poll_count(&state, immediate);
+
+    // Wake a full-paused non-scripted Element: the next poll must deliver its poll event while
+    // logic-awake, and the timeout window keeps it awake across frames.
+    assert_eq!(
+        query_data(&state, "wake", vec![Data::Integer(windowed.0 as i64)]).to_json(),
+        json!(true)
+    );
+    assert_eq!(
+        element_runtime_json(&state, windowed)["backgroundWake"],
+        json!(true)
+    );
+    assert_eq!(
+        element_runtime_json(&state, windowed)["logicPaused"],
+        json!(false)
+    );
+    let _ = poll(&mut state, 0.7, &mut tx);
+    assert_eq!(element_poll_count(&state, windowed), windowed_base + 1);
+    assert!(
+        state
+            .logs()
+            .iter()
+            .any(|line| line.contains(&format!("element-poll:{}:true:false", windowed.0)))
+    );
+    assert_eq!(
+        element_runtime_json(&state, windowed)["backgroundWake"],
+        json!(true),
+        "window not elapsed keeps the wake origin awake"
+    );
+    let _ = poll(&mut state, 0.8, &mut tx);
+    assert_eq!(element_poll_count(&state, windowed), windowed_base + 2);
+    assert_eq!(
+        element_runtime_json(&state, windowed)["logicPaused"],
+        json!(false)
+    );
+    // At 1.2s the 500ms window from wake (0.6s) elapsed: one final poll event delivers, then
+    // the Element re-quiesces to full logic pause.
+    let _ = poll(&mut state, 1.2, &mut tx);
+    assert_eq!(element_poll_count(&state, windowed), windowed_base + 3);
+    assert_eq!(
+        element_runtime_json(&state, windowed)["backgroundWake"],
+        json!(false)
+    );
+    assert_eq!(
+        element_runtime_json(&state, windowed)["logicPaused"],
+        json!(true)
+    );
+    let _ = poll(&mut state, 1.4, &mut tx);
+    assert_eq!(element_poll_count(&state, windowed), windowed_base + 3);
+
+    // timeoutMs 0 still delivers one poll event before re-quiescing.
+    assert_eq!(
+        query_data(&state, "wake", vec![Data::Integer(immediate.0 as i64)]).to_json(),
+        json!(true)
+    );
+    let _ = poll(&mut state, 1.5, &mut tx);
+    assert_eq!(element_poll_count(&state, immediate), immediate_base + 1);
+    assert!(
+        state
+            .logs()
+            .iter()
+            .any(|line| line.contains(&format!("element-poll:{}:true:false", immediate.0)))
+    );
+    assert_eq!(
+        element_runtime_json(&state, immediate)["backgroundWake"],
+        json!(false)
+    );
+    assert_eq!(
+        element_runtime_json(&state, immediate)["logicPaused"],
+        json!(true)
+    );
+    let _ = poll(&mut state, 1.6, &mut tx);
+    assert_eq!(element_poll_count(&state, immediate), immediate_base + 1);
+}
+
+const ANCESTOR_WAKE_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+let ids = {};
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderPlain(view, props) { return ui.box({ w: 2, h: 2 }); },
+  attachA() {
+    const bg = nodes.list().nodes.find((n) => n.kind === "background");
+    ids.parentA = nodes.attachElement(bg.id, "renderPlain", {}, {
+      bounds: { x: -20, y: -20, width: 40, height: 40 },
+      pause: { manual: "full" },
+    });
+    ids.childA = nodes.attachElement(ids.parentA, "renderPlain", {}, {
+      script: "node_onetime.js",
+      bounds: { x: -10, y: -10, width: 20, height: 20 },
+    });
+    return { parent: ids.parentA, child: ids.childA };
+  },
+  attachB() {
+    const bg = nodes.list().nodes.find((n) => n.kind === "background");
+    ids.parentB = nodes.attachElement(bg.id, "renderPlain", {}, {
+      bounds: { x: -20, y: -20, width: 40, height: 40 },
+      pause: { manual: "full", timeoutMs: 50 },
+    });
+    ids.childB = nodes.attachElement(ids.parentB, "renderPlain", {}, {
+      script: "node_onetime.js",
+      bounds: { x: -10, y: -10, width: 20, height: 20 },
+    });
+    return { parent: ids.parentB, child: ids.childB };
+  },
+  wake(id) { return nodes.wakeElement(id); },
+};
+"##;
+
+#[test]
+fn ancestor_background_wake_stays_until_scripted_descendant_pending_work_or_window() {
+    let temp = TempDir::new("ext-ancestor-wake");
+    let tool = temp.path().join("tool");
+    write_content_with_fixture(&tool, ANCESTOR_WAKE_SCRIPT, Some("node_onetime.js"), Some(NODE_ONETIME_SOURCE));
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let mut state = State::with_paths(paths);
+    let mut tx = rune::Tx::default();
+    let ids_a = query_json(&state, "attachA");
+    let parent_a = NodeId(ids_a["parent"].as_u64().unwrap());
+    let child_a = NodeId(ids_a["child"].as_u64().unwrap());
+    assert_eq!(
+        element_runtime_json(&state, parent_a)["logicPaused"],
+        json!(true)
+    );
+    assert_eq!(
+        element_runtime_json(&state, child_a)["logicPaused"],
+        json!(true)
+    );
+    assert_eq!(
+        query_data(&state, "wake", vec![Data::Integer(parent_a.0 as i64)]).to_json(),
+        json!(true)
+    );
+    assert_eq!(
+        element_runtime_json(&state, child_a)["backgroundWake"],
+        json!(true)
+    );
+    assert_eq!(
+        element_runtime_json(&state, child_a)["logicPaused"],
+        json!(false)
+    );
+    // Parent has no timeout window: it must stay awake until the descendant scripted VM's
+    // pending timer has fired.
+    let _ = poll(&mut state, 0.05, &mut tx);
+    assert_eq!(log_count(&state, "node-onetime-fire"), 0);
+    assert_eq!(
+        element_runtime_json(&state, parent_a)["backgroundWake"],
+        json!(true)
+    );
+    assert_eq!(
+        element_runtime_json(&state, child_a)["logicPaused"],
+        json!(false)
+    );
+    let _ = poll(&mut state, 0.15, &mut tx);
+    assert_eq!(log_count(&state, "node-onetime-fire"), 1);
+    assert_eq!(
+        element_runtime_json(&state, parent_a)["backgroundWake"],
+        json!(false)
+    );
+    assert_eq!(
+        element_runtime_json(&state, parent_a)["logicPaused"],
+        json!(true)
+    );
+    assert_eq!(
+        element_runtime_json(&state, child_a)["logicPaused"],
+        json!(true)
+    );
+
+    // Parent with a 50ms wake window: wake at 0.15; at 0.21 the window elapsed and the parent
+    // re-quiesces before the descendant timer (virtual 0.1, polled at 0.27) can fire.
+    let ids_b = query_json(&state, "attachB");
+    let parent_b = NodeId(ids_b["parent"].as_u64().unwrap());
+    let child_b = NodeId(ids_b["child"].as_u64().unwrap());
+    assert_eq!(
+        query_data(&state, "wake", vec![Data::Integer(parent_b.0 as i64)]).to_json(),
+        json!(true)
+    );
+    let _ = poll(&mut state, 0.21, &mut tx);
+    assert_eq!(log_count(&state, "node-onetime-fire"), 1);
+    assert_eq!(
+        element_runtime_json(&state, parent_b)["backgroundWake"],
+        json!(false)
+    );
+    assert_eq!(
+        element_runtime_json(&state, parent_b)["logicPaused"],
+        json!(true)
+    );
+    assert_eq!(
+        element_runtime_json(&state, child_b)["logicPaused"],
+        json!(true)
+    );
+    let _ = poll(&mut state, 0.35, &mut tx);
+    assert_eq!(log_count(&state, "node-onetime-fire"), 1);
 }

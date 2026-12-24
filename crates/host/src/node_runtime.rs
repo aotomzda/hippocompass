@@ -43,6 +43,8 @@ struct PauseRuntime {
     wake_suppressed: bool,
     effective_wake_since: Option<f64>,
     foreground_wake: bool,
+    wake_poll_served: bool,
+    last_logic_paused: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -180,6 +182,8 @@ pub(crate) struct NodeRuntime {
     pause: RefCell<HashMap<NodeId, PauseRuntime>>,
     vms: RefCell<HashMap<NodeId, Rc<NodeVm>>>,
     creating: RefCell<HashSet<NodeId>>,
+    last_preorder: RefCell<Vec<NodeId>>,
+    tick_awake: RefCell<HashSet<NodeId>>,
 }
 
 impl NodeRuntime {
@@ -203,6 +207,8 @@ impl NodeRuntime {
             pause: RefCell::new(HashMap::new()),
             vms: RefCell::new(HashMap::new()),
             creating: RefCell::new(HashSet::new()),
+            last_preorder: RefCell::new(Vec::new()),
+            tick_awake: RefCell::new(HashSet::new()),
         })
     }
 
@@ -241,15 +247,37 @@ impl NodeRuntime {
             })
             .map(|node| node.id)
             .collect();
-        let stale: Vec<Rc<NodeVm>> = self
+        let preorder = self.last_preorder.borrow().clone();
+        let positions: HashMap<NodeId, usize> = preorder
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (*id, index))
+            .collect();
+        let mut stale: Vec<(NodeId, Rc<NodeVm>)> = self
             .vms
             .borrow()
             .iter()
             .filter(|(id, _)| !scripted.contains(id))
-            .map(|(_, vm)| Rc::clone(vm))
+            .map(|(id, vm)| (*id, Rc::clone(vm)))
             .collect();
-        for vm in stale {
-            if vm.vm_entered.get()
+        // Deterministic bottom-up (reverse pre-order) cleanup order; fall back to descending
+        // node ids for entries absent from the last known tree snapshot.
+        stale.sort_by(|(left_id, _), (right_id, _)| {
+            match (positions.get(left_id), positions.get(right_id)) {
+                (Some(left), Some(right)) => right.cmp(left),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => right_id.cmp(left_id),
+            }
+        });
+        for (id, vm) in stale {
+            let paused = self
+                .pause
+                .borrow()
+                .get(&id)
+                .is_some_and(|pr| pr.last_logic_paused);
+            if !paused
+                && vm.vm_entered.get()
                 && vm.script.error().is_none()
                 && !vm.script.is_entered()
             {
@@ -294,16 +322,20 @@ impl NodeRuntime {
         if snapshots.is_empty() {
             return false;
         }
+        *self.last_preorder.borrow_mut() = snapshots.iter().map(|node| node.id).collect();
         let index: HashMap<NodeId, usize> = snapshots
             .iter()
             .enumerate()
             .map(|(i, node)| (node.id, i))
             .collect();
         let visible_rect = self.camera.view_transform().visible_world_rect(0.0);
+        // Known subtree visibility: only Elements with known bounds that intersect the
+        // visible world rect contribute known-visible to ancestors. An unbounded Element is
+        // unknown (it disables its own auto-pause) and never pins ancestors visible.
         let mut subtree_visible = vec![false; snapshots.len()];
         for (i, node) in snapshots.iter().enumerate() {
             if matches!(node.state, NodeStateSnapshot::Element { .. }) {
-                let own_visible = node.bounds.map_or(true, |bounds| {
+                let own_visible = node.bounds.is_some_and(|bounds| {
                     rects_intersect_positive(bounds, visible_rect)
                 });
                 subtree_visible[i] = own_visible;
@@ -345,7 +377,11 @@ impl NodeRuntime {
                 } if *owner_content == self.owner => {
                     let visible = subtree_visible[i];
                     let pr = pause.entry(node.id).or_default();
-                    if visible {
+                    if node.bounds.is_none() {
+                        // Unknown visibility: never auto-paused on its own.
+                        pr.offscreen_since = None;
+                        pr.auto_pause = PauseMode::Off;
+                    } else if visible {
                         pr.offscreen_since = None;
                         pr.auto_pause = PauseMode::Off;
                     } else {
@@ -380,18 +416,23 @@ impl NodeRuntime {
                         pr.background_wake = false;
                         pr.wake_suppressed = false;
                         pr.effective_wake_since = None;
+                        pr.wake_poll_served = false;
                     } else if raw_wake {
                         background_wake = true;
                         if pr.effective_wake_since.is_none() {
                             pr.effective_wake_since = Some(now);
+                            pr.wake_poll_served = false;
                         }
                     } else {
                         pr.effective_wake_since = None;
+                        pr.wake_poll_served = false;
                     }
+                    let logic_paused = effective == PauseMode::Full && !background_wake;
+                    pr.last_logic_paused = logic_paused;
                     let runtime = ElementRuntimeState {
                         visible,
                         render_culled: effective != PauseMode::Off,
-                        logic_paused: effective == PauseMode::Full && !background_wake,
+                        logic_paused,
                         background_wake,
                         effective_mode: effective,
                     };
@@ -644,6 +685,31 @@ impl NodeRuntime {
             changed = true;
         }
 
+        // Remember which background-woken Elements were logic-awake when this frame's
+        // tree-order poll runs; finish_tick only marks a wake origin as poll-served if the
+        // tree poll actually observed it awake.
+        {
+            let mut tick_awake = self.tick_awake.borrow_mut();
+            tick_awake.clear();
+            for node in scene.nodes() {
+                let NodeStateSnapshot::Element {
+                    owner_content,
+                    runtime,
+                    ..
+                } = &node.state
+                else {
+                    continue;
+                };
+                if *owner_content == self.owner
+                    && runtime.effective_mode == PauseMode::Full
+                    && runtime.background_wake
+                    && !runtime.logic_paused
+                {
+                    tick_awake.insert(node.id);
+                }
+            }
+        }
+
         let order = scene.order();
         for id in order {
             let Some(snapshot) = self.snapshot_for_owner(scene, id) else {
@@ -671,57 +737,144 @@ impl NodeRuntime {
             }
         }
 
-        // Background-woken VMs (and non-VM own background-wake nodes) auto re-quiesce after
-        // polling when they have no pending node-VM work or the timeout window elapsed.
-        let mut requiesce: Vec<NodeId> = Vec::new();
-        for snapshot in scene.nodes() {
+        changed
+    }
+
+    /// Finish one host frame after the tree-order poll and event drain: deliver a poll
+    /// opportunity to non-scripted background-woken Elements, then auto re-quiesce wake origins
+    /// when all woken scripted descendants have no pending work or the wake origin's timeout
+    /// window elapsed.
+    pub(crate) fn finish_tick(
+        self: &Rc<Self>,
+        scene: &SceneHandle,
+        cr: &ContentRuntime,
+        now: f64,
+    ) -> bool {
+        self.now.set(now);
+        let snapshots = scene.nodes();
+        if snapshots.is_empty() {
+            return false;
+        }
+        let index: HashMap<NodeId, usize> = snapshots
+            .iter()
+            .enumerate()
+            .map(|(i, node)| (node.id, i))
+            .collect();
+
+        // Wake origins that were logic-awake when this frame's tree-order poll ran have now
+        // had their poll opportunity (non-scripted Elements queued/drained their poll event;
+        // scripted VMs were polled in tick).
+        {
+            let tick_awake = self.tick_awake.borrow();
+            let mut pause = self.pause.borrow_mut();
+            for node in &snapshots {
+                let NodeStateSnapshot::Element {
+                    owner_content,
+                    runtime,
+                    ..
+                } = &node.state
+                else {
+                    continue;
+                };
+                if *owner_content != self.owner
+                    || runtime.effective_mode != PauseMode::Full
+                    || !runtime.background_wake
+                    || runtime.logic_paused
+                    || !tick_awake.contains(&node.id)
+                {
+                    continue;
+                }
+                if let Some(pr) = pause.get_mut(&node.id)
+                    && pr.background_wake
+                {
+                    pr.wake_poll_served = true;
+                }
+            }
+        }
+
+        // Bottom-up accounting of pending scripted node-VM work among woken Elements.
+        let mut subtree_pending = vec![false; snapshots.len()];
+        for (i, node) in snapshots.iter().enumerate() {
             let NodeStateSnapshot::Element {
                 owner_content,
-                pause: config,
                 script,
                 runtime,
                 ..
-            } = &snapshot.state
+            } = &node.state
             else {
                 continue;
             };
             if *owner_content != self.owner
+                || script.is_none()
                 || runtime.effective_mode != PauseMode::Full
                 || !runtime.background_wake
                 || runtime.logic_paused
             {
                 continue;
             }
-            let wake_since = self
-                .pause
-                .borrow()
-                .get(&snapshot.id)
-                .and_then(|pr| pr.effective_wake_since)
-                .unwrap_or(now);
-            let has_window = config.mode != PauseMode::Off || config.timeout_ms > 0.0;
-            let window_elapsed =
-                has_window && now >= wake_since + config.timeout_ms / 1000.0;
-            match (script, self.vm_for(snapshot.id)) {
-                (Some(_), Some(vm)) => {
-                    let no_pending = vm.script.next_deadline().is_none() || !vm.healthy();
-                    if no_pending || window_elapsed {
-                        requiesce.push(snapshot.id);
-                    }
+            if let Some(vm) = self.vm_for(node.id)
+                && vm.healthy()
+                && vm.script.next_deadline().is_some()
+            {
+                subtree_pending[i] = true;
+            }
+        }
+        for i in (0..snapshots.len()).rev() {
+            if subtree_pending[i]
+                && let Some(parent) = snapshots[i].parent
+                && let Some(&parent_index) = index.get(&parent)
+            {
+                subtree_pending[parent_index] = true;
+            }
+        }
+
+        let mut requiesce: Vec<NodeId> = Vec::new();
+        {
+            let pause_map = self.pause.borrow();
+            for (i, node) in snapshots.iter().enumerate() {
+                let NodeStateSnapshot::Element {
+                    owner_content,
+                    pause: config,
+                    script,
+                    runtime,
+                    ..
+                } = &node.state
+                else {
+                    continue;
+                };
+                if *owner_content != self.owner
+                    || runtime.effective_mode != PauseMode::Full
+                    || !runtime.background_wake
+                    || runtime.logic_paused
+                {
+                    continue;
                 }
-                (None, _) => {
-                    let own = self
-                        .pause
-                        .borrow()
-                        .get(&snapshot.id)
-                        .is_some_and(|pr| pr.background_wake);
-                    if own {
-                        requiesce.push(snapshot.id);
-                    }
+                let Some(pr) = pause_map.get(&node.id) else {
+                    continue;
+                };
+                if !pr.background_wake {
+                    // Inherited wake follows its wake origin; it does not re-quiesce alone.
+                    continue;
                 }
-                _ => {
-                    if window_elapsed {
-                        requiesce.push(snapshot.id);
-                    }
+                let wake_since = pr.effective_wake_since.unwrap_or(now);
+                let has_window = config.mode != PauseMode::Off || config.timeout_ms > 0.0;
+                let window_elapsed =
+                    has_window && now >= wake_since + config.timeout_ms / 1000.0;
+                let pending = subtree_pending[i];
+                let keep_wake = if !pr.wake_poll_served {
+                    // Give the wake one tick/poll opportunity before quiescing.
+                    true
+                } else if window_elapsed {
+                    false
+                } else if script.is_some() {
+                    pending
+                } else if has_window {
+                    true
+                } else {
+                    pending
+                };
+                if !keep_wake {
+                    requiesce.push(node.id);
                 }
             }
         }
@@ -733,17 +886,15 @@ impl NodeRuntime {
                         pr.background_wake = false;
                         pr.wake_suppressed = true;
                         pr.effective_wake_since = None;
+                        pr.wake_poll_served = false;
                     }
                 }
             }
-            if self.resolve_runtimes(scene, now) {
-                changed = true;
-            }
-            if self.sync_vms(scene, cr) {
-                changed = true;
-            }
+            let runtime_changed = self.resolve_runtimes(scene, now);
+            let lifecycle_ran = self.sync_vms(scene, cr);
+            return runtime_changed || lifecycle_ran;
         }
-        changed
+        false
     }
 
     pub(crate) fn on_element_enter(self: &Rc<Self>, id: NodeId, cr: &ContentRuntime) {
@@ -839,6 +990,7 @@ impl NodeRuntime {
                 pr.background_wake = false;
                 pr.foreground_wake = false;
                 pr.effective_wake_since = None;
+                pr.wake_poll_served = false;
                 if effective_bg || pr.wake_suppressed {
                     pr.wake_suppressed = true;
                     wake_changed = wake_changed || effective_bg;
@@ -897,6 +1049,7 @@ impl NodeRuntime {
                 if let Some(pr) = pause.get_mut(&node_id) {
                     pr.wake_suppressed = false;
                     pr.effective_wake_since = None;
+                    pr.wake_poll_served = false;
                 }
             }
             let pr = pause.entry(id).or_default();
@@ -904,6 +1057,7 @@ impl NodeRuntime {
             pr.background_wake = false;
             pr.wake_suppressed = false;
             pr.effective_wake_since = None;
+            pr.wake_poll_served = false;
         } else {
             let subtree = scene.subtree_order(id);
             let mut pause = self.pause.borrow_mut();
@@ -911,12 +1065,14 @@ impl NodeRuntime {
                 if let Some(pr) = pause.get_mut(&node_id) {
                     pr.wake_suppressed = false;
                     pr.effective_wake_since = None;
+                    pr.wake_poll_served = false;
                 }
             }
             let pr = pause.entry(id).or_default();
             pr.background_wake = true;
             pr.wake_suppressed = false;
             pr.effective_wake_since = None;
+            pr.wake_poll_served = false;
         }
         if self.resolve_and_sync(scene, cr) {
             changed = true;

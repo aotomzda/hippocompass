@@ -1452,3 +1452,120 @@ module.exports = {
     assert!(scene.content_id().is_some());
     assert!(scene.node(scene.content_id().unwrap()).is_some());
 }
+
+const GEN_NODE_NESTED_SOURCE: &str = include_str!("fixtures/node_nested.js");
+const GEN_NODE_CHILD_SOURCE: &str = include_str!("fixtures/node_child.js");
+
+fn write_content_files(dir: &Path, source: &str, files: &[(&str, &str)]) {
+    fs::create_dir_all(dir).expect("create content dir");
+    fs::write(dir.join("init.js"), source).expect("write init.js");
+    for (name, body) in files {
+        fs::write(dir.join(name), body).unwrap_or_else(|error| panic!("write {name}: {error}"));
+    }
+}
+
+#[test]
+fn failed_initial_paused_scripted_element_skips_exit_and_leaves_no_live_vms() {
+    let temp = TempDir::new("ext-generation-node-paused-initial");
+    let tool = temp.path().join("tool");
+    let script = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const scene = nodes.list();
+const bg = scene.nodes.find((n) => n.kind === "background");
+const card = nodes.attachElement(bg.id, "renderCard", {}, {
+  script: "node_card.js",
+  bounds: { x: -10, y: -10, width: 20, height: 20 },
+});
+const paused = nodes.pauseElement(card);
+console.log("paused-fail:" + JSON.stringify({ card, paused }));
+throw new Error("initial fail after pause");
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderCard(view, props) { return ui.box({ w: 2, h: 2 }); },
+};
+"##;
+    write_content_files(&tool, script, &[("node_card.js", GEN_NODE_CARD_SOURCE)]);
+    let paths = paths_with_tool(&temp, &tool);
+    write_config(&paths.config, "{}\n");
+    let state = State::with_paths(paths);
+    let scene = state.root_scene.clone();
+    let mut rt = runtime(state);
+    assert!(rt.state.content().unwrap().error().is_some());
+    rt.frame(0.0);
+    let info = log_json(&rt.state, "paused-fail:");
+    assert_eq!(info["paused"], json!(true));
+    assert!(gen_element_nodes(&rt.state).is_empty());
+    assert_eq!(gen_log_count(&rt.state, "node-card-enter"), 1);
+    assert_eq!(
+        gen_log_count(&rt.state, "node-card-exit"),
+        0,
+        "paused cleanup skips the VM exit export"
+    );
+    let logs = rt.state.logs().len();
+    let mut tx = rune::Tx::default();
+    let _ = poll(&mut rt.state, 0.1, &mut tx);
+    let _ = poll(&mut rt.state, 0.2, &mut tx);
+    assert_eq!(rt.state.logs().len(), logs, "no live node VM work after failed start");
+    assert!(scene.content_id().is_some());
+}
+
+#[test]
+fn failed_initial_nested_scripted_element_cleanup_exits_bottom_up() {
+    let temp = TempDir::new("ext-generation-node-nested-initial");
+    let tool = temp.path().join("tool");
+    let script = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const scene = nodes.list();
+const bg = scene.nodes.find((n) => n.kind === "background");
+const parent = nodes.attachElement(bg.id, "renderParent", {}, {
+  script: "node_nested.js",
+  bounds: { x: -20, y: -20, width: 40, height: 40 },
+});
+console.log("nested-fail:" + JSON.stringify({ parent }));
+throw new Error("initial nested fail");
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderParent(view, props) { return ui.box({ w: 2, h: 2 }); },
+};
+"##;
+    write_content_files(
+        &tool,
+        script,
+        &[
+            ("node_nested.js", GEN_NODE_NESTED_SOURCE),
+            ("node_child.js", GEN_NODE_CHILD_SOURCE),
+        ],
+    );
+    let paths = paths_with_tool(&temp, &tool);
+    write_config(&paths.config, "{}\n");
+    let state = State::with_paths(paths);
+    let scene = state.root_scene.clone();
+    let mut rt = runtime(state);
+    assert!(rt.state.content().unwrap().error().is_some());
+    rt.frame(0.0);
+    assert!(gen_element_nodes(&rt.state).is_empty());
+    assert_eq!(gen_log_count(&rt.state, "nested-parent-enter"), 1);
+    assert_eq!(gen_log_count(&rt.state, "nested-child-enter"), 1);
+    assert_eq!(gen_log_count(&rt.state, "nested-child-ready"), 1);
+    let logs = rt.state.logs();
+    let child_exit = logs
+        .iter()
+        .position(|line| line.contains("nested-child-exit"))
+        .expect("child exit cleanup");
+    let parent_exit = logs
+        .iter()
+        .position(|line| line.contains("nested-parent-exit"))
+        .expect("parent exit cleanup");
+    assert!(
+        child_exit < parent_exit,
+        "nested stale VM cleanup exits bottom-up: {logs:?}"
+    );
+    let log_len = logs.len();
+    let mut tx = rune::Tx::default();
+    let _ = poll(&mut rt.state, 0.1, &mut tx);
+    let _ = poll(&mut rt.state, 0.2, &mut tx);
+    assert_eq!(rt.state.logs().len(), log_len, "no live nested VMs after failed start");
+    assert!(scene.content_id().is_some());
+}

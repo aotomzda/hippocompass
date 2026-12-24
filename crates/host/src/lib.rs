@@ -327,9 +327,10 @@ impl State {
         let mut changed = self.dirty.replace(false);
 
         // 1. Host-managed node runtime tick: resolve Element visibility/timeouts/effective
-        // pause state, synchronize scripted node VMs, poll awake node VMs with frozen per-node
-        // clocks, and auto re-quiesce background-woken VMs. Runs before tree-order poll so
-        // logic-paused Elements do not queue per-frame poll events.
+        // pause state, synchronize scripted node VMs, and poll awake node VMs with frozen
+        // per-node clocks. Runs before tree-order poll so logic-paused Elements do not queue
+        // per-frame poll events; auto re-quiesce finishes after the poll/event drain below so
+        // background-woken logic (including non-scripted Elements) is visible to the poll.
         if let Some(content) = self.content()
             && content.tick_node_runtime(&self.root_scene, now, tx)
         {
@@ -388,6 +389,15 @@ impl State {
         // with no owner or a stale owner are dropped; no VM entry occurs without listeners.
         // Listener callback changes show up in the camera/scene/tool checks below.
         self.drain_controller_events();
+
+        // 6c. Finish the node runtime frame: non-scripted background-woken Elements have now
+        // had their poll event queued/drained; re-quiesce wake origins after descendant
+        // scripted VMs' pending work completes or the wake window elapses.
+        if let Some(content) = self.content()
+            && content.finish_node_runtime_tick(&self.root_scene, now)
+        {
+            changed = true;
+        }
         let camera_after_events = camera_pose(&self.camera);
         if camera_after_events != self.last_camera.get() {
             self.last_camera.set(camera_after_events);

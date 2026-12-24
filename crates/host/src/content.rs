@@ -265,11 +265,18 @@ impl ContentUnit {
             .resolve_and_sync(scene, &self.runtime);
     }
 
-    /// Per-frame node runtime tick: resolve visibility/timeouts, poll awake node VMs with a
-    /// frozen per-node clock, then auto re-quiesce background-woken VMs.
+    /// Per-frame node runtime tick: resolve visibility/timeouts and poll awake node VMs
+    /// with a frozen per-node clock (auto re-quiesce runs after tree-order poll/event drain).
     pub(crate) fn tick_node_runtime(&self, scene: &SceneHandle, now: f64, tx: &mut Tx) -> bool {
         self.node_runtime
             .tick(scene, &self.runtime, now, tx)
+    }
+
+    /// Finish the node runtime frame after tree-order poll/event drain: mark non-scripted
+    /// wake poll delivery and auto re-quiesce background-woken origins.
+    pub(crate) fn finish_node_runtime_tick(&self, scene: &SceneHandle, now: f64) -> bool {
+        self.node_runtime
+            .finish_tick(scene, &self.runtime, now)
     }
 
     /// Deliver a valid config snapshot to awake scripted node VMs only.
