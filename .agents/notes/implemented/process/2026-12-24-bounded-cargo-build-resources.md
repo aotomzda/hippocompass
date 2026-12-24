@@ -23,7 +23,7 @@ Read-only measurements during an active plain `cargo test -p hippocompass-host` 
 - Load average was ~172–180; I/O PSI reached ~80–88% `some avg10` while memory PSI was ~0, swap stayed unused, and `oom_kill` was 0. The lag came from CPU, thread, and I/O contention and linker memory pressure, not swap/OOM on this host; smaller-RAM machines would be at risk of thrashing.
 - The linked host binary was 989,684,880 bytes (~944 MiB), its rlib was 311,213,624 bytes (~297 MiB), and the lockfile contained 172 packages, all under full debuginfo. `ld.lld` was already the active linker via GCC/Rust defaults; mold is not installed.
 - Rune's own workspace at the pinned revision configures `debug = "line-tables-only"`, `split-debuginfo = "unpacked"`, and `debug = false` for non-workspace dependencies to keep rustc/rust-lld memory and target disk usage lower. Downstream workspaces do not inherit dependency profiles, so Hippocompass never received those settings.
-- `scripts/dev/fast-content-check.py` already runs the prebuilt host without invoking Cargo; the full Cargo gate remains separate. This decision respects the [isolated prebuilt-host harness](../../implemented/testing/2026-12-22-isolated-prebuilt-headless-harness.md) and the [Rune lockstep pin](../../implemented/architecture/2026-12-22-rune-lockstep-pin.md); no existing note conflicts.
+- `scripts/dev/fast-content-check.py` already runs the prebuilt host without invoking Cargo; the full Cargo gate remains separate. This decision respects the [isolated prebuilt-host harness](../../implemented/testing/2026-12-22-isolated-prebuilt-headless-harness.md) and the [Rune lockstep pin](../../implemented/bug-fix/2026-12-25-rune-fork-authoritative-frame-clock.md); no existing note conflicts.
 
 ## Decision
 

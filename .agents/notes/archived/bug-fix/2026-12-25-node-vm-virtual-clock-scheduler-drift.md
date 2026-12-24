@@ -1,5 +1,5 @@
 ---
-status: implemented
+status: archived
 category: bug-fix
 topic: node VM virtual clock scheduler drift
 scope:
@@ -12,7 +12,8 @@ scope:
   - "AGENTS.md"
 decided: 2026-12-25
 supersedes: []
-superseded_by: []
+superseded_by:
+  - ".agents/notes/implemented/bug-fix/2026-12-25-rune-fork-authoritative-frame-clock.md"
 ---
 
 # Mitigate node-VM virtual clock drift against Rune's wall-time scheduler
@@ -60,4 +61,4 @@ A bounded host-only mitigation is implemented in `crates/host/src/node_runtime.r
 - **Cost / trade-off:** host virtual clock becomes host-time-anchored whenever a VM is awake and timerless; the general pending-frozen-timer + newly scheduled timer edge remains unfixed (documented limitation); regression tests require real wall sleeps (bounded) to reproduce the wall-time/scheduler interaction; the robust Rune frame-clock authority remains deferred and the long-term clock seam stays in place until revisited.
 - **Verification:** authoritative target `cargo test -p hippocompass-host` passes 152 tests with `cargo fmt --all -- --check`, `cargo build -p hippocompass-host`, and `git diff --check` clean; real-wall-time regression tests cover the reported flow, Stop-before-pause, pending-timer no-catch-up, and nonzero-host-time creation; regression sensitivity was verified by reverting the re-anchor (tests fail). Docs/changelog are updated factually; proof scripts, Rune pin, and Cargo lock entries are unchanged.
 - **Scope:** host-only mitigation; no Rune repository/dependency/pin changes or PRs, no proof content changes, and no new capabilities/NodeKinds/durable state.
-- **Related notes:** [host-managed node runtime](../../implemented/architecture/2026-12-24-host-managed-node-runtime.md), [host-managed node signals](../../implemented/architecture/2026-12-24-host-managed-node-signals.md), [proof stop/start button](../../implemented/feature/2026-12-25-proof-stop-button.md), [proof stopwatch, background-logic toggle, and time sync](../../implemented/feature/2026-12-25-proof-stopwatch-toggle-sync.md), [Rune lockstep pin](../../implemented/architecture/2026-12-22-rune-lockstep-pin.md).
+- **Related notes:** [host-managed node runtime](../../implemented/architecture/2026-12-24-host-managed-node-runtime.md), [host-managed node signals](../../implemented/architecture/2026-12-24-host-managed-node-signals.md), [proof stop/start button](../../implemented/feature/2026-12-25-proof-stop-button.md), [proof stopwatch, background-logic toggle, and time sync](../../implemented/feature/2026-12-25-proof-stopwatch-toggle-sync.md), [Rune lockstep pin (archived)](../../archived/architecture/2026-12-22-rune-lockstep-pin.md).

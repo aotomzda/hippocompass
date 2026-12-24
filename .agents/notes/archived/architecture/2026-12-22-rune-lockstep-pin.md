@@ -1,5 +1,5 @@
 ---
-status: implemented
+status: archived
 category: architecture
 topic: Rune lockstep dependency pin
 scope:
@@ -8,7 +8,8 @@ scope:
   - "AGENTS.md"
 decided: 2026-12-22
 supersedes: []
-superseded_by: []
+superseded_by:
+  - ".agents/notes/implemented/bug-fix/2026-12-25-rune-fork-authoritative-frame-clock.md"
 ---
 
 # Rune lockstep dependency pin

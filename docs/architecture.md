@@ -4,7 +4,7 @@ This describes the implemented host in `crates/host`, on `exp/thin-host`. It is 
 
 Milestone 2 adds the always-present `RootScene` with default native nodes, the generic host-driven node tree/lifecycle and tree-order rendering, content mounted as a real `Content` node, the host-owned `ToolLayer`/editor session/hold-left menu, content-only `@app/nodes`/`@app/tools`, and per-VM generation transactions for reload/error safety. The Stage 1 host-managed node runtime adds per-scripted-Element node VMs and Element `bounds`/`pause`/`groups`/`script` state with visibility/timeout/manual/group pause, render culling, frozen node-VM timers, uniform wake/re-quiesce, and node-VM generation cleanup; Stage 2 adds host-managed `@app/signals` (`declareSignal`/`connect`/`disconnect`/`emit`, read-only `ports`/`connections`, scoped runtime-only signal declarations/connections, bounded host-mediated FIFO cross-VM delivery, signal-driven uniform wake/re-quiesce, and generation cleanup). The workspace remains 2D only.
 
-This page states current facts; rationale, alternatives, and evidence are linked in decision notes under `.agents/notes/implemented/` (for example [thin native host boundary](../.agents/notes/implemented/architecture/2026-12-22-thin-native-host-boundary.md) and [Rune lockstep pin](../.agents/notes/implemented/architecture/2026-12-22-rune-lockstep-pin.md)).
+This page states current facts; rationale, alternatives, and evidence are linked in decision notes under `.agents/notes/implemented/` (for example [thin native host boundary](../.agents/notes/implemented/architecture/2026-12-22-thin-native-host-boundary.md) and [Rune fork lockstep pin](../.agents/notes/implemented/bug-fix/2026-12-25-rune-fork-authoritative-frame-clock.md)).
 
 ## Ownership boundaries
 
