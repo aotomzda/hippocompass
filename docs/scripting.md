@@ -98,21 +98,26 @@ Invoked synchronously once per raw ordered input event (currently `wheel`) when 
 
 The proof content requires `@rune/ui`, `@app/camera`, `@app/config`, and content-only `@app/nodes`, and exports `render`, the Element render export `renderProof`, optional lifecycle hooks `enter`/`ready`/`exit`, hot-state hooks `saveHotState`/`loadHotState`, and test/helper queries `cameraInfo()` (returns `camera.get()`) and `configInfo()` (returns `config.get()`).
 
-The whole proof visual is one content-owned `Element` node attached under the mounted `Content` node (the `nodes.list()` node with kind `"content"`): `enter()` calls `nodes.attachElement(content.id, "renderProof", { label, accent, spinSeconds, presses })` and keeps the returned element id in module state. Top-level code does not attach (the `Content` node is not attached yet); reload and error-card recovery reattach the Element in the next `enter()`. The host generates the Element key (`editor.node.{id}`) and its snapshot state is `{ ownerContent, export: "renderProof", props }`. The `Content` node's own `render(view)` stays exported and returns an empty healthy `@rune/ui` root (`ui.box({ w: 1, h: 1 }, [])`, no key), so the host keeps the `editor.content` wrapper and `js:content:render` surface while the visual comes only from the Element's memoized `renderProof(view, props)` export.
+The whole proof visual is one content-owned `Element` node attached under the mounted `Content` node (the `nodes.list()` node with kind `"content"`): `enter()` calls `nodes.attachElement(content.id, "renderProof", { label, accent, spinSeconds, presses, copyPresses })` and keeps the returned element id in module state. Top-level code does not attach (the `Content` node is not attached yet); reload and error-card recovery reattach the Element in the next `enter()`. The host generates the Element key (`editor.node.{id}`) and its snapshot state is `{ ownerContent, export: "renderProof", props }`. The `Content` node's own `render(view)` stays exported and returns an empty healthy `@rune/ui` root (`ui.box({ w: 1, h: 1 }, [])`, no key), so the host keeps the `editor.content` wrapper and `js:content:render` surface while the visual comes only from the Element's memoized `renderProof(view, props)` export.
 
-`renderProof(view, props)` returns the world-space `@rune/ui` tree: a `1 x 1` root wrapper containing `proof.world` (`1 x 1`), `proof.card`, `proof.spinner`, `proof.press`, and `proof.label`, driven by `props`:
+`renderProof(view, props)` returns the world-space `@rune/ui` tree: a `1 x 1` root wrapper containing `proof.world` (`1 x 1`) with the original card group (`proof.card`, `proof.spinner`, `proof.press`, `proof.label`) followed by the copy group (`proof.copy.world` containing `proof.copy.card`, `proof.copy.spinner`, `proof.copy.press`, `proof.copy.label`), driven by `props`:
 
 World-space rendered keys (all positioned in world coordinates under the host camera transform):
 
 - `proof.world`: `1 x 1` root wrapper.
 - `proof.card`: `340 x 132` card at world pin `(-170, -48)`, radius 16, dark fill `#0f172a`, border in the configured accent.
 - `proof.spinner`: `56 x 56` accent tile at world pin `(-132, 10)` with Rune's native `loop: "spin:" + spinSeconds` animation (no script timer).
-- `proof.press`: `140 x 56` accent button at world pin `(-48, 10)`, role `button`, label `"Press proof"`, centered text `"Press"`. `onPress` increments module-state `presses` and syncs the Element props through `nodes.setElement` while the element exists.
+- `proof.press`: `140 x 56` accent button at world pin `(-48, 10)`, role `button`, label `"Press proof"`, centered text `"Press"`. `onPress` increments module-state `presses` only and syncs the Element props through `nodes.setElement` while the element exists.
 - `proof.label`: text at world pin `(-132, -30)`, width 280, showing `"${label} · presses ${presses}"`.
+- `proof.copy.world`: `1 x 1` copy group wrapper inside `proof.world`, placed after the original label.
+- `proof.copy.card`: `340 x 132` duplicate card at world pin `(-170, 104)` (+152 world-y, 20 below the original card), radius 16, dark fill `#0f172a`, border in the configured accent.
+- `proof.copy.spinner`: `56 x 56` accent tile at world pin `(-132, 162)`, radius 14, with Rune's native `loop: "spin:" + spinSeconds` animation.
+- `proof.copy.press`: `140 x 56` accent button at world pin `(-48, 162)`, radius 12, role `button`, label `"Press proof"`, centered text `"Press"`. `onPress` increments module-state `copyPresses` only and syncs the Element props through `nodes.setElement` while the element exists.
+- `proof.copy.label`: text at world pin `(-132, 122)`, width 280, showing `"${label} · presses ${copyPresses}"`.
 
-`renderProof` reads accent, spin period, label, and press count from `props`, so world pins, sizes, keys, roles, labels, and Rune's native spin loop are unchanged; world placement uses the canonical layer transform, so screen rects and hit-testing are unchanged.
+`renderProof` reads accent, spin period, label, and both press counts from `props`, so world pins, sizes, keys, roles, labels, radii, fills, and Rune's native spin loop match the declared contract; world placement uses the canonical layer transform, so screen rects and hit-testing are unchanged. Pressing either button leaves the other counter untouched.
 
-The proof has no `proof.surface` or `proof.menu`: the host owns global input gestures and renders the hold-left menu as `editor.menu`/`editor.menu.item1`/`editor.menu.item2` when opened. A quick click on the proof button still increments `presses`; a stationary mouse hold over the proof button opens the host menu and suppresses that held proof press.
+The proof has no `proof.surface` or `proof.menu`: the host owns global input gestures and renders the hold-left menu as `editor.menu`/`editor.menu.item1`/`editor.menu.item2` when opened. A quick click on either proof button increments its own counter (`presses` or `copyPresses`); a stationary mouse hold over the button opens the host menu and suppresses that held proof press.
 
 Config usage inside the proof:
 
@@ -120,12 +125,12 @@ Config usage inside the proof:
 - `proof.label` must be a non-empty string; it is truncated to 80 characters.
 - `proof.accent` must be a 7- or 9-character hex color (`#RRGGBB` or `#RRGGBBAA`).
 - `proof.spinSeconds` must be a finite positive number; it is clamped to `0.25..=60`.
-- Subscribes with `config.changed.Connect((next) => { settings = sanitize(next); syncElement(); })`, where `syncElement()` calls `nodes.setElement(elementId, { props: { label, accent, spinSeconds, presses } })` while the element exists. A valid config change updates label, accent (spinner, card border, press button), and spin period without a script reload, preserving the press count.
+- Subscribes with `config.changed.Connect((next) => { settings = sanitize(next); syncElement(); })`, where `syncElement()` calls `nodes.setElement(elementId, { props: { label, accent, spinSeconds, presses, copyPresses } })` while the element exists. A valid config change updates label, accent (both cards' spinners, card borders, and press buttons), and spin period without a script reload, preserving both press counts.
 
 Lifecycle and hot state in the proof:
 
 - `enter()` logs `proof:enter`, refreshes sanitized settings, and attaches the Element under the `Content` node; if the content node is unexpectedly missing it leaves the element id null without throwing. `ready()` logs `proof:ready`, `exit()` logs `proof:exit`.
-- `saveHotState()` returns `{ presses }`; `loadHotState(saved)` restores `presses` only when `saved.presses` is a finite number `>= 0` (floored) before `enter()` attaches the Element. On reload the press count survives; on fresh mount it starts at 0.
+- `saveHotState()` returns `{ presses, copyPresses }`; `loadHotState(saved)` restores each counter independently only when it is a finite number `>= 0` (floored) before `enter()` attaches the Element. A missing or invalid `copyPresses` (for example from the older single-counter `{ presses }` hot state) leaves `copyPresses` at 0 while `presses` is preserved. On reload both press counts survive; on fresh mount both start at 0.
 - A successful reload or error-card recovery removes the old-generation Element and the next `enter()` attaches one new-generation Element (new node id/key) with the current props; a failed reload keeps the last-good Element live; a failed initial start runs no `enter()` so no Element exists and the error card remains; explicit unmount/shutdown/detach removes the owned Element before content `exit`, which logs `proof:exit` once.
 
 ## Node and tool capabilities (content only)
@@ -231,7 +236,7 @@ Config file behavior:
 
 - Default path: `config.json` at the repository root; override with `HIPPOCOMPASS_CONFIG`. The host does not interpret keys. Keep this file outside the script source directory (a `.json` file inside the tool directory or a hook unit directory is part of that unit's source snapshot and would trigger a script reload).
 - Startup: missing/unreadable/invalid config logs a warning and starts from `{}`; a valid file becomes the initial snapshot.
-- Live scan: `State::poll` scans the file each poll (and arms the 200 ms periodic wake even with no content mounted). Unchanged text is a no-op. A new valid JSON document replaces the snapshot, fires `changed` into mounted content and hook scripts that registered a listener (`Script::fire` returns false without VM entry when nothing listens), and rerenders; the proof updates label/accent/spin loop with **no script reload** and preserves presses. Invalid JSON or an unreadable/deleted file keeps the last good value, logs once per distinct bad text, and fires nothing; the next valid edit recovers. Even with no content or hooks mounted, the config snapshot stays current while the workspace stays native-only. Content listeners may attach controllers/elements or register tools; queued node events drain after the signal.
+- Live scan: `State::poll` scans the file each poll (and arms the 200 ms periodic wake even with no content mounted). Unchanged text is a no-op. A new valid JSON document replaces the snapshot, fires `changed` into mounted content and hook scripts that registered a listener (`Script::fire` returns false without VM entry when nothing listens), and rerenders; the proof updates label/accent/spin loop on both cards with **no script reload** and preserves both press counts. Invalid JSON or an unreadable/deleted file keeps the last good value, logs once per distinct bad text, and fires nothing; the next valid edit recovers. Even with no content or hooks mounted, the config snapshot stays current while the workspace stays native-only. Content listeners may attach controllers/elements or register tools; queued node events drain after the signal.
 
 ## `@app/camera` capability
 

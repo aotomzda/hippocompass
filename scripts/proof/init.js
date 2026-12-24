@@ -19,6 +19,7 @@ const PRESS_WIDTH = 140;
 const PRESS_HEIGHT = 56;
 
 let presses = 0;
+let copyPresses = 0;
 let elementId = null;
 
 function isHexColor(s) {
@@ -64,6 +65,7 @@ function currentProps() {
     accent: settings.accent,
     spinSeconds: settings.spinSeconds,
     presses,
+    copyPresses,
   };
 }
 
@@ -131,6 +133,55 @@ function renderProof(view, props) {
         weight: "semibold",
         color: ink,
       }),
+      ui.box({ key: "proof.copy.world", w: 1, h: 1 }, [
+        ui.box({
+          key: "proof.copy.card",
+          pin: { left: -170, top: 104 },
+          w: 340,
+          h: 132,
+          radius: 16,
+          fill: panel,
+          border: accent,
+          borderWidth: 1,
+        }),
+        ui.box({
+          key: "proof.copy.spinner",
+          pin: { left: -132, top: 162 },
+          w: 56,
+          h: 56,
+          radius: 14,
+          fill: accent,
+          loop: "spin:" + props.spinSeconds,
+        }),
+        ui.box(
+          {
+            key: "proof.copy.press",
+            role: "button",
+            label: "Press proof",
+            pin: { left: PRESS_LEFT, top: 162 },
+            w: PRESS_WIDTH,
+            h: PRESS_HEIGHT,
+            radius: 12,
+            fill: accent,
+            align: "center",
+            justify: "center",
+            onPress() {
+              copyPresses += 1;
+              syncElement();
+            },
+          },
+          [ui.text("Press", { size: 16, weight: "semibold", color: panel })],
+        ),
+        ui.text(props.label + " \u00b7 presses " + props.copyPresses, {
+          key: "proof.copy.label",
+          pin: { left: -132, top: 122 },
+          w: 280,
+          h: 24,
+          size: 17,
+          weight: "semibold",
+          color: ink,
+        }),
+      ]),
     ]),
   ]);
 }
@@ -155,7 +206,7 @@ function exit() {
 }
 
 function saveHotState() {
-  return { presses };
+  return { presses, copyPresses };
 }
 
 function loadHotState(saved) {
@@ -163,6 +214,10 @@ function loadHotState(saved) {
     const count = saved.presses;
     if (typeof count === "number" && isFinite(count) && count >= 0) {
       presses = Math.floor(count);
+    }
+    const copyCount = saved.copyPresses;
+    if (typeof copyCount === "number" && isFinite(copyCount) && copyCount >= 0) {
+      copyPresses = Math.floor(copyCount);
     }
   }
 }
