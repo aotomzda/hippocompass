@@ -21,9 +21,10 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use crate::camera::{CameraHandle, ViewState};
+use crate::node_runtime::NodeRuntime;
 use crate::scene::{BackgroundState, GridState, NodeId, NodeStateSnapshot, SceneHandle, WeakScene};
 use crate::tools::{EditorSession, ToolLayer};
 
@@ -45,6 +46,7 @@ struct ContentRuntimeData {
     pending: Option<PendingBoot>,
     controller_generations: HashMap<NodeId, u64>,
     element_generations: HashMap<NodeId, u64>,
+    node_runtime: Option<Weak<NodeRuntime>>,
 }
 
 /// Shared generation/transaction state for one mounted content unit.
@@ -68,7 +70,23 @@ impl ContentRuntime {
             pending: None,
             controller_generations: HashMap::new(),
             element_generations: HashMap::new(),
+            node_runtime: None,
         })))
+    }
+
+    /// Bind the per-content node runtime so generation commit/rollback and unmount cleanup
+    /// can remove/retain runtime-only signal declarations, connections, and queued deliveries.
+    /// Uses a weak handle because NodeVm capability closures hold a `ContentRuntime` clone.
+    pub(crate) fn bind_node_runtime(&self, node_runtime: Weak<NodeRuntime>) {
+        self.0.borrow_mut().node_runtime = Some(node_runtime);
+    }
+
+    fn node_runtime_handle(&self) -> Option<Rc<NodeRuntime>> {
+        self.0
+            .borrow()
+            .node_runtime
+            .as_ref()
+            .and_then(Weak::upgrade)
     }
 
     pub(crate) fn owner(&self) -> NodeId {
@@ -301,6 +319,9 @@ impl ContentRuntime {
             let mut data = self.0.borrow_mut();
             data.active_generation = generation;
         }
+        if let Some(node_runtime) = self.node_runtime_handle() {
+            node_runtime.on_generation_commit(generation);
+        }
         camera.finish_candidate_scope(pending.camera_baseline, true);
         let _ = pending.session_baseline;
         let _ = pending.background_baseline;
@@ -372,6 +393,9 @@ impl ContentRuntime {
                 .retain(|_, tag| *tag != generation);
             data.element_generations.retain(|_, tag| *tag != generation);
         }
+        if let Some(node_runtime) = self.node_runtime_handle() {
+            node_runtime.on_generation_rollback(generation);
+        }
         camera.finish_candidate_scope(pending.camera_baseline, false);
         true
     }
@@ -416,6 +440,9 @@ impl ContentRuntime {
             let mut data = self.0.borrow_mut();
             data.controller_generations.clear();
             data.element_generations.clear();
+        }
+        if let Some(node_runtime) = self.node_runtime_handle() {
+            node_runtime.clear_signal_state();
         }
     }
 }

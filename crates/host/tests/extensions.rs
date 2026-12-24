@@ -3879,3 +3879,1769 @@ fn ancestor_background_wake_stays_until_scripted_descendant_pending_work_or_wind
     let _ = poll(&mut state, 0.35, &mut tx);
     assert_eq!(log_count(&state, "node-onetime-fire"), 1);
 }
+
+const NODE_SIGNALS_SOURCE: &str = include_str!("fixtures/node_signals.js");
+
+fn log_index(state: &State, needle: &str) -> usize {
+    state
+        .logs()
+        .iter()
+        .position(|line| line.contains(needle))
+        .unwrap_or_else(|| panic!("missing log {needle}: {:?}", state.logs()))
+}
+
+fn signal_diagnostic_count(state: &State) -> usize {
+    state
+        .logs()
+        .iter()
+        .filter(|line| line.contains("hippocompass-host:") && line.contains("signal handler"))
+        .count()
+}
+
+fn signal_ping_count(state: &State, id: NodeId) -> usize {
+    state
+        .logs()
+        .iter()
+        .filter(|line| {
+            line.contains("node-signal-ping:") && line.contains(&format!("\"id\":{}", id.0))
+        })
+        .count()
+}
+
+const SIGNALS_API_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const signals = require("@app/signals");
+let ids = {};
+let floodCount = 0;
+let loopCount = 0;
+let armedFlood = 0;
+function log(name, value) { console.log(name + ":" + JSON.stringify(value)); }
+module.exports = {
+  render() {
+    if (armedFlood > 0) {
+      const count = armedFlood;
+      armedFlood = 0;
+      for (let i = 0; i < count; i++) {
+        signals.emit(ids.floodSrc, "flood", { i });
+      }
+    }
+    return ui.box({ key: "probe.world", w: 1, h: 1 }, []);
+  },
+  renderPlain(view, props) { return ui.box({ w: 2, h: 2 }); },
+  enter() {
+    const bg = nodes.list().nodes.find((n) => n.kind === "background");
+    ids.src = nodes.attachElement(bg.id, "renderPlain", {});
+    ids.dst = nodes.attachElement(bg.id, "renderPlain", {});
+    ids.other = nodes.attachElement(bg.id, "renderPlain", {});
+    ids.burstSrc = nodes.attachElement(bg.id, "renderPlain", {});
+    ids.floodSrc = nodes.attachElement(bg.id, "renderPlain", {});
+    ids.loopSrc = nodes.attachElement(bg.id, "renderPlain", {});
+    ids.card = nodes.attachElement(bg.id, "renderPlain", { tag: "card" }, {
+      script: "node_signals.js",
+      bounds: { x: -20, y: -20, width: 40, height: 40 },
+    });
+    ids.child = nodes.attachElement(ids.card, "renderChild", { tag: "child" });
+    log("signal-ids", ids);
+  },
+  onPing(payload) { log("content-signal-ping", payload); },
+  onSecond(payload) { log("content-signal-second", payload); },
+  onMutate(payload) { log("content-signal-mutate", payload); },
+  onOrder(payload) {
+    log("content-signal-order-start", payload);
+    const ok = signals.emit(ids.src, "next", { step: 1 });
+    log("content-signal-order-after-emit", { ok });
+  },
+  onBurstA(payload) { log("content-signal-burst-a", payload); },
+  onBurstB(payload) { log("content-signal-burst-b", payload); },
+  onLoop(payload) {
+    loopCount += 1;
+    const current = (payload && payload.n) || 0;
+    const limit = (payload && payload.limit) || 0;
+    if (current < limit) {
+      const ok = signals.emit(ids.loopSrc, "loop", { n: current + 1, limit });
+      if (!ok) log("content-signal-loop-emit-failed", { current });
+    }
+  },
+  onFlood() {
+    floodCount += 1;
+    if (floodCount === 1) log("content-signal-first-flood", {});
+  },
+  probeApi(foreignId, backgroundId, contentId) {
+    const src = ids.src;
+    const dst = ids.dst;
+    const card = ids.card;
+    const result = {
+      declareBadEmpty: signals.declareSignal(src, "   "),
+      declareBadControl: signals.declareSignal(src, "a\nb"),
+      declareLong: signals.declareSignal(src, "x".repeat(65)),
+      declareNonString: signals.declareSignal(src, 42),
+      declareBadNode: signals.declareSignal(999999, "x"),
+      declareNative: signals.declareSignal(backgroundId, "x"),
+      declareContent: signals.declareSignal(contentId, "x"),
+      declareForeign: signals.declareSignal(foreignId, "x"),
+      declareFirst: signals.declareSignal(src, "  alpha  "),
+      declareDup: signals.declareSignal(src, "alpha"),
+      declareSecond: signals.declareSignal(src, "beta"),
+      ports: signals.ports(src),
+      portsBad: signals.ports(999999),
+      portsForeign: signals.ports(foreignId),
+      portsNative: signals.ports(backgroundId),
+      connectBadSignal: signals.connect(src, "nope", dst, "onPing"),
+      connectBadHandler: signals.connect(src, "alpha", dst, "   "),
+      connectBadHandlerControl: signals.connect(src, "alpha", dst, "a\nb"),
+      connectBadHandlerLong: signals.connect(src, "alpha", dst, "x".repeat(129)),
+      connectBadNode: signals.connect(src, "alpha", 999999, "onPing"),
+      connectForeign: signals.connect(src, "alpha", foreignId, "onPing"),
+      connectNative: signals.connect(src, "alpha", backgroundId, "onPing"),
+      connectFirst: signals.connect(src, "alpha", dst, "onSecond"),
+      connectDup: signals.connect(src, "alpha", dst, "onSecond"),
+      connectSecondHandler: signals.connect(src, "alpha", dst, "onPing"),
+      connectThird: signals.connect(src, "alpha", card, "onPing"),
+    };
+    result.connections = signals.connections();
+    log("signal-api-probe", result);
+    return result;
+  },
+  disconnect(id) { return signals.disconnect(id); },
+  disconnectRaw(value) { return signals.disconnect(value); },
+  connectNew() {
+    const id = signals.connect(ids.src, "alpha", ids.other, "onSecond");
+    log("signal-connect-new", { id });
+    return id;
+  },
+  emitZero() {
+    const declared = signals.declareSignal(ids.other, "zero");
+    const emitted = signals.emit(ids.other, "zero", undefined);
+    const emittedNull = signals.emit(ids.other, "zero", null);
+    return { declared, emitted, emittedNull };
+  },
+  emitFailures(foreignId, backgroundId) {
+    return {
+      undeclared: signals.emit(ids.src, "missing", null),
+      badNode: signals.emit(999999, "alpha", null),
+      foreign: signals.emit(foreignId, "alpha", null),
+      native: signals.emit(backgroundId, "alpha", null),
+      badName: signals.emit(ids.src, "  ", null),
+    };
+  },
+  ports(id) { return signals.ports(id); },
+  connections() { return signals.connections(); },
+  setupNodeScopeProbe(foreignId, outsideId) {
+    const card = ids.card;
+    const declared = signals.declareSignal(card, "probe");
+    const conn = signals.connect(card, "probe", card, "probe");
+    log("signal-node-scope-setup", { card, declared, conn });
+    return { card, declared, conn, outsideId, foreignId };
+  },
+  emitCardProbe(foreignId, outsideId, childId, foreignConn, disconnectSelf, selfHandler) {
+    return signals.emit(ids.card, "probe", {
+      target: { outside: outsideId, foreign: foreignId, child: childId, foreignConn },
+      emitSelf: true,
+      disconnectSelf,
+      selfHandler,
+    });
+  },
+  deliveryOrderAndIsolation() {
+    signals.declareSignal(ids.src, "deliver");
+    const c1 = signals.connect(ids.src, "deliver", ids.card, "onMutate");
+    const c2 = signals.connect(ids.src, "deliver", ids.dst, "onSecond");
+    const c3 = signals.connect(ids.src, "deliver", ids.dst, "onPing");
+    const payload = { items: [1, 2], nested: { a: 1 } };
+    const ok = signals.emit(ids.src, "deliver", payload);
+    payload.items.push(3);
+    return { ok, c1, c2, c3, connections: signals.connections() };
+  },
+  orderAndEmitAppend() {
+    signals.declareSignal(ids.src, "order");
+    signals.declareSignal(ids.src, "next");
+    const orderConn = signals.connect(ids.src, "order", ids.dst, "onOrder");
+    const nextConn = signals.connect(ids.src, "next", ids.dst, "onPing");
+    const ok = signals.emit(ids.src, "order", { step: 0 });
+    return { orderConn, nextConn, ok };
+  },
+  setupBurst() {
+    signals.declareSignal(ids.burstSrc, "burst");
+    const a = signals.connect(ids.burstSrc, "burst", ids.dst, "onBurstA");
+    const b = signals.connect(ids.burstSrc, "burst", ids.other, "onBurstB");
+    log("signal-burst-setup", { a, b });
+    return { a, b };
+  },
+  burstDisconnect(connB) {
+    const emitted = signals.emit(ids.burstSrc, "burst", { tag: "first" });
+    const disconnected = signals.disconnect(connB);
+    return { emitted, disconnected };
+  },
+  burstAgain() {
+    return signals.emit(ids.burstSrc, "burst", { tag: "second" });
+  },
+  setupFlood() {
+    signals.declareSignal(ids.floodSrc, "flood");
+    const conn = signals.connect(ids.floodSrc, "flood", ids.dst, "onFlood");
+    armedFlood = 1030;
+    return { conn };
+  },
+  floodCount() { return floodCount; },
+  setupLoop() {
+    signals.declareSignal(ids.loopSrc, "loop");
+    const conn = signals.connect(ids.loopSrc, "loop", ids.dst, "onLoop");
+    return { conn };
+  },
+  startLoop() { return signals.emit(ids.loopSrc, "loop", { n: 0, limit: 4999 }); },
+  loopCount() { return loopCount; },
+  setupFailures() {
+    signals.declareSignal(ids.src, "fail");
+    const missing = signals.connect(ids.src, "fail", ids.card, "missingNodeHandler");
+    const throwing = signals.connect(ids.src, "fail", ids.card, "onError");
+    const ping = signals.connect(ids.src, "fail", ids.card, "onPing");
+    const contentMissing = signals.connect(ids.src, "fail", ids.dst, "missingContentHandler");
+    return { missing, throwing, ping, contentMissing };
+  },
+  emitFail(payload) { return signals.emit(ids.src, "fail", payload); },
+};
+"##;
+
+#[test]
+fn signals_api_validation_scope_queue_delivery_and_handler_failures() {
+    let temp = TempDir::new("ext-signals-api");
+    let tool = temp.path().join("tool");
+    write_content_with_fixture(
+        &tool,
+        SIGNALS_API_SCRIPT,
+        Some("node_signals.js"),
+        Some(NODE_SIGNALS_SOURCE),
+    );
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(
+        &paths.config,
+        "{}
+",
+    )
+    .unwrap();
+    let state = State::with_paths(paths);
+    let scene = state.root_scene.clone();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let ids = log_json(&rt.state, "signal-ids:");
+    let id = |key: &str| NodeId(ids[key].as_u64().unwrap_or_else(|| panic!("missing {key}")));
+    let src = id("src");
+    let dst = id("dst");
+    let other = id("other");
+    let card = id("card");
+    let child = id("child");
+    let content_id = scene.content_id().expect("content node");
+    let background_id = scene.background_id();
+    let foreign = NodeId(910_001);
+    let foreign_element = scene
+        .attach(
+            background_id,
+            NodeSpec::new(NodeState::Element(ElementState::new(
+                foreign,
+                "renderPlain",
+                json!({}),
+            )))
+            .with_bounds(Rect::new(-5.0, -5.0, 10.0, 10.0)),
+        )
+        .expect("attach foreign element");
+    assert!(foreign_element > background_id);
+    assert_eq!(log_count(&rt.state, "node-signal-enter"), 1);
+    assert_eq!(log_count(&rt.state, "node-signal-declare-out"), 1);
+
+    // Content-scoped API validation, duplicate rejection, monotonic ids, and introspection.
+    let probe = query_data(
+        &rt.state,
+        "probeApi",
+        vec![
+            Data::Integer(foreign.0 as i64),
+            Data::Integer(background_id.0 as i64),
+            Data::Integer(content_id.0 as i64),
+        ],
+    )
+    .to_json();
+    assert_eq!(probe["declareBadEmpty"], json!(false));
+    assert_eq!(probe["declareBadControl"], json!(false));
+    assert_eq!(probe["declareLong"], json!(false));
+    assert_eq!(probe["declareNonString"], json!(false));
+    assert_eq!(probe["declareBadNode"], json!(false));
+    assert_eq!(probe["declareNative"], json!(false));
+    assert_eq!(probe["declareContent"], json!(false));
+    assert_eq!(probe["declareForeign"], json!(false));
+    assert_eq!(probe["declareFirst"], json!(true));
+    assert_eq!(probe["declareDup"], json!(false));
+    assert_eq!(probe["declareSecond"], json!(true));
+    assert_eq!(probe["ports"], json!(["alpha", "beta"]));
+    assert_eq!(probe["portsBad"], json!([]));
+    assert_eq!(probe["portsForeign"], json!([]));
+    assert_eq!(probe["portsNative"], json!([]));
+    assert_eq!(probe["connectBadSignal"], Value::Null);
+    assert_eq!(probe["connectBadHandler"], Value::Null);
+    assert_eq!(probe["connectBadHandlerControl"], Value::Null);
+    assert_eq!(probe["connectBadHandlerLong"], Value::Null);
+    assert_eq!(probe["connectBadNode"], Value::Null);
+    assert_eq!(probe["connectForeign"], Value::Null);
+    assert_eq!(probe["connectNative"], Value::Null);
+    let first = probe["connectFirst"].as_u64().expect("first id");
+    let second = probe["connectSecondHandler"].as_u64().expect("second id");
+    let third = probe["connectThird"].as_u64().expect("third id");
+    assert!(first >= 1 && first < second && second < third);
+    assert_eq!(probe["connectDup"], Value::Null);
+    let connections = probe["connections"].as_array().expect("connections");
+    assert_eq!(connections.len(), 3);
+    assert_eq!(
+        connections[0],
+        json!({
+            "id": first,
+            "sourceNodeId": src.0,
+            "signal": "alpha",
+            "targetNodeId": dst.0,
+            "handler": "onSecond",
+        })
+    );
+    assert_eq!(
+        connections[1],
+        json!({
+            "id": second,
+            "sourceNodeId": src.0,
+            "signal": "alpha",
+            "targetNodeId": dst.0,
+            "handler": "onPing",
+        })
+    );
+    assert_eq!(
+        connections[2],
+        json!({
+            "id": third,
+            "sourceNodeId": src.0,
+            "signal": "alpha",
+            "targetNodeId": card.0,
+            "handler": "onPing",
+        })
+    );
+    // Element snapshot schema is unchanged (no signal/port/connection fields).
+    let snapshot = scene.node(src).unwrap().state.to_json();
+    assert!(snapshot.get("signals").is_none());
+    assert!(snapshot.get("ports").is_none());
+    assert!(snapshot.get("connections").is_none());
+    assert_eq!(snapshot["kind"], json!("element"));
+    assert_eq!(
+        snapshot
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec![
+            "export",
+            "groups",
+            "kind",
+            "ownerContent",
+            "pause",
+            "props",
+            "runtime"
+        ]
+    );
+
+    // Disconnect removes a connection, queued deliveries, is idempotent, and ids never reuse.
+    assert_eq!(
+        query_data(&rt.state, "disconnect", vec![Data::Integer(first as i64)]).to_json(),
+        json!(true)
+    );
+    assert_eq!(
+        query_data(&rt.state, "disconnect", vec![Data::Integer(first as i64)]).to_json(),
+        json!(false)
+    );
+    assert_eq!(query_json(&rt.state, "disconnectRaw"), json!(false));
+    assert_eq!(
+        query_data(&rt.state, "disconnectRaw", vec![Data::from("bad")]).to_json(),
+        json!(false)
+    );
+    let new_id = query_json(&rt.state, "connectNew")
+        .as_u64()
+        .expect("new id");
+    assert!(
+        new_id > third,
+        "connection ids are monotonic and never reused"
+    );
+
+    let zero = query_json(&rt.state, "emitZero");
+    assert_eq!(
+        zero,
+        json!({"declared": true, "emitted": true, "emittedNull": true})
+    );
+    let failures = query_data(
+        &rt.state,
+        "emitFailures",
+        vec![
+            Data::Integer(foreign.0 as i64),
+            Data::Integer(background_id.0 as i64),
+        ],
+    )
+    .to_json();
+    assert_eq!(
+        failures,
+        json!({
+            "undeclared": false,
+            "badNode": false,
+            "foreign": false,
+            "native": false,
+            "badName": false,
+        })
+    );
+
+    // Node-scoped probe: subtree declarations/connections only, scoped introspection, and
+    // node-VM emit to its own subtree handler.
+    let scope = query_data(
+        &rt.state,
+        "setupNodeScopeProbe",
+        vec![
+            Data::Integer(foreign.0 as i64),
+            Data::Integer(other.0 as i64),
+        ],
+    )
+    .to_json();
+    assert_eq!(scope["declared"], json!(true));
+    let scope_conn = scope["conn"].as_u64().expect("scope connection");
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "emitCardProbe",
+            vec![
+                Data::Integer(foreign.0 as i64),
+                Data::Integer(other.0 as i64),
+                Data::Integer(child.0 as i64),
+                Data::Integer(first as i64),
+                Data::Bool(false),
+                Data::from("onOut"),
+            ],
+        )
+        .to_json(),
+        json!(true)
+    );
+    let node_probe = log_json(&rt.state, "node-signal-probe:");
+    assert_eq!(node_probe["id"], json!(card.0));
+    assert_eq!(node_probe["before"], json!(["out", "probe"]));
+    assert_eq!(node_probe["declared"], json!(true));
+    assert_eq!(node_probe["duplicate"], json!(false));
+    assert_eq!(node_probe["badName"], json!(false));
+    assert_eq!(node_probe["longName"], json!(false));
+    assert_eq!(node_probe["trimmed"], json!(true));
+    assert_eq!(
+        node_probe["ports"],
+        json!(["out", "probe", "probeOut", "trimmedSig"])
+    );
+    assert_eq!(node_probe["outsideDeclare"], json!(false));
+    assert_eq!(node_probe["outsideConnect"], Value::Null);
+    assert_eq!(node_probe["outsideEmit"], json!(false));
+    assert_eq!(node_probe["outsidePorts"], json!([]));
+    assert_eq!(node_probe["foreignDisconnect"], json!(false));
+    assert_eq!(
+        node_probe["childInfo"],
+        json!({"childDeclare": true, "childPorts": ["childOut"]})
+    );
+    let self_conn = node_probe["selfConn"].as_u64().expect("self connection");
+    assert!(self_conn > scope_conn);
+    let scoped_conns = node_probe["conns"].as_array().expect("scoped conns");
+    assert_eq!(scoped_conns.len(), 2);
+    for conn in scoped_conns {
+        assert_eq!(conn["sourceNodeId"], json!(card.0));
+        assert_eq!(conn["targetNodeId"], json!(card.0));
+        assert_ne!(conn["id"], json!(first));
+    }
+    assert_eq!(log_count(&rt.state, "node-signal-out"), 1);
+    // Second probe disconnects its own newly-created connection; queued self-delivery is
+    // dropped by disconnect.
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "emitCardProbe",
+            vec![
+                Data::Integer(foreign.0 as i64),
+                Data::Integer(other.0 as i64),
+                Data::Integer(child.0 as i64),
+                Data::Integer(first as i64),
+                Data::Bool(true),
+                Data::from("onRendered"),
+            ],
+        )
+        .to_json(),
+        json!(true)
+    );
+    // The earlier probe's self connection still receives this probe's self emit while the
+    // newly created one is removed by disconnect along with its queued delivery.
+    assert_eq!(log_count(&rt.state, "node-signal-out"), 2);
+    assert_eq!(
+        log_json(&rt.state, "node-signal-probe-disconnect:")["ok"],
+        json!(true)
+    );
+
+    // Cross-VM delivery order, plain JSON payload cloning per delivery, and handler emit
+    // appending FIFO after existing queued records without reentrant entry.
+    let delivered = query_json(&rt.state, "deliveryOrderAndIsolation");
+    assert_eq!(delivered["ok"], json!(true));
+    let mutate_index = log_index(&rt.state, "node-signal-mutate:");
+    let second_index = log_index(&rt.state, "content-signal-second:");
+    let ping_index = log_index(&rt.state, "content-signal-ping:");
+    assert!(mutate_index < second_index && second_index < ping_index);
+    let mutated = log_json(&rt.state, "node-signal-mutate:");
+    assert_eq!(mutated["before"]["items"], json!([1, 2]));
+    assert!(mutated["before"].get("mutated").is_none());
+    let second_payload = log_json(&rt.state, "content-signal-second:");
+    assert_eq!(second_payload["items"], json!([1, 2]));
+    assert_eq!(second_payload["nested"], json!({"a": 1}));
+    assert!(second_payload.get("mutated").is_none());
+    let ping_payload = log_json(&rt.state, "content-signal-ping:");
+    assert_eq!(ping_payload["items"], json!([1, 2]));
+    assert!(ping_payload.get("mutated").is_none());
+
+    let order = query_json(&rt.state, "orderAndEmitAppend");
+    assert_eq!(order["ok"], json!(true));
+    let start = log_index(&rt.state, "content-signal-order-start:");
+    let after_emit = log_index(&rt.state, "content-signal-order-after-emit:");
+    // Last ping is the appended "next" delivery logged after the handler returned.
+    let appended_ping = rt
+        .state
+        .logs()
+        .iter()
+        .rposition(|line| line.contains("content-signal-ping:"))
+        .expect("appended ping");
+    let ping_line = &rt.state.logs()[appended_ping];
+    assert!(ping_line.contains("\"step\":1"), "line={ping_line}");
+    assert!(start < after_emit && after_emit < appended_ping);
+
+    // Disconnect drops queued deliveries immediately and later emits no longer match.
+    let burst = query_json(&rt.state, "setupBurst");
+    let conn_b = burst["b"].as_u64().expect("burst b");
+    let disconnected = query_data(
+        &rt.state,
+        "burstDisconnect",
+        vec![Data::Integer(conn_b as i64)],
+    )
+    .to_json();
+    assert_eq!(disconnected, json!({"emitted": true, "disconnected": true}));
+    assert_eq!(log_count(&rt.state, "content-signal-burst-a"), 1);
+    assert_eq!(log_count(&rt.state, "content-signal-burst-b"), 0);
+    assert_eq!(query_json(&rt.state, "burstAgain"), json!(true));
+    assert_eq!(log_count(&rt.state, "content-signal-burst-a"), 2);
+    assert_eq!(log_count(&rt.state, "content-signal-burst-b"), 0);
+    assert_eq!(
+        query_data(&rt.state, "disconnect", vec![Data::Integer(conn_b as i64)]).to_json(),
+        json!(false)
+    );
+
+    // Handler failures: missing/throwing exports log one bounded diagnostic per
+    // connection/handler/message and later queued deliveries still run.
+    let failures_setup = query_json(&rt.state, "setupFailures");
+    assert!(failures_setup["missing"].is_u64());
+    assert_eq!(query_json(&rt.state, "emitFail"), json!(true));
+    assert_eq!(signal_diagnostic_count(&rt.state), 3);
+    assert_eq!(log_count(&rt.state, "node-signal-error-handler"), 1);
+    assert_eq!(log_count(&rt.state, "node-signal-ping"), 1);
+    for line in rt
+        .state
+        .logs()
+        .iter()
+        .filter(|line| line.contains("hippocompass-host:") && line.contains("signal handler"))
+    {
+        assert!(line.chars().count() <= 256, "bounded diagnostic: {line}");
+        assert!(
+            line.contains("missingNodeHandler")
+                || line.contains("onError")
+                || line.contains("missingContentHandler"),
+            "diagnostic names handler: {line}"
+        );
+    }
+    assert_eq!(query_json(&rt.state, "emitFail"), json!(true));
+    assert_eq!(signal_diagnostic_count(&rt.state), 3);
+    assert_eq!(log_count(&rt.state, "node-signal-error-handler"), 2);
+    assert_eq!(log_count(&rt.state, "node-signal-ping"), 2);
+
+    // Queue overflow: emitting during render queues until the next boundary, caps pending
+    // deliveries at 1024 with one bounded diagnostic, and still drains FIFO.
+    let flood = query_json(&rt.state, "setupFlood");
+    assert!(flood["conn"].is_u64());
+    rt.frame(0.2);
+    assert_eq!(log_count(&rt.state, "content-signal-first-flood"), 0);
+    assert_eq!(
+        log_count(&rt.state, "signal delivery queue full"),
+        1,
+        "overflow logs one bounded diagnostic"
+    );
+    let mut tx = rune::Tx::default();
+    let _ = poll(&mut rt.state, 0.3, &mut tx);
+    assert_eq!(log_count(&rt.state, "content-signal-first-flood"), 1);
+    assert_eq!(
+        query_json(&rt.state, "floodCount"),
+        json!(hippocompass_host::node_runtime::MAX_PENDING_SIGNAL_DELIVERIES)
+    );
+    assert_eq!(log_count(&rt.state, "signal delivery queue full"), 1);
+
+    // Per-boundary drain budget bounds a self-emitting handler loop; remaining deliveries
+    // continue FIFO at later boundaries and the host stays responsive.
+    let loop_info = query_json(&rt.state, "setupLoop");
+    assert!(loop_info["conn"].is_u64());
+    assert_eq!(query_json(&rt.state, "startLoop"), json!(true));
+    assert_eq!(
+        query_json(&rt.state, "loopCount"),
+        json!(hippocompass_host::node_runtime::MAX_SIGNAL_DELIVERIES_PER_DRAIN)
+    );
+    assert_eq!(log_count(&rt.state, "signal drain budget reached"), 1);
+    assert_eq!(query_json(&rt.state, "loopCount"), json!(5000));
+    assert_eq!(log_count(&rt.state, "signal drain budget reached"), 1);
+}
+
+const SIGNALS_WAKE_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const signals = require("@app/signals");
+let ids = {};
+function log(name, value) { console.log(name + ":" + JSON.stringify(value)); }
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderPlain(view, props) {
+    log("content-plain-render", { tag: props && props.tag });
+    return ui.box({ w: 2, h: 2 });
+  },
+  onWake(payload) { log("content-signal-wake", payload); },
+  enter() {
+    const bg = nodes.list().nodes.find((n) => n.kind === "background");
+    ids.bus = nodes.attachElement(bg.id, "renderPlain", {});
+    ids.foreground = nodes.attachElement(bg.id, "renderPlain", { tag: "foreground" }, {
+      script: "node_signals.js",
+      bounds: { x: 6000, y: 6000, width: 10, height: 10 },
+      pause: { mode: "full", timeoutMs: 0 },
+    });
+    ids.offscreen = nodes.attachElement(bg.id, "renderPlain", { tag: "offscreen" }, {
+      script: "node_signals.js",
+      bounds: { x: 6100, y: 6100, width: 10, height: 10 },
+      pause: { mode: "full", timeoutMs: 0 },
+    });
+    ids.manualVisible = nodes.attachElement(bg.id, "renderPlain", { tag: "manualVisible" }, {
+      script: "node_signals.js",
+      bounds: { x: -30, y: -30, width: 60, height: 60 },
+      pause: { manual: "full" },
+    });
+    ids.manualRender = nodes.attachElement(bg.id, "renderPlain", { tag: "manualRender" }, {
+      script: "node_signals.js",
+      bounds: { x: -25, y: -25, width: 50, height: 50 },
+      pause: { manual: "render" },
+    });
+    ids.autoRender = nodes.attachElement(bg.id, "renderPlain", { tag: "autoRender" }, {
+      script: "node_signals.js",
+      bounds: { x: 7200, y: 7200, width: 10, height: 10 },
+      pause: { mode: "render", timeoutMs: 0 },
+    });
+    ids.parent = nodes.attachElement(bg.id, "renderPlain", { tag: "parent" }, {
+      script: "node_signals.js",
+      bounds: { x: -40, y: -40, width: 80, height: 80 },
+      pause: { manual: "full" },
+    });
+    ids.child = nodes.attachElement(ids.parent, "renderChild", { tag: "child" });
+    ids.timerNode = nodes.attachElement(bg.id, "renderPlain", { tag: "timer" }, {
+      script: "node_signals.js",
+      bounds: { x: -20, y: -20, width: 40, height: 40 },
+      pause: { manual: "full" },
+    });
+    ids.pendingParent = nodes.attachElement(bg.id, "renderPlain", { tag: "pendingParent" }, {
+      script: "node_signals.js",
+      bounds: { x: -15, y: -15, width: 30, height: 30 },
+      pause: { manual: "full" },
+    });
+    ids.pendingChild = nodes.attachElement(ids.pendingParent, "renderPlain", { tag: "pendingChild" }, {
+      script: "node_signals.js",
+      bounds: { x: -10, y: -10, width: 20, height: 20 },
+    });
+    ids.unrelated = nodes.attachElement(bg.id, "renderPlain", { tag: "unrelated" }, {
+      script: "node_signals.js",
+      bounds: { x: 9000, y: 9000, width: 10, height: 10 },
+      pause: { mode: "full", timeoutMs: 0 },
+    });
+    ids.awake = nodes.attachElement(bg.id, "renderPlain", { tag: "awake" }, {
+      script: "node_signals.js",
+      bounds: { x: -10, y: -10, width: 20, height: 20 },
+    });
+    ids.plainFull = nodes.attachElement(bg.id, "renderPlain", { tag: "plainFull" }, {
+      bounds: { x: 8000, y: 8000, width: 10, height: 10 },
+      pause: { mode: "full", timeoutMs: 0 },
+    });
+    ids.plainRender = nodes.attachElement(bg.id, "renderPlain", { tag: "plainRender" }, {
+      bounds: { x: -12, y: -12, width: 24, height: 24 },
+      pause: { manual: "render" },
+    });
+    const declared = signals.declareSignal(ids.bus, "go");
+    const wiring = [
+      ["foreground", ids.foreground, "onPing"],
+      ["offscreen", ids.offscreen, "onPing"],
+      ["manualVisible", ids.manualVisible, "onPing"],
+      ["manualRender", ids.manualRender, "onPing"],
+      ["autoRender", ids.autoRender, "onPing"],
+      ["parentChild", ids.child, "onOut"],
+      ["timer", ids.timerNode, "onTimerPing"],
+      ["wakeParent", ids.pendingParent, "onPing"],
+      ["queuedChild", ids.pendingChild, "onPing"],
+      ["plainFull", ids.plainFull, "onWake"],
+      ["plainRender", ids.plainRender, "onWake"],
+    ];
+    const connections = {};
+    for (const [name, target, handler] of wiring) {
+      signals.declareSignal(ids.bus, name);
+      connections[name] = signals.connect(ids.bus, name, target, handler);
+    }
+    log("wake-ids", { ids, connections, declared });
+  },
+  emit(name, payload) { return signals.emit(ids.bus, name, payload); },
+  snapshot(id) { return nodes.get(id); },
+  setBounds(id, bounds) { return nodes.setElement(id, { bounds }); },
+  resume(id) { return nodes.resumeElement(id); },
+  scheduleQueuedChild(delayMs) {
+    setTimeout(() => {
+      log("content-schedule-fire", {});
+      signals.emit(ids.bus, "queuedChild", { tag: "queuedChild" });
+    }, delayMs);
+    return true;
+  },
+};
+"##;
+
+fn tagged_log_count(state: &State, prefix: &str, tag: &str) -> usize {
+    let needle = format!("\"tag\":\"{tag}\"");
+    state
+        .logs()
+        .iter()
+        .filter(|line| line.contains(prefix) && line.contains(&needle))
+        .count()
+}
+
+#[test]
+fn signals_wake_foreground_background_manual_render_and_requiesce() {
+    let temp = TempDir::new("ext-signals-wake");
+    let tool = temp.path().join("tool");
+    write_content_with_fixture(
+        &tool,
+        SIGNALS_WAKE_SCRIPT,
+        Some("node_signals.js"),
+        Some(NODE_SIGNALS_SOURCE),
+    );
+    let paths = paths_with_tool(&temp, &tool);
+    let config_path = paths.config.clone();
+    fs::write(&config_path, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let scene = state.root_scene.clone();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let wake = log_json(&rt.state, "wake-ids:");
+    assert_eq!(wake["declared"], json!(true));
+    let ids = &wake["ids"];
+    let id = |key: &str| NodeId(ids[key].as_u64().unwrap_or_else(|| panic!("missing {key}")));
+    let foreground = id("foreground");
+    let offscreen = id("offscreen");
+    let manual_visible = id("manualVisible");
+    let manual_render = id("manualRender");
+    let auto_render = id("autoRender");
+    let parent = id("parent");
+    let child = id("child");
+    let timer_node = id("timerNode");
+    let pending_parent = id("pendingParent");
+    let pending_child = id("pendingChild");
+    let unrelated = id("unrelated");
+    let awake = id("awake");
+    let plain_full = id("plainFull");
+    let plain_render = id("plainRender");
+
+    // Logic-paused scripted VMs skip enter until a wake resumes them (manualRender,
+    // autoRender, and awake enter now).
+    assert_eq!(log_count(&rt.state, "node-signal-enter"), 3);
+    assert!(element_runtime(&rt.state, foreground).logic_paused);
+    assert!(element_runtime(&rt.state, offscreen).logic_paused);
+    assert!(element_runtime(&rt.state, manual_visible).logic_paused);
+    assert!(element_runtime(&rt.state, manual_render).render_culled);
+    assert!(!element_runtime(&rt.state, manual_render).logic_paused);
+    assert_eq!(
+        element_runtime(&rt.state, auto_render).effective_mode,
+        PauseMode::Render
+    );
+    assert!(element_runtime(&rt.state, parent).logic_paused);
+    assert!(element_runtime(&rt.state, child).logic_paused);
+    assert!(element_runtime(&rt.state, unrelated).logic_paused);
+    assert!(element_runtime(&rt.state, plain_full).logic_paused);
+    assert!(element_runtime(&rt.state, plain_render).render_culled);
+
+    // Visible full/manual-none target (made visible without an intervening resolve) receives
+    // the signal with foreground render+logic resumed and renders on the next view.
+    scene
+        .set_bounds(foreground, Some(Rect::new(-8.0, -8.0, 16.0, 16.0)))
+        .unwrap();
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "emit",
+            vec![
+                Data::from("foreground"),
+                Data::from_json(&json!({"tag": "fg"})),
+            ],
+        )
+        .to_json(),
+        json!(true)
+    );
+    assert_eq!(
+        element_runtime(&rt.state, foreground),
+        ElementRuntimeState {
+            visible: true,
+            render_culled: false,
+            logic_paused: false,
+            background_wake: false,
+            effective_mode: PauseMode::Off,
+        }
+    );
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("node-signal-ping:") && line.contains("\"tag\":\"fg\""))
+    );
+    let fg_renders = tagged_log_count(&rt.state, "node-signal-render:", "foreground");
+    rt.frame(0.0);
+    assert!(tagged_log_count(&rt.state, "node-signal-render:", "foreground") > fg_renders);
+    let keys: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.key)
+        .collect();
+    assert!(
+        keys.iter()
+            .any(|key| key == &generated_node_key(foreground))
+    );
+
+    // Off-screen auto-full target wakes logic in the background, stays render-culled with no
+    // render export call, and restores rendering when it later becomes visible.
+    let auto_renders = tagged_log_count(&rt.state, "node-signal-render:", "offscreen");
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "emit",
+            vec![
+                Data::from("offscreen"),
+                Data::from_json(&json!({"tag": "off"})),
+            ],
+        )
+        .to_json(),
+        json!(true)
+    );
+    let off_runtime = element_runtime(&rt.state, offscreen);
+    assert_eq!(off_runtime.effective_mode, PauseMode::Full);
+    assert!(off_runtime.background_wake);
+    assert!(!off_runtime.logic_paused);
+    assert!(off_runtime.render_culled);
+    assert!(!off_runtime.visible);
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("node-signal-ping:") && line.contains("\"tag\":\"off\""))
+    );
+    rt.frame(0.0);
+    assert_eq!(
+        tagged_log_count(&rt.state, "node-signal-render:", "offscreen"),
+        auto_renders,
+        "background-woken culled node must not render"
+    );
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "setBounds",
+            vec![
+                Data::Integer(offscreen.0 as i64),
+                Data::from_json(&json!({"x": -10, "y": -10, "width": 20, "height": 20})),
+            ],
+        )
+        .to_json(),
+        json!(true)
+    );
+    let visible_runtime = element_runtime(&rt.state, offscreen);
+    assert_eq!(
+        visible_runtime,
+        ElementRuntimeState {
+            visible: true,
+            render_culled: false,
+            logic_paused: false,
+            background_wake: false,
+            effective_mode: PauseMode::Off,
+        }
+    );
+    rt.frame(0.0);
+    assert!(
+        tagged_log_count(&rt.state, "node-signal-render:", "offscreen") > auto_renders,
+        "becoming visible restores rendering unless manually held"
+    );
+
+    // Manual full visible target: signal wake is background-only until explicit resume.
+    let manual_renders = tagged_log_count(&rt.state, "node-signal-render:", "manualVisible");
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "emit",
+            vec![
+                Data::from("manualVisible"),
+                Data::from_json(&json!({"tag": "mv"})),
+            ],
+        )
+        .to_json(),
+        json!(true)
+    );
+    let mv_runtime = element_runtime(&rt.state, manual_visible);
+    assert_eq!(mv_runtime.effective_mode, PauseMode::Full);
+    assert!(mv_runtime.background_wake);
+    assert!(!mv_runtime.logic_paused);
+    assert!(mv_runtime.render_culled);
+    assert!(mv_runtime.visible);
+    assert_eq!(
+        element_pause(&rt.state, manual_visible).manual,
+        ManualPause::Full
+    );
+    rt.frame(0.0);
+    assert_eq!(
+        tagged_log_count(&rt.state, "node-signal-render:", "manualVisible"),
+        manual_renders
+    );
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "resume",
+            vec![Data::Integer(manual_visible.0 as i64)]
+        )
+        .to_json(),
+        json!(true)
+    );
+    let resumed = element_runtime(&rt.state, manual_visible);
+    assert_eq!(resumed.effective_mode, PauseMode::Off);
+    assert!(!resumed.render_culled);
+    assert!(!resumed.logic_paused);
+    rt.frame(0.0);
+    assert!(tagged_log_count(&rt.state, "node-signal-render:", "manualVisible") > manual_renders);
+
+    // Manual render and render-only auto pause receive the handler with rendering still culled.
+    for (signal_name, target, tag) in [
+        ("manualRender", manual_render, "mr"),
+        ("autoRender", auto_render, "ar"),
+    ] {
+        let visible_tag = if tag == "mr" {
+            "manualRender"
+        } else {
+            "autoRender"
+        };
+        let renders = tagged_log_count(&rt.state, "node-signal-render:", visible_tag);
+        assert_eq!(
+            query_data(
+                &rt.state,
+                "emit",
+                vec![
+                    Data::from(signal_name),
+                    Data::from_json(&json!({"tag": tag})),
+                ],
+            )
+            .to_json(),
+            json!(true)
+        );
+        let runtime = element_runtime(&rt.state, target);
+        assert!(runtime.render_culled);
+        assert!(!runtime.logic_paused);
+        assert!(!runtime.background_wake);
+        assert!(
+            rt.state
+                .logs()
+                .iter()
+                .any(|line| line.contains("node-signal-ping:")
+                    && line.contains(&format!("\"tag\":\"{tag}\"")))
+        );
+        rt.frame(0.0);
+        let visible_tag = if tag == "mr" {
+            "manualRender"
+        } else {
+            "autoRender"
+        };
+        assert_eq!(
+            tagged_log_count(&rt.state, "node-signal-render:", visible_tag),
+            renders
+        );
+    }
+
+    // Plain child under a full-paused scripted ancestor wakes the ancestor VM safely; the
+    // handler runs without entering a frozen VM and rendering stays culled.
+    let before_diags = signal_diagnostic_count(&rt.state);
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "emit",
+            vec![
+                Data::from("parentChild"),
+                Data::from_json(&json!({"tag": "child"})),
+            ],
+        )
+        .to_json(),
+        json!(true)
+    );
+    assert_eq!(signal_diagnostic_count(&rt.state), before_diags);
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("node-signal-out:")
+                && line.contains(&format!("\"id\":{}", parent.0))
+                && line.contains("\"tag\":\"child\""))
+    );
+    for element in [parent, child] {
+        let runtime = element_runtime(&rt.state, element);
+        assert_eq!(runtime.effective_mode, PauseMode::Full);
+        assert!(runtime.background_wake);
+        assert!(!runtime.logic_paused);
+        assert!(runtime.render_culled);
+    }
+    rt.frame(0.0);
+    assert_eq!(
+        tagged_log_count(&rt.state, "node-signal-render:", "parent"),
+        0
+    );
+    assert_eq!(
+        tagged_log_count(&rt.state, "node-signal-render:", "child"),
+        0
+    );
+
+    // Content-rendered destinations apply the uniform wake to the Element runtime/status and
+    // run the content VM handler; render culling is preserved.
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "emit",
+            vec![
+                Data::from("plainFull"),
+                Data::from_json(&json!({"tag": "plainFull"})),
+            ],
+        )
+        .to_json(),
+        json!(true)
+    );
+    let pf_runtime = element_runtime(&rt.state, plain_full);
+    assert_eq!(pf_runtime.effective_mode, PauseMode::Full);
+    assert!(pf_runtime.background_wake);
+    assert!(!pf_runtime.logic_paused);
+    assert!(pf_runtime.render_culled);
+    assert!(rt.state.logs().iter().any(
+        |line| line.contains("content-signal-wake:") && line.contains("\"tag\":\"plainFull\"")
+    ));
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "emit",
+            vec![
+                Data::from("plainRender"),
+                Data::from_json(&json!({"tag": "plainRender"})),
+            ],
+        )
+        .to_json(),
+        json!(true)
+    );
+    let pr_runtime = element_runtime(&rt.state, plain_render);
+    assert!(pr_runtime.render_culled);
+    assert!(!pr_runtime.logic_paused);
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("content-signal-wake:")
+                && line.contains("\"tag\":\"plainRender\""))
+    );
+    assert_eq!(
+        tagged_log_count(&rt.state, "content-plain-render:", "plainFull"),
+        0
+    );
+    assert_eq!(
+        tagged_log_count(&rt.state, "content-plain-render:", "plainRender"),
+        0
+    );
+
+    // Handler scheduling a timer keeps the background-woken node awake until the timer runs,
+    // then auto re-quiesces back to logic pause with no pending work.
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "emit",
+            vec![
+                Data::from("timer"),
+                Data::from_json(&json!({"tag": "timer", "schedule": 100})),
+            ],
+        )
+        .to_json(),
+        json!(true)
+    );
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("node-signal-timer-ping:")
+                && line.contains("\"tag\":\"timer\""))
+    );
+    let timer_runtime = element_runtime(&rt.state, timer_node);
+    assert!(timer_runtime.background_wake);
+    assert!(!timer_runtime.logic_paused);
+    let mut tx = rune::Tx::default();
+    let _ = poll(&mut rt.state, 0.08, &mut tx);
+    assert_eq!(log_count(&rt.state, "node-signal-timer-done"), 0);
+    let timer_runtime = element_runtime(&rt.state, timer_node);
+    assert!(timer_runtime.background_wake);
+    assert!(!timer_runtime.logic_paused);
+    let _ = poll(&mut rt.state, 0.25, &mut tx);
+    assert_eq!(log_count(&rt.state, "node-signal-timer-done"), 1);
+    let timer_runtime = element_runtime(&rt.state, timer_node);
+    assert_eq!(timer_runtime.effective_mode, PauseMode::Full);
+    assert!(!timer_runtime.background_wake);
+    assert!(timer_runtime.logic_paused);
+    let _ = poll(&mut rt.state, 0.30, &mut tx);
+    assert_eq!(log_count(&rt.state, "node-signal-timer-done"), 1);
+
+    // A queued signal delivery targeting a woken node's subtree prevents premature
+    // auto-requiesce; once the queue clears the wake origin re-quiesces.
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "emit",
+            vec![
+                Data::from("wakeParent"),
+                Data::from_json(&json!({"tag": "wakeParent"})),
+            ],
+        )
+        .to_json(),
+        json!(true)
+    );
+    let parent_runtime = element_runtime(&rt.state, pending_parent);
+    assert!(parent_runtime.background_wake);
+    assert!(!parent_runtime.logic_paused);
+    assert_eq!(
+        query_data(&rt.state, "scheduleQueuedChild", vec![Data::Integer(0)],).to_json(),
+        json!(true)
+    );
+    let _ = poll(&mut rt.state, 0.40, &mut tx);
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("content-schedule-fire:")
+                && line.contains("content-schedule-fire:{}")),
+        "content timer fired at queued delivery boundary: {:?}",
+        rt.state.logs()
+    );
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("node-signal-ping:")
+                && line.contains(&format!("\"id\":{}", pending_child.0)))
+    );
+    let parent_runtime = element_runtime(&rt.state, pending_parent);
+    assert!(
+        parent_runtime.background_wake,
+        "queued delivery targeting subtree keeps wake origin awake until drained"
+    );
+    assert!(!parent_runtime.logic_paused);
+    let _ = poll(&mut rt.state, 0.50, &mut tx);
+    let parent_runtime = element_runtime(&rt.state, pending_parent);
+    assert!(!parent_runtime.background_wake);
+    assert!(parent_runtime.logic_paused);
+    assert!(element_runtime(&rt.state, pending_child).logic_paused);
+
+    // Unrelated paused node/content safety: signals never woke or rendered unrelated nodes,
+    // and existing config-changed still goes only to awake VMs without waking paused nodes.
+    let unrelated_runtime = element_runtime(&rt.state, unrelated);
+    assert_eq!(unrelated_runtime.effective_mode, PauseMode::Full);
+    assert!(unrelated_runtime.logic_paused);
+    assert!(!unrelated_runtime.background_wake);
+    assert_eq!(
+        tagged_log_count(&rt.state, "node-signal-render:", "unrelated"),
+        0
+    );
+    assert!(!rt.state.logs().iter().any(|line| {
+        line.contains("node-signal-enter:") && line.contains(&format!("\"id\":{}", unrelated.0))
+    }));
+    fs::write(&config_path, "{\"signalPhase\":1}\n").unwrap();
+    let _ = poll(&mut rt.state, 0.51, &mut tx);
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("node-signal-config:")
+                && line.contains(&format!("\"id\":{}", awake.0)))
+    );
+    assert!(
+        !rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("node-signal-config:")
+                && (line.contains(&format!("\"id\":{}", unrelated.0))
+                    || line.contains(&format!("\"id\":{}", parent.0))
+                    || line.contains(&format!("\"id\":{}", timer_node.0))))
+    );
+    let unrelated_runtime = element_runtime(&rt.state, unrelated);
+    assert!(unrelated_runtime.logic_paused);
+    assert!(!unrelated_runtime.background_wake);
+    assert!(element_runtime(&rt.state, timer_node).logic_paused);
+}
+
+const SIGNALS_GROUPS_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const signals = require("@app/signals");
+let ids = {};
+let pollEvents = [];
+nodes.events.Connect((ev) => {
+  if (ev.phase === "poll" && ev.snapshot && ev.snapshot.state && ev.snapshot.state.kind === "element") {
+    pollEvents.push(ev.controller);
+  }
+});
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderPlain() { return ui.box({ w: 2, h: 2 }); },
+  enter() {
+    const bg = nodes.list().nodes.find((n) => n.kind === "background");
+    ids.a = nodes.attachElement(bg.id, "renderPlain", { tag: "a" }, {
+      script: "node_signals.js",
+      bounds: { x: -20, y: -20, width: 40, height: 40 },
+      groups: ["g"],
+    });
+    ids.b = nodes.attachElement(bg.id, "renderPlain", { tag: "b" }, {
+      script: "node_signals.js",
+      bounds: { x: -10, y: -10, width: 20, height: 20 },
+      groups: ["g"],
+    });
+    ids.paused = nodes.attachElement(bg.id, "renderPlain", { tag: "paused" }, {
+      script: "node_signals.js",
+      bounds: { x: 6000, y: 6000, width: 10, height: 10 },
+      pause: { mode: "full", timeoutMs: 0 },
+    });
+    const declared = {
+      a: signals.declareSignal(ids.a, "ping"),
+      b: signals.declareSignal(ids.b, "ping"),
+      paused: signals.declareSignal(ids.paused, "ping"),
+    };
+    const connections = {
+      a: signals.connect(ids.a, "ping", ids.a, "onPing"),
+      b: signals.connect(ids.b, "ping", ids.b, "onPing"),
+      paused: signals.connect(ids.paused, "ping", ids.paused, "onPing"),
+    };
+    console.log("groups-setup:" + JSON.stringify({ ids, declared, connections }));
+  },
+  emitOne() { return signals.emit(ids.a, "ping", { step: "one" }); },
+  broadcast() {
+    const group = nodes.nodesInGroup("g");
+    let emits = 0;
+    for (const id of group) {
+      if (signals.emit(id, "ping", { broadcast: true })) emits += 1;
+    }
+    return { group, emits };
+  },
+  connections() { return signals.connections(); },
+  pollEvents() { return pollEvents; },
+  clearPollEvents() { pollEvents = []; return true; },
+  pauseGroupMode(mode) { return nodes.pauseGroup("g", mode); },
+};
+"##;
+
+#[test]
+fn signals_groups_are_tags_only_and_no_group_broadcast_is_implicit() {
+    let temp = TempDir::new("ext-signals-groups");
+    let tool = temp.path().join("tool");
+    write_content_with_fixture(
+        &tool,
+        SIGNALS_GROUPS_SCRIPT,
+        Some("node_signals.js"),
+        Some(NODE_SIGNALS_SOURCE),
+    );
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let setup = log_json(&rt.state, "groups-setup:");
+    let ids = &setup["ids"];
+    let a = NodeId(ids["a"].as_u64().unwrap());
+    let b = NodeId(ids["b"].as_u64().unwrap());
+    let paused = NodeId(ids["paused"].as_u64().unwrap());
+    let connections = query_json(&rt.state, "connections");
+    assert_eq!(connections.as_array().unwrap().len(), 3);
+    for connection in connections.as_array().unwrap() {
+        assert_eq!(connection["sourceNodeId"], connection["targetNodeId"]);
+        assert_eq!(connection["handler"], json!("onPing"));
+    }
+
+    // Emitting to one member never implicitly broadcasts through the shared group tag.
+    assert_eq!(query_json(&rt.state, "emitOne"), json!(true));
+    assert_eq!(signal_ping_count(&rt.state, a), 1);
+    assert_eq!(signal_ping_count(&rt.state, b), 0);
+    assert_eq!(signal_ping_count(&rt.state, paused), 0);
+
+    // Explicit nodesInGroup + emit composition fans out to each member's own signal graph.
+    let broadcast = query_json(&rt.state, "broadcast");
+    assert_eq!(broadcast["group"], json!([a.0, b.0]));
+    assert_eq!(broadcast["emits"], json!(2));
+    assert_eq!(signal_ping_count(&rt.state, a), 2);
+    assert_eq!(signal_ping_count(&rt.state, b), 1);
+    assert_eq!(signal_ping_count(&rt.state, paused), 0);
+
+    // Group pause ops affect only Element pause state, not signals/connections.
+    let before_connections = query_json(&rt.state, "connections");
+    assert_eq!(
+        query_data(&rt.state, "pauseGroupMode", vec![Data::from("render")]).to_json(),
+        json!(true)
+    );
+    assert_eq!(
+        query_data(&rt.state, "pauseGroupMode", vec![Data::from("render")]).to_json(),
+        json!(false)
+    );
+    assert_eq!(query_json(&rt.state, "connections"), before_connections);
+    assert_eq!(signal_ping_count(&rt.state, a), 2);
+    assert_eq!(signal_ping_count(&rt.state, b), 1);
+
+    // Existing node-event poll delivery still suppresses logic-paused Elements and runs for
+    // awake Elements at host boundaries.
+    assert_eq!(query_json(&rt.state, "clearPollEvents"), json!(true));
+    let mut tx = rune::Tx::default();
+    let _ = poll(&mut rt.state, 0.1, &mut tx);
+    let _ = poll(&mut rt.state, 0.2, &mut tx);
+    let events = query_json(&rt.state, "pollEvents");
+    let events = events.as_array().expect("poll events");
+    assert!(events.iter().any(|id| id.as_u64() == Some(a.0)));
+    assert!(events.iter().any(|id| id.as_u64() == Some(b.0)));
+    assert!(!events.iter().any(|id| id.as_u64() == Some(paused.0)));
+    assert_eq!(signal_ping_count(&rt.state, paused), 0);
+}
+
+const HOOK_SIGNALS_PROBE: &str = r#"
+let modules = { signals: false };
+try {
+  const signals = require("@app/signals");
+  modules.signals = typeof signals.emit === "function";
+} catch (error) {
+  modules.signals = false;
+}
+module.exports = {
+  modules() {
+    modules.camera = typeof require("@app/camera").get === "function";
+    modules.config = typeof require("@app/config").get === "function";
+    return modules;
+  },
+  handleInput() { return false; },
+};
+"#;
+
+const CONTENT_SIGNALS_PROBE: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const signals = require("@app/signals");
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  modules() {
+    return {
+      signals: typeof signals.declareSignal === "function"
+        && typeof signals.connect === "function"
+        && typeof signals.disconnect === "function"
+        && typeof signals.emit === "function"
+        && typeof signals.ports === "function"
+        && typeof signals.connections === "function",
+      eventsPreserved: typeof nodes.events !== "undefined",
+      noEventsOnSignals: Object.prototype.hasOwnProperty.call(signals, "events") === false,
+    };
+  },
+};
+"##;
+
+#[test]
+fn signals_module_is_absent_in_hook_vms_and_does_not_replace_node_events() {
+    let temp = TempDir::new("ext-signals-hook-boundary");
+    let tool = temp.path().join("tool");
+    write_content(&tool, CONTENT_SIGNALS_PROBE);
+    let hooks = temp.path().join("hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    write_hook_unit(&hooks, "probe", "probe", HOOK_SIGNALS_PROBE);
+    let mut paths = paths_with_tool(&temp, &tool);
+    paths.hooks = Some(hooks);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let modules = query_json(&state, "modules");
+    assert_eq!(
+        modules,
+        json!({
+            "signals": true,
+            "eventsPreserved": true,
+            "noEventsOnSignals": true,
+        })
+    );
+    let hook = state.input.hook("probe").expect("hook unit");
+    let hook_modules = hook.query("modules", []).unwrap().to_json();
+    assert_eq!(
+        hook_modules,
+        json!({"signals": false, "camera": true, "config": true})
+    );
+}
+
+const SIGNALS_CLEANUP_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const signals = require("@app/signals");
+let ids = {};
+let armed = false;
+let armedSignal = "queued";
+let armSeq = 0;
+function log(name, value) { console.log(name + ":" + JSON.stringify(value)); }
+module.exports = {
+  render() {
+    if (armed) {
+      armed = false;
+      const ok = signals.emit(ids.source, armedSignal, { from: "render" });
+      log("cleanup-armed-emit", { ok, signal: armedSignal });
+    }
+    return ui.box({ key: "probe.world", w: 1, h: 1 }, []);
+  },
+  renderPlain() { return ui.box({ w: 2, h: 2 }); },
+  onQueued(payload) { log("content-signal-queued", payload); },
+  enter() {
+    const bg = nodes.list().nodes.find((n) => n.kind === "background");
+    ids.source = nodes.attachElement(bg.id, "renderPlain", {});
+    ids.target = nodes.attachElement(bg.id, "renderPlain", { tag: "target" }, {
+      script: "node_signals.js",
+      bounds: { x: -20, y: -20, width: 40, height: 40 },
+      pause: { manual: "full" },
+    });
+    ids.dest = nodes.attachElement(bg.id, "renderPlain", { tag: "dest" });
+    const declared = signals.declareSignal(ids.source, "queued");
+    const toTarget = signals.connect(ids.source, "queued", ids.target, "onPing");
+    const toDest = signals.connect(ids.source, "queued", ids.dest, "onQueued");
+    log("cleanup-setup", { ids, declared, toTarget, toDest });
+  },
+  armSourceRemoval() {
+    armSeq += 1;
+    nodes.setElement(ids.source, { props: { armSeq } });
+    armed = true;
+    armedSignal = "queued";
+    return true;
+  },
+  removeSource() { return nodes.removeElement(ids.source); },
+  removeTarget() { return nodes.removeElement(ids.target); },
+  setupDestRemoval() {
+    const bg = nodes.list().nodes.find((n) => n.kind === "background");
+    ids.source2 = nodes.attachElement(bg.id, "renderPlain", {});
+    ids.dest2 = nodes.attachElement(bg.id, "renderPlain", { tag: "dest2" });
+    const declared = signals.declareSignal(ids.source2, "queued2");
+    const conn = signals.connect(ids.source2, "queued2", ids.dest2, "onQueued");
+    ids.source = ids.source2;
+    armSeq += 1;
+    nodes.setElement(ids.source2, { props: { armSeq } });
+    armedSignal = "queued2";
+    armed = true;
+    log("cleanup-dest-setup", { declared, conn, dest2: ids.dest2 });
+    return { declared, conn, dest2: ids.dest2 };
+  },
+  removeDest2() { return nodes.removeElement(ids.dest2); },
+  emitSource2() { return signals.emit(ids.source2, "queued2", { after: true }); },
+  ports(id) { return signals.ports(id); },
+  connections() { return signals.connections(); },
+  disconnect(id) { return signals.disconnect(id); },
+  info() { return ids; },
+  armUnmount() {
+    ids.source = ids.source3 || ids.source2 || ids.source;
+    armed = true;
+    armedSignal = "unmountSig";
+    return true;
+  },
+  setupUnmount() {
+    const bg = nodes.list().nodes.find((n) => n.kind === "background");
+    ids.source3 = nodes.attachElement(bg.id, "renderPlain", {});
+    ids.target3 = nodes.attachElement(bg.id, "renderPlain", { tag: "target3" }, {
+      script: "node_signals.js",
+      bounds: { x: -15, y: -15, width: 30, height: 30 },
+      pause: { manual: "full" },
+    });
+    signals.declareSignal(ids.source3, "unmountSig");
+    const conn = signals.connect(ids.source3, "unmountSig", ids.target3, "onPing");
+    ids.source = ids.source3;
+    armSeq += 1;
+    nodes.setElement(ids.source3, { props: { armSeq } });
+    armedSignal = "unmountSig";
+    armed = true;
+    log("cleanup-unmount-setup", { source3: ids.source3, target3: ids.target3, conn });
+    return { conn };
+  },
+};
+"##;
+
+#[test]
+fn signals_element_removal_and_unmount_cleanup_drop_queue_without_wake() {
+    let temp = TempDir::new("ext-signals-cleanup");
+    let tool = temp.path().join("tool");
+    write_content_with_fixture(
+        &tool,
+        SIGNALS_CLEANUP_SCRIPT,
+        Some("node_signals.js"),
+        Some(NODE_SIGNALS_SOURCE),
+    );
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let scene = state.root_scene.clone();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let setup = log_json(&rt.state, "cleanup-setup:");
+    let ids = &setup["ids"];
+    let source = NodeId(ids["source"].as_u64().unwrap());
+    let target = NodeId(ids["target"].as_u64().unwrap());
+    let to_target = setup["toTarget"].as_u64().unwrap();
+    let to_dest = setup["toDest"].as_u64().unwrap();
+    assert_eq!(log_count(&rt.state, "node-signal-enter"), 0);
+    assert!(element_runtime(&rt.state, target).logic_paused);
+
+    // Queue deliveries during render, then remove the source before the next host boundary:
+    // incident connections/declarations/queued deliveries are dropped without waking the
+    // paused target or invoking handlers.
+    assert_eq!(query_json(&rt.state, "armSourceRemoval"), json!(true));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(log_count(&rt.state, "cleanup-armed-emit:{\"ok\":true"), 1);
+    assert_eq!(log_count(&rt.state, "node-signal-ping"), 0);
+    assert_eq!(log_count(&rt.state, "content-signal-queued"), 0);
+    assert_eq!(query_json(&rt.state, "removeSource"), json!(true));
+    assert!(scene.node(source).is_none());
+    assert_eq!(log_count(&rt.state, "node-signal-ping"), 0);
+    assert_eq!(log_count(&rt.state, "content-signal-queued"), 0);
+    let target_runtime = element_runtime(&rt.state, target);
+    assert!(target_runtime.logic_paused);
+    assert!(!target_runtime.background_wake);
+    assert_eq!(log_count(&rt.state, "node-signal-enter"), 0);
+    assert_eq!(query_json(&rt.state, "connections"), json!([]));
+    assert_eq!(
+        query_data(&rt.state, "ports", vec![Data::Integer(source.0 as i64)]).to_json(),
+        json!([])
+    );
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "disconnect",
+            vec![Data::Integer(to_target as i64)]
+        )
+        .to_json(),
+        json!(false)
+    );
+    assert_eq!(
+        query_data(&rt.state, "disconnect", vec![Data::Integer(to_dest as i64)]).to_json(),
+        json!(false)
+    );
+    let mut tx = rune::Tx::default();
+    let _ = poll(&mut rt.state, 0.1, &mut tx);
+    assert_eq!(log_count(&rt.state, "node-signal-ping"), 0);
+    assert_eq!(log_count(&rt.state, "content-signal-queued"), 0);
+    assert!(element_runtime(&rt.state, target).logic_paused);
+
+    // Removing the destination drops incident connections and queued deliveries while leaving
+    // the source declaration usable (emitting with zero connections still returns true).
+    let dest_setup = query_json(&rt.state, "setupDestRemoval");
+    assert_eq!(dest_setup["declared"], json!(true));
+    let source2 = query_json(&rt.state, "info")["source2"].as_u64().unwrap();
+    let dest2 = dest_setup["dest2"].as_u64().unwrap();
+    let dest_conn = dest_setup["conn"].as_u64().unwrap();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        log_count(
+            &rt.state,
+            "cleanup-armed-emit:{\"ok\":true,\"signal\":\"queued2\"}"
+        ),
+        1
+    );
+    assert_eq!(log_count(&rt.state, "content-signal-queued"), 0);
+    assert_eq!(query_json(&rt.state, "removeDest2"), json!(true));
+    assert!(scene.node(NodeId(dest2)).is_none());
+    assert_eq!(
+        query_data(&rt.state, "ports", vec![Data::Integer(source2 as i64)]).to_json(),
+        json!(["queued2"])
+    );
+    assert_eq!(query_json(&rt.state, "connections"), json!([]));
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "disconnect",
+            vec![Data::Integer(dest_conn as i64)]
+        )
+        .to_json(),
+        json!(false)
+    );
+    assert_eq!(query_json(&rt.state, "emitSource2"), json!(true));
+    let _ = poll(&mut rt.state, 0.2, &mut tx);
+    assert_eq!(log_count(&rt.state, "content-signal-queued"), 0);
+
+    // Pending deliveries never deliver after unmount/remount, and cleanup does not wake.
+    let unmount_setup = query_json(&rt.state, "setupUnmount");
+    let target3 = log_json(&rt.state, "cleanup-unmount-setup:")["target3"]
+        .as_u64()
+        .unwrap();
+    assert!(unmount_setup["conn"].is_u64());
+    assert_eq!(log_count(&rt.state, "node-signal-enter"), 0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        log_count(
+            &rt.state,
+            "cleanup-armed-emit:{\"ok\":true,\"signal\":\"unmountSig\"}"
+        ),
+        1
+    );
+    let old_pings = log_count(&rt.state, "node-signal-ping");
+    assert_eq!(old_pings, 0);
+    assert!(rt.state.unmount_content());
+    assert!(scene.node(NodeId(target3)).is_none());
+    let logs_after_unmount = rt.state.logs().len();
+    let _ = poll(&mut rt.state, 0.2, &mut tx);
+    let _ = poll(&mut rt.state, 0.3, &mut tx);
+    assert_eq!(
+        rt.state.logs().len(),
+        logs_after_unmount,
+        "cleanup never drains/wakes after unmount: {:?}",
+        rt.state.logs()
+    );
+    assert!(rt.state.mount_content(tool.clone()));
+    rt.frame(1.0 / 60.0);
+    let _ = poll(&mut rt.state, 0.4, &mut tx);
+    assert_eq!(log_count(&rt.state, "node-signal-ping"), 0);
+    assert_eq!(log_count(&rt.state, "content-signal-queued"), 0);
+    assert_eq!(log_count(&rt.state, "cleanup-setup:"), 2);
+    // Shutdown with a pending queued delivery also disposes without draining or waking.
+    assert_eq!(query_json(&rt.state, "setupUnmount")["conn"].is_u64(), true);
+    rt.frame(1.0 / 60.0);
+    let pending_logs = rt.state.logs().len();
+    assert!(rt.state.logs()[pending_logs - 1].contains("cleanup-armed-emit:"));
+    rt.state.shutdown();
+    let logs_after_shutdown = rt.state.logs().len();
+    let _ = poll(&mut rt.state, 0.5, &mut tx);
+    assert_eq!(rt.state.logs().len(), logs_after_shutdown);
+}
+
+const SIGNALS_BOUNDARY_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const signals = require("@app/signals");
+const config = require("@app/config");
+const tools = require("@app/tools");
+let ids = {};
+function log(name, value) { console.log(name + ":" + JSON.stringify(value)); }
+config.changed.Connect((value) => {
+  log("boundary-content-config", value);
+  if (ids.src !== undefined) {
+    const ok = signals.emit(ids.src, "configSig", { at: "config" });
+    log("boundary-content-config-emit", { ok });
+  }
+});
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderPlain() { return ui.box({ w: 2, h: 2 }); },
+  onEnter(payload) { log("content-signal-enter-handler", payload); },
+  onTool(payload) { log("content-signal-tool-handler", payload); },
+  onConfig(payload) { log("content-signal-config-handler", payload); },
+  onConfigOut(payload) { log("content-signal-config-out-handler", payload); },
+  handleToolInput(ev) {
+    if (ev.kind === "wheel") {
+      const ok = signals.emit(ids.src, "toolSig", { at: "tool" });
+      log("boundary-tool-emit", { ok });
+      return true;
+    }
+    return false;
+  },
+  enter() {
+    const bg = nodes.list().nodes.find((n) => n.kind === "background");
+    ids.src = nodes.attachElement(bg.id, "renderPlain", {});
+    ids.dst = nodes.attachElement(bg.id, "renderPlain", {});
+    ids.card = nodes.attachElement(bg.id, "renderPlain", { tag: "node" }, {
+      script: "node_signals.js",
+      bounds: { x: -20, y: -20, width: 40, height: 40 },
+    });
+    ids.cardB = nodes.attachElement(bg.id, "renderPlain", { tag: "nodeB" }, {
+      script: "node_signals.js",
+      bounds: { x: 30, y: -20, width: 40, height: 40 },
+    });
+    signals.declareSignal(ids.src, "enterSig");
+    const enterConn = signals.connect(ids.src, "enterSig", ids.dst, "onEnter");
+    const enterEmit = signals.emit(ids.src, "enterSig", { at: "enter" });
+    signals.declareSignal(ids.src, "toolSig");
+    signals.connect(ids.src, "toolSig", ids.dst, "onTool");
+    signals.declareSignal(ids.src, "configSig");
+    signals.connect(ids.src, "configSig", ids.dst, "onConfig");
+    const cardOutConn = signals.connect(ids.card, "out", ids.dst, "onConfigOut");
+    const crossNodeConn = signals.connect(ids.card, "out", ids.cardB, "onPing");
+    const toolId = tools.register("signals-tool", "handleToolInput");
+    log("boundary-setup", { ids, enterConn, enterEmit, cardOutConn, crossNodeConn, toolId });
+  },
+};
+"##;
+
+#[test]
+fn signals_drain_at_enter_tool_and_config_host_boundaries() {
+    let temp = TempDir::new("ext-signals-boundaries");
+    let tool = temp.path().join("tool");
+    write_content_with_fixture(
+        &tool,
+        SIGNALS_BOUNDARY_SCRIPT,
+        Some("node_signals.js"),
+        Some(NODE_SIGNALS_SOURCE),
+    );
+    let paths = paths_with_tool(&temp, &tool);
+    let config_path = paths.config.clone();
+    fs::write(&config_path, "{}\n").unwrap();
+    let mut state = State::with_paths(paths);
+    let setup = log_json(&state, "boundary-setup:");
+    assert_eq!(setup["enterEmit"], json!(true));
+    // enter_node boundary drained the signal emitted by script enter.
+    let enter_handler = log_json(&state, "content-signal-enter-handler:");
+    assert_eq!(enter_handler, json!({"at": "enter"}));
+
+    // Scripted tool handler boundary drains signals emitted during handleToolInput.
+    assert!(
+        state.handle_wheel(
+            &rune::WheelEvent::new(0.0, 40.0)
+                .at(640.0, 220.0)
+                .phase(rune::GesturePhase::Ended)
+        )
+    );
+    assert_eq!(log_json(&state, "boundary-tool-emit:")["ok"], json!(true));
+    assert_eq!(
+        log_json(&state, "content-signal-tool-handler:"),
+        json!({"at": "tool"})
+    );
+
+    // Config signal boundary drains both content-VM and node-VM config listener emits.
+    fs::write(
+        &config_path,
+        "{\"phase\":1,\"nodeEmit\":{\"at\":\"node-config\"}}\n",
+    )
+    .unwrap();
+    let mut tx = rune::Tx::default();
+    let _ = poll(&mut state, 0.1, &mut tx);
+    assert_eq!(
+        log_json(&state, "content-signal-config-handler:"),
+        json!({"at": "config"})
+    );
+    assert_eq!(
+        log_json(&state, "node-signal-config-emit:")["ok"],
+        json!(true)
+    );
+    assert_eq!(
+        log_json(&state, "content-signal-config-out-handler:"),
+        json!({"at": "node-config"})
+    );
+    // A node VM emit follows content-authored connections whose destination is outside the
+    // emitting node VM's own subtree.
+    let card_b = setup["ids"]["cardB"].as_u64().unwrap();
+    assert!(state.logs().iter().any(|line| {
+        line.contains("node-signal-ping:")
+            && line.contains(&format!("\"id\":{card_b}"))
+            && line.contains("\"at\":\"node-config\"")
+    }));
+    assert_eq!(
+        state
+            .logs()
+            .iter()
+            .filter(|line| line.contains("content-signal-config-handler:"))
+            .count(),
+        1,
+        "signals drain once per host boundary"
+    );
+}

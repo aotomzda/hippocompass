@@ -387,14 +387,25 @@ impl State {
         // 6b. Deliver queued controller enter/ready/poll/exit events to the current content
         // VM's `@app/nodes` `events` signal after node poll/config/source watchers. Events
         // with no owner or a stale owner are dropped; no VM entry occurs without listeners.
-        // Listener callback changes show up in the camera/scene/tool checks below.
-        self.drain_controller_events();
+        // Listener callback changes show up in the camera/scene/tool checks below. Signals
+        // queued by listeners drain once at the central boundary below (single per-frame
+        // drain budget).
+        editor_api::drain_controller_events(&self.root_scene);
 
         // 6c. Finish the node runtime frame: non-scripted background-woken Elements have now
         // had their poll event queued/drained; re-quiesce wake origins after descendant
         // scripted VMs' pending work completes or the wake window elapses.
         if let Some(content) = self.content()
             && content.finish_node_runtime_tick(&self.root_scene, now)
+        {
+            changed = true;
+        }
+
+        // 6d. Central @app/signals delivery boundary: drain queued host-mediated deliveries
+        // outside all VM call frames after tree/node poll, config/source/event handling, and
+        // finish_node_runtime_tick; handler wakes/mutations are reflected below.
+        if let Some(content) = self.content()
+            && content.drain_signals()
         {
             changed = true;
         }
@@ -760,7 +771,12 @@ impl State {
     }
 
     fn drain_controller_events(&self) -> bool {
-        editor_api::drain_controller_events(&self.root_scene)
+        let events = editor_api::drain_controller_events(&self.root_scene);
+        // Node-event listeners may emit @app/signals; drain them at the same host boundary.
+        let signals = self
+            .content()
+            .is_some_and(|content| content.drain_signals());
+        events || signals
     }
 
     fn settle_content_boundary(&self) {

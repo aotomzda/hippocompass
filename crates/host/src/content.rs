@@ -165,6 +165,7 @@ impl ContentUnit {
             Rc::clone(&camera),
             tools.clone(),
         );
+        runtime.bind_node_runtime(Rc::downgrade(&node_runtime));
         let setup_camera = Rc::clone(&camera);
         let setup_config = Rc::clone(&config);
         let setup_scene = weak_scene.clone();
@@ -275,9 +276,21 @@ impl ContentUnit {
         self.node_runtime.finish_tick(scene, &self.runtime, now)
     }
 
-    /// Deliver a valid config snapshot to awake scripted node VMs only.
+    /// Deliver a valid config snapshot to awake scripted node VMs only, then drain any
+    /// signal deliveries queued by config listeners at this host boundary.
     pub(crate) fn fire_node_config_changed(&self, value: &serde_json::Value) -> bool {
-        self.node_runtime.fire_config_changed(value)
+        let fired = self.node_runtime.fire_config_changed(value);
+        let drained = self.drain_signals();
+        fired || drained
+    }
+
+    /// Drain queued `@app/signals` deliveries at a host boundary outside VM call frames.
+    /// Never drains while a candidate boot is pending.
+    pub(crate) fn drain_signals(&self) -> bool {
+        let Some(scene) = SceneHandle::from_weak(&self.weak_scene) else {
+            return false;
+        };
+        self.node_runtime.drain_signals(&scene, &self.runtime)
     }
 
     /// Currently active committed content generation (0 before a successful VM boot).
@@ -316,6 +329,7 @@ impl ContentUnit {
             self.call_optional("enter");
         }
         self.drain_node_events();
+        let _ = self.drain_signals();
     }
 
     /// Node ready lifecycle: run script `ready` if the VM is live, then deliver any controller
@@ -325,6 +339,7 @@ impl ContentUnit {
             self.call_optional("ready");
         }
         self.drain_node_events();
+        let _ = self.drain_signals();
     }
 
     /// Node exit lifecycle: run script `exit` once per mount if the VM is live.
@@ -395,6 +410,7 @@ impl ContentUnit {
         self.settle_candidate_at_boundary();
         let result = self.script.query(name, args);
         self.drain_node_events();
+        let _ = self.drain_signals();
         result
     }
 
@@ -430,6 +446,7 @@ impl ContentUnit {
             }
         }
         self.drain_node_events();
+        let _ = self.drain_signals();
         result
     }
 
@@ -728,7 +745,50 @@ impl ContentUnit {
             .script
             .fire(CONFIG_CHANGED_SIGNAL, [Data::from_json(value)]);
         self.drain_node_events();
+        let _ = self.drain_signals();
         fired
+    }
+
+    /// Call one content-VM signal handler export with one plain JSON payload argument,
+    /// capturing console output and suppressing Rune's duplicate query-error line on failure.
+    /// The handler result is ignored; only success/failure is reported.
+    pub(crate) fn call_signal_handler(
+        &self,
+        export: &str,
+        payload: &serde_json::Value,
+    ) -> Result<(), String> {
+        if !self.script_live.get() {
+            return Err("content VM is not live".to_owned());
+        }
+        if self.script.error().is_some() {
+            return Err("content VM is in error state".to_owned());
+        }
+        if self.script.vm_id().is_none() {
+            return Err("content VM is not running".to_owned());
+        }
+        if self.script.is_entered() {
+            return Err("content VM is currently entered".to_owned());
+        }
+        *self.log_capture.borrow_mut() = Some(Vec::new());
+        let result = self.script.query(export, [Data::from_json(payload)]);
+        let captured = self.log_capture.borrow_mut().take().unwrap_or_default();
+        let mut filtered = captured;
+        if let Err(error) = &result
+            && let Some(index) = filtered.iter().rposition(|(level, message)| {
+                *level == LogLevel::Error && message == &error.message
+            })
+        {
+            filtered.remove(index);
+        }
+        {
+            let mut logs = self.logs.borrow_mut();
+            for (_, message) in filtered {
+                logs.push(message);
+            }
+        }
+        result
+            .map(|_| ())
+            .map_err(|error| error.summary().to_owned())
     }
 
     /// Re-read the script directory once. When its files differ from the last attempted
@@ -760,6 +820,7 @@ impl ContentUnit {
                 self.call_optional("enter");
                 self.call_optional("ready");
                 self.drain_node_events();
+                let _ = self.drain_signals();
                 true
             }
             Err(error) => {
@@ -771,7 +832,8 @@ impl ContentUnit {
                     error.summary()
                 );
                 self.push_error(message);
-                changed
+                let drained = self.drain_signals();
+                changed || drained
             }
         }
     }
@@ -818,6 +880,7 @@ impl ContentUnit {
         self.call_optional("enter");
         self.call_optional("ready");
         self.drain_node_events();
+        let _ = self.drain_signals();
         true
     }
 

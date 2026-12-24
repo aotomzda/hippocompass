@@ -6,9 +6,11 @@
 //!
 //! - runtime-only pause state (offscreen timers, active auto-pause, background-wake flags) and
 //!   the derived \`ElementRuntimeState\` published into \`RootScene\` for snapshots/revisions;
-//! - per-scripted-node \`Script\` VMs (\`ScriptOptions\` with \`@app/camera\`, \`@app/config\`, and a
-//!   subtree-scoped \`@app/nodes\`; no \`@app/tools\`, no \`@app/signals\`) with virtual frame clocks
+//! - per-scripted-node \`Script\` VMs (\`ScriptOptions\` with \`@app/camera\`, \`@app/config\`, and
+//!   subtree-scoped \`@app/nodes\`/\`@app/signals\`; no \`@app/tools\`) with virtual frame clocks
 //!   that freeze while logic is paused;
+//! - the runtime-only, generation-tagged \`@app/signals\` graph: declarations, connections, a
+//!   bounded FIFO delivery queue drained only at VM-free host boundaries with uniform wake;
 //! - node VM lifecycle (\`enter\`/\`ready\`/\`exit\`), render dispatch with memoization and bounded
 //!   diagnostics, and cleanup on detach/reload/unmount.
 //!
@@ -16,7 +18,7 @@
 //! state reconstructed by scripts after reload.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use rune::{Cx, El, Tx};
@@ -33,6 +35,17 @@ use crate::scene::{
     SceneHandle, WeakScene,
 };
 use crate::viewport::Rect;
+
+/// Maximum characters in a declared signal name after trimming.
+pub const MAX_SIGNAL_NAME_CHARS: usize = 64;
+/// Maximum characters in a signal handler export name after trimming.
+pub const MAX_SIGNAL_HANDLER_CHARS: usize = 128;
+/// Maximum number of queued signal deliveries. Overflowing deliveries are dropped newest
+/// with one bounded host diagnostic until the queue drains.
+pub const MAX_PENDING_SIGNAL_DELIVERIES: usize = 1024;
+/// Maximum signal deliveries processed in one host drain boundary. Remaining valid
+/// deliveries stay FIFO for later boundaries.
+pub const MAX_SIGNAL_DELIVERIES_PER_DRAIN: usize = 4096;
 
 /// Runtime-only per-Element pause state tracked by the node runtime.
 #[derive(Clone, Copy, Debug, Default)]
@@ -53,6 +66,53 @@ struct NodeRenderFailureSig {
     phase: u8,
     state_version: u64,
     export: String,
+}
+
+#[derive(Clone)]
+struct SignalConnection {
+    id: u64,
+    source: NodeId,
+    signal: String,
+    target: NodeId,
+    handler: String,
+    generation: u64,
+}
+
+#[derive(Clone)]
+struct SignalDelivery {
+    connection_id: u64,
+    source: NodeId,
+    target: NodeId,
+    signal: String,
+    handler: String,
+    payload: Value,
+    generation: u64,
+}
+
+/// Read-only connection view returned by `@app/signals.connections()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SignalConnectionView {
+    pub id: u64,
+    pub source: NodeId,
+    pub signal: String,
+    pub target: NodeId,
+    pub handler: String,
+}
+
+#[derive(Default)]
+struct SignalState {
+    /// Per-node declared signal names mapped to the boot generation that declared them.
+    declarations: HashMap<NodeId, HashMap<String, u64>>,
+    /// Connections in creation/id order (ids are monotonic and never reused).
+    connections: Vec<SignalConnection>,
+    /// FIFO queued deliveries (cloned plain JSON payloads).
+    queue: VecDeque<SignalDelivery>,
+    next_connection_id: u64,
+}
+
+enum HandlerTarget {
+    NodeVm(NodeId),
+    Content,
 }
 
 struct NodeVm {
@@ -148,6 +208,32 @@ impl NodeVm {
         }
     }
 
+    /// Call one signal handler export with one plain JSON payload argument, capturing script
+    /// console output and suppressing Rune's duplicate query-error line on failure. The
+    /// handler result is ignored; only success/failure is reported.
+    fn call_signal_handler(&self, export: &str, payload: &Value) -> Result<(), String> {
+        *self.log_capture.borrow_mut() = Some(Vec::new());
+        let result = self.script.query(export, [Data::from_json(payload)]);
+        let captured = self.log_capture.borrow_mut().take().unwrap_or_default();
+        let mut filtered = captured;
+        if let Err(error) = &result
+            && let Some(index) = filtered.iter().rposition(|(level, message)| {
+                *level == LogLevel::Error && message == &error.message
+            })
+        {
+            filtered.remove(index);
+        }
+        {
+            let mut logs = self.logs.borrow_mut();
+            for (_, message) in filtered {
+                logs.push(message);
+            }
+        }
+        result
+            .map(|_| ())
+            .map_err(|error| error.summary().to_owned())
+    }
+
     fn record_render_failure(
         &self,
         target: NodeId,
@@ -184,6 +270,9 @@ pub(crate) struct NodeRuntime {
     creating: RefCell<HashSet<NodeId>>,
     last_preorder: RefCell<Vec<NodeId>>,
     tick_awake: RefCell<HashSet<NodeId>>,
+    signals: RefCell<SignalState>,
+    signal_diagnostics: RefCell<HashSet<String>>,
+    draining_signals: Cell<bool>,
 }
 
 impl NodeRuntime {
@@ -209,6 +298,9 @@ impl NodeRuntime {
             creating: RefCell::new(HashSet::new()),
             last_preorder: RefCell::new(Vec::new()),
             tick_awake: RefCell::new(HashSet::new()),
+            signals: RefCell::new(SignalState::default()),
+            signal_diagnostics: RefCell::new(HashSet::new()),
+            draining_signals: Cell::new(false),
         })
     }
 
@@ -290,11 +382,661 @@ impl NodeRuntime {
             .retain(|id, _| owned_elements.contains(id));
     }
 
-    /// Drop all VM and pause runtime state (unmount/shutdown/cleanup).
+    /// Drop all VM, pause, and signal runtime state (unmount/shutdown/cleanup).
     pub(crate) fn dispose_all(&self) {
         self.vms.borrow_mut().clear();
         self.pause.borrow_mut().clear();
         self.creating.borrow_mut().clear();
+        self.clear_signal_state();
+    }
+
+    /// Clear all declarations, connections, queued deliveries, and diagnostics without
+    /// waking or delivering signals (unmount/cleanup).
+    pub(crate) fn clear_signal_state(&self) {
+        let mut state = self.signals.borrow_mut();
+        state.declarations.clear();
+        state.connections.clear();
+        state.queue.clear();
+        drop(state);
+        self.signal_diagnostics.borrow_mut().clear();
+    }
+
+    /// Remove old-generation declarations/connections/queued deliveries after a successful
+    /// reload commit, preserving candidate-generation records equal to `active_generation`.
+    pub(crate) fn on_generation_commit(&self, active_generation: u64) {
+        let mut state = self.signals.borrow_mut();
+        state.declarations.retain(|_, signals| {
+            signals.retain(|_, generation| *generation == active_generation);
+            !signals.is_empty()
+        });
+        state
+            .connections
+            .retain(|connection| connection.generation == active_generation);
+        let connections: HashSet<u64> = state.connections.iter().map(|c| c.id).collect();
+        state.queue.retain(|delivery| {
+            delivery.generation == active_generation
+                && connections.contains(&delivery.connection_id)
+        });
+    }
+
+    /// Remove candidate-generation declarations/connections/queued deliveries after a failed
+    /// reload or initial start, preserving last-good older generations.
+    pub(crate) fn on_generation_rollback(&self, rolled_back_generation: u64) {
+        let mut state = self.signals.borrow_mut();
+        state.declarations.retain(|_, signals| {
+            signals.retain(|_, generation| *generation != rolled_back_generation);
+            !signals.is_empty()
+        });
+        state
+            .connections
+            .retain(|connection| connection.generation != rolled_back_generation);
+        let connections: HashSet<u64> = state.connections.iter().map(|c| c.id).collect();
+        state.queue.retain(|delivery| {
+            delivery.generation != rolled_back_generation
+                && connections.contains(&delivery.connection_id)
+        });
+    }
+
+    fn content_can_mutate(&self, scene: &SceneHandle) -> bool {
+        match scene.content_id() {
+            Some(current) => current == self.owner,
+            None => scene.node(self.owner).is_none(),
+        }
+    }
+
+    /// Whether `id` is an Element owned by this content and visible to `generation`.
+    fn element_in_content_view(
+        &self,
+        scene: &SceneHandle,
+        cr: &ContentRuntime,
+        generation: u64,
+        id: NodeId,
+    ) -> bool {
+        scene.node(id).is_some_and(|snapshot| {
+            matches!(
+                snapshot.state,
+                NodeStateSnapshot::Element { owner_content, .. } if owner_content == self.owner
+            )
+        }) && cr.node_visible_for(scene, id, generation)
+    }
+
+    fn signal_element_valid(
+        &self,
+        scene: &SceneHandle,
+        cr: &ContentRuntime,
+        generation: u64,
+        scope_root: Option<NodeId>,
+        id: NodeId,
+    ) -> bool {
+        self.element_in_content_view(scene, cr, generation, id)
+            && scope_root.map_or(true, |root| scene.is_in_subtree(root, id))
+    }
+
+    fn signal_declared(&self, source: NodeId, signal: &str, generation: u64) -> bool {
+        self.signals
+            .borrow()
+            .declarations
+            .get(&source)
+            .and_then(|signals| signals.get(signal))
+            .is_some_and(|declared| *declared == generation)
+    }
+
+    /// Declare a named output signal on an owned, generation-visible Element in caller scope.
+    /// Records the declaration in the runtime-only signal graph bound to `generation`.
+    pub(crate) fn declare_signal(
+        &self,
+        scene: &SceneHandle,
+        cr: &ContentRuntime,
+        generation: u64,
+        scope_root: Option<NodeId>,
+        node_id: NodeId,
+        raw_name: &str,
+    ) -> bool {
+        let Some(name) = validate_signal_name(raw_name) else {
+            return false;
+        };
+        if !self.content_can_mutate(scene)
+            || !self.signal_element_valid(scene, cr, generation, scope_root, node_id)
+        {
+            return false;
+        }
+        let mut state = self.signals.borrow_mut();
+        let signals = state.declarations.entry(node_id).or_default();
+        if signals.contains_key(&name) {
+            return false;
+        }
+        signals.insert(name, generation);
+        true
+    }
+
+    /// Connect a declared source signal to a destination Element handler export. Rejects
+    /// invalid/malformed endpoints, undeclared signals, out-of-scope/foreign/stale/hidden
+    /// nodes, and exact duplicate (source, signal, target, handler) tuples in this generation.
+    /// Returns a monotonic never-reused connection id.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn connect_signal(
+        &self,
+        scene: &SceneHandle,
+        cr: &ContentRuntime,
+        generation: u64,
+        scope_root: Option<NodeId>,
+        source: NodeId,
+        raw_signal: &str,
+        target: NodeId,
+        raw_handler: &str,
+    ) -> Option<u64> {
+        let signal = validate_signal_name(raw_signal)?;
+        let handler = validate_signal_handler(raw_handler)?;
+        if !self.content_can_mutate(scene)
+            || !self.signal_element_valid(scene, cr, generation, scope_root, source)
+            || !self.signal_element_valid(scene, cr, generation, scope_root, target)
+        {
+            return None;
+        }
+        {
+            let state = self.signals.borrow();
+            let declared = state
+                .declarations
+                .get(&source)
+                .and_then(|signals| signals.get(&signal))
+                .is_some_and(|declared| *declared == generation);
+            if !declared {
+                return None;
+            }
+            let duplicate = state.connections.iter().any(|connection| {
+                connection.generation == generation
+                    && connection.source == source
+                    && connection.signal == signal
+                    && connection.target == target
+                    && connection.handler == handler
+            });
+            if duplicate {
+                return None;
+            }
+        }
+        let mut state = self.signals.borrow_mut();
+        state.next_connection_id = state.next_connection_id.saturating_add(1);
+        let id = state.next_connection_id;
+        state.connections.push(SignalConnection {
+            id,
+            source,
+            signal,
+            target,
+            handler,
+            generation,
+        });
+        Some(id)
+    }
+
+    /// Remove a visible generation-valid connection whose endpoints are both in caller scope
+    /// and drop queued deliveries for it immediately. Returns whether a connection was removed.
+    pub(crate) fn disconnect_signal(
+        &self,
+        scene: &SceneHandle,
+        cr: &ContentRuntime,
+        generation: u64,
+        scope_root: Option<NodeId>,
+        connection_id: u64,
+    ) -> bool {
+        if !self.content_can_mutate(scene) {
+            return false;
+        }
+        let Some(connection) = self
+            .signals
+            .borrow()
+            .connections
+            .iter()
+            .find(|connection| connection.id == connection_id)
+            .cloned()
+        else {
+            return false;
+        };
+        if connection.generation != generation {
+            return false;
+        }
+        if !self.signal_element_valid(scene, cr, generation, scope_root, connection.source)
+            || !self.signal_element_valid(scene, cr, generation, scope_root, connection.target)
+        {
+            return false;
+        }
+        if !self.signal_declared(connection.source, &connection.signal, generation) {
+            return false;
+        }
+        let mut state = self.signals.borrow_mut();
+        let Some(index) = state
+            .connections
+            .iter()
+            .position(|entry| entry.id == connection_id)
+        else {
+            return false;
+        };
+        state.connections.remove(index);
+        state
+            .queue
+            .retain(|delivery| delivery.connection_id != connection_id);
+        true
+    }
+
+    /// Emit a declared signal from a visible source Element in caller scope, queueing one
+    /// cloned plain JSON delivery per matching visible current-generation connection in
+    /// connection-id order. Returns true when accepted (including zero connections).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_signal(
+        &self,
+        scene: &SceneHandle,
+        cr: &ContentRuntime,
+        generation: u64,
+        scope_root: Option<NodeId>,
+        source: NodeId,
+        raw_signal: &str,
+        payload: Value,
+    ) -> bool {
+        let Some(signal) = validate_signal_name(raw_signal) else {
+            return false;
+        };
+        if !self.content_can_mutate(scene)
+            || !self.signal_element_valid(scene, cr, generation, scope_root, source)
+        {
+            return false;
+        }
+        if !self.signal_declared(source, &signal, generation) {
+            return false;
+        }
+        let matching: Vec<SignalConnection> = self
+            .signals
+            .borrow()
+            .connections
+            .iter()
+            .filter(|connection| {
+                connection.generation == generation
+                    && connection.source == source
+                    && connection.signal == signal
+                    && self.element_in_content_view(scene, cr, generation, connection.target)
+            })
+            .cloned()
+            .collect();
+        let mut overflowed = false;
+        {
+            let mut state = self.signals.borrow_mut();
+            for connection in matching {
+                if state.queue.len() >= MAX_PENDING_SIGNAL_DELIVERIES {
+                    overflowed = true;
+                    continue;
+                }
+                state.queue.push_back(SignalDelivery {
+                    connection_id: connection.id,
+                    source: connection.source,
+                    target: connection.target,
+                    signal: connection.signal.clone(),
+                    handler: connection.handler.clone(),
+                    payload: payload.clone(),
+                    generation,
+                });
+            }
+        }
+        if overflowed {
+            self.signal_diagnostic(
+                "signal-queue-overflow".to_owned(),
+                "signal delivery queue full; dropping newest delivery".to_owned(),
+            );
+        }
+        true
+    }
+
+    /// Declared signal names for a visible in-scope Element in `generation`, sorted
+    /// lexicographically. Invalid/missing/out-of-scope nodes return an empty list.
+    pub(crate) fn ports_for(
+        &self,
+        scene: &SceneHandle,
+        cr: &ContentRuntime,
+        generation: u64,
+        scope_root: Option<NodeId>,
+        node_id: NodeId,
+    ) -> Vec<String> {
+        if !self.signal_element_valid(scene, cr, generation, scope_root, node_id) {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = self
+            .signals
+            .borrow()
+            .declarations
+            .get(&node_id)
+            .map(|signals| {
+                signals
+                    .iter()
+                    .filter(|(_, declared)| **declared == generation)
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// Visible current-generation connections fully in caller scope, in ascending id order.
+    pub(crate) fn connections_for(
+        &self,
+        scene: &SceneHandle,
+        cr: &ContentRuntime,
+        generation: u64,
+        scope_root: Option<NodeId>,
+    ) -> Vec<SignalConnectionView> {
+        let mut views: Vec<SignalConnectionView> = self
+            .signals
+            .borrow()
+            .connections
+            .iter()
+            .filter(|connection| {
+                connection.generation == generation
+                    && scope_root.map_or(true, |root| {
+                        scene.is_in_subtree(root, connection.source)
+                            && scene.is_in_subtree(root, connection.target)
+                    })
+                    && self.element_in_content_view(scene, cr, generation, connection.source)
+                    && self.element_in_content_view(scene, cr, generation, connection.target)
+                    && self.signal_declared(connection.source, &connection.signal, generation)
+            })
+            .map(|connection| SignalConnectionView {
+                id: connection.id,
+                source: connection.source,
+                signal: connection.signal.clone(),
+                target: connection.target,
+                handler: connection.handler.clone(),
+            })
+            .collect();
+        views.sort_by_key(|view| view.id);
+        views
+    }
+
+    fn signal_diagnostic(&self, key: String, body: String) {
+        let message = bounded_element_diagnostic(&body);
+        let dedup_key = format!("{key}|{message}");
+        if self.signal_diagnostics.borrow_mut().insert(dedup_key) {
+            self.logs.borrow_mut().push(message);
+        }
+    }
+
+    fn handler_target(&self, scene: &SceneHandle, target: NodeId) -> Option<HandlerTarget> {
+        let snapshot = scene.node(target)?;
+        let NodeStateSnapshot::Element { script, .. } = &snapshot.state else {
+            return None;
+        };
+        if script.is_some() {
+            return Some(HandlerTarget::NodeVm(target));
+        }
+        let mut cursor = snapshot.parent;
+        while let Some(id) = cursor {
+            let Some(node) = scene.node(id) else {
+                break;
+            };
+            if matches!(
+                &node.state,
+                NodeStateSnapshot::Element {
+                    script: Some(_),
+                    ..
+                }
+            ) {
+                return Some(HandlerTarget::NodeVm(id));
+            }
+            cursor = node.parent;
+        }
+        Some(HandlerTarget::Content)
+    }
+
+    /// Drain queued signal deliveries in FIFO order at a host boundary outside all VM call
+    /// frames. Never drains while a candidate boot is pending; revalidates each delivery
+    /// against the active generation, current scene, and current connection before waking or
+    /// entering a destination handler VM.
+    pub(crate) fn drain_signals(self: &Rc<Self>, scene: &SceneHandle, cr: &ContentRuntime) -> bool {
+        if cr.has_pending() || self.draining_signals.replace(true) {
+            return false;
+        }
+        let mut changed = self.resolve_and_sync(scene, cr);
+        let mut processed = 0usize;
+        loop {
+            if cr.has_pending() {
+                break;
+            }
+            if processed >= MAX_SIGNAL_DELIVERIES_PER_DRAIN {
+                let has_remaining = !self.signals.borrow().queue.is_empty();
+                if has_remaining {
+                    self.signal_diagnostic(
+                        "signal-drain-budget".to_owned(),
+                        "signal drain budget reached; deferring remaining deliveries".to_owned(),
+                    );
+                }
+                break;
+            }
+            let next = { self.signals.borrow_mut().queue.pop_front() };
+            let Some(delivery) = next else {
+                break;
+            };
+            processed += 1;
+            if delivery.generation != cr.active_generation() {
+                continue;
+            }
+            let connection = {
+                self.signals
+                    .borrow()
+                    .connections
+                    .iter()
+                    .find(|connection| connection.id == delivery.connection_id)
+                    .cloned()
+            };
+            let Some(connection) = connection else {
+                continue;
+            };
+            if connection.generation != delivery.generation
+                || connection.source != delivery.source
+                || connection.signal != delivery.signal
+                || connection.target != delivery.target
+                || connection.handler != delivery.handler
+            {
+                continue;
+            }
+            if !self.element_in_content_view(scene, cr, delivery.generation, connection.source)
+                || !self.element_in_content_view(scene, cr, delivery.generation, connection.target)
+            {
+                continue;
+            }
+            if self.deliver_signal(scene, cr, &delivery) {
+                changed = true;
+            }
+        }
+        self.draining_signals.set(false);
+        changed
+    }
+
+    fn deliver_signal(
+        self: &Rc<Self>,
+        scene: &SceneHandle,
+        cr: &ContentRuntime,
+        delivery: &SignalDelivery,
+    ) -> bool {
+        match self.handler_target(scene, delivery.target) {
+            Some(HandlerTarget::NodeVm(vm_node)) => {
+                self.deliver_to_node_vm(scene, cr, delivery, vm_node)
+            }
+            Some(HandlerTarget::Content) => self.deliver_to_content(scene, cr, delivery),
+            None => false,
+        }
+    }
+
+    fn deliver_to_node_vm(
+        self: &Rc<Self>,
+        scene: &SceneHandle,
+        cr: &ContentRuntime,
+        delivery: &SignalDelivery,
+        vm_node: NodeId,
+    ) -> bool {
+        let mut changed = false;
+        // Ensure the handler VM root Element is logically awake before entering it: a full-
+        // paused root would otherwise be frozen (Stage 1 forbids entering it). Apply the same
+        // uniform wake rule to the root, then to the destination if still logic-paused.
+        if let Some(root_snapshot) = scene.node(vm_node)
+            && let NodeStateSnapshot::Element { runtime, .. } = &root_snapshot.state
+            && runtime.effective_mode == PauseMode::Full
+            && runtime.logic_paused
+        {
+            changed |= self.wake_element(scene, cr, vm_node);
+        }
+        if let Some(snapshot) = scene.node(delivery.target)
+            && let NodeStateSnapshot::Element { runtime, .. } = &snapshot.state
+            && runtime.effective_mode == PauseMode::Full
+            && runtime.logic_paused
+        {
+            changed |= self.wake_element(scene, cr, delivery.target);
+        }
+        if self.resolve_and_sync(scene, cr) {
+            changed = true;
+        }
+        let Some(root) = scene.node(vm_node) else {
+            self.signal_handler_diagnostic(
+                delivery,
+                "handler-vm-missing",
+                "handler VM is not running",
+            );
+            return changed;
+        };
+        let NodeStateSnapshot::Element { runtime, .. } = &root.state else {
+            self.signal_handler_diagnostic(
+                delivery,
+                "handler-vm-missing",
+                "handler VM is not running",
+            );
+            return changed;
+        };
+        if runtime.logic_paused {
+            self.signal_handler_diagnostic(
+                delivery,
+                "handler-vm-paused",
+                &format!("handler VM node#{} is logic-paused", vm_node.0),
+            );
+            return changed;
+        }
+        if let Some(destination) = scene.node(delivery.target)
+            && let NodeStateSnapshot::Element {
+                runtime: destination_runtime,
+                ..
+            } = &destination.state
+            && destination_runtime.logic_paused
+        {
+            self.signal_handler_diagnostic(
+                delivery,
+                "destination-paused",
+                &format!(
+                    "destination element node#{} is logic-paused",
+                    delivery.target.0
+                ),
+            );
+            return changed;
+        }
+        let Some(vm) = self.vm_for(vm_node) else {
+            self.signal_handler_diagnostic(
+                delivery,
+                "handler-vm-missing",
+                &format!("handler VM node#{} is not running", vm_node.0),
+            );
+            return changed;
+        };
+        if !vm.healthy() {
+            self.signal_handler_diagnostic(
+                delivery,
+                "handler-vm-unhealthy",
+                &format!("handler VM node#{} is not live", vm_node.0),
+            );
+            return changed;
+        }
+        if vm.script.is_entered() {
+            self.signal_handler_diagnostic(
+                delivery,
+                "handler-vm-entered",
+                &format!("handler VM node#{} is currently entered", vm_node.0),
+            );
+            return changed;
+        }
+        match vm.call_signal_handler(&delivery.handler, &delivery.payload) {
+            Ok(()) => true,
+            Err(summary) => {
+                let body = format!(
+                    "node element node#{} signal handler {} failed for connection {}: {}",
+                    vm_node.0, delivery.handler, delivery.connection_id, summary
+                );
+                self.signal_handler_diagnostic(delivery, &summary, &body);
+                changed
+            }
+        }
+    }
+
+    fn deliver_to_content(
+        self: &Rc<Self>,
+        scene: &SceneHandle,
+        cr: &ContentRuntime,
+        delivery: &SignalDelivery,
+    ) -> bool {
+        let mut changed = false;
+        if let Some(snapshot) = scene.node(delivery.target)
+            && let NodeStateSnapshot::Element { runtime, .. } = &snapshot.state
+            && runtime.effective_mode == PauseMode::Full
+            && runtime.logic_paused
+        {
+            changed |= self.wake_element(scene, cr, delivery.target);
+        }
+        if self.resolve_and_sync(scene, cr) {
+            changed = true;
+        }
+        let Some(destination) = scene.node(delivery.target) else {
+            return changed;
+        };
+        let NodeStateSnapshot::Element { runtime, .. } = &destination.state else {
+            return changed;
+        };
+        if runtime.logic_paused {
+            self.signal_handler_diagnostic(
+                delivery,
+                "destination-paused",
+                &format!(
+                    "destination element node#{} is logic-paused",
+                    delivery.target.0
+                ),
+            );
+            return changed;
+        }
+        let Some(unit) = scene.content_unit() else {
+            self.signal_handler_diagnostic(
+                delivery,
+                "content-vm-missing",
+                "content VM is not running",
+            );
+            return changed;
+        };
+        if unit.owner_node_id() != self.owner {
+            self.signal_handler_diagnostic(
+                delivery,
+                "content-vm-missing",
+                "content VM is not mounted for this content",
+            );
+            return changed;
+        }
+        match unit.call_signal_handler(&delivery.handler, &delivery.payload) {
+            Ok(()) => true,
+            Err(summary) => {
+                let body = format!(
+                    "content signal handler {} failed for node#{} connection {}: {}",
+                    delivery.handler, delivery.target.0, delivery.connection_id, summary
+                );
+                self.signal_handler_diagnostic(delivery, &summary, &body);
+                changed
+            }
+        }
+    }
+
+    fn signal_handler_diagnostic(&self, delivery: &SignalDelivery, reason_key: &str, body: &str) {
+        let key = format!(
+            "signal-handler:{}:{}:{}",
+            delivery.connection_id, delivery.handler, reason_key
+        );
+        self.signal_diagnostic(key, body.to_owned());
     }
 
     fn scene(&self) -> Option<SceneHandle> {
@@ -603,6 +1345,14 @@ impl NodeRuntime {
                     &setup_node_runtime,
                     setup_generation,
                 )?;
+                crate::editor_api::register_node_signals_module(
+                    host,
+                    id,
+                    &setup_weak_scene,
+                    &setup_runtime,
+                    &setup_node_runtime,
+                    setup_generation,
+                )?;
                 Ok(())
             })
             .on_log(move |level: LogLevel, message: &str| {
@@ -789,8 +1539,31 @@ impl NodeRuntime {
             }
         }
 
-        // Bottom-up accounting of pending scripted node-VM work among woken Elements.
+        // Bottom-up accounting of pending scripted node-VM work among woken Elements,
+        // including queued active-generation signal deliveries targeting a node or subtree so
+        // a signal-woken background node is not re-quiesced before its due handlers run.
         let mut subtree_pending = vec![false; snapshots.len()];
+        {
+            let active_generation = cr.active_generation();
+            let signals = self.signals.borrow();
+            for delivery in signals.queue.iter() {
+                if delivery.generation != active_generation {
+                    continue;
+                }
+                if let Some(&target_index) = index.get(&delivery.target) {
+                    subtree_pending[target_index] = true;
+                }
+            }
+        }
+        for i in (0..snapshots.len()).rev() {
+            if subtree_pending[i]
+                && let Some(parent) = snapshots[i].parent
+                && let Some(&parent_index) = index.get(&parent)
+            {
+                subtree_pending[parent_index] = true;
+            }
+        }
+        let mut timer_pending = vec![false; snapshots.len()];
         for (i, node) in snapshots.iter().enumerate() {
             let NodeStateSnapshot::Element {
                 owner_content,
@@ -813,16 +1586,19 @@ impl NodeRuntime {
                 && vm.healthy()
                 && vm.script.next_deadline().is_some()
             {
-                subtree_pending[i] = true;
+                timer_pending[i] = true;
             }
         }
         for i in (0..snapshots.len()).rev() {
-            if subtree_pending[i]
+            if timer_pending[i]
                 && let Some(parent) = snapshots[i].parent
                 && let Some(&parent_index) = index.get(&parent)
             {
-                subtree_pending[parent_index] = true;
+                timer_pending[parent_index] = true;
             }
+        }
+        for (pending, timer) in subtree_pending.iter_mut().zip(timer_pending) {
+            *pending |= timer;
         }
 
         let mut requiesce: Vec<NodeId> = Vec::new();
@@ -924,6 +1700,19 @@ impl NodeRuntime {
         self.vms.borrow_mut().remove(&id);
         self.pause.borrow_mut().remove(&id);
         self.creating.borrow_mut().remove(&id);
+        // Element removal clears its declarations, incident connections, and queued
+        // deliveries using/targeting it without waking or delivering anything.
+        let mut state = self.signals.borrow_mut();
+        state.declarations.remove(&id);
+        state
+            .connections
+            .retain(|connection| connection.source != id && connection.target != id);
+        let connections: HashSet<u64> = state.connections.iter().map(|c| c.id).collect();
+        state.queue.retain(|delivery| {
+            delivery.source != id
+                && delivery.target != id
+                && connections.contains(&delivery.connection_id)
+        });
     }
 
     pub(crate) fn pause_element(
@@ -1272,6 +2061,28 @@ impl NodeRuntime {
             }
         }
     }
+}
+
+fn validate_signal_name(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_SIGNAL_NAME_CHARS {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn validate_signal_handler(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_SIGNAL_HANDLER_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 fn manual_hold_along(scene: &SceneHandle, id: NodeId) -> bool {

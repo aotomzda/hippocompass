@@ -15,9 +15,12 @@
 //! Mounted content units additionally receive the content-only editor modules built in
 //! `editor_api`: `@app/nodes` (plain node/scene snapshots, owned controller attach/remove and
 //! narrow parent commands, owner-scoped generic Element attach/update/remove, and the
-//! `node-event` host signal) and `@app/tools` (scripted tool registration plus editor session
-//! snapshot/node selection). Direct input hook units never receive `@app/nodes` or
-//! `@app/tools`.
+//! `node-event` host signal), `@app/tools` (scripted tool registration plus editor session
+//! snapshot/node selection), and `@app/signals` (runtime-only, generation-tagged node signal
+//! declaration/connect/disconnect/emit and scoped read-only graph introspection). Scripted
+//! Element node VMs receive `@app/camera`, `@app/config`, subtree-scoped `@app/nodes`, and
+//! subtree-scoped `@app/signals`. Direct input hook units never receive `@app/nodes`,
+//! `@app/tools`, or `@app/signals`.
 //!
 //! `@app/input` is retired and never registered. Content units never receive raw viewport input;
 //! input hook units receive raw input through the host's direct `handleInput` envelope
@@ -76,6 +79,13 @@ pub(crate) fn register_content(
     )?;
     crate::editor_api::register_tools_module(
         host, owner_node, weak_scene, tools, runtime, generation,
+    )?;
+    crate::editor_api::register_signals_module(
+        host,
+        weak_scene,
+        runtime,
+        node_runtime,
+        generation,
     )?;
     Ok(())
 }

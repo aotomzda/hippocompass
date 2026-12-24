@@ -1616,3 +1616,386 @@ module.exports = {
     );
     assert!(scene.content_id().is_some());
 }
+
+const GEN_NODE_SIGNALS_SOURCE: &str = include_str!("fixtures/node_signals.js");
+
+const SIGNALS_GEN_V1: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const signals = require("@app/signals");
+let ids = {};
+function log(name, value) { console.log(name + ":" + JSON.stringify(value)); }
+module.exports = {
+  render() {
+    const ok = signals.emit(ids.src, "tick", { from: "v1-render" });
+    log("sig-v1-render-emit", { ok });
+    return ui.box({ key: "probe.world", w: 1, h: 1 }, []);
+  },
+  renderPlain() { return ui.box({ w: 2, h: 2 }); },
+  onV1Tick(payload) { log("sig-v1-tick", payload); },
+  enter() {
+    const bg = nodes.list().nodes.find((n) => n.kind === "background");
+    ids.src = nodes.attachElement(bg.id, "renderPlain", {});
+    ids.dst = nodes.attachElement(bg.id, "renderPlain", {});
+    ids.card = nodes.attachElement(bg.id, "renderPlain", { tag: "old-card" }, {
+      script: "node_signals.js",
+      bounds: { x: -20, y: -20, width: 40, height: 40 },
+    });
+    const d1 = signals.declareSignal(ids.src, "tick");
+    const c1 = signals.connect(ids.src, "tick", ids.dst, "onV1Tick");
+    const c2 = signals.connect(ids.src, "tick", ids.card, "onPing");
+    ids.connTick = c1;
+    ids.connCard = c2;
+    log("sig-v1-enter", { ids, d1, c1, c2 });
+  },
+  saveHotState() {
+    return { src: ids.src, dst: ids.dst, card: ids.card, connTick: ids.connTick, connCard: ids.connCard };
+  },
+};
+"##;
+
+const SIGNALS_GEN_V2: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const signals = require("@app/signals");
+let ids = {};
+let armedV2 = false;
+let armSeq = 0;
+function log(name, value) { console.log(name + ":" + JSON.stringify(value)); }
+const bg = nodes.list().nodes.find((n) => n.kind === "background");
+ids.src = nodes.attachElement(bg.id, "renderPlain", {});
+ids.dst = nodes.attachElement(bg.id, "renderPlain", {});
+module.exports = {
+  loadHotState(old) {
+    const declaredTop = signals.declareSignal(ids.src, "top");
+    const hidden = {
+      ports: signals.ports(old.src),
+      cardPorts: signals.ports(old.card),
+      declare: signals.declareSignal(old.src, "hidden"),
+      emit: signals.emit(old.src, "tick", null),
+      connect: signals.connect(ids.src, "top", old.dst, "onV2Top"),
+      disconnect: signals.disconnect(old.connTick),
+      connectionsBefore: signals.connections(),
+    };
+    const connTop = signals.connect(ids.src, "top", ids.dst, "onV2Top");
+    const emittedTop = signals.emit(ids.src, "top", { top: true });
+    log("sig-v2-top", { src: ids.src, dst: ids.dst, declaredTop, connTop, emittedTop, hidden });
+  },
+  render() {
+    if (armedV2) {
+      armedV2 = false;
+      const ok = signals.emit(ids.src, "tick2", { from: "v2-render" });
+      log("sig-v2-armed-emit", { ok });
+    }
+    return ui.box({ key: "probe.world", w: 1, h: 1 }, []);
+  },
+  renderPlain() { return ui.box({ w: 2, h: 2 }); },
+  onV2Top(payload) { log("sig-v2-top-handler", payload); },
+  onV2Tick(payload) { log("sig-v2-tick", payload); },
+  enter() {
+    const bg = nodes.list().nodes.find((n) => n.kind === "background");
+    ids.card2 = nodes.attachElement(bg.id, "renderPlain", { tag: "new-card" }, {
+      script: "node_signals.js",
+      bounds: { x: -20, y: -20, width: 40, height: 40 },
+    });
+    const declaredTick2 = signals.declareSignal(ids.src, "tick2");
+    const connTick2 = signals.connect(ids.src, "tick2", ids.dst, "onV2Tick");
+    const connCard2 = signals.connect(ids.src, "tick2", ids.card2, "onPing");
+    log("sig-v2-enter", { ids, declaredTick2, connTick2, connCard2 });
+  },
+  armV2() {
+    armSeq += 1;
+    nodes.setElement(ids.src, { props: { armSeq } });
+    armedV2 = true;
+    return true;
+  },
+  info() {
+    return {
+      ids,
+      connections: signals.connections(),
+      portsSrc: signals.ports(ids.src),
+      portsCard: ids.card2 ? signals.ports(ids.card2) : [],
+    };
+  },
+  disconnect(id) { return signals.disconnect(id); },
+  emitTick2() { return signals.emit(ids.src, "tick2", { from: "query" }); },
+};
+"##;
+
+const SIGNALS_GEN_V3_FAIL: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const signals = require("@app/signals");
+const bg = nodes.list().nodes.find((n) => n.kind === "background");
+const src = nodes.attachElement(bg.id, "renderPlain", {});
+const dst = nodes.attachElement(bg.id, "renderPlain", {});
+const declared = signals.declareSignal(src, "v3sig");
+const conn = signals.connect(src, "v3sig", dst, "onV3Candidate");
+const emitted = signals.emit(src, "v3sig", { from: "v3" });
+console.log("sig-v3-candidate:" + JSON.stringify({ src, dst, declared, conn, emitted }));
+throw new Error("sig v3 reload boom");
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderPlain() { return ui.box({ w: 2, h: 2 }); },
+  onV3Candidate(payload) { console.log("sig-v3-handler:" + JSON.stringify(payload)); },
+};
+"##;
+
+#[test]
+fn signals_reload_commit_rollback_hidden_generation_and_node_vm_lockstep() {
+    let temp = TempDir::new("ext-generation-signals");
+    let tool = temp.path().join("tool");
+    write_content(&tool, SIGNALS_GEN_V1);
+    write_tool_file(&tool, "node_signals.js", GEN_NODE_SIGNALS_SOURCE);
+    let paths = paths_with_tool(&temp, &tool);
+    write_config(&paths.config, "{}\n");
+    let state = State::with_paths(paths.clone());
+    let scene = state.root_scene.clone();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let v1 = log_json(&rt.state, "sig-v1-enter:");
+    let v1_ids = &v1["ids"];
+    let old_src = NodeId(v1_ids["src"].as_u64().unwrap());
+    let old_dst = NodeId(v1_ids["dst"].as_u64().unwrap());
+    let old_card = NodeId(v1_ids["card"].as_u64().unwrap());
+    let old_conn_tick = v1["c1"].as_u64().unwrap();
+    let old_conn_card = v1["c2"].as_u64().unwrap();
+    assert!(scene.node(old_card).is_some());
+    assert_eq!(gen_log_count(&rt.state, "sig-v1-render-emit"), 1);
+
+    // Old-generation queued deliveries (from render) are pending here; V1 saveHotState passes
+    // the old ids into V2 loadHotState, where candidate hidden-generation probes run before
+    // commit while old elements still exist in the scene but are hidden from the candidate.
+    write_content(&tool, SIGNALS_GEN_V2);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.content().unwrap().reload_count(), 1);
+    assert!(scene.node(old_src).is_none());
+    assert!(scene.node(old_dst).is_none());
+    assert!(scene.node(old_card).is_none());
+
+    // Old-generation queued deliveries and declarations/connections are gone; candidate
+    // top-level declarations/connections/queued deliveries survive commit and deliver once.
+    assert_eq!(gen_log_count(&rt.state, "sig-v1-tick"), 0);
+    assert!(
+        !rt.state
+            .logs()
+            .iter()
+            .any(|line| { line.contains("node-signal-ping:") && line.contains("v1-render") })
+    );
+    let v2_top = log_json(&rt.state, "sig-v2-top:");
+    let hidden = &v2_top["hidden"];
+    assert_eq!(hidden["ports"], json!([]));
+    assert_eq!(hidden["cardPorts"], json!([]));
+    assert_eq!(hidden["declare"], json!(false));
+    assert_eq!(hidden["emit"], json!(false));
+    assert_eq!(hidden["connect"], Value::Null);
+    assert_eq!(hidden["disconnect"], json!(false));
+    assert_eq!(hidden["connectionsBefore"], json!([]));
+    assert_eq!(v2_top["declaredTop"], json!(true));
+    assert_eq!(v2_top["emittedTop"], json!(true));
+    let conn_top = v2_top["connTop"].as_u64().unwrap();
+    assert!(conn_top > old_conn_card);
+    let top_handler = log_json(&rt.state, "sig-v2-top-handler:");
+    assert_eq!(top_handler, json!({"top": true}));
+
+    let v2_enter = log_json(&rt.state, "sig-v2-enter:");
+    let v2_ids = &v2_enter["ids"];
+    let new_src = NodeId(v2_ids["src"].as_u64().unwrap());
+    let new_dst = NodeId(v2_ids["dst"].as_u64().unwrap());
+    let new_card = NodeId(v2_ids["card2"].as_u64().unwrap());
+    assert_ne!(new_card, old_card);
+    let conn_tick2 = v2_enter["connTick2"].as_u64().unwrap();
+    let conn_card2 = v2_enter["connCard2"].as_u64().unwrap();
+    assert!(conn_top < conn_tick2 && conn_tick2 < conn_card2);
+    let info = query_json(&rt.state, "info");
+    assert_eq!(info["portsSrc"], json!(["tick2", "top"]));
+    assert_eq!(info["portsCard"], json!(["out"]));
+    let connections = info["connections"].as_array().expect("connections");
+    assert_eq!(connections.len(), 3);
+    for connection in connections {
+        let id = connection["id"].as_u64().unwrap();
+        assert!(id > old_conn_card, "old connection ids are not reused");
+        assert_ne!(connection["sourceNodeId"], json!(old_src.0));
+        assert_ne!(connection["targetNodeId"], json!(old_card.0));
+    }
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "disconnect",
+            vec![Data::Integer(old_conn_tick as i64)],
+        )
+        .to_json(),
+        json!(false)
+    );
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "disconnect",
+            vec![Data::Integer(old_conn_card as i64)],
+        )
+        .to_json(),
+        json!(false)
+    );
+
+    // Queue last-good generation deliveries during render, then attempt a failing reload.
+    assert_eq!(query_json(&rt.state, "armV2"), json!(true));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(gen_log_count(&rt.state, "sig-v2-armed-emit"), 1);
+    assert_eq!(gen_log_count(&rt.state, "sig-v2-tick"), 0);
+    assert_eq!(gen_log_count(&rt.state, "node-signal-ping"), 0);
+    write_content(&tool, SIGNALS_GEN_V3_FAIL);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.content().unwrap().reload_count(), 1);
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("content reload failed"))
+    );
+    let v3 = log_json(&rt.state, "sig-v3-candidate:");
+    let candidate_src = NodeId(v3["src"].as_u64().unwrap());
+    let candidate_dst = NodeId(v3["dst"].as_u64().unwrap());
+    let candidate_conn = v3["conn"].as_u64().unwrap();
+    assert_eq!(v3["emitted"], json!(true));
+    assert!(scene.node(candidate_src).is_none());
+    assert!(scene.node(candidate_dst).is_none());
+    assert_eq!(gen_log_count(&rt.state, "sig-v3-handler"), 0);
+    // Rollback removes candidate-generation signal state and preserves last-good declarations,
+    // connections, and the queued deliveries, which drain at the failed reload boundary.
+    assert_eq!(gen_log_count(&rt.state, "sig-v2-tick"), 1);
+    let tick_line = rt
+        .state
+        .logs()
+        .into_iter()
+        .find(|line| line.contains("sig-v2-tick:"))
+        .unwrap();
+    assert!(tick_line.contains("\"from\":\"v2-render\""), "{tick_line}");
+    assert_eq!(gen_log_count(&rt.state, "node-signal-ping"), 1);
+    let ping_line = rt
+        .state
+        .logs()
+        .into_iter()
+        .find(|line| line.contains("node-signal-ping:"))
+        .unwrap();
+    assert!(ping_line.contains(&format!("\"id\":{}", new_card.0)));
+    assert!(ping_line.contains("\"from\":\"v2-render\""));
+    assert!(
+        !rt.state
+            .logs()
+            .iter()
+            .any(|line| { line.contains("node-signal-ping:") && line.contains("v1-render") })
+    );
+    let info_after = query_json(&rt.state, "info");
+    assert_eq!(info_after["portsSrc"], json!(["tick2", "top"]));
+    assert_eq!(info_after["portsCard"], json!(["out"]));
+    let ids_after: Vec<u64> = info_after["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|connection| connection["id"].as_u64().unwrap())
+        .collect();
+    assert_eq!(ids_after, vec![conn_top, conn_tick2, conn_card2]);
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "disconnect",
+            vec![Data::Integer(candidate_conn as i64)],
+        )
+        .to_json(),
+        json!(false)
+    );
+    assert_eq!(query_json(&rt.state, "emitTick2"), json!(true));
+    assert_eq!(gen_log_count(&rt.state, "sig-v2-tick"), 2);
+    assert_eq!(gen_log_count(&rt.state, "node-signal-ping"), 2);
+    assert_eq!(
+        gen_log_count(&rt.state, "node-signal-ping"),
+        2,
+        "old card VM never receives post-reload deliveries"
+    );
+    assert!(scene.node(new_src).is_some());
+    assert!(scene.node(new_dst).is_some());
+    assert!(scene.node(new_card).is_some());
+}
+
+const SIGNALS_GEN_INIT_FAIL: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const signals = require("@app/signals");
+const bg = nodes.list().nodes.find((n) => n.kind === "background");
+const src = nodes.attachElement(bg.id, "renderPlain", {});
+const dst = nodes.attachElement(bg.id, "renderPlain", {});
+const declared = signals.declareSignal(src, "failInit");
+const conn = signals.connect(src, "failInit", dst, "onFailInit");
+const emitted = signals.emit(src, "failInit", { init: true });
+console.log("sig-init-fail-candidate:" + JSON.stringify({ src, dst, declared, conn, emitted }));
+throw new Error("sig init fail boom");
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderPlain() { return ui.box({ w: 2, h: 2 }); },
+  onFailInit(payload) { console.log("sig-init-fail-handler:" + JSON.stringify(payload)); },
+};
+"##;
+
+const SIGNALS_GEN_RECOVERED: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const signals = require("@app/signals");
+let ids = {};
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderPlain() { return ui.box({ w: 2, h: 2 }); },
+  onRecovered(payload) { console.log("sig-recovered-handler:" + JSON.stringify(payload)); },
+  enter() {
+    const bg = nodes.list().nodes.find((n) => n.kind === "background");
+    ids.src = nodes.attachElement(bg.id, "renderPlain", {});
+    ids.dst = nodes.attachElement(bg.id, "renderPlain", {});
+    const declared = signals.declareSignal(ids.src, "recovered");
+    const conn = signals.connect(ids.src, "recovered", ids.dst, "onRecovered");
+    const emitted = signals.emit(ids.src, "recovered", { recovered: true });
+    console.log("sig-recovered-setup:" + JSON.stringify({
+      ids, declared, conn, emitted, connections: signals.connections(),
+    }));
+  },
+};
+"##;
+
+#[test]
+fn signals_failed_initial_start_leaves_no_live_signal_state_and_recovers() {
+    let temp = TempDir::new("ext-generation-signals-initial");
+    let tool = temp.path().join("tool");
+    write_content(&tool, SIGNALS_GEN_INIT_FAIL);
+    let paths = paths_with_tool(&temp, &tool);
+    write_config(&paths.config, "{}\n");
+    let state = State::with_paths(paths);
+    let scene = state.root_scene.clone();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.state.content().unwrap().error().is_some());
+    assert!(gen_element_nodes(&rt.state).is_empty());
+    let candidate = log_json(&rt.state, "sig-init-fail-candidate:");
+    assert_eq!(candidate["declared"], json!(true));
+    assert_eq!(candidate["conn"].is_u64(), true);
+    assert_eq!(candidate["emitted"], json!(true));
+    assert_eq!(gen_log_count(&rt.state, "sig-init-fail-handler"), 0);
+    let mut tx = rune::Tx::default();
+    let _ = poll(&mut rt.state, 0.1, &mut tx);
+    let _ = poll(&mut rt.state, 0.2, &mut tx);
+    assert_eq!(gen_log_count(&rt.state, "sig-init-fail-handler"), 0);
+
+    // Fixing the initial source reloads cleanly: the failed candidate's declarations,
+    // connections, and queued delivery never deliver or leak into the new generation.
+    write_content(&tool, SIGNALS_GEN_RECOVERED);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.content().unwrap().reload_count(), 1);
+    assert_eq!(gen_log_count(&rt.state, "sig-init-fail-handler"), 0);
+    let setup = log_json(&rt.state, "sig-recovered-setup:");
+    assert_eq!(setup["declared"], json!(true));
+    assert_eq!(setup["emitted"], json!(true));
+    assert_eq!(setup["connections"].as_array().unwrap().len(), 1);
+    assert_eq!(gen_log_count(&rt.state, "sig-recovered-handler"), 1);
+    assert_eq!(gen_element_nodes(&rt.state).len(), 2);
+    let _ = poll(&mut rt.state, 0.3, &mut tx);
+    assert_eq!(gen_log_count(&rt.state, "sig-init-fail-handler"), 0);
+    assert_eq!(gen_log_count(&rt.state, "sig-recovered-handler"), 1);
+    assert!(scene.content_id().is_some());
+}

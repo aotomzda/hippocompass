@@ -1,8 +1,18 @@
-//! Content-only editor script capabilities: `@app/nodes` and `@app/tools`.
+//! Content-only editor script capabilities: `@app/nodes`, `@app/tools`, and `@app/signals`.
 //!
-//! Mounted content VMs receive `@app/camera`, `@app/config`, and these two additional
-//! narrow capability modules. Input hook VMs never receive `@app/nodes` or `@app/tools`
-//! (they keep only `@app/camera` + `@app/config`), and `@app/input` remains retired.
+//! Mounted content VMs receive `@app/camera`, `@app/config`, and these narrow capability
+//! modules; scripted Element node VMs receive `@app/camera`, `@app/config`, and
+//! subtree-scoped `@app/nodes`/`@app/signals` (no controller ops, no `@app/tools`). Input hook
+//! VMs never receive `@app/nodes`, `@app/tools`, or `@app/signals` (they keep only
+//! `@app/camera` + `@app/config`), and `@app/input` remains retired.
+//!
+//! `@app/signals` exposes plain-JSON, fail-closed host-managed node signals:
+//! `declareSignal(nodeId, name)` -> boolean, `connect(srcNodeId, signalName, dstNodeId,
+//! handlerExport)` -> monotonic connection id or null, `disconnect(connectionId)` -> boolean,
+//! `emit(nodeId, signalName, payload?)` -> boolean, `ports(nodeId)` -> sorted signal names,
+//! and `connections()` -> visible in-scope connections in ascending id order. Callers are
+//! owner/generation/visibility/scope validated like `@app/nodes`; signals are runtime-only,
+//! generation-tagged, and delivered by the host queue at VM-free host boundaries.
 //!
 //! `@app/nodes` exposes plain JSON snapshots and narrow host-driven controller operations for
 //! the content's own `Controller` nodes (no raw handles, no arbitrary node mutation):
@@ -71,6 +81,9 @@ use crate::viewport::Rect;
 pub const NODES_MODULE: &str = "@app/nodes";
 /// Capability module name for scripted tool registration and editor session snapshots.
 pub const TOOLS_MODULE: &str = "@app/tools";
+/// Capability module name for host-managed node signals (`declareSignal`/`connect`/
+/// `disconnect`/`emit`/`ports`/`connections`).
+pub const SIGNALS_MODULE: &str = "@app/signals";
 /// Host signal fired into mounted content for queued controller lifecycle/poll events.
 pub const NODE_EVENT_SIGNAL: &str = "node-event";
 /// Default scripted tool handler export name.
@@ -142,6 +155,249 @@ pub(crate) fn register_node_nodes_module(
     );
     host.register_module(NODES_MODULE, module);
     Ok(())
+}
+
+/// Register the content-scoped `@app/signals` capability module for the mounted content VM.
+/// Callers may declare/connect/disconnect/emit across any Element owned by the content in
+/// the caller's visible generation.
+pub(crate) fn register_signals_module(
+    host: &mut Host<'_>,
+    weak_scene: &WeakScene,
+    runtime: &ContentRuntime,
+    node_runtime: &Rc<NodeRuntime>,
+    generation: u64,
+) -> JsResult<()> {
+    let module = build_signals_module(
+        host,
+        weak_scene.clone(),
+        runtime.clone(),
+        NodeRuntimeAccess::Strong(Rc::clone(node_runtime)),
+        generation,
+        NodeScope::content(),
+    );
+    host.register_module(SIGNALS_MODULE, module);
+    Ok(())
+}
+
+/// Register the node-scoped `@app/signals` capability module for one scripted Element VM.
+/// The module is limited to the scripted Element's own subtree (connections/introspection
+/// require both endpoints inside it), captures a weak runtime handle to avoid ownership
+/// cycles, and never replaces `@app/nodes.events` (`node-event` stays host lifecycle only).
+pub(crate) fn register_node_signals_module(
+    host: &mut Host<'_>,
+    scope_root: NodeId,
+    weak_scene: &WeakScene,
+    runtime: &ContentRuntime,
+    node_runtime: &Weak<NodeRuntime>,
+    generation: u64,
+) -> JsResult<()> {
+    let module = build_signals_module(
+        host,
+        weak_scene.clone(),
+        runtime.clone(),
+        NodeRuntimeAccess::Weak(node_runtime.clone()),
+        generation,
+        NodeScope::subtree(scope_root),
+    );
+    host.register_module(SIGNALS_MODULE, module);
+    Ok(())
+}
+
+fn build_signals_module(
+    host: &mut Host<'_>,
+    weak_scene: WeakScene,
+    runtime: ContentRuntime,
+    node_runtime: NodeRuntimeAccess,
+    generation: u64,
+    scope: NodeScope,
+) -> Val {
+    let ctx = host.ctx();
+    let module = ctx.new_object(6);
+
+    let declare_scene = weak_scene.clone();
+    let declare_runtime = runtime.clone();
+    let declare_node_runtime = node_runtime.clone();
+    let declare_signal = ctx.new_local_fn(
+        "declareSignal",
+        move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
+            let Some(node_id) = parse_node_id(args.get(0)) else {
+                return Ok(Val::Bool(false));
+            };
+            let Some(name) = ctx.as_str(args.get(1)) else {
+                return Ok(Val::Bool(false));
+            };
+            let Some(scene) = upgrade_scene(&declare_scene) else {
+                return Ok(Val::Bool(false));
+            };
+            let Some(node_runtime_value) = declare_node_runtime.get() else {
+                return Ok(Val::Bool(false));
+            };
+            Ok(Val::Bool(node_runtime_value.declare_signal(
+                &scene,
+                &declare_runtime,
+                generation,
+                scope.root,
+                node_id,
+                &name,
+            )))
+        },
+    );
+    ctx.obj_set_str(module, "declareSignal", declare_signal);
+
+    let connect_scene = weak_scene.clone();
+    let connect_runtime = runtime.clone();
+    let connect_node_runtime = node_runtime.clone();
+    let connect = ctx.new_local_fn(
+        "connect",
+        move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
+            let Some(source) = parse_node_id(args.get(0)) else {
+                return Ok(Val::Null);
+            };
+            let Some(signal) = ctx.as_str(args.get(1)) else {
+                return Ok(Val::Null);
+            };
+            let Some(target) = parse_node_id(args.get(2)) else {
+                return Ok(Val::Null);
+            };
+            let Some(handler) = ctx.as_str(args.get(3)) else {
+                return Ok(Val::Null);
+            };
+            let Some(scene) = upgrade_scene(&connect_scene) else {
+                return Ok(Val::Null);
+            };
+            let Some(node_runtime_value) = connect_node_runtime.get() else {
+                return Ok(Val::Null);
+            };
+            match node_runtime_value.connect_signal(
+                &scene,
+                &connect_runtime,
+                generation,
+                scope.root,
+                source,
+                &signal,
+                target,
+                &handler,
+            ) {
+                Some(id) => Ok(Val::Num(id as f64)),
+                None => Ok(Val::Null),
+            }
+        },
+    );
+    ctx.obj_set_str(module, "connect", connect);
+
+    let disconnect_scene = weak_scene.clone();
+    let disconnect_runtime = runtime.clone();
+    let disconnect_node_runtime = node_runtime.clone();
+    let disconnect = ctx.new_local_fn(
+        "disconnect",
+        move |_ctx, args: rune_psychoscript::DirectArgs<'_>| {
+            let Some(connection_id) = parse_connection_id(args.get(0)) else {
+                return Ok(Val::Bool(false));
+            };
+            let Some(scene) = upgrade_scene(&disconnect_scene) else {
+                return Ok(Val::Bool(false));
+            };
+            let Some(node_runtime_value) = disconnect_node_runtime.get() else {
+                return Ok(Val::Bool(false));
+            };
+            Ok(Val::Bool(node_runtime_value.disconnect_signal(
+                &scene,
+                &disconnect_runtime,
+                generation,
+                scope.root,
+                connection_id,
+            )))
+        },
+    );
+    ctx.obj_set_str(module, "disconnect", disconnect);
+
+    let emit_scene = weak_scene.clone();
+    let emit_runtime = runtime.clone();
+    let emit_node_runtime = node_runtime.clone();
+    let emit = ctx.new_local_fn(
+        "emit",
+        move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
+            let Some(source) = parse_node_id(args.get(0)) else {
+                return Ok(Val::Bool(false));
+            };
+            let Some(signal) = ctx.as_str(args.get(1)) else {
+                return Ok(Val::Bool(false));
+            };
+            let payload_val = args.get(2);
+            let payload = if payload_val.is_nullish() {
+                Value::Null
+            } else {
+                Data::from_val(ctx, payload_val).to_json()
+            };
+            let Some(scene) = upgrade_scene(&emit_scene) else {
+                return Ok(Val::Bool(false));
+            };
+            let Some(node_runtime_value) = emit_node_runtime.get() else {
+                return Ok(Val::Bool(false));
+            };
+            Ok(Val::Bool(node_runtime_value.emit_signal(
+                &scene,
+                &emit_runtime,
+                generation,
+                scope.root,
+                source,
+                &signal,
+                payload,
+            )))
+        },
+    );
+    ctx.obj_set_str(module, "emit", emit);
+
+    let ports_scene = weak_scene.clone();
+    let ports_runtime = runtime.clone();
+    let ports_node_runtime = node_runtime.clone();
+    let ports = ctx.new_local_fn(
+        "ports",
+        move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
+            let names =
+                match parse_node_id(args.get(0)) {
+                    Some(node_id) => {
+                        match (upgrade_scene(&ports_scene), ports_node_runtime.get()) {
+                            (Some(scene), Some(node_runtime_value)) => node_runtime_value
+                                .ports_for(&scene, &ports_runtime, generation, scope.root, node_id),
+                            _ => Vec::new(),
+                        }
+                    }
+                    None => Vec::new(),
+                };
+            Ok(json_to_val(ctx, &json!(names)))
+        },
+    );
+    ctx.obj_set_str(module, "ports", ports);
+
+    let connections_scene = weak_scene.clone();
+    let connections_runtime = runtime.clone();
+    let connections_node_runtime = node_runtime.clone();
+    let connections = ctx.new_local_fn("connections", move |ctx, _args| {
+        let entries: Vec<Value> = match (
+            upgrade_scene(&connections_scene),
+            connections_node_runtime.get(),
+        ) {
+            (Some(scene), Some(node_runtime_value)) => node_runtime_value
+                .connections_for(&scene, &connections_runtime, generation, scope.root)
+                .into_iter()
+                .map(|connection| {
+                    json!({
+                        "id": connection.id,
+                        "sourceNodeId": connection.source.0,
+                        "signal": connection.signal,
+                        "targetNodeId": connection.target.0,
+                        "handler": connection.handler,
+                    })
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        Ok(json_to_val(ctx, &Value::Array(entries)))
+    });
+    ctx.obj_set_str(module, "connections", connections);
+
+    module
 }
 
 #[derive(Clone)]
@@ -1352,6 +1608,14 @@ fn parse_node_id(val: Val) -> Option<NodeId> {
         return None;
     }
     Some(NodeId(id as u64))
+}
+
+fn parse_connection_id(val: Val) -> Option<u64> {
+    let id = val.as_i64()?;
+    if id < 0 {
+        return None;
+    }
+    Some(id as u64)
 }
 
 /// Parse a nullable node id argument: `null`/`undefined` clears, a non-negative integer id
