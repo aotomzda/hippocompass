@@ -38,7 +38,7 @@ Unchecked items are explicitly deferred or next-idea candidates, not commitments
 - [ ] Time-windowed scripted tool diagnostics (current dedup is per tool+message for the tool lifetime, cleared after a successful handler call).
 - [ ] Broader controller parent command set beyond the narrow `Background`/`Grid` commands (idempotent commands currently return `false` as the changed flag).
 - [ ] Multiple mounted content nodes/children worlds (one content node currently; node-tree lifecycle readiness is implemented).
-- [ ] Fixed time steps and group VMs/connections (per-scripted-Element node VMs, pause/resume, render culling, groups as tags, explicit wake, and host-managed `@app/signals` with declaration/connection graph, bounded host-mediated FIFO cross-VM delivery, read-only introspection, and signal-driven wake are implemented; there are no group VMs, group connections, or group broadcast).
+- [ ] Fixed time steps and group VMs/connections (per-scripted-Element node VMs, pause/resume, render culling, groups as tags, explicit wake, and host-managed `@app/signals` with declaration/connection graph, bounded host-mediated FIFO cross-VM delivery, read-only introspection, and signal-driven wake are implemented; there are no group VMs, group connections, or group signal broadcast; group control broadcast/query remains implemented).
 - [ ] `Script::watch` watchers and/or richer file-reload strategies.
 - [ ] Preview `World`/isolation.
 - [ ] Process/preview isolation.
