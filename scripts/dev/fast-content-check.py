@@ -8,7 +8,7 @@ copied proof content, isolated temp config and state, and (for hook scenarios) a
 temp hooks root selected via HIPPOCOMPASS_HOOKS.
 
 Content scenarios mount proof content (two scripted card root Elements whose node
-VMs attach plain spinner/press/label/stopwatch/background-toggle/sync children)
+VMs attach plain spinner/press/label/stopwatch/background-toggle/sync/stop children)
 and cover baseline rendering of both cards and their bottom controls, independent
 press taps, live config reload for both cards, and live source reload of the
 copied card.js node script without rebuilding the host;
@@ -100,6 +100,7 @@ REQUIRED_ORIGINAL_PROOF_KEYS = (
     "proof.stopwatch",
     "proof.toggle",
     "proof.sync",
+    "proof.stop",
 )
 
 PROOF_COPY_KEYS = (
@@ -111,12 +112,13 @@ PROOF_COPY_KEYS = (
     "proof.copy.stopwatch",
     "proof.copy.toggle",
     "proof.copy.sync",
+    "proof.copy.stop",
 )
 
 REQUIRED_PROOF_KEYS = REQUIRED_ORIGINAL_PROOF_KEYS + PROOF_COPY_KEYS
 
-# (world, card, (spinner, press, label, stopwatch, toggle, sync)) keys for each
-# scripted card root, in pre-order: original card first, then the copy below it.
+# (world, card, (spinner, press, label, stopwatch, toggle, sync, stop)) keys for
+# each scripted card root, in pre-order: original card first, then the copy below it.
 PROOF_CARD_KEYS = (
     (
         "proof.world",
@@ -128,6 +130,7 @@ PROOF_CARD_KEYS = (
             "proof.stopwatch",
             "proof.toggle",
             "proof.sync",
+            "proof.stop",
         ),
     ),
     (
@@ -140,6 +143,7 @@ PROOF_CARD_KEYS = (
             "proof.copy.stopwatch",
             "proof.copy.toggle",
             "proof.copy.sync",
+            "proof.copy.stop",
         ),
     ),
 )
@@ -1170,19 +1174,22 @@ def _check_proof_card(
             )
         export_paths.add(child_export_path)
 
-    spinner_key, press_key, _label_key, stopwatch_key, toggle_key, sync_key = (
+    spinner_key, press_key, _label_key, stopwatch_key, toggle_key, sync_key, stop_key = (
         child_keys
     )
     checker.expect(spinner_key, "fill", expected_color)
     checker.expect(press_key, "fill", expected_color)
     checker.expect(toggle_key, "fill", expected_color)
     checker.expect(sync_key, "fill", expected_color)
+    checker.expect(stop_key, "fill", expected_color)
     checker.expect(press_key, "role", "button")
     checker.expect_button(toggle_key, "Background logic")
     checker.expect_button(sync_key, "Sync time")
+    checker.expect_button(stop_key, "Stop timer")
     _check_press_text_child(checker, press_key)
     _check_text_child(checker, toggle_key, "BG logic OFF")
     _check_text_child(checker, sync_key, "Sync")
+    _check_text_child(checker, stop_key, "Stop")
     _check_stopwatch_text(checker, stopwatch_key)
     return card_wrappers
 
@@ -1221,7 +1228,7 @@ def check_proof_core(
         and isinstance(element.get("key"), str)
         and element["key"].startswith("editor.node.")
     ]
-    expected_wrapper_count = 14 if copy_visible else 7
+    expected_wrapper_count = 16 if copy_visible else 8
     if len(actual_wrappers) != expected_wrapper_count:
         checker.failures.append(
             f"{checker.name}: expected exactly {expected_wrapper_count} "
@@ -1243,9 +1250,9 @@ def check_proof_core(
         if card_wrappers is not None:
             expected_wrapper_order.extend(card_wrappers)
         if default_view:
-            stopwatch_key, toggle_key, sync_key = child_keys[3:6]
+            stopwatch_key, toggle_key, sync_key, stop_key = child_keys[3:7]
             card_offset = 184.0 if card_index == 1 else 0.0
-            checker.expect_rect(card_key, (310.0, 272.0 + card_offset, 340.0, 164.0), 0.5)
+            checker.expect_rect(card_key, (310.0, 272.0 + card_offset, 420.0, 164.0), 0.5)
             checker.expect_rect(
                 stopwatch_key, (348.0, 396.0 + card_offset, 100.0, 24.0), 0.5
             )
@@ -1253,6 +1260,7 @@ def check_proof_core(
                 toggle_key, (458.0, 394.0 + card_offset, 96.0, 30.0), 0.5
             )
             checker.expect_rect(sync_key, (564.0, 394.0 + card_offset, 76.0, 30.0), 0.5)
+            checker.expect_rect(stop_key, (650.0, 394.0 + card_offset, 64.0, 30.0), 0.5)
 
     if len(actual_wrappers) == expected_wrapper_count:
         if (
@@ -1910,7 +1918,7 @@ def scenario_hook_reload(host_bin: Path, ws_root: Path) -> None:
     check_proof_core(before_checker, label, accent, 0, 0, default_view=False)
     for key in ("proof.press", "proof.copy.press"):
         before_checker.expect_button(key, "Press proof")
-    before_checker.rect_width("proof.card", 340.0 * math.exp(0.2), 0.25)
+    before_checker.rect_width("proof.card", 420.0 * math.exp(0.2), 0.25)
     before_checker.rect_height("proof.card", 164.0 * math.exp(0.2), 0.25)
     expected_zoom = math.exp(0.2) * 2.0
     final_checker = load_tree(ws.tree, "hook-reload final (mark:end)")
@@ -1918,7 +1926,7 @@ def scenario_hook_reload(host_bin: Path, ws_root: Path) -> None:
     # the original card's wrappers are rendered.
     check_proof_core(final_checker, label, accent, 0, 0, copy_visible=False, default_view=False)
     final_checker.expect_button("proof.press", "Press proof")
-    final_checker.rect_width("proof.card", 340.0 * expected_zoom, 0.25)
+    final_checker.rect_width("proof.card", 420.0 * expected_zoom, 0.25)
     final_checker.rect_height("proof.card", 164.0 * expected_zoom, 0.25)
     raise_if_failures([before_checker, final_checker])
     expect_wheel_state(
@@ -1933,7 +1941,7 @@ def scenario_hook_reload(host_bin: Path, ws_root: Path) -> None:
 SCENARIOS = [
     (
         "baseline",
-        "isolated proof mount renders both 14-Element card scenes (original + copy), labels, buttons, bottom controls, and accent",
+        "isolated proof mount renders both 16-Element card scenes (original + copy), labels, buttons, bottom controls (toggle/sync/stop), and accent",
         scenario_baseline,
     ),
     (

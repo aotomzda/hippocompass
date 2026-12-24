@@ -1,11 +1,13 @@
 // Card scene-root node script (one host-managed node VM per card Element).
-// enter() attaches the six plain child Elements under the card root; render/renderSpinner/
-// renderPress/renderLabel/renderStopwatch/renderBackgroundToggle/renderSync and the onTimeSync
-// handler are resolved on this node VM (nearest scripted ancestor). Presses update this card's
-// label through node-scoped @app/nodes.setElement and mirror the count into the root props for
-// content hot state and config sync; the other card's VM is untouched. The stopwatch accumulates
-// 100 ms timer ticks (frozen by host full logic pause) and the background toggle flips this card
-// root's pause mode between full and render. Sync emits/answers the root's "time-sync" signal.
+// enter() attaches the seven plain child Elements under the card root; render/renderSpinner/
+// renderPress/renderLabel/renderStopwatch/renderBackgroundToggle/renderSync/renderStop and the
+// onTimeSync/onTimeStop handlers are resolved on this node VM (nearest scripted ancestor). Presses
+// update this card's label through node-scoped @app/nodes.setElement and mirror the count into the
+// root props for content hot state and config sync; the other card's VM is untouched. The
+// stopwatch accumulates 100 ms timer ticks (frozen by host full logic pause) and the background
+// toggle flips this card root's pause mode between full and render. Sync emits/answers the root's
+// "time-sync" signal; Stop/Start toggles this card's timer interval and emits the root's
+// "time-stop" signal.
 const ui = require("@rune/ui");
 const nodes = require("@app/nodes");
 const signals = require("@app/signals");
@@ -17,10 +19,12 @@ let labelId = null;
 let stopwatchId = null;
 let toggleId = null;
 let syncId = null;
+let stopId = null;
 let timerId = null;
 let count = 0;
 let elapsedMs = 0;
 let backgroundLogic = false;
+let stopped = false;
 let meta = {
   slot: "original",
   prefix: "proof.",
@@ -73,6 +77,54 @@ function updateStopwatch() {
 function onTick() {
   elapsedMs += 100;
   updateStopwatch();
+}
+
+function stopTimer() {
+  if (timerId !== null) {
+    clearInterval(timerId);
+    timerId = null;
+  }
+}
+
+function startTimer() {
+  if (timerId === null) {
+    timerId = setInterval(onTick, 100);
+  }
+}
+
+function updateStopChild() {
+  if (stopId === null) return;
+  const stopProps = propsObject(nodes.get(stopId));
+  if (!stopProps) return;
+  nodes.setElement(stopId, {
+    props: {
+      ...stopProps,
+      stopped,
+    },
+  });
+}
+
+function applyStopped(next) {
+  stopped = next;
+  if (stopped) {
+    stopTimer();
+  } else {
+    startTimer();
+  }
+  updateStopChild();
+}
+
+function toggleStop() {
+  applyStopped(!stopped);
+  if (rootId !== null) {
+    signals.emit(rootId, "time-stop", { stopped });
+  }
+}
+
+function onTimeStop(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return;
+  if (typeof payload.stopped !== "boolean") return;
+  applyStopped(payload.stopped);
 }
 
 function toggleBackgroundLogic() {
@@ -138,6 +190,7 @@ function enter() {
   count = sanitizeCount(props.initialPresses);
   elapsedMs = sanitizeCount(props.initialStopwatchMs);
   backgroundLogic = typeof props.initialBackgroundLogic === "boolean" ? props.initialBackgroundLogic : false;
+  stopped = typeof props.initialStopped === "boolean" ? props.initialStopped : false;
   spinnerId = nodes.attachElement(
     rootId,
     "renderSpinner",
@@ -221,7 +274,23 @@ function enter() {
       groups: cardGroups(),
     },
   );
-  timerId = setInterval(onTick, 100);
+  stopId = nodes.attachElement(
+    rootId,
+    "renderStop",
+    {
+      key: meta.prefix + "stop",
+      accent: meta.accent,
+      offsetY: meta.offsetY,
+      stopped,
+    },
+    {
+      bounds: { x: 170, y: meta.offsetY + 74, width: 64, height: 30 },
+      groups: cardGroups(),
+    },
+  );
+  if (!stopped) {
+    startTimer();
+  }
 }
 
 function ready() {}
@@ -239,7 +308,7 @@ function render(view, props) {
       ui.box({
         key: props.prefix + "card",
         pin: { left: -170, top: props.offsetY - 48 },
-        w: 340,
+        w: 420,
         h: 164,
         radius: 16,
         fill: ui.hex("#0f172a"),
@@ -395,6 +464,36 @@ function renderSync(view, props) {
   ]);
 }
 
+function renderStop(view, props) {
+  const isStopped = props.stopped === true;
+  return ui.box({ w: 1, h: 1 }, [
+    ui.box(
+      {
+        key: props.key,
+        role: "button",
+        label: isStopped ? "Start timer" : "Stop timer",
+        pin: { left: 170, top: props.offsetY + 74 },
+        w: 64,
+        h: 30,
+        radius: 8,
+        fill: ui.hex(props.accent),
+        align: "center",
+        justify: "center",
+        onPress() {
+          toggleStop();
+        },
+      },
+      [
+        ui.text(isStopped ? "Start" : "Stop", {
+          size: 13,
+          weight: "semibold",
+          color: ui.hex("#0f172a"),
+        }),
+      ],
+    ),
+  ]);
+}
+
 module.exports = {
   enter,
   ready,
@@ -406,5 +505,7 @@ module.exports = {
   renderStopwatch,
   renderBackgroundToggle,
   renderSync,
+  renderStop,
   onTimeSync,
+  onTimeStop,
 };
