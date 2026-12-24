@@ -1,10 +1,10 @@
 ---
-status: proposed
+status: implemented
 category: process
 topic: runtime VM content is not application test scope
 scope:
   - "AGENTS.md"
-  - ".agents/notes/proposed/process/2026-12-24-runtime-vm-content-not-app-tests.md"
+  - ".agents/notes/implemented/process/2026-12-24-runtime-vm-content-not-app-tests.md"
   - "crates/host/tests/**"
   - "scripts/proof/**"
   - "scripts/dev/fast-content-check.py"
@@ -17,9 +17,9 @@ superseded_by: []
 
 ## Problem
 
-The user's dictated request was: "No need to test, especially rust test for the runtime VM." After clarification, the user narrowed this to a standing rule for future work: Hippocompass application development still needs tests, but things created *inside* the application through the runtime VM — PsychoScript content shipped in the app, such as `scripts/proof/init.js`, script-authored `Element`/UI, and in-app operations like duplicating the existing proof card — are the product content itself, not application development. They should not be tested or asserted by the application's Rust host test suite.
+The user's dictated request was: "No need to test, especially rust test for the runtime VM." After clarification, the user narrowed this to a standing rule for future work: Hippocompass application development still needs tests, but things created *inside* the application through the runtime VM — PsychoScript content shipped in the app, such as `scripts/proof/init.js`, script-authored `Element`/UI, and in-app operations like duplicating the existing proof card — are the product content itself, not application development. They are not tested or asserted by the application's Rust host test suite.
 
-Current conventions push the opposite for content changes: the user-level executor/builder/reviewer workflows expect focused tests and proof packages, root `AGENTS.md` lists `cargo test -p hippocompass-host` and the fast harness, and host tests hard-code proof-content details (`crates/host/tests/content.rs` asserts the single Element, `renderProof` props, `proof.*` key order and geometry, and press counts; `crates/host/tests/tools.rs` asserts `proof.*` keys, role, label, and locates `proof.press`/`proof.card` in hold-menu tests; `scripts/dev/fast-content-check.py` asserts proof keys, geometry, labels, and counts). The in-flight duplicate-proof-card scope had proposed updating those Rust tests and the harness for a proof-content change, which motivated this rule.
+Existing conventions pushed the opposite for content changes: the user-level executor/builder/reviewer workflows expect focused tests and proof packages, root `AGENTS.md` listed `cargo test -p hippocompass-host` and the fast harness, and host tests hard-code proof-content details (`crates/host/tests/content.rs` asserted the single Element, `renderProof` props, `proof.*` key order and geometry, and press counts; `crates/host/tests/tools.rs` asserted `proof.*` keys, role, label, and located `proof.press`/`proof.card` in hold-menu tests; `scripts/dev/fast-content-check.py` asserted proof keys, geometry, labels, and counts). The duplicate-proof-card scope initially proposed updating those Rust tests and the harness for a proof-content change, which motivated this rule.
 
 This decision is a process/testing-policy change only. It edits no code, tests, scripts, harness, Cargo/configuration, runtime behavior, or durable state. Per the user's choice, existing proof-content assertions are left frozen for now and their removal is a separate follow-up cleanup scope, not part of this change.
 
@@ -32,14 +32,14 @@ This decision is a process/testing-policy change only. It edits no code, tests, 
 
 **Content/script changes.** For changes in the in-app content layer:
 
-- do not add new or update existing Rust host tests, and do not require `cargo test`;
-- still update docs and `docs/changelog.md` factually when behavior described there changes, per the existing mechanical-doc-alignment rule;
-- leave `scripts/dev/fast-content-check.py` untouched; in-app or headless sanity checks are optional, not required, and anything run is simply reported;
+- no new or updated Rust host tests are added, and `cargo test` is not required;
+- docs and `docs/changelog.md` still update factually when behavior described there changes, per the existing mechanical-doc-alignment rule;
+- `scripts/dev/fast-content-check.py` stays untouched; in-app or headless sanity checks are optional, not required, and anything run is simply reported;
 - this is not a hard prohibition: an explicit user request can still ask for tests or checks for a specific scope.
 
-**Existing host tests.** Existing host tests that assert proof-content details (`crates/host/tests/content.rs`, `crates/host/tests/tools.rs`) are left untouched and frozen for now. When proof content changes, do not update those assertions; report expected stale or failing assertions as known gaps. Host tests covering genuine app-development behavior (host contracts, runtime lifecycle, reload, capabilities, tools, camera, input) remain normal app-development tests.
+**Existing host tests.** Existing host tests that assert proof-content details (`crates/host/tests/content.rs`, `crates/host/tests/tools.rs`) are left untouched and frozen for now. When proof content changes, those assertions are not updated; expected stale or failing assertions are reported as known gaps. Host tests covering genuine app-development behavior (host contracts, runtime lifecycle, reload, capabilities, tools, camera, input) remain normal app-development tests.
 
-**Follow-up cleanup scope (not part of this change).** A separate app-development scope is to be opened to remove proof-content assertions from host tests while keeping host-behavior coverage: remove or replace proof-specific assertions in `crates/host/tests/content.rs` and `crates/host/tests/tools.rs` (single-Element/props/key-order/geometry/press-count/label assertions) and decouple host-behavior tests from proof keys using host-test-owned synthetic scripts or minimal fixtures as needed. That cleanup is normal application-development work and is tested under normal app-development expectations. `scripts/dev/fast-content-check.py` stays untouched. No test edits are included in this test-policy scope.
+**Follow-up cleanup scope (not part of this change).** A separate app-development scope removes proof-content assertions from host tests while keeping host-behavior coverage: remove or replace proof-specific assertions in `crates/host/tests/content.rs` and `crates/host/tests/tools.rs` (single-Element/props/key-order/geometry/press-count/label assertions) and decouple host-behavior tests from proof keys using host-test-owned synthetic scripts or minimal fixtures as needed. That cleanup is normal application-development work and is tested under normal app-development expectations. `scripts/dev/fast-content-check.py` stays untouched. No test edits are included in this test-policy scope.
 
 **Recording.** Root `AGENTS.md` records one concise bullet under **Scope and knowledge**:
 
@@ -61,5 +61,5 @@ This decision is a process/testing-policy change only. It edits no code, tests, 
 ## Consequences
 
 - **Benefit:** future proof/content changes stay narrowly scoped — no Rust host test churn or `cargo test` requirement for in-app VM content — while host/application development keeps normal tests and review expectations. Docs and changelog still stay factual through mechanical doc alignment.
-- **Cost / trade-off:** host tests that assert proof-content details are knowingly frozen and may fail or become stale after proof-content changes; results must report those as known gaps. Until the follow-up cleanup lands, the suite and rule are slightly out of sync, and reviewers/executors must judge the host-vs-in-app-content boundary (docs and capability contracts help). The cleanup scope must preserve host-behavior coverage when removing proof assertions. Root `AGENTS.md` gains one rule bullet; no runtime, code, test, harness, or durable-state behavior changes in this scope.
+- **Cost / trade-off:** host tests that assert proof-content details are knowingly frozen and may fail or become stale after proof-content changes; results must report those as known gaps. Until the follow-up cleanup lands, the suite and rule are slightly out of sync, and reviewers/executors must judge the host-vs-in-app-content boundary (docs and capability contracts help). The cleanup scope must preserve host-behavior coverage when removing proof assertions. Root `AGENTS.md` gained one rule bullet; no runtime, code, test, harness, or durable-state behavior changed in this scope. Verification: `AGENTS.md` content matches the approved bullet, note links resolve, advisory note validation passes, and `git diff --check` is clean.
 - **Related notes:** [Mechanical doc alignment for approved changes](../../implemented/process/2026-12-24-mechanical-doc-alignment.md), [Repository knowledge structure and decision notes](../../implemented/process/2026-12-24-knowledge-structure.md), [Isolated prebuilt-host fast headless harness](../../implemented/testing/2026-12-22-isolated-prebuilt-headless-harness.md), [Bounded Cargo build resources](../../implemented/process/2026-12-24-bounded-cargo-build-resources.md).
