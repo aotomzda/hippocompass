@@ -682,8 +682,10 @@ fn input_math_and_handle_commands() {
     assert_eq!(handle.center(), start);
     assert!(drag_end(&handle, start, 40.0, 30.0, false));
     assert_eq!(handle.center(), [-10.0, 5.0]);
+    // Each drag event applies its incremental delta from the current center; after the drag
+    // ended, this cumulative delta starts from the current center again.
     assert!(drag_move(&handle, start, 100.0, 60.0));
-    assert_eq!(handle.center(), [-40.0, -10.0]);
+    assert_eq!(handle.center(), [-60.0, -25.0]);
     assert!(drag_end(&handle, start, 100.0, 60.0, true));
     assert_eq!(handle.center(), [10.0, 20.0]);
     assert_eq!(store.load().center_x, 10.0);
@@ -804,6 +806,85 @@ fn continuous_input_coalesces_persistence_and_flush_persists() {
     assert!(!handle.has_pending_persist());
     assert_ne!(std::fs::read_to_string(&paths.state).unwrap(), before_reset);
     assert_eq!(store.load(), ViewState::default());
+}
+
+#[test]
+fn incremental_drag_composes_with_wheel_zoom_and_resets_per_drag() {
+    let temp = TempDir::new("incremental-drag");
+    let paths = temp.paths();
+    let store = ViewStore::new(paths.state.clone());
+    let viewport = Rc::new(Viewport::new(800.0, 600.0));
+    let handle = CameraHandle::from_store(Some(store.clone()), Rc::clone(&viewport));
+    assert!(handle.focus_point([10.0, 20.0], Some(2.0)));
+
+    let start = drag_begin(&handle);
+    assert!(drag_move(&handle, start, 40.0, 30.0));
+    assert_eq!(handle.center(), [-10.0, 5.0]);
+
+    // An invalid delta is ignored and must not corrupt the stored previous delta.
+    assert!(!handle.drag_to(start, f32::NAN, 50.0));
+    assert_eq!(handle.center(), [-10.0, 5.0]);
+
+    // Wheel zoom during the drag changes center and zoom; the next incremental drag step uses
+    // the current center and new zoom instead of snapping back to the Down center.
+    let cursor = [600.0, 150.0];
+    let world_before = handle.viewport_to_world(cursor);
+    assert!(handle.zoom_at_screen(cursor, 1.5));
+    assert_close(handle.zoom(), 3.0, 1e-4, "wheel zoom during drag");
+    let world_after = handle.viewport_to_world(cursor);
+    assert_close(world_after[0], world_before[0], 1e-3, "wheel anchor x");
+    assert_close(world_after[1], world_before[1], 1e-3, "wheel anchor y");
+    let after_zoom = handle.center();
+
+    assert!(drag_move(&handle, start, 100.0, 60.0));
+    assert_close(
+        handle.center()[0],
+        after_zoom[0] - 60.0 / 3.0,
+        1e-4,
+        "incremental drag after zoom x",
+    );
+    assert_close(
+        handle.center()[1],
+        after_zoom[1] - 30.0 / 3.0,
+        1e-4,
+        "incremental drag after zoom y",
+    );
+    let composed_center = handle.center();
+
+    // Up at unchanged coordinates is a no-op that still flushes the composed state.
+    assert!(!drag_end(&handle, start, 100.0, 60.0, false));
+    assert_eq!(handle.center(), composed_center);
+    assert!(!handle.has_pending_persist());
+    let saved = store.load();
+    assert_close(saved.center_x, composed_center[0], 1e-4, "composed saved x");
+    assert_close(saved.center_y, composed_center[1], 1e-4, "composed saved y");
+    assert_close(saved.zoom, 3.0, 1e-4, "composed saved zoom");
+
+    // Ending the drag resets the stored cumulative delta for the next drag.
+    let start2 = drag_begin(&handle);
+    assert_eq!(start2, composed_center);
+    assert!(drag_move(&handle, start2, 10.0, 0.0));
+    assert_close(
+        handle.center()[0],
+        start2[0] - 10.0 / 3.0,
+        1e-4,
+        "new drag starts from a reset delta",
+    );
+    assert_close(handle.center()[1], start2[1], 1e-4, "new drag keeps y");
+
+    // Cancellation restores the captured start center and also resets the stored delta.
+    assert!(drag_end(&handle, start2, 10.0, 0.0, true));
+    assert_eq!(handle.center(), start2);
+    let start3 = drag_begin(&handle);
+    assert!(drag_move(&handle, start3, 10.0, 0.0));
+    assert_close(
+        handle.center()[0],
+        start2[0] - 10.0 / 3.0,
+        1e-4,
+        "drag after cancel starts from a reset delta",
+    );
+    assert!(drag_end(&handle, start3, 10.0, 0.0, true));
+    assert_eq!(handle.center(), start2);
 }
 
 #[test]

@@ -289,6 +289,10 @@ pub struct CameraHandle {
     dirty: Cell<bool>,
     /// True between middle-button pan drag Down and drag Up; per-frame flushes wait for drag Up.
     drag_active: Cell<bool>,
+    /// Previous cumulative pointer delta recorded by the active middle-button pan drag, so each
+    /// drag event applies only the incremental delta since the previous event and composes with
+    /// wheel or scripted camera changes made during the capture.
+    drag_prev_delta: Cell<[f32; 2]>,
     /// Nesting depth of `with_continuous_input` scopes; while > 0 even normally-immediate
     /// commands defer persistence into `dirty`.
     continuous_depth: Cell<u32>,
@@ -307,6 +311,7 @@ impl CameraHandle {
             store,
             dirty: Cell::new(false),
             drag_active: Cell::new(false),
+            drag_prev_delta: Cell::new([0.0, 0.0]),
             continuous_depth: Cell::new(0),
             candidate_depth: Cell::new(0),
         })
@@ -667,41 +672,48 @@ impl CameraHandle {
         }
     }
 
-    /// Capture the camera center for the start of a middle-button pan drag and mark the drag
-    /// active (per-frame flushes are deferred until `end_drag`).
+    /// Capture the camera center for the start of a middle-button pan drag, reset the stored
+    /// cumulative drag delta, and mark the drag active (per-frame flushes are deferred until
+    /// `end_drag`).
     pub fn begin_drag(&self) -> [f32; 2] {
         self.drag_active.set(true);
+        self.drag_prev_delta.set([0.0, 0.0]);
         self.camera.borrow().center()
     }
 
-    fn drag_camera(&self, camera: &mut Camera, start_center: [f32; 2], dx: f32, dy: f32) -> bool {
-        let sx = finite_or(start_center[0], DEFAULT_CENTER[0]);
-        let sy = finite_or(start_center[1], DEFAULT_CENTER[1]);
-        let target = if !dx.is_finite() || !dy.is_finite() {
-            [sx, sy]
-        } else {
-            let transform = self.transform_for(camera);
-            let delta = transform.viewport_delta_to_world_delta([dx, dy]);
-            let x = sx - delta[0];
-            let y = sy - delta[1];
-            if x.is_finite() && y.is_finite() {
-                [x, y]
-            } else {
-                [sx, sy]
-            }
-        };
+    fn drag_camera(&self, camera: &mut Camera, dx: f32, dy: f32) -> bool {
+        if !dx.is_finite() || !dy.is_finite() {
+            return false;
+        }
+        let previous = self.drag_prev_delta.get();
+        let step = [dx - previous[0], dy - previous[1]];
+        if !step[0].is_finite() || !step[1].is_finite() {
+            return false;
+        }
+        let transform = self.transform_for(camera);
+        let delta = transform.viewport_delta_to_world_delta(step);
+        let center = camera.center();
+        let target = [center[0] - delta[0], center[1] - delta[1]];
+        if !target[0].is_finite() || !target[1].is_finite() {
+            return false;
+        }
+        self.drag_prev_delta.set([dx, dy]);
         Self::set_camera_center(camera, target)
     }
 
-    /// Pan to `start_center - viewport_delta_to_world_delta((dx, dy))` using the current zoom
-    /// while dragging. Persistence is deferred until drag Up or an explicit flush.
+    /// Pan by the new cumulative pointer delta since the previous drag event through the current
+    /// zoom and current camera center. Wheel zoom/pan or other camera changes during the capture
+    /// are preserved, and invalid/non-finite deltas are ignored without changing the stored
+    /// previous delta. `start_center` is the captured Down center used for cancel restore.
+    /// Persistence is deferred until drag Up or an explicit flush.
     pub fn drag_to(&self, start_center: [f32; 2], dx: f32, dy: f32) -> bool {
-        self.apply_deferred(|camera| self.drag_camera(camera, start_center, dx, dy))
+        let _ = start_center;
+        self.apply_deferred(|camera| self.drag_camera(camera, dx, dy))
     }
 
     /// Finish a middle-button pan drag: cancelled drags restore `start_center`; otherwise apply
-    /// the final pan. Always ends the active drag and flushes the final view state if changes are
-    /// pending.
+    /// the final incremental pan. Always ends the active drag, resets the stored cumulative drag
+    /// delta, and flushes the final view state if changes are pending.
     pub fn end_drag(&self, start_center: [f32; 2], dx: f32, dy: f32, cancelled: bool) -> bool {
         let changed = if cancelled {
             self.apply_deferred(|camera| Self::set_camera_center(camera, start_center))
@@ -709,6 +721,7 @@ impl CameraHandle {
             self.drag_to(start_center, dx, dy)
         };
         self.drag_active.set(false);
+        self.drag_prev_delta.set([0.0, 0.0]);
         self.flush();
         changed
     }

@@ -39,7 +39,8 @@ pub fn wheel_zoom_factor(dy: f32) -> f32 {
 /// horizontal-dominant deltas pan through the camera service; other wheel input zooms at the
 /// cursor with [`wheel_zoom_factor`]. Non-finite numbers are sanitized to zero. Returns whether
 /// the camera pose changed. `InputPipeline::dispatch_wheel` runs this inside
-/// `CameraHandle::with_continuous_input` and the view flushes pending view state on gesture end.
+/// `CameraHandle::with_continuous_input` and the view flushes pending view state on gesture end
+/// through the drag-aware flush (deferred while a middle-button pan drag is active).
 pub fn apply_wheel_default(camera: &CameraHandle, event: &WheelEvent) -> bool {
     if event.cancelled {
         return false;
@@ -85,7 +86,9 @@ pub fn drag_begin(camera: &CameraHandle) -> [f32; 2] {
     camera.begin_drag()
 }
 
-/// Host-side command facade for drag movement from the saved Down center.
+/// Host-side command facade for incremental drag movement: `dx`/`dy` are cumulative pointer
+/// deltas and only the new delta since the previous drag event is applied from the current
+/// center and zoom.
 pub fn drag_move(camera: &CameraHandle, start_center: [f32; 2], dx: f32, dy: f32) -> bool {
     camera.drag_to(start_center, dx, dy)
 }

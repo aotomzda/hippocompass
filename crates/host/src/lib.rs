@@ -487,8 +487,10 @@ impl State {
     /// hooks and the native default policy only when the navigation tool is active and no
     /// scripted tool/hook consumed the event. When navigation is inactive and scripted tools
     /// pass, hooks still run with no native fallback. Scripted handlers run under the camera
-    /// continuous-input scope; persisted view state flushes on `GesturePhase::Ended`. Returns
-    /// whether redraw is needed (camera/scene/tool change or scripted consumption).
+    /// continuous-input scope; persisted view state flushes on `GesturePhase::Ended` through the
+    /// drag-aware frame flush path, so it stays deferred while a middle-button pan drag is
+    /// active. Returns whether redraw is needed (camera/scene/tool change or scripted
+    /// consumption).
     pub fn handle_wheel(&mut self, event: &WheelEvent) -> bool {
         self.settle_content_boundary();
         let before_camera = self.camera.view_state();
@@ -509,7 +511,7 @@ impl State {
             }
         }
         if event.phase == GesturePhase::Ended {
-            self.camera.flush();
+            self.camera.flush_frame();
         }
         self.drain_controller_events();
         handled || self.changed_since(before_camera, before_scene, before_tools)
