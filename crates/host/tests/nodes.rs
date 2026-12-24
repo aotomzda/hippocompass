@@ -7,13 +7,14 @@ use common::TempDir;
 use hippocompass_host::paths::Paths;
 use hippocompass_host::scene::{
     BACKGROUND_NODE_KEY, CAMERA_NODE_KEY, CONTENT_NODE_KEY, ControllerCommand, ControllerState,
-    GRID_NODE_KEY, GridState, LifecyclePhase, NodeId, NodeKind, NodeSpec, NodeState,
+    ElementState, GRID_NODE_KEY, GridState, LifecyclePhase, NodeId, NodeKind, NodeSpec, NodeState,
     NodeStateSnapshot, ROOT_NODE_KEY, RenderNode, SceneError, SceneHandle, generated_node_key,
 };
 use hippocompass_host::view::{BACKGROUND_KEY, CONTENT_KEY, GRID_KEY, VIEWPORT_KEY, grid_colors};
 use hippocompass_host::viewport::Rect;
 use hippocompass_host::{State, poll, view};
 use rune::{Color, Env, Runtime, Tx};
+use serde_json::json;
 
 fn runtime(state: State) -> Runtime<State> {
     let mut rt = Runtime::new(state, view, (960.0, 640.0), Env::new(true, 1.0));
@@ -1414,6 +1415,228 @@ module.exports = {
     );
     assert!(scene.controller_events().is_empty());
     assert!(rt.presented("probe.ok").is_some());
+}
+
+#[test]
+fn element_node_host_attach_snapshot_lifecycle_render_and_missing_owner_log() {
+    let temp = TempDir::new("scene-element");
+    let paths = temp.paths();
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let scene = state.root_scene.clone();
+    let root = scene.root_id();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert_eq!(
+        keys(&rt),
+        vec![
+            VIEWPORT_KEY.to_owned(),
+            BACKGROUND_KEY.to_owned(),
+            GRID_KEY.to_owned()
+        ]
+    );
+    assert!(
+        scene
+            .borrow()
+            .render_nodes()
+            .iter()
+            .all(|node| !matches!(node, RenderNode::Element { .. }))
+    );
+
+    let owner_missing = NodeId(777);
+    let bounds = Rect::new(10.0, 20.0, 30.0, 40.0);
+    scene.clear_lifecycle_trace();
+    let element = scene
+        .attach(
+            root,
+            NodeSpec::new(NodeState::Element(ElementState::new(
+                owner_missing,
+                "renderCard",
+                json!({"label": "x", "count": 2}),
+            )))
+            .with_key("test.element")
+            .with_bounds(bounds),
+        )
+        .expect("attach element");
+    assert_eq!(scene.parent(element), Some(root));
+    assert_eq!(scene.bounds(element).unwrap(), Some(bounds));
+    assert_eq!(
+        trace_triples(&scene),
+        vec![
+            (element, NodeKind::Element, LifecyclePhase::Enter),
+            (element, NodeKind::Element, LifecyclePhase::Ready),
+        ]
+    );
+    let snapshot = scene.node(element).expect("element snapshot");
+    assert_eq!(snapshot.kind, NodeKind::Element);
+    assert_eq!(snapshot.key, "test.element");
+    assert_eq!(
+        snapshot.state,
+        NodeStateSnapshot::Element {
+            owner_content: owner_missing,
+            export: "renderCard".to_owned(),
+            props: json!({"label": "x", "count": 2}),
+        }
+    );
+    assert_eq!(
+        snapshot.state.to_json(),
+        json!({
+            "kind": "element",
+            "ownerContent": owner_missing.0,
+            "export": "renderCard",
+            "props": {"label": "x", "count": 2},
+        })
+    );
+    assert_eq!(snapshot.to_json()["kind"], json!("element"));
+    let render_nodes = scene.borrow().render_nodes();
+    let render_element = render_nodes
+        .iter()
+        .find(|node| matches!(node, RenderNode::Element { id, .. } if *id == element))
+        .expect("element render node");
+    match render_element {
+        RenderNode::Element {
+            key,
+            unit,
+            export,
+            props,
+            state_version,
+            ..
+        } => {
+            assert_eq!(key, "test.element");
+            assert!(unit.is_none(), "missing owner resolves to no unit");
+            assert_eq!(export, "renderCard");
+            assert_eq!(props, &json!({"label": "x", "count": 2}));
+            assert!(*state_version >= 1);
+        }
+        _ => unreachable!(),
+    }
+
+    // Poll queues a poll event to the owner content id with the element snapshot.
+    let _ = scene.take_controller_events();
+    let mut tx = Tx::default();
+    let _ = scene.poll(0.0, &mut tx);
+    let poll_events = scene.take_controller_events();
+    assert_eq!(poll_events.len(), 1);
+    assert_eq!(poll_events[0].phase, LifecyclePhase::Poll);
+    assert_eq!(poll_events[0].controller, element);
+    assert_eq!(poll_events[0].owner_content, Some(owner_missing));
+    assert_eq!(poll_events[0].snapshot.kind, NodeKind::Element);
+    assert_eq!(poll_events[0].snapshot.state.kind(), NodeKind::Element);
+
+    // Missing owner still renders the host wrapper in tree order, logs one bounded
+    // diagnostic, and does not spam it on unchanged frames.
+    rt.frame(1.0 / 60.0);
+    assert!(key_index(&rt, "test.element") > key_index(&rt, GRID_KEY));
+    let missing_logs = |state: &State| {
+        state
+            .logs()
+            .into_iter()
+            .filter(|line| {
+                line.contains(&format!("element node#{}", element.0))
+                    && line.contains("owning content is not mounted")
+            })
+            .collect::<Vec<_>>()
+    };
+    let logs = missing_logs(&rt.state);
+    assert_eq!(logs.len(), 1, "one diagnostic: {:?}", rt.state.logs());
+    assert!(
+        logs[0].chars().count() <= 256,
+        "bounded diagnostic: {} chars",
+        logs[0].chars().count()
+    );
+    rt.frame(2.0 / 60.0);
+    assert_eq!(missing_logs(&rt.state).len(), 1);
+    assert!(key_index(&rt, "test.element") > key_index(&rt, GRID_KEY));
+
+    // Detaching exits the element and queues its exit event to the owner.
+    scene.clear_lifecycle_trace();
+    scene.detach(element).unwrap();
+    assert!(scene.node(element).is_none());
+    assert_eq!(
+        trace_triples(&scene),
+        vec![(element, NodeKind::Element, LifecyclePhase::Exit)]
+    );
+    let exit_events = scene.take_controller_events();
+    assert_eq!(exit_events.len(), 1);
+    assert_eq!(exit_events[0].phase, LifecyclePhase::Exit);
+    assert_eq!(exit_events[0].controller, element);
+    assert_eq!(exit_events[0].owner_content, Some(owner_missing));
+}
+
+#[test]
+fn detach_content_removes_owned_elements_bottom_up_and_cleans_events() {
+    let temp = TempDir::new("scene-element-detach");
+    let tool = temp.path().join("tool");
+    write_tool_script(&tool, "v1");
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let scene = state.root_scene.clone();
+    let content_id = scene.content_id().expect("content node");
+    let background = scene.background_id();
+    let parent = scene
+        .attach(
+            background,
+            NodeSpec::new(NodeState::Element(ElementState::new(
+                content_id,
+                "renderCard",
+                json!({"p": 1}),
+            )))
+            .with_key("test.elem.parent"),
+        )
+        .unwrap();
+    let child = scene
+        .attach(
+            parent,
+            NodeSpec::new(NodeState::Element(ElementState::new(
+                content_id,
+                "renderCard",
+                json!({"p": 2}),
+            )))
+            .with_key("test.elem.child"),
+        )
+        .unwrap();
+    let unowned = scene
+        .attach(
+            background,
+            NodeSpec::new(NodeState::Element(ElementState::new(
+                NodeId(9999),
+                "renderCard",
+                json!(null),
+            )))
+            .with_key("test.elem.unowned"),
+        )
+        .unwrap();
+    let _ = scene.take_controller_events();
+    scene.clear_lifecycle_trace();
+
+    let unit = scene.detach_content().expect("content unit");
+    assert!(scene.content_id().is_none());
+    assert!(scene.node(content_id).is_none());
+    assert!(scene.node(parent).is_none());
+    assert!(scene.node(child).is_none());
+    assert!(scene.node(unowned).is_some());
+    let trace = scene.lifecycle_trace();
+    let child_exit = trace
+        .iter()
+        .position(|event| event.node == child && event.phase == LifecyclePhase::Exit)
+        .expect("child exit");
+    let parent_exit = trace
+        .iter()
+        .position(|event| event.node == parent && event.phase == LifecyclePhase::Exit)
+        .expect("parent exit");
+    let content_exit = trace
+        .iter()
+        .position(|event| event.node == content_id && event.phase == LifecyclePhase::Exit)
+        .expect("content exit");
+    assert!(
+        child_exit < parent_exit && parent_exit < content_exit,
+        "owned elements exit bottom-up before content exit: {trace:?}"
+    );
+
+    unit.unmount();
+    assert!(scene.controller_events().is_empty());
+    assert!(scene.node(unowned).is_some());
 }
 
 fn write_config(path: &Path, text: &str) {

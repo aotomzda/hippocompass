@@ -14,9 +14,10 @@
 //!
 //! Mounted content units additionally receive the content-only editor modules built in
 //! `editor_api`: `@app/nodes` (plain node/scene snapshots, owned controller attach/remove and
-//! narrow parent commands, and the `node-event` host signal) and `@app/tools` (scripted tool
-//! registration plus editor session snapshot/node selection). Direct input hook units never
-//! receive `@app/nodes` or `@app/tools`.
+//! narrow parent commands, owner-scoped generic Element attach/update/remove, and the
+//! `node-event` host signal) and `@app/tools` (scripted tool registration plus editor session
+//! snapshot/node selection). Direct input hook units never receive `@app/nodes` or
+//! `@app/tools`.
 //!
 //! `@app/input` is retired and never registered. Content units never receive raw viewport input;
 //! input hook units receive raw input through the host's direct `handleInput` envelope

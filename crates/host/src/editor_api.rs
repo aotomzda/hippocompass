@@ -9,6 +9,15 @@
 //!
 //! - `root()` -> root node snapshot JSON, `get(id)` -> node snapshot JSON or null,
 //!   `list()` -> full scene snapshot JSON (`{world, root, revision, nodes}`).
+//! - `attachElement(parentId, export, props?)` -> new element node id or null. Any existing
+//!   parent visible to this generation except a `Controller` is accepted; the element is owned
+//!   by the current content and stores a validated bounded export name plus opaque plain-JSON
+//!   props. Attaching runs the normal node lifecycle and queues element enter/ready events.
+//! - `setElement(id, payload)` -> changed boolean. Only owned visible elements are accepted;
+//!   `payload` is a plain object with `export` and/or `props` (opaque JSON, including null).
+//!   Unchanged values return false without bumping the scene revision.
+//! - `removeElement(id)` -> boolean. Only owned visible elements are removable; detaching runs
+//!   the normal bottom-up exit lifecycle.
 //! - `attachController(parentId, label?)` -> new controller node id or null. Only an existing
 //!   `Background` or `Grid` parent is accepted; the controller is owned by the current content
 //!   node and carries an optional sanitized/truncated label. Attaching runs the normal node
@@ -50,8 +59,8 @@ use serde_json::{Value, json};
 use crate::content::ContentUnit;
 use crate::content_runtime::ContentRuntime;
 use crate::scene::{
-    ControllerCommand, ControllerState, LifecyclePhase, NodeId, NodeKind, NodeSpec, NodeState,
-    NodeStateSnapshot, SceneHandle, WeakScene,
+    ControllerCommand, ControllerState, ElementState, LifecyclePhase, NodeId, NodeKind, NodeSpec,
+    NodeState, NodeStateSnapshot, SceneHandle, WeakScene,
 };
 use crate::tools::{NAVIGATION_TOOL, ToolDescriptor, ToolId, ToolLayer};
 
@@ -66,6 +75,8 @@ pub const DEFAULT_TOOL_HANDLER: &str = "handleToolInput";
 
 /// Maximum controller label length in characters after sanitization.
 pub const MAX_CONTROLLER_LABEL_CHARS: usize = 64;
+/// Maximum Element render export name length in characters.
+pub const MAX_ELEMENT_EXPORT_CHARS: usize = 128;
 /// Maximum tool name length in characters.
 pub const MAX_TOOL_NAME_CHARS: usize = 64;
 /// Maximum tool handler export name length in characters.
@@ -124,7 +135,7 @@ fn build_nodes_module(
     node_event_signal: Val,
 ) -> Val {
     let ctx = host.ctx();
-    let module = ctx.new_object(7);
+    let module = ctx.new_object(10);
 
     let root_scene = weak_scene.clone();
     let root_runtime = runtime.clone();
@@ -272,6 +283,130 @@ fn build_nodes_module(
     );
     ctx.obj_set_str(module, "command", command);
 
+    let attach_element_scene = weak_scene.clone();
+    let attach_element_runtime = runtime.clone();
+    let attach_element = ctx.new_local_fn(
+        "attachElement",
+        move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
+            let Some(parent_id) = parse_node_id(args.get(0)) else {
+                return Ok(Val::Null);
+            };
+            let Some(raw_export) = ctx.as_str(args.get(1)) else {
+                return Ok(Val::Null);
+            };
+            let Some(export) = validate_element_export(&raw_export) else {
+                return Ok(Val::Null);
+            };
+            let props_val = args.get(2);
+            let props = if props_val.is_nullish() {
+                Value::Null
+            } else {
+                Data::from_val(ctx, props_val).to_json()
+            };
+            let Some(scene) = upgrade_scene(&attach_element_scene) else {
+                return Ok(Val::Null);
+            };
+            if !content_can_mutate(&scene, owner) {
+                return Ok(Val::Null);
+            }
+            let Some(parent) = scene.node(parent_id) else {
+                return Ok(Val::Null);
+            };
+            if parent.kind == NodeKind::Controller {
+                return Ok(Val::Null);
+            }
+            if !attach_element_runtime.node_visible_for(&scene, parent_id, generation) {
+                return Ok(Val::Null);
+            }
+            let spec = NodeSpec::new(NodeState::Element(ElementState::new(owner, export, props)));
+            match scene.attach(parent_id, spec) {
+                Ok(id) => {
+                    attach_element_runtime.tag_element(id, generation);
+                    Ok(Val::Num(id.0 as f64))
+                }
+                Err(_) => Ok(Val::Null),
+            }
+        },
+    );
+    ctx.obj_set_str(module, "attachElement", attach_element);
+
+    let set_element_scene = weak_scene.clone();
+    let set_element_runtime = runtime.clone();
+    let set_element = ctx.new_local_fn(
+        "setElement",
+        move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
+            let Some(element_id) = parse_node_id(args.get(0)) else {
+                return Ok(Val::Bool(false));
+            };
+            let payload = Data::from_val(ctx, args.get(1)).to_json();
+            let Some(object) = payload.as_object() else {
+                return Ok(Val::Bool(false));
+            };
+            let export_present = object.contains_key("export");
+            let props_present = object.contains_key("props");
+            if !export_present && !props_present {
+                return Ok(Val::Bool(false));
+            }
+            let export = if export_present {
+                let Some(raw_export) = object.get("export").and_then(Value::as_str) else {
+                    return Ok(Val::Bool(false));
+                };
+                let Some(export) = validate_element_export(raw_export) else {
+                    return Ok(Val::Bool(false));
+                };
+                Some(export)
+            } else {
+                None
+            };
+            let props = if props_present {
+                Some(object.get("props").cloned().unwrap_or(Value::Null))
+            } else {
+                None
+            };
+            let Some(scene) = upgrade_scene(&set_element_scene) else {
+                return Ok(Val::Bool(false));
+            };
+            if !content_can_mutate(&scene, owner) {
+                return Ok(Val::Bool(false));
+            }
+            if !element_owned_by(&scene, element_id, owner) {
+                return Ok(Val::Bool(false));
+            }
+            if !set_element_runtime.node_visible_for(&scene, element_id, generation) {
+                return Ok(Val::Bool(false));
+            }
+            Ok(Val::Bool(
+                scene.set_element_payload(element_id, export, props),
+            ))
+        },
+    );
+    ctx.obj_set_str(module, "setElement", set_element);
+
+    let remove_element_scene = weak_scene.clone();
+    let remove_element_runtime = runtime.clone();
+    let remove_element = ctx.new_local_fn(
+        "removeElement",
+        move |_ctx, args: rune_psychoscript::DirectArgs<'_>| {
+            let Some(element_id) = parse_node_id(args.get(0)) else {
+                return Ok(Val::Bool(false));
+            };
+            let Some(scene) = upgrade_scene(&remove_element_scene) else {
+                return Ok(Val::Bool(false));
+            };
+            if !content_can_mutate(&scene, owner) {
+                return Ok(Val::Bool(false));
+            }
+            if !element_owned_by(&scene, element_id, owner) {
+                return Ok(Val::Bool(false));
+            }
+            if !remove_element_runtime.node_visible_for(&scene, element_id, generation) {
+                return Ok(Val::Bool(false));
+            }
+            Ok(Val::Bool(scene.detach(element_id).is_ok()))
+        },
+    );
+    ctx.obj_set_str(module, "removeElement", remove_element);
+
     ctx.obj_set_str(module, "events", node_event_signal);
     module
 }
@@ -398,15 +533,15 @@ fn upgrade_scene(weak: &WeakScene) -> Option<SceneHandle> {
     SceneHandle::from_weak(weak)
 }
 
-/// Filter a node snapshot for `generation`: hidden old-generation content-owned controllers are
-/// removed from both the node list and every parent's children list.
+/// Filter a node snapshot for `generation`: hidden old-generation content-owned controllers
+/// and Elements are removed from both the node list and every parent's children list.
 fn filtered_node_json(
     scene: &SceneHandle,
     runtime: &ContentRuntime,
     generation: u64,
     id: NodeId,
 ) -> Option<Value> {
-    let hidden = runtime.hidden_controller_ids(scene, generation);
+    let hidden = runtime.hidden_owned_ids(scene, generation);
     if hidden.contains(&id) {
         return None;
     }
@@ -416,7 +551,7 @@ fn filtered_node_json(
 }
 
 fn filtered_scene_json(scene: &SceneHandle, runtime: &ContentRuntime, generation: u64) -> Value {
-    let hidden = runtime.hidden_controller_ids(scene, generation);
+    let hidden = runtime.hidden_owned_ids(scene, generation);
     let mut snapshot = scene.snapshot();
     snapshot.nodes.retain(|node| !hidden.contains(&node.id));
     for node in &mut snapshot.nodes {
@@ -446,6 +581,27 @@ fn controller_owned_by(scene: &SceneHandle, controller: NodeId, owner: NodeId) -
                 } if content == owner
             )
     })
+}
+
+fn element_owned_by(scene: &SceneHandle, element: NodeId, owner: NodeId) -> bool {
+    scene.node(element).is_some_and(|snapshot| {
+        snapshot.kind == NodeKind::Element
+            && matches!(
+                snapshot.state,
+                NodeStateSnapshot::Element { owner_content, .. } if owner_content == owner
+            )
+    })
+}
+
+fn validate_element_export(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_ELEMENT_EXPORT_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 fn parse_node_id(val: Val) -> Option<NodeId> {

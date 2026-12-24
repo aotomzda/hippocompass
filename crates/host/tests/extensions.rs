@@ -6,10 +6,11 @@ use std::path::Path;
 use common::TempDir;
 use hippocompass_host::paths::Paths;
 use hippocompass_host::scene::{
-    ControllerState, NodeId, NodeKind, NodeSpec, NodeState, NodeStateSnapshot,
+    ControllerState, ElementState, NodeId, NodeKind, NodeSpec, NodeState, NodeStateSnapshot,
+    generated_node_key,
 };
 use hippocompass_host::tools::{CaptureKind, NAVIGATION_TOOL, ToolId};
-use hippocompass_host::view::GRID_KEY;
+use hippocompass_host::view::{BACKGROUND_KEY, CONTENT_KEY, GRID_KEY};
 use hippocompass_host::viewport::Rect;
 use hippocompass_host::{State, poll, view};
 use rune::{Color, Env, Phase, PointerButton, PointerKind, Runtime};
@@ -31,6 +32,30 @@ fn runtime(state: State) -> Runtime<State> {
     let mut rt = Runtime::new(state, view, (960.0, 640.0), Env::new(true, 1.0));
     rt.poll = Some(poll);
     rt
+}
+
+fn log_count(state: &State, needle: &str) -> usize {
+    state
+        .logs()
+        .iter()
+        .filter(|line| line.contains(needle))
+        .count()
+}
+
+fn query_with_id(state: &State, export: &str, id: NodeId) -> Value {
+    query_data(state, export, vec![Data::Integer(id.0 as i64)]).to_json()
+}
+
+fn rect_close(a: [f32; 4], b: [f32; 4], tolerance: f32) -> bool {
+    a.iter()
+        .zip(b.iter())
+        .all(|(left, right)| (left - right).abs() <= tolerance)
+}
+
+fn presented(rt: &Runtime<State>, key: &str) -> [f32; 4] {
+    rt.presented(key)
+        .unwrap_or_else(|| panic!("missing presented element {key}"))
+        .0
 }
 
 fn query_data(state: &State, export: &str, args: Vec<Data>) -> Data {
@@ -930,6 +955,705 @@ fn content_reload_and_unmount_cleanup_hygiene() {
     );
     assert_eq!(state.session().active_tool, Some(NAVIGATION_TOOL));
     assert!(state.session().capture.is_none());
+    assert!(scene.controller_events().is_empty());
+}
+
+const ELEMENT_OPS_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+let ids = {};
+function card(view, props) {
+  console.log("element-card:" + JSON.stringify(props));
+  return ui.box({
+    key: "inner.card",
+    w: (props && props.w) || 16,
+    h: (props && props.h) || 12,
+    fill: ui.hex((props && props.color) || "#60a5fa"),
+  });
+}
+module.exports = {
+  render() {
+    return ui.box({ key: "probe.world", w: 1, h: 1 }, []);
+  },
+  renderCard(view, props) { return card(view, props); },
+  renderAlt(view, props) {
+    return ui.box({ key: "inner.alt", w: 24, h: 18, fill: ui.hex("#00ff00") });
+  },
+  attachAll() {
+    const scene = nodes.list();
+    const root = scene.nodes.find((n) => n.kind === "root_scene");
+    const bg = scene.nodes.find((n) => n.kind === "background");
+    const grid = scene.nodes.find((n) => n.kind === "grid");
+    const content = scene.nodes.find((n) => n.kind === "content");
+    const controller = nodes.attachController(bg.id, "element-parent-ctrl");
+    const rejected = {
+      controllerParent: nodes.attachElement(controller, "renderCard", {}),
+      missingParent: nodes.attachElement(987654, "renderCard", {}),
+      emptyExport: nodes.attachElement(bg.id, ""),
+      spacesExport: nodes.attachElement(bg.id, "   "),
+      nonStringExport: nodes.attachElement(bg.id, 123),
+      controlExport: nodes.attachElement(bg.id, "bad\nexport"),
+      longExport: nodes.attachElement(bg.id, "x".repeat(129)),
+      missingExportArg: nodes.attachElement(bg.id),
+      malformedParent: nodes.attachElement("no", "renderCard"),
+    };
+    ids.root = nodes.attachElement(root.id, "renderCard", { color: "#ff0000", w: 30, h: 20 });
+    ids.bg = nodes.attachElement(bg.id, "renderCard", { color: "#00ff00", w: 10, h: 10 });
+    ids.grid = nodes.attachElement(grid.id, "renderCard", { color: "#0000ff", w: 10, h: 10 });
+    ids.content = nodes.attachElement(content.id, "renderCard", { color: "#ffff00", w: 10, h: 10 });
+    ids.nested = nodes.attachElement(ids.root, "renderCard", { color: "#ff00ff", w: 12, h: 12 });
+    ids.stringProps = nodes.attachElement(bg.id, "renderCard", "opaque");
+    ids.nullProps = nodes.attachElement(bg.id, "renderCard", null);
+    ids.controller = controller;
+    return { ids, rejected };
+  },
+  validateMutations(id) {
+    const bg = nodes.list().nodes.find((n) => n.kind === "background");
+    return {
+      nonObject: nodes.setElement(id, "no"),
+      nullPayload: nodes.setElement(id, null),
+      neither: nodes.setElement(id, { color: "red" }),
+      badExportType: nodes.setElement(id, { export: 42 }),
+      badExportControl: nodes.setElement(id, { export: "bad\nexport" }),
+      badExportEmpty: nodes.setElement(id, { export: "   " }),
+      badExportLong: nodes.setElement(id, { export: "x".repeat(129) }),
+      missingNode: nodes.setElement(999999, { props: 1 }),
+      controllerTarget: nodes.setElement(ids.controller, { props: 1 }),
+      nonElementTarget: nodes.setElement(bg.id, { props: 1 }),
+      removeController: nodes.removeElement(ids.controller),
+      removeMissing: nodes.removeElement(999999),
+      removeNonElement: nodes.removeElement(bg.id),
+    };
+  },
+  setExport(id, name) { return nodes.setElement(id, { export: name }); },
+  setProps(id, props) { return nodes.setElement(id, { props }); },
+  setBoth(id, name, props) {
+    return nodes.setElement(id, { export: name, props, ignoredExtra: true });
+  },
+  remove(id) { return nodes.removeElement(id); },
+  foreignOps(id) {
+    return {
+      set: nodes.setElement(id, { props: 1 }),
+      remove: nodes.removeElement(id),
+    };
+  },
+  snapshot(id) { return nodes.get(id); },
+  info() { return ids; },
+};
+"##;
+
+#[test]
+fn element_capability_ops_rendering_world_space_and_memoization() {
+    let temp = TempDir::new("ext-element-ops");
+    let tool = temp.path().join("tool");
+    write_content(&tool, ELEMENT_OPS_SCRIPT);
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let scene = state.root_scene.clone();
+    let root = scene.root_id();
+    let content_id = scene.content_id().expect("content node");
+    let background = scene.background_id();
+    let grid = scene.grid_id();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+
+    let attached = query_json(&rt.state, "attachAll");
+    let ids = &attached["ids"];
+    let root_el = NodeId(ids["root"].as_u64().expect("root element"));
+    let bg_el = NodeId(ids["bg"].as_u64().expect("bg element"));
+    let grid_el = NodeId(ids["grid"].as_u64().expect("grid element"));
+    let content_el = NodeId(ids["content"].as_u64().expect("content element"));
+    let nested_el = NodeId(ids["nested"].as_u64().expect("nested element"));
+    let string_props_el = NodeId(ids["stringProps"].as_u64().expect("string props element"));
+    let null_props_el = NodeId(ids["nullProps"].as_u64().expect("null props element"));
+    let controller = NodeId(ids["controller"].as_u64().expect("controller"));
+    for key in [
+        "controllerParent",
+        "missingParent",
+        "emptyExport",
+        "spacesExport",
+        "nonStringExport",
+        "controlExport",
+        "longExport",
+        "missingExportArg",
+        "malformedParent",
+    ] {
+        assert!(
+            attached["rejected"][key].is_null(),
+            "{key} must be rejected null"
+        );
+    }
+    assert_eq!(scene.parent(root_el), Some(root));
+    assert_eq!(scene.parent(bg_el), Some(background));
+    assert_eq!(scene.parent(grid_el), Some(grid));
+    assert_eq!(scene.parent(content_el), Some(content_id));
+    assert_eq!(scene.parent(nested_el), Some(root_el));
+    assert_eq!(scene.node(controller).unwrap().kind, NodeKind::Controller);
+
+    let root_snapshot = scene.node(root_el).expect("root element");
+    assert_eq!(root_snapshot.kind, NodeKind::Element);
+    assert_eq!(root_snapshot.key, generated_node_key(root_el));
+    assert_eq!(
+        root_snapshot.state,
+        NodeStateSnapshot::Element {
+            owner_content: content_id,
+            export: "renderCard".to_owned(),
+            props: json!({"color": "#ff0000", "w": 30, "h": 20}),
+        }
+    );
+    assert_eq!(
+        root_snapshot.state.to_json(),
+        json!({
+            "kind": "element",
+            "ownerContent": content_id.0,
+            "export": "renderCard",
+            "props": {"color": "#ff0000", "w": 30, "h": 20},
+        })
+    );
+    assert_eq!(
+        scene.node(string_props_el).unwrap().state,
+        NodeStateSnapshot::Element {
+            owner_content: content_id,
+            export: "renderCard".to_owned(),
+            props: json!("opaque"),
+        }
+    );
+    assert_eq!(
+        scene.node(null_props_el).unwrap().state,
+        NodeStateSnapshot::Element {
+            owner_content: content_id,
+            export: "renderCard".to_owned(),
+            props: json!(null),
+        }
+    );
+
+    // Invalid setElement payloads fail closed without mutation or revision bump.
+    let revision = scene.revision();
+    let validation = query_with_id(&rt.state, "validateMutations", root_el);
+    for key in [
+        "nonObject",
+        "nullPayload",
+        "neither",
+        "badExportType",
+        "badExportControl",
+        "badExportEmpty",
+        "badExportLong",
+        "missingNode",
+        "controllerTarget",
+        "nonElementTarget",
+        "removeController",
+        "removeMissing",
+        "removeNonElement",
+    ] {
+        assert_eq!(validation[key], json!(false), "{key} must fail closed");
+    }
+    assert_eq!(scene.revision(), revision);
+    assert_eq!(
+        scene.node(root_el).unwrap().state,
+        NodeStateSnapshot::Element {
+            owner_content: content_id,
+            export: "renderCard".to_owned(),
+            props: json!({"color": "#ff0000", "w": 30, "h": 20}),
+        }
+    );
+
+    // First rendered frame renders every Element export in tree order with props.
+    rt.frame(1.0 / 60.0);
+    let keys = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.key)
+        .collect::<Vec<_>>();
+    let index_of = |key: &str| {
+        keys.iter()
+            .position(|candidate| candidate == key)
+            .unwrap_or_else(|| panic!("missing key {key}; keys={keys:?}"))
+    };
+    let root_key = generated_node_key(root_el);
+    let bg_key = generated_node_key(bg_el);
+    let grid_key = generated_node_key(grid_el);
+    let content_el_key = generated_node_key(content_el);
+    let nested_key = generated_node_key(nested_el);
+    assert!(index_of(BACKGROUND_KEY) < index_of(&bg_key));
+    assert!(index_of(&bg_key) < index_of(GRID_KEY));
+    assert!(index_of(GRID_KEY) < index_of(&grid_key));
+    assert!(index_of(CONTENT_KEY) < index_of(&content_el_key));
+    assert!(index_of(&content_el_key) < index_of(&root_key));
+    assert!(index_of(&root_key) < index_of(&nested_key));
+    assert_eq!(log_count(&rt.state, "element-card:"), 7);
+    let inner_root_key = format!("js:content:element-{}", root_el.0);
+    let inner_root = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(inner_root_key.as_str()))
+        .expect("root element export surface");
+    assert_eq!(
+        inner_root.fill,
+        Color {
+            r: 1.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        }
+    );
+    assert_eq!(
+        presented(&rt, &root_key),
+        presented(&rt, CONTENT_KEY),
+        "element wrapper uses the canonical layer transform"
+    );
+
+    // Unchanged frames are memo hits: no VM entry and no export rerender.
+    let content = rt.state.content().expect("content");
+    let vm_calls = content.vm_calls();
+    rt.frame(2.0 / 60.0);
+    assert_eq!(content.vm_calls(), vm_calls);
+    assert_eq!(log_count(&rt.state, "element-card:"), 7);
+    assert!(
+        rt.state.root_scene.controller_events().is_empty(),
+        "element poll events drain without entering the VM without listeners"
+    );
+
+    // Camera-only changes move the world-space wrapper without entering the VM.
+    let before_rect = presented(&rt, &root_key);
+    assert!(rt.state.camera.focus_point([10.0, 20.0], Some(1.5)));
+    let vm_calls = rt.state.content().unwrap().vm_calls();
+    rt.frame(3.0 / 60.0);
+    assert_eq!(rt.state.content().unwrap().vm_calls(), vm_calls);
+    assert_eq!(log_count(&rt.state, "element-card:"), 7);
+    let moved_rect = presented(&rt, &root_key);
+    assert!(!rect_close(before_rect, moved_rect, 1.0));
+    assert_eq!(
+        moved_rect,
+        presented(&rt, CONTENT_KEY),
+        "camera update keeps element wrapper aligned with content layer transform"
+    );
+
+    // setElement changed flags, idempotence, export/props updates, and remove.
+    let revision = scene.revision();
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "setExport",
+            vec![Data::Integer(root_el.0 as i64), Data::from("renderAlt")],
+        )
+        .to_json(),
+        json!(true)
+    );
+    assert!(scene.revision() > revision);
+    assert_eq!(
+        scene.node(root_el).unwrap().state,
+        NodeStateSnapshot::Element {
+            owner_content: content_id,
+            export: "renderAlt".to_owned(),
+            props: json!({"color": "#ff0000", "w": 30, "h": 20}),
+        }
+    );
+    let revision = scene.revision();
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "setBoth",
+            vec![
+                Data::Integer(root_el.0 as i64),
+                Data::from("renderAlt"),
+                Data::from_json(&json!({"color": "#112233", "w": 40, "h": 30})),
+            ],
+        )
+        .to_json(),
+        json!(true)
+    );
+    assert!(scene.revision() > revision);
+    let inner_root = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(inner_root_key.as_str()))
+        .expect("root element surface before alt");
+    assert_eq!(inner_root.fill.r, 1.0);
+    rt.frame(4.0 / 60.0);
+    let inner_root = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(inner_root_key.as_str()))
+        .expect("root alt surface");
+    assert_eq!(
+        inner_root.fill,
+        Color {
+            r: 0.0,
+            g: 1.0,
+            b: 0.0,
+            a: 1.0,
+        }
+    );
+    let revision = scene.revision();
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "setBoth",
+            vec![
+                Data::Integer(root_el.0 as i64),
+                Data::from("renderAlt"),
+                Data::from_json(&json!({"color": "#112233", "w": 40, "h": 30})),
+            ],
+        )
+        .to_json(),
+        json!(false)
+    );
+    assert_eq!(scene.revision(), revision);
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "setProps",
+            vec![
+                Data::Integer(root_el.0 as i64),
+                Data::from_json(&json!(null)),
+            ],
+        )
+        .to_json(),
+        json!(true)
+    );
+    assert_eq!(
+        scene.node(root_el).unwrap().state,
+        NodeStateSnapshot::Element {
+            owner_content: content_id,
+            export: "renderAlt".to_owned(),
+            props: json!(null),
+        }
+    );
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "setBoth",
+            vec![
+                Data::Integer(root_el.0 as i64),
+                Data::from("renderCard"),
+                Data::from_json(&json!({"color": "#ff0000", "w": 30, "h": 20})),
+            ],
+        )
+        .to_json(),
+        json!(true)
+    );
+    rt.frame(5.0 / 60.0);
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("element-card:") && line.contains("#ff0000"))
+    );
+
+    // Foreign element ids (owned by another content id) fail closed for set/remove.
+    let foreign = scene
+        .attach(
+            background,
+            NodeSpec::new(NodeState::Element(ElementState::new(
+                NodeId(8888),
+                "renderCard",
+                json!({}),
+            )))
+            .with_key("test.foreign.element"),
+        )
+        .unwrap();
+    let foreign_ops = query_with_id(&rt.state, "foreignOps", foreign);
+    assert_eq!(foreign_ops["set"], json!(false));
+    assert_eq!(foreign_ops["remove"], json!(false));
+    assert!(scene.node(foreign).is_some());
+    scene.detach(foreign).unwrap();
+
+    // Removing an element removes its rendered wrapper (and subtree removal).
+    assert_eq!(query_with_id(&rt.state, "remove", nested_el), json!(true));
+    assert!(scene.node(nested_el).is_none());
+    assert_eq!(query_with_id(&rt.state, "remove", nested_el), json!(false));
+    rt.frame(6.0 / 60.0);
+    let keys = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.key)
+        .collect::<Vec<_>>();
+    assert!(!keys.iter().any(|key| key == &nested_key));
+    assert_eq!(query_with_id(&rt.state, "remove", root_el), json!(true));
+    assert!(scene.node(root_el).is_none());
+    rt.frame(7.0 / 60.0);
+    let keys = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.key)
+        .collect::<Vec<_>>();
+    assert!(!keys.iter().any(|key| key == &root_key));
+}
+
+const ELEMENT_FAILURE_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+let ids = {};
+let counts = { boom: 0, null: 0, invalid: 0 };
+module.exports = {
+  render() {
+    return ui.box({ key: "probe.world", w: 1, h: 1 }, []);
+  },
+  renderOk(view, props) {
+    return ui.box({ key: "inner.ok", w: 8, h: 8, fill: ui.hex("#123456") });
+  },
+  renderBoom(view, props) {
+    counts.boom += 1;
+    console.log("element-export:boom");
+    throw new Error("element boom " + "y".repeat(600));
+  },
+  renderNull(view, props) {
+    counts.null += 1;
+    console.log("element-export:null");
+    return null;
+  },
+  renderInvalid(view, props) {
+    counts.invalid += 1;
+    console.log("element-export:invalid");
+    return 42;
+  },
+  attach() {
+    const bg = nodes.list().nodes.find((n) => n.kind === "background");
+    ids.ok = nodes.attachElement(bg.id, "renderOk", {});
+    ids.missing = nodes.attachElement(bg.id, "missingExport", {});
+    ids.boom = nodes.attachElement(bg.id, "renderBoom", {});
+    ids.null = nodes.attachElement(bg.id, "renderNull", {});
+    ids.invalid = nodes.attachElement(bg.id, "renderInvalid", {});
+    return ids;
+  },
+  counts() { return counts; },
+};
+"##;
+
+#[test]
+fn element_render_failures_log_bounded_diagnostics_and_render_empty_without_panic() {
+    let temp = TempDir::new("ext-element-fail");
+    let tool = temp.path().join("tool");
+    write_content(&tool, ELEMENT_FAILURE_SCRIPT);
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let scene = state.root_scene.clone();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let ids = query_json(&rt.state, "attach");
+    let ok_el = NodeId(ids["ok"].as_u64().unwrap());
+    let missing_el = NodeId(ids["missing"].as_u64().unwrap());
+    let boom_el = NodeId(ids["boom"].as_u64().unwrap());
+    let null_el = NodeId(ids["null"].as_u64().unwrap());
+    let invalid_el = NodeId(ids["invalid"].as_u64().unwrap());
+    let _ = scene;
+
+    rt.frame(1.0 / 60.0);
+    let keys = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.key)
+        .collect::<Vec<_>>();
+    for id in [ok_el, missing_el, boom_el, null_el, invalid_el] {
+        assert!(
+            keys.iter().any(|key| key == &generated_node_key(id)),
+            "wrapper present for node {:?}; keys={keys:?}",
+            id
+        );
+    }
+    assert!(
+        keys.iter()
+            .any(|key| key == &format!("js:content:element-{}", ok_el.0))
+    );
+    for id in [missing_el, boom_el, null_el, invalid_el] {
+        assert!(
+            !keys
+                .iter()
+                .any(|key| key == &format!("js:content:element-{}", id.0)),
+            "failed element must not render an inner surface: {:?}",
+            id
+        );
+        let diagnostics = rt
+            .state
+            .logs()
+            .into_iter()
+            .filter(|line| line.contains(&format!("element node#{}", id.0)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            diagnostics.len(),
+            1,
+            "one bounded diagnostic for {:?}: {:?}",
+            id,
+            rt.state.logs()
+        );
+        assert!(
+            diagnostics[0].chars().count() <= 256,
+            "diagnostic must be bounded: {}",
+            diagnostics[0]
+        );
+        assert!(
+            !diagnostics[0].contains(&"y".repeat(300)),
+            "long error text must be truncated"
+        );
+    }
+    assert!(rt.state.logs().iter().any(|line| {
+        line.contains(&format!("element node#{}", missing_el.0)) && line.contains("missing export")
+    }));
+    assert_eq!(log_count(&rt.state, "element-export:boom"), 1);
+    assert_eq!(log_count(&rt.state, "element-export:null"), 1);
+    assert_eq!(log_count(&rt.state, "element-export:invalid"), 1);
+
+    // Failure outcomes are cached per node/state: steady frames neither reenter the failed
+    // exports nor repeat diagnostics.
+    rt.frame(2.0 / 60.0);
+    rt.frame(3.0 / 60.0);
+    let logs_before = rt.state.logs().len();
+    let vm_calls = rt.state.content().unwrap().vm_calls();
+    rt.frame(4.0 / 60.0);
+    assert_eq!(log_count(&rt.state, "element-export:boom"), 1);
+    assert_eq!(log_count(&rt.state, "element-export:null"), 1);
+    assert_eq!(log_count(&rt.state, "element-export:invalid"), 1);
+    assert_eq!(log_count(&rt.state, "element node#"), 4);
+    assert_eq!(rt.state.logs().len(), logs_before);
+    assert_eq!(rt.state.content().unwrap().vm_calls(), vm_calls);
+    let counts = query_json(&rt.state, "counts");
+    assert_eq!(counts["boom"], json!(1));
+    assert_eq!(counts["null"], json!(1));
+    assert_eq!(counts["invalid"], json!(1));
+    // Successful sibling surface remains rendered.
+    assert!(
+        presented(&rt, &format!("js:content:element-{}", ok_el.0))
+            .iter()
+            .all(|v| v.is_finite())
+    );
+}
+
+#[test]
+fn element_owner_error_card_logs_bounded_diagnostic_and_renders_empty() {
+    let temp = TempDir::new("ext-element-error-card");
+    let tool = temp.path().join("tool");
+    write_content(
+        &tool,
+        "throw new Error(\"top-level element start failure\");\n",
+    );
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let scene = state.root_scene.clone();
+    let content_id = scene.content_id().expect("content node");
+    let background = scene.background_id();
+    assert!(state.content().unwrap().error().is_some());
+    let element = scene
+        .attach(
+            background,
+            NodeSpec::new(NodeState::Element(ElementState::new(
+                content_id,
+                "renderOk",
+                json!({}),
+            )))
+            .with_key("test.error.element"),
+        )
+        .unwrap();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    assert!(rt.presented("js-reload").is_some());
+    let keys = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.key)
+        .collect::<Vec<_>>();
+    assert!(keys.iter().any(|key| key == "test.error.element"));
+    assert!(
+        !keys
+            .iter()
+            .any(|key| key == &format!("js:content:element-{}", element.0))
+    );
+    let diagnostics = rt
+        .state
+        .logs()
+        .into_iter()
+        .filter(|line| line.contains(&format!("element node#{}", element.0)))
+        .collect::<Vec<_>>();
+    assert_eq!(diagnostics.len(), 1, "logs: {:?}", rt.state.logs());
+    assert!(diagnostics[0].contains("error-card"));
+    assert!(diagnostics[0].chars().count() <= 256);
+    rt.frame(1.0 / 60.0);
+    let diagnostics_after = rt
+        .state
+        .logs()
+        .into_iter()
+        .filter(|line| line.contains(&format!("element node#{}", element.0)))
+        .count();
+    assert_eq!(diagnostics_after, 1);
+}
+
+const ELEMENT_EVENTS_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+let events = [];
+let ids = {};
+nodes.events.Connect((ev) => {
+  events.push({
+    phase: ev.phase,
+    controller: ev.controller,
+    ownerContent: ev.ownerContent,
+    kind: ev.snapshot.kind,
+    export: ev.snapshot.state.export,
+  });
+});
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderCard(view, props) { return ui.box({ w: 4, h: 4 }); },
+  enter() {
+    const bg = nodes.list().nodes.find((n) => n.kind === "background");
+    ids.el = nodes.attachElement(bg.id, "renderCard", { a: 1 });
+  },
+  remove() { return nodes.removeElement(ids.el); },
+  info() { return { ids, events }; },
+};
+"##;
+
+#[test]
+fn element_lifecycle_events_use_node_event_queue_and_deliver_to_owner_content() {
+    let temp = TempDir::new("ext-element-events");
+    let tool = temp.path().join("tool");
+    write_content(&tool, ELEMENT_EVENTS_SCRIPT);
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let scene = state.root_scene.clone();
+    let content_id = scene.content_id().expect("content node");
+    let mut rt = runtime(state);
+    let initial = query_json(&rt.state, "info");
+    let element = NodeId(initial["ids"]["el"].as_u64().expect("element id"));
+    let events = initial["events"].as_array().unwrap();
+    assert!(events.iter().any(|event| {
+        event["phase"] == json!("enter")
+            && event["controller"] == json!(element.0)
+            && event["ownerContent"] == json!(content_id.0)
+            && event["kind"] == json!("element")
+            && event["export"] == json!("renderCard")
+    }));
+    assert!(
+        events.iter().any(
+            |event| event["phase"] == json!("ready") && event["controller"] == json!(element.0)
+        )
+    );
+    assert!(!events.iter().any(|event| event["phase"] == json!("exit")));
+
+    rt.frame(0.0);
+    let after_poll = query_json(&rt.state, "info");
+    let events = after_poll["events"].as_array().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| event["phase"] == json!("poll") && event["controller"] == json!(element.0)),
+        "poll events stay queued for element nodes to their owner: {events:?}"
+    );
+
+    assert_eq!(query_json(&rt.state, "remove"), json!(true));
+    assert!(scene.node(element).is_none());
+    let after_remove = query_json(&rt.state, "info");
+    let events = after_remove["events"].as_array().unwrap();
+    assert!(
+        events.iter().any(|event| event["phase"] == json!("exit")
+            && event["controller"] == json!(element.0)
+            && event["ownerContent"] == json!(content_id.0)
+            && event["kind"] == json!("element")),
+        "exit event delivered while owner VM alive: {events:?}"
+    );
     assert!(scene.controller_events().is_empty());
 }
 

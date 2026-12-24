@@ -34,6 +34,7 @@
 //! hit the script surface memo without entering the VM.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
@@ -57,6 +58,17 @@ pub const CONTENT_NAME: &str = "content";
 /// mounted, so a real window notices file edits while idle. Headless tests drive frames/poll
 /// directly and the poll never enters the VM when nothing changed.
 pub const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+/// Maximum Element render diagnostic length in characters.
+const MAX_ELEMENT_DIAGNOSTIC_CHARS: usize = 256;
+
+#[derive(Clone, PartialEq, Eq)]
+struct ElementFailureSignature {
+    vm_id: Option<u64>,
+    script_version: u64,
+    state_version: u64,
+    export: String,
+    phase_tag: u8,
+}
 
 /// One mounted content unit held by a `Content` node in `RootScene`.
 pub struct ContentUnit {
@@ -82,6 +94,11 @@ pub struct ContentUnit {
     /// Cached entry-module `render` function for the current VM id (avoids pinning a new
     /// root on every memo-hit camera frame while still refreshing after a reload).
     render_fn: RefCell<Option<(u64, JsFn)>>,
+    /// Per-Element failed/unavailable render outcomes cached by node/state so steady frames do
+    /// not repeatedly enter the VM or log diagnostics.
+    element_failures: RefCell<HashMap<NodeId, ElementFailureSignature>>,
+    /// Cached module export functions for Element rendering, keyed by VM id and export name.
+    element_fns: RefCell<HashMap<(u64, String), JsFn>>,
     logs: LogBuffer,
     suppress_log: Rc<RefCell<Option<String>>>,
     log_capture: Rc<RefCell<Option<Vec<(LogLevel, String)>>>>,
@@ -187,6 +204,8 @@ impl ContentUnit {
             exited: Cell::new(false),
             surface_error: Cell::new(surface_error),
             render_fn: RefCell::new(None),
+            element_failures: RefCell::new(HashMap::new()),
+            element_fns: RefCell::new(HashMap::new()),
             logs,
             suppress_log,
             log_capture,
@@ -438,6 +457,167 @@ impl ContentUnit {
         }
     }
 
+    /// Render one Element node's export `export(view, props)` through Rune's memoized
+    /// render path. Returns `None` (and logs one bounded diagnostic per node/state) when the
+    /// owning content is unavailable, the export is missing, the export fails, or it returns no
+    /// element. Successful surfaces are memoized by node/state/script version so steady and
+    /// camera-only frames do not enter the VM.
+    pub(crate) fn render_element<S: 'static>(
+        &self,
+        cx: &Cx<S>,
+        node: NodeId,
+        export: &str,
+        props: &serde_json::Value,
+        state_version: u64,
+    ) -> Option<El> {
+        self.settle_candidate_if_failed();
+        let pending = self.runtime.has_pending();
+        let error_state = self.script.error().is_some() || self.surface_error.get();
+        let vm_id = self.script.vm_id();
+        let script_live = self.script_live.get();
+        let phase_tag = if pending {
+            1
+        } else if error_state {
+            2
+        } else if vm_id.is_none() || !script_live {
+            3
+        } else {
+            0
+        };
+        let script_version = self.script.version();
+        let signature = ElementFailureSignature {
+            vm_id,
+            script_version,
+            state_version,
+            export: export.to_owned(),
+            phase_tag,
+        };
+        if self
+            .element_failures
+            .borrow()
+            .get(&node)
+            .is_some_and(|cached| *cached == signature)
+        {
+            return None;
+        }
+        let unavailable = match phase_tag {
+            1 => Some("render unavailable: content is reloading"),
+            2 => Some("render unavailable: content is in error-card state"),
+            3 => Some("render unavailable: content has no live VM"),
+            _ => None,
+        };
+        if let Some(reason) = unavailable {
+            self.record_element_failure(node, signature, reason);
+            return None;
+        }
+        let Some(vm_id_value) = vm_id else {
+            self.record_element_failure(
+                node,
+                signature,
+                "render unavailable: content has no live VM",
+            );
+            return None;
+        };
+        let function = {
+            let key = (vm_id_value, export.to_owned());
+            let cached = {
+                let mut cache = self.element_fns.borrow_mut();
+                if let Some((cached_vm, _)) = cache.keys().next()
+                    && *cached_vm != vm_id_value
+                {
+                    cache.clear();
+                }
+                cache.get(&key).cloned()
+            };
+            if let Some(function) = cached {
+                Some(function)
+            } else {
+                let fetched = self.script.module().and_then(|module| {
+                    self.script
+                        .with_ctx(|ctx| module.get_fn(ctx, export))
+                        .flatten()
+                });
+                if let Some(function) = &fetched {
+                    self.element_fns.borrow_mut().insert(key, function.clone());
+                }
+                fetched
+            }
+        };
+        let Some(function) = function else {
+            self.record_element_failure(
+                node,
+                signature,
+                &format!("render unavailable: missing export {export}"),
+            );
+            return None;
+        };
+        let dark = cx.system_dark();
+        let reduced = cx.is_reduced_motion();
+        self.script.set_reduced_motion(reduced);
+        let memo_id = format!("element-{}", node.0);
+        let version = element_memo_version(vm_id_value, script_version, state_version);
+        let args = [Data::from_json(props)];
+        let outer_capture = self.log_capture.borrow_mut().take();
+        *self.log_capture.borrow_mut() = Some(Vec::new());
+        let result = self
+            .script
+            .render_fn::<S>(&memo_id, version, dark, &function, &args);
+        let captured = self.log_capture.borrow_mut().take().unwrap_or_default();
+        *self.log_capture.borrow_mut() = outer_capture;
+        let mut filtered = captured;
+        if let Err(error) = &result
+            && let Some(index) = filtered.iter().rposition(|(level, message)| {
+                *level == LogLevel::Error && message == &error.message
+            })
+        {
+            filtered.remove(index);
+        }
+        match self.log_capture.borrow_mut().as_mut() {
+            Some(existing) => existing.extend(filtered),
+            None => {
+                let mut logs = self.logs.borrow_mut();
+                for (_, message) in filtered {
+                    logs.push(message);
+                }
+            }
+        }
+        match result {
+            Ok(Some(el)) => {
+                self.element_failures.borrow_mut().remove(&node);
+                Some(el)
+            }
+            Ok(None) => {
+                self.record_element_failure(
+                    node,
+                    signature,
+                    "render unavailable: export returned no element",
+                );
+                None
+            }
+            Err(error) => {
+                self.record_element_failure(
+                    node,
+                    signature,
+                    &format!("render failed: {}", error.summary()),
+                );
+                None
+            }
+        }
+    }
+
+    fn record_element_failure(
+        &self,
+        node: NodeId,
+        signature: ElementFailureSignature,
+        reason: &str,
+    ) {
+        self.element_failures.borrow_mut().insert(node, signature);
+        let body = format!("element node#{} {reason}", node.0);
+        self.logs
+            .borrow_mut()
+            .push(bounded_element_diagnostic(&body));
+    }
+
     /// Whether the most recently rendered surface is Rune's built-in error card.
     pub fn surface_is_error(&self) -> bool {
         self.surface_error.get()
@@ -613,6 +793,29 @@ fn is_missing_optional_export(message: &str) -> bool {
         message,
         "no function enter" | "no function ready" | "no function exit"
     )
+}
+
+/// Bound a host Element render diagnostic to a fixed character budget.
+pub(crate) fn bounded_element_diagnostic(body: &str) -> String {
+    const PREFIX: &str = "hippocompass-host: ";
+    let remaining = MAX_ELEMENT_DIAGNOSTIC_CHARS.saturating_sub(PREFIX.len());
+    let mut out = String::with_capacity(MAX_ELEMENT_DIAGNOSTIC_CHARS);
+    out.push_str(PREFIX);
+    if body.chars().count() <= remaining {
+        out.push_str(body);
+    } else {
+        let keep = remaining.saturating_sub(3);
+        out.extend(body.chars().take(keep));
+        out.push_str("...");
+    }
+    out
+}
+
+fn element_memo_version(vm_id: u64, script_version: u64, state_version: u64) -> u64 {
+    (state_version.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ script_version.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+    .rotate_left(23)
+        ^ vm_id.wrapping_mul(0x94D0_49BB_1331_11EB)
 }
 
 impl Drop for ContentUnit {

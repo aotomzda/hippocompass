@@ -19,6 +19,9 @@
 //!   Framework error surfaces (the built-in error card after a compile/start failure or a
 //!   render-time throw) stay in screen space instead of receiving the world camera transform,
 //!   so they remain fully visible at any camera center/zoom.
+//! - `Element` renders a host-owned world-space wrapper keyed by the node's stable key (carrying
+//!   the same canonical layer transform as healthy content) containing the owning content's
+//!   memoized export surface or an empty element when the export is unavailable/failing.
 //!
 //! After all scene-node children, the host editor menu is rendered topmost when open (UI/menus
 //! first precedence): `editor.menu` (role `menu`) with `editor.menu.item1`/`editor.menu.item2`
@@ -52,6 +55,7 @@ use rune::{
 };
 
 use crate::State;
+use crate::content::bounded_element_diagnostic;
 use crate::grid::grid_shape;
 use crate::scene::{GridState, RenderNode};
 use crate::tools::{MENU_CONTAINER_LABEL, MENU_ITEM_LABELS, MenuScreenLayout, NativeTool};
@@ -166,6 +170,46 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                         .offset_motion(Anim::INSTANT);
                 }
                 viewport = viewport.child(layer.child(surface));
+            }
+            RenderNode::Element {
+                id,
+                key,
+                unit,
+                export,
+                props,
+                state_version,
+            } => {
+                let surface = match unit {
+                    Some(unit) => unit.render_element(&*cx, id, &export, &props, state_version),
+                    None => {
+                        let message = bounded_element_diagnostic(&format!(
+                            "element node#{} render unavailable: owning content is not mounted",
+                            id.0
+                        ));
+                        if state
+                            .root_scene
+                            .note_element_diagnostic(id, state_version, &message)
+                        {
+                            state.log_buffer().borrow_mut().push(message);
+                        }
+                        None
+                    }
+                };
+                let layer_transform = transform.layer_transform();
+                let layer = el()
+                    .key(key)
+                    .role("none")
+                    .absolute(0.0, 0.0)
+                    .size(viewport_size[0], viewport_size[1])
+                    .transition(Transition::none())
+                    .origin(0.0, 0.0)
+                    .scale(layer_transform.scale)
+                    .offset(layer_transform.offset[0], layer_transform.offset[1])
+                    .motion(Spring::NONE)
+                    .scale_motion(Anim::INSTANT)
+                    .offset_motion(Anim::INSTANT)
+                    .child(surface.unwrap_or_else(|| el()));
+                viewport = viewport.child(layer);
             }
         }
     }

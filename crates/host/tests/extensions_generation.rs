@@ -5,7 +5,7 @@ use std::path::Path;
 
 use common::TempDir;
 use hippocompass_host::paths::Paths;
-use hippocompass_host::scene::{GridState, NodeId, NodeKind, NodeStateSnapshot};
+use hippocompass_host::scene::{GridState, LifecyclePhase, NodeId, NodeKind, NodeStateSnapshot};
 use hippocompass_host::tools::{DEFAULT_ACTIVE_TOOL, InputCapture, NAVIGATION_TOOL, ToolId};
 use hippocompass_host::{State, poll, view};
 use rune::{Color, Env, GesturePhase, Phase, PointerButton, PointerKind, Runtime, WheelEvent};
@@ -844,6 +844,261 @@ fn render_and_save_hot_state_extensions_are_removed_on_successful_reload() {
         rt.state.tools.tool_by_name("v2-enter-tool").unwrap().id,
         v2_tool
     );
+}
+
+const ELEMENT_RELOAD_V1: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+let events = [];
+let ids = {};
+let rendered = false;
+nodes.events.Connect((ev) => {
+  events.push({ phase: ev.phase, node: ev.controller, kind: ev.snapshot.kind });
+});
+module.exports = {
+  render() {
+    if (!rendered) {
+      rendered = true;
+      const bg = nodes.list().nodes.find((n) => n.kind === "background");
+      ids.render = nodes.attachElement(bg.id, "renderCard", { color: "#ff00ff", w: 8, h: 8 });
+      console.log("v1-render-el:" + JSON.stringify({ id: ids.render }));
+    }
+    return ui.box({ key: "probe.world", w: 1, h: 1 }, []);
+  },
+  renderCard(view, props) {
+    return ui.box({ w: 8, h: 8, fill: ui.hex((props && props.color) || "#60a5fa") });
+  },
+  enter() {
+    const bg = nodes.list().nodes.find((n) => n.kind === "background");
+    const parent = nodes.attachElement(bg.id, "renderCard", { color: "#ff0000", w: 8, h: 8 });
+    const child = nodes.attachElement(parent, "renderCard", { color: "#00ff00", w: 8, h: 8 });
+    ids.parent = parent;
+    ids.child = child;
+    console.log("v1-enter-el:" + JSON.stringify({ parent, child }));
+  },
+  info() { return { ids, events }; },
+};
+"##;
+
+const ELEMENT_RELOAD_V2: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const tools = require("@app/tools");
+const OLD_PARENT = __OLD_PARENT__;
+const OLD_CHILD = __OLD_CHILD__;
+const OLD_RENDER = __OLD_RENDER__;
+let events = [];
+let ids = {};
+let rendered = false;
+nodes.events.Connect((ev) => events.push({ phase: ev.phase, node: ev.controller, kind: ev.snapshot.kind }));
+const sceneAtTop = nodes.list();
+const bg = sceneAtTop.nodes.find((n) => n.kind === "background");
+const visibleOld = sceneAtTop.nodes.filter((n) => n.kind === "element").map((n) => n.id);
+const oldGet = nodes.get(OLD_CHILD);
+const oldParentInBg = bg.children.includes(OLD_PARENT);
+const oldRenderInBg = bg.children.includes(OLD_RENDER);
+const oldSet = nodes.setElement(OLD_CHILD, { props: { color: "#000000" } });
+const oldRemove = nodes.removeElement(OLD_CHILD);
+const oldAttach = nodes.attachElement(OLD_PARENT, "renderCard", { color: "#000000" });
+const selectOld = tools.selectNode(OLD_PARENT);
+const focusOld = tools.focusNode(OLD_CHILD);
+const sessionAtTop = tools.session();
+ids.top = nodes.attachElement(bg.id, "renderCard", { color: "#0000ff", w: 8, h: 8 });
+console.log("v2-top:" + JSON.stringify({
+  visibleOld,
+  oldGet,
+  oldParentInBg,
+  oldRenderInBg,
+  oldSet,
+  oldRemove,
+  oldAttach,
+  selectOld,
+  focusOld,
+  selectedNode: sessionAtTop.selectedNode,
+  focusedNode: sessionAtTop.focusedNode,
+  top: ids.top,
+}));
+module.exports = {
+  render() {
+    if (!rendered) {
+      rendered = true;
+      const bg = nodes.list().nodes.find((n) => n.kind === "background");
+      ids.render = nodes.attachElement(bg.id, "renderCard", { color: "#00ffff", w: 8, h: 8 });
+      console.log("v2-render-el:" + JSON.stringify({ id: ids.render }));
+    }
+    return ui.box({ key: "probe.world", w: 1, h: 1 }, []);
+  },
+  renderCard(view, props) {
+    return ui.box({ w: 8, h: 8, fill: ui.hex((props && props.color) || "#60a5fa") });
+  },
+  enter() {
+    const root = nodes.root();
+    ids.enter = nodes.attachElement(root.id, "renderCard", { color: "#ffffff", w: 8, h: 8 });
+    console.log("v2-enter-el:" + JSON.stringify({ id: ids.enter }));
+  },
+  info() { return { ids, events }; },
+};
+"##;
+
+const ELEMENT_RELOAD_V3: &str = r##"
+const nodes = require("@app/nodes");
+const OLD_TOP = __V2_TOP__;
+const OLD_ENTER = __V2_ENTER__;
+const scene = nodes.list();
+const bg = scene.nodes.find((n) => n.kind === "background");
+const visibleOld = scene.nodes.filter((n) => n.kind === "element").map((n) => n.id);
+const setOld = nodes.setElement(OLD_TOP, { props: { color: "#111111" } });
+const removeOld = nodes.removeElement(OLD_ENTER);
+const bad = nodes.attachElement(bg.id, "renderCard", { color: "#222222", w: 8, h: 8 });
+console.log("v3-candidate:" + JSON.stringify({ visibleOld, setOld, removeOld, bad }));
+throw new Error("v3 element candidate boom");
+"##;
+
+#[test]
+fn element_generation_visibility_reload_cleanup_rollback_and_unmount() {
+    let temp = TempDir::new("ext-generation-elements");
+    let tool = temp.path().join("tool");
+    write_content(&tool, ELEMENT_RELOAD_V1);
+    let paths = paths_with_tool(&temp, &tool);
+    write_config(&paths.config, "{}\n");
+    let state = State::with_paths(paths.clone());
+    let scene = state.root_scene.clone();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let v1_enter = log_json(&rt.state, "v1-enter-el:");
+    let old_parent = NodeId(v1_enter["parent"].as_u64().unwrap());
+    let old_child = NodeId(v1_enter["child"].as_u64().unwrap());
+    let v1_render = log_json(&rt.state, "v1-render-el:");
+    let old_render = NodeId(v1_render["id"].as_u64().unwrap());
+    for id in [old_parent, old_child, old_render] {
+        assert_eq!(scene.node(id).unwrap().kind, NodeKind::Element);
+    }
+    assert_eq!(scene.parent(old_parent), Some(scene.background_id()));
+    assert_eq!(scene.parent(old_child), Some(old_parent));
+    assert!(rt.state.select_node(Some(old_parent)).is_ok());
+    assert!(rt.state.focus_node(Some(old_child)).is_ok());
+
+    let v2_source = ELEMENT_RELOAD_V2
+        .replace("__OLD_PARENT__", &old_parent.0.to_string())
+        .replace("__OLD_CHILD__", &old_child.0.to_string())
+        .replace("__OLD_RENDER__", &old_render.0.to_string());
+    write_content(&tool, &v2_source);
+    scene.clear_lifecycle_trace();
+    rt.frame(1.0 / 60.0);
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.state.content().unwrap().reload_count(), 1);
+    let v2_top = log_json(&rt.state, "v2-top:");
+    assert_eq!(v2_top["visibleOld"], json!([]));
+    assert!(v2_top["oldGet"].is_null());
+    assert_eq!(v2_top["oldParentInBg"], json!(false));
+    assert_eq!(v2_top["oldRenderInBg"], json!(false));
+    assert_eq!(v2_top["oldSet"], json!(false));
+    assert_eq!(v2_top["oldRemove"], json!(false));
+    assert!(v2_top["oldAttach"].is_null());
+    assert_eq!(v2_top["selectOld"], json!(false));
+    assert_eq!(v2_top["focusOld"], json!(false));
+    assert!(v2_top["selectedNode"].is_null());
+    assert!(v2_top["focusedNode"].is_null());
+    let v2_enter = log_json(&rt.state, "v2-enter-el:");
+    let v2_render = log_json(&rt.state, "v2-render-el:");
+    let v2_top_id = NodeId(v2_top["top"].as_u64().unwrap());
+    let v2_enter_id = NodeId(v2_enter["id"].as_u64().unwrap());
+    let v2_render_id = NodeId(v2_render["id"].as_u64().unwrap());
+    for id in [old_parent, old_child, old_render] {
+        assert!(
+            scene.node(id).is_none(),
+            "old generation element {:?} removed",
+            id
+        );
+    }
+    for id in [v2_top_id, v2_enter_id, v2_render_id] {
+        assert_eq!(scene.node(id).unwrap().kind, NodeKind::Element);
+    }
+    assert_eq!(scene.parent(v2_top_id), Some(scene.background_id()));
+    assert_eq!(scene.parent(v2_render_id), Some(scene.background_id()));
+    assert_eq!(scene.parent(v2_enter_id), Some(scene.root_id()));
+    assert_eq!(rt.state.session().selected_node, None);
+    assert_eq!(rt.state.session().focused_node, None);
+    let v2_info = query_json(&rt.state, "info");
+    let old_ids = [old_parent, old_child, old_render];
+    assert!(
+        v2_info["events"].as_array().unwrap().iter().all(|event| {
+            let node = NodeId(event["node"].as_u64().unwrap());
+            !old_ids.contains(&node)
+        }),
+        "stale old-generation element events are purged: {v2_info:?}"
+    );
+
+    let trace = scene.lifecycle_trace();
+    let child_exit = trace
+        .iter()
+        .position(|event| event.node == old_child && event.phase == LifecyclePhase::Exit)
+        .expect("old child exit");
+    let parent_exit = trace
+        .iter()
+        .position(|event| event.node == old_parent && event.phase == LifecyclePhase::Exit)
+        .expect("old parent exit");
+    assert!(
+        child_exit < parent_exit,
+        "old nested elements exit bottom-up: {trace:?}"
+    );
+    assert!(
+        trace
+            .iter()
+            .any(|event| event.node == old_render && event.phase == LifecyclePhase::Exit),
+        "render-time element exits: {trace:?}"
+    );
+    assert!(
+        !trace.iter().any(|event| {
+            event.phase == LifecyclePhase::Exit
+                && [v2_top_id, v2_enter_id, v2_render_id].contains(&event.node)
+        }),
+        "candidate elements are preserved: {trace:?}"
+    );
+
+    // Failed reload candidate elements are rolled back; last-good elements stay.
+    let v3_source = ELEMENT_RELOAD_V3
+        .replace("__V2_TOP__", &v2_top_id.0.to_string())
+        .replace("__V2_ENTER__", &v2_enter_id.0.to_string());
+    write_content(&tool, &v3_source);
+    rt.frame(3.0 / 60.0);
+    rt.frame(4.0 / 60.0);
+    assert_eq!(rt.state.content().unwrap().reload_count(), 1);
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("content reload failed"))
+    );
+    let v3 = log_json(&rt.state, "v3-candidate:");
+    assert_eq!(v3["visibleOld"], json!([]));
+    assert_eq!(v3["setOld"], json!(false));
+    assert_eq!(v3["removeOld"], json!(false));
+    let bad = NodeId(v3["bad"].as_u64().unwrap());
+    assert!(scene.node(bad).is_none(), "candidate element rolled back");
+    for id in [v2_top_id, v2_enter_id, v2_render_id] {
+        assert!(
+            scene.node(id).is_some(),
+            "last-good element {:?} preserved",
+            id
+        );
+    }
+    assert!(scene.controller_events().is_empty());
+
+    // Unmount removes all remaining owned element nodes across the tree and purges events.
+    assert!(rt.state.unmount_content());
+    assert!(scene.content_id().is_none());
+    for id in [v2_top_id, v2_enter_id, v2_render_id] {
+        assert!(scene.node(id).is_none(), "unmount removed element {:?}", id);
+    }
+    assert!(
+        scene
+            .nodes()
+            .iter()
+            .all(|node| node.kind != NodeKind::Element),
+        "no owned elements remain after unmount"
+    );
+    assert!(scene.controller_events().is_empty());
 }
 
 const CARD_CANDIDATE_SCRIPT: &str = r##"

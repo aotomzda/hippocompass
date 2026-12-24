@@ -20,11 +20,12 @@
 //!   the new parent. Reordering siblings changes order without lifecycle transitions. Attaching
 //!   children under an already-ready parent enters/readies only the new subtree.
 //! - Content nodes own the mounted `ContentUnit` and drive its `enter`/`ready`/`exit` script
-//!   exports; reload cleanup removes owned `Controller` nodes across the tree (bottom-up exit)
-//!   before the content lifecycle reruns. Failed reloads leave controllers and the VM alive.
+//!   exports; reload cleanup removes owned `Controller` and generic `Element` nodes across the
+//!   tree (bottom-up exit) before the content lifecycle reruns. Failed reloads leave last-good
+//!   nodes and the VM alive.
 //! - Tree-order rendering state (`RenderNode`) is derived in pre-order: `RootScene`,
 //!   `Camera`, and `Controller` produce no rendered element; `Background`, `Grid` (omitted
-//!   from the view while `visible == false`), and `Content` carry their stable keys.
+//!   from the view while `visible == false`), `Content`, and `Element` carry their stable keys.
 //!
 //! Script-facing node/controller capabilities (`@app/nodes`) and controller event dispatch
 //! live in `editor_api` and are registered only for mounted content VMs; this module owns the
@@ -81,6 +82,7 @@ pub enum NodeKind {
     Grid,
     Content,
     Controller,
+    Element,
 }
 
 impl NodeKind {
@@ -92,6 +94,7 @@ impl NodeKind {
             Self::Grid => "grid",
             Self::Content => "content",
             Self::Controller => "controller",
+            Self::Element => "element",
         }
     }
 }
@@ -155,6 +158,51 @@ pub struct ControllerState {
     pub label: Option<String>,
 }
 
+/// Generic Element node state: content-owned export name and opaque JSON props. The host
+/// never inspects or serializes a Rune `El`; snapshots expose only owner/export/props. The
+/// internal state version invalidates view memoization when the payload changes and is omitted
+/// from snapshots.
+#[derive(Clone, Debug)]
+pub struct ElementState {
+    pub owner_content: NodeId,
+    pub export: String,
+    pub props: serde_json::Value,
+    state_version: u64,
+}
+
+impl ElementState {
+    pub fn new(owner_content: NodeId, export: impl Into<String>, props: serde_json::Value) -> Self {
+        Self {
+            owner_content,
+            export: export.into(),
+            props,
+            state_version: 1,
+        }
+    }
+
+    pub fn state_version(&self) -> u64 {
+        self.state_version
+    }
+
+    /// Update the payload fields that were provided; (export, props) equality returns false
+    /// without bumping the state version.
+    pub(crate) fn update_payload(
+        &mut self,
+        export: Option<String>,
+        props: Option<serde_json::Value>,
+    ) -> bool {
+        let export = export.unwrap_or_else(|| self.export.clone());
+        let props = props.unwrap_or_else(|| self.props.clone());
+        if export == self.export && props == self.props {
+            return false;
+        }
+        self.export = export;
+        self.props = props;
+        self.state_version = self.state_version.saturating_add(1);
+        true
+    }
+}
+
 /// Node-specific state. The variant determines the node kind.
 #[derive(Clone, Debug)]
 pub enum NodeState {
@@ -164,6 +212,7 @@ pub enum NodeState {
     Grid(GridState),
     Content(ContentState),
     Controller(ControllerState),
+    Element(ElementState),
 }
 
 impl NodeState {
@@ -175,6 +224,7 @@ impl NodeState {
             Self::Grid(_) => NodeKind::Grid,
             Self::Content(_) => NodeKind::Content,
             Self::Controller(_) => NodeKind::Controller,
+            Self::Element(_) => NodeKind::Element,
         }
     }
 
@@ -409,6 +459,11 @@ pub enum NodeStateSnapshot {
         owner_content: Option<NodeId>,
         label: Option<String>,
     },
+    Element {
+        owner_content: NodeId,
+        export: String,
+        props: serde_json::Value,
+    },
 }
 
 fn color_json(color: Color) -> serde_json::Value {
@@ -433,6 +488,7 @@ impl NodeStateSnapshot {
             Self::Grid { .. } => NodeKind::Grid,
             Self::Content { .. } => NodeKind::Content,
             Self::Controller { .. } => NodeKind::Controller,
+            Self::Element { .. } => NodeKind::Element,
         }
     }
 
@@ -469,6 +525,16 @@ impl NodeStateSnapshot {
                 "kind": "controller",
                 "ownerContent": owner_content.map(|id| id.0),
                 "label": label,
+            }),
+            Self::Element {
+                owner_content,
+                export,
+                props,
+            } => serde_json::json!({
+                "kind": "element",
+                "ownerContent": owner_content.0,
+                "export": export,
+                "props": props,
             }),
         }
     }
@@ -547,6 +613,14 @@ pub enum RenderNode {
         key: String,
         unit: Rc<ContentUnit>,
     },
+    Element {
+        id: NodeId,
+        key: String,
+        unit: Option<Rc<ContentUnit>>,
+        export: String,
+        props: serde_json::Value,
+        state_version: u64,
+    },
 }
 
 impl fmt::Debug for RenderNode {
@@ -577,6 +651,22 @@ impl fmt::Debug for RenderNode {
                 .field("id", id)
                 .field("key", key)
                 .field("source_dir", &unit.source_dir())
+                .finish(),
+            Self::Element {
+                id,
+                key,
+                unit,
+                export,
+                props,
+                state_version,
+            } => f
+                .debug_struct("Element")
+                .field("id", id)
+                .field("key", key)
+                .field("has_unit", &unit.is_some())
+                .field("export", export)
+                .field("props", props)
+                .field("state_version", state_version)
                 .finish(),
         }
     }
@@ -626,6 +716,11 @@ impl Node {
                     owner_content: state.owner_content,
                     label: state.label.clone(),
                 },
+                NodeState::Element(state) => NodeStateSnapshot::Element {
+                    owner_content: state.owner_content,
+                    export: state.export.clone(),
+                    props: state.props.clone(),
+                },
             },
         }
     }
@@ -653,6 +748,7 @@ pub struct RootScene {
     nodes: HashMap<NodeId, Node>,
     lifecycle_trace: Vec<LifecycleEvent>,
     controller_events: Vec<ControllerEvent>,
+    element_diagnostic_dedup: RefCell<HashMap<NodeId, (u64, String)>>,
 }
 
 impl fmt::Debug for RootScene {
@@ -734,6 +830,7 @@ impl RootScene {
             nodes,
             lifecycle_trace: Vec::new(),
             controller_events: Vec::new(),
+            element_diagnostic_dedup: RefCell::new(HashMap::new()),
         }
     }
 
@@ -899,6 +996,58 @@ impl RootScene {
         std::mem::take(&mut self.controller_events)
     }
 
+    /// Update an Element node's provided export/props fields. Returns whether state changed;
+    /// unchanged updates do not bump the state version or scene revision.
+    pub fn set_element_payload(
+        &mut self,
+        id: NodeId,
+        export: Option<String>,
+        props: Option<serde_json::Value>,
+    ) -> bool {
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return false;
+        };
+        let NodeState::Element(state) = &mut node.state else {
+            return false;
+        };
+        if !state.update_payload(export, props) {
+            return false;
+        }
+        self.bump_revision();
+        true
+    }
+
+    /// Record a bounded Element render diagnostic once per distinct node/state/message.
+    pub(crate) fn note_element_diagnostic(
+        &self,
+        id: NodeId,
+        state_version: u64,
+        message: &str,
+    ) -> bool {
+        let mut dedup = self.element_diagnostic_dedup.borrow_mut();
+        let next = (state_version, message.to_owned());
+        if dedup.get(&id) == Some(&next) {
+            return false;
+        }
+        dedup.insert(id, next);
+        true
+    }
+
+    /// Element node ids owned by `owner_content` across the tree in pre-order.
+    pub fn elements_for_content(&self, owner_content: NodeId) -> Vec<NodeId> {
+        self.preorder_all()
+            .into_iter()
+            .filter(|id| {
+                self.nodes.get(id).is_some_and(|node| {
+                    matches!(
+                        &node.state,
+                        NodeState::Element(state) if state.owner_content == owner_content
+                    )
+                })
+            })
+            .collect()
+    }
+
     /// Controller node ids associated with `owner_content`: every controller owned by it
     /// across the tree plus any controller descendants under the content node itself.
     pub fn controllers_for_content(&self, owner_content: NodeId) -> Vec<NodeId> {
@@ -997,6 +1146,23 @@ impl RootScene {
                     key: node.key.clone(),
                     unit: Rc::clone(&state.unit),
                 }),
+                NodeState::Element(state) => {
+                    let unit = self
+                        .nodes
+                        .get(&state.owner_content)
+                        .and_then(|owner| match &owner.state {
+                            NodeState::Content(content) => Some(Rc::clone(&content.unit)),
+                            _ => None,
+                        });
+                    out.push(RenderNode::Element {
+                        id,
+                        key: node.key.clone(),
+                        unit,
+                        export: state.export.clone(),
+                        props: state.props.clone(),
+                        state_version: state.state_version(),
+                    });
+                }
                 NodeState::RootScene | NodeState::Camera(_) | NodeState::Controller(_) => {}
             }
         }
@@ -1084,6 +1250,7 @@ impl RootScene {
                     }
                 }
             }
+            self.element_diagnostic_dedup.get_mut().remove(&id);
         }
         if self
             .content_id
@@ -1303,10 +1470,36 @@ impl SceneHandle {
         self.0.borrow_mut().take_controller_events()
     }
 
+    /// Update an Element node's provided export/props fields (returns whether state changed).
+    pub fn set_element_payload(
+        &self,
+        id: NodeId,
+        export: Option<String>,
+        props: Option<serde_json::Value>,
+    ) -> bool {
+        self.0.borrow_mut().set_element_payload(id, export, props)
+    }
+
+    /// Record a bounded Element render diagnostic once per distinct node/state/message.
+    pub(crate) fn note_element_diagnostic(
+        &self,
+        id: NodeId,
+        state_version: u64,
+        message: &str,
+    ) -> bool {
+        self.borrow()
+            .note_element_diagnostic(id, state_version, message)
+    }
+
     /// Controller node ids associated with `owner_content` (owned across the tree plus
     /// controller descendants under the content node).
     pub fn controllers_for_content(&self, owner_content: NodeId) -> Vec<NodeId> {
         self.borrow().controllers_for_content(owner_content)
+    }
+
+    /// Element node ids owned by `owner_content` across the tree in pre-order.
+    pub fn elements_for_content(&self, owner_content: NodeId) -> Vec<NodeId> {
+        self.borrow().elements_for_content(owner_content)
     }
 
     /// Remove only the controller ids in `allowed` that are associated with `owner_content`,
@@ -1708,6 +1901,88 @@ impl SceneHandle {
         removed
     }
 
+    /// Remove all `Element` nodes owned by `owner_content` across the tree, exiting each
+    /// bottom-up first (reverse pre-order, deepest/last first). Returns how many element nodes
+    /// were removed.
+    pub fn remove_elements_owned_by(&self, owner_content: NodeId) -> usize {
+        self.remove_elements_owned_by_inner(owner_content, None)
+    }
+
+    /// Remove owned `Element` nodes for a content node across the tree (unmount/reload
+    /// cleanup). Each removed subtree exits bottom-up first.
+    pub fn remove_elements_for_content(&self, owner_content: NodeId) -> usize {
+        self.remove_elements_owned_by_inner(owner_content, None)
+    }
+
+    /// Remove only owned `Element` nodes in `allowed` across the tree bottom-up (used to
+    /// remove one generation while preserving another generation's elements).
+    pub fn remove_elements_owned_by_in(&self, owner_content: NodeId, allowed: &[NodeId]) -> usize {
+        let allowed: HashSet<NodeId> = allowed.iter().copied().collect();
+        if allowed.is_empty() {
+            return 0;
+        }
+        let mut removed = 0;
+        loop {
+            let next = {
+                let scene = self.0.borrow();
+                scene.preorder_all().into_iter().rev().find(|id| {
+                    allowed.contains(id)
+                        && scene.nodes.get(id).is_some_and(|node| {
+                            matches!(
+                                &node.state,
+                                NodeState::Element(state) if state.owner_content == owner_content
+                            )
+                        })
+                })
+            };
+            let Some(element) = next else {
+                break;
+            };
+            match self.detach_core(element, Some(element)) {
+                Ok(_) => removed += 1,
+                Err(SceneError::MissingNode(_)) => continue,
+                Err(_) => break,
+            }
+        }
+        removed
+    }
+
+    fn remove_elements_owned_by_inner(
+        &self,
+        owner_content: NodeId,
+        exclude: Option<NodeId>,
+    ) -> usize {
+        let mut removed = 0;
+        loop {
+            let next = {
+                let scene = self.0.borrow();
+                let mut found = None;
+                for id in scene.preorder_all().into_iter().rev() {
+                    if Some(id) == exclude {
+                        continue;
+                    }
+                    let owned = scene.nodes.get(&id).is_some_and(|node| {
+                        matches!(&node.state, NodeState::Element(state) if state.owner_content == owner_content)
+                    });
+                    if owned {
+                        found = Some(id);
+                        break;
+                    }
+                }
+                found
+            };
+            let Some(element) = next else {
+                break;
+            };
+            match self.detach_core(element, Some(element)) {
+                Ok(_) => removed += 1,
+                Err(SceneError::MissingNode(_)) => continue,
+                Err(_) => break,
+            }
+        }
+        removed
+    }
+
     fn remove_controllers_owned_by_inner(
         &self,
         owner_content: NodeId,
@@ -1773,6 +2048,7 @@ impl SceneHandle {
                 .collect()
         };
         for content_id in content_ids {
+            self.remove_elements_owned_by_inner(content_id, exclude.or(Some(id)));
             self.remove_controllers_owned_by_inner(content_id, exclude.or(Some(id)));
         }
         let preorder = {
@@ -1813,6 +2089,17 @@ impl SceneHandle {
                     NodeState::Content(state) => Some(Rc::clone(&state.unit)),
                     NodeState::Controller(controller) => {
                         let owner_content = controller.owner_content;
+                        let snapshot = node.snapshot();
+                        scene.controller_events.push(ControllerEvent {
+                            phase: LifecyclePhase::Poll,
+                            owner_content,
+                            controller: id,
+                            snapshot,
+                        });
+                        None
+                    }
+                    NodeState::Element(element) => {
+                        let owner_content = Some(element.owner_content);
                         let snapshot = node.snapshot();
                         scene.controller_events.push(ControllerEvent {
                             phase: LifecyclePhase::Poll,
@@ -1868,6 +2155,7 @@ impl SceneHandle {
             let kind = node.state.kind();
             let controller = match &node.state {
                 NodeState::Controller(state) => Some((state.owner_content, node.snapshot())),
+                NodeState::Element(state) => Some((Some(state.owner_content), node.snapshot())),
                 _ => None,
             };
             if let NodeState::Content(state) = &node.state {
@@ -1907,6 +2195,7 @@ impl SceneHandle {
             let kind = node.state.kind();
             let controller = match &node.state {
                 NodeState::Controller(state) => Some((state.owner_content, node.snapshot())),
+                NodeState::Element(state) => Some((Some(state.owner_content), node.snapshot())),
                 _ => None,
             };
             if let NodeState::Content(state) = &node.state {
@@ -1947,6 +2236,7 @@ impl SceneHandle {
             let kind = node.state.kind();
             let controller = match &node.state {
                 NodeState::Controller(state) => Some((state.owner_content, node.snapshot())),
+                NodeState::Element(state) => Some((Some(state.owner_content), node.snapshot())),
                 _ => None,
             };
             if let NodeState::Content(state) = &node.state {

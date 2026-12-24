@@ -24,9 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::camera::{CameraHandle, ViewState};
-use crate::scene::{
-    BackgroundState, GridState, NodeId, NodeKind, NodeStateSnapshot, SceneHandle, WeakScene,
-};
+use crate::scene::{BackgroundState, GridState, NodeId, NodeStateSnapshot, SceneHandle, WeakScene};
 use crate::tools::{EditorSession, ToolLayer};
 
 struct PendingBoot {
@@ -46,6 +44,7 @@ struct ContentRuntimeData {
     next_generation: u64,
     pending: Option<PendingBoot>,
     controller_generations: HashMap<NodeId, u64>,
+    element_generations: HashMap<NodeId, u64>,
 }
 
 /// Shared generation/transaction state for one mounted content unit.
@@ -68,6 +67,7 @@ impl ContentRuntime {
             next_generation: 0,
             pending: None,
             controller_generations: HashMap::new(),
+            element_generations: HashMap::new(),
         })))
     }
 
@@ -141,8 +141,35 @@ impl ContentRuntime {
         }
     }
 
-    /// Whether `id` is visible to this VM generation (content-owned controllers of other
-    /// generations are hidden; all other nodes are visible when they exist).
+    /// Tag an Element node created by `generation`.
+    pub(crate) fn tag_element(&self, id: NodeId, generation: u64) {
+        self.0
+            .borrow_mut()
+            .element_generations
+            .insert(id, generation);
+    }
+
+    /// Whether a content-owned Element is visible/actionable to a VM of `boot_generation`
+    /// (same generation rule as controllers: tagged generations must match; untracked host
+    /// elements are visible only to the active committed generation).
+    pub(crate) fn element_visible(&self, id: NodeId, boot_generation: u64) -> bool {
+        let data = self.0.borrow();
+        match data.element_generations.get(&id) {
+            Some(generation) => *generation == boot_generation,
+            None => boot_generation == data.active_generation,
+        }
+    }
+
+    fn is_generation_element(&self, id: NodeId, generation: u64) -> bool {
+        self.0
+            .borrow()
+            .element_generations
+            .get(&id)
+            .is_some_and(|tag| *tag == generation)
+    }
+
+    /// Whether `id` is visible to this VM generation (content-owned controllers/elements of
+    /// other generations are hidden; all other nodes are visible when they exist).
     pub(crate) fn node_visible_for(
         &self,
         scene: &SceneHandle,
@@ -153,22 +180,20 @@ impl ContentRuntime {
             return false;
         };
         let owner = self.owner();
-        if snapshot.kind == NodeKind::Controller
-            && matches!(
-                snapshot.state,
-                NodeStateSnapshot::Controller {
-                    owner_content: Some(content),
-                    ..
-                } if content == owner
-            )
-        {
-            return self.controller_visible(id, boot_generation);
+        match snapshot.state {
+            NodeStateSnapshot::Controller {
+                owner_content: Some(content),
+                ..
+            } if content == owner => self.controller_visible(id, boot_generation),
+            NodeStateSnapshot::Element { owner_content, .. } if owner_content == owner => {
+                self.element_visible(id, boot_generation)
+            }
+            _ => true,
         }
-        true
     }
 
-    /// All hidden content-owned controller ids for `boot_generation`.
-    pub(crate) fn hidden_controller_ids(
+    /// All hidden content-owned controller/Element ids for `boot_generation`.
+    pub(crate) fn hidden_owned_ids(
         &self,
         scene: &SceneHandle,
         boot_generation: u64,
@@ -176,16 +201,17 @@ impl ContentRuntime {
         let owner = self.owner();
         let mut hidden = HashSet::new();
         for snapshot in scene.nodes() {
-            if snapshot.kind == NodeKind::Controller
-                && matches!(
-                    snapshot.state,
-                    NodeStateSnapshot::Controller {
-                        owner_content: Some(content),
-                        ..
-                    } if content == owner
-                )
-                && !self.controller_visible(snapshot.id, boot_generation)
-            {
+            let owned = match snapshot.state {
+                NodeStateSnapshot::Controller {
+                    owner_content: Some(content),
+                    ..
+                } => content == owner && !self.controller_visible(snapshot.id, boot_generation),
+                NodeStateSnapshot::Element { owner_content, .. } => {
+                    owner_content == owner && !self.element_visible(snapshot.id, boot_generation)
+                }
+                _ => false,
+            };
+            if owned {
                 hidden.insert(snapshot.id);
             }
         }
@@ -193,8 +219,8 @@ impl ContentRuntime {
     }
 
     /// Commit the pending candidate generation: advance the active generation, remove all
-    /// old-generation owned controllers/tools and stale events, prune stale session node
-    /// references, and close the candidate camera scope with commit flush semantics.
+    /// old-generation owned controllers/elements/tools and stale events, prune stale session
+    /// node references, and close the candidate camera scope with commit flush semantics.
     pub(crate) fn commit_pending(&self) -> Option<u64> {
         let pending = {
             let mut data = self.0.borrow_mut();
@@ -216,13 +242,25 @@ impl ContentRuntime {
                 .into_iter()
                 .filter(|id| !self.is_generation_controller(*id, generation))
                 .collect();
+            let old_elements: Vec<NodeId> = scene
+                .elements_for_content(owner)
+                .into_iter()
+                .filter(|id| !self.is_generation_element(*id, generation))
+                .collect();
+            if !old_elements.is_empty() {
+                scene.remove_elements_owned_by_in(owner, &old_elements);
+            }
             if !old_controllers.is_empty() {
                 scene.remove_controllers_for_content_in(owner, &old_controllers);
             }
-            scene.purge_controller_events_after_cleanup(owner, &old_controllers);
+            let mut removed = old_controllers.clone();
+            removed.extend(old_elements);
+            scene.purge_controller_events_after_cleanup(owner, &removed);
             {
                 let mut data = self.0.borrow_mut();
                 data.controller_generations
+                    .retain(|id, _| scene.node(*id).is_some());
+                data.element_generations
                     .retain(|id, _| scene.node(*id).is_some());
             }
         }
@@ -268,7 +306,7 @@ impl ContentRuntime {
     }
 
     /// Roll back the pending candidate generation (failed host reload, failed initial load, or
-    /// failed error-card reload): remove candidate controllers/tools, purge candidate controller
+    /// failed error-card reload): remove candidate controllers/elements/tools, purge candidate
     /// events, restore Background/Grid node state, editor session state, and the camera view
     /// state without persisting candidate camera commands.
     pub(crate) fn rollback_pending(&self) -> bool {
@@ -289,18 +327,30 @@ impl ContentRuntime {
                 data.tools.clone(),
             )
         };
-        let candidate_ids: Vec<NodeId> = {
+        let (candidate_controllers, candidate_elements): (Vec<NodeId>, Vec<NodeId>) = {
             let data = self.0.borrow();
-            data.controller_generations
+            let controllers = data
+                .controller_generations
                 .iter()
                 .filter_map(|(id, tag)| (*tag == generation).then_some(*id))
-                .collect()
+                .collect();
+            let elements = data
+                .element_generations
+                .iter()
+                .filter_map(|(id, tag)| (*tag == generation).then_some(*id))
+                .collect();
+            (controllers, elements)
         };
         if let Some(scene) = SceneHandle::from_weak(&weak_scene) {
-            if !candidate_ids.is_empty() {
-                scene.remove_controllers_for_content_in(owner, &candidate_ids);
+            if !candidate_elements.is_empty() {
+                scene.remove_elements_owned_by_in(owner, &candidate_elements);
             }
-            scene.purge_controller_events_after_cleanup(owner, &candidate_ids);
+            if !candidate_controllers.is_empty() {
+                scene.remove_controllers_for_content_in(owner, &candidate_controllers);
+            }
+            let mut removed = candidate_controllers;
+            removed.extend(candidate_elements);
+            scene.purge_controller_events_after_cleanup(owner, &removed);
             scene.restore_control_states(pending.background_baseline, pending.grid_baseline);
         }
         tools.remove_scripted_tools_by_generation(owner, generation);
@@ -309,14 +359,15 @@ impl ContentRuntime {
             let mut data = self.0.borrow_mut();
             data.controller_generations
                 .retain(|_, tag| *tag != generation);
+            data.element_generations.retain(|_, tag| *tag != generation);
         }
         camera.finish_candidate_scope(pending.camera_baseline, false);
         true
     }
 
-    /// Remove all controllers/scripted tools owned by this content and purge queued events
-    /// (used on unmount/detach). Any pending candidate transaction is rolled back first so the
-    /// camera candidate scope stays balanced.
+    /// Remove all controllers/elements/scripted tools owned by this content and purge queued
+    /// events (used on unmount/detach). Any pending candidate transaction is rolled back first
+    /// so the camera candidate scope stays balanced.
     pub(crate) fn cleanup_all_owned(&self) {
         if self.has_pending() {
             let _ = self.rollback_pending();
@@ -326,6 +377,7 @@ impl ContentRuntime {
             (data.owner, data.weak_scene.clone(), data.tools.clone())
         };
         if let Some(scene) = SceneHandle::from_weak(&weak_scene) {
+            scene.remove_elements_for_content(owner);
             scene.remove_controllers_for_content(owner);
             scene.purge_controller_events_for_content(owner);
             let mut session = tools.session();
@@ -349,6 +401,10 @@ impl ContentRuntime {
             }
         }
         tools.remove_scripted_tools_owned_by(owner);
-        self.0.borrow_mut().controller_generations.clear();
+        {
+            let mut data = self.0.borrow_mut();
+            data.controller_generations.clear();
+            data.element_generations.clear();
+        }
     }
 }
