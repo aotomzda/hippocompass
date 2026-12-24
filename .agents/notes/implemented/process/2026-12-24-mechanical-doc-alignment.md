@@ -1,9 +1,8 @@
 ---
-status: proposed
+status: implemented
 category: process
 topic: mechanical doc alignment for approved changes
 scope:
-  - ".agents/notes/proposed/process/2026-12-24-mechanical-doc-alignment.md"
   - ".agents/notes/implemented/process/2026-12-24-mechanical-doc-alignment.md"
   - "AGENTS.md"
   - "docs/AGENTS.md"
@@ -16,11 +15,11 @@ superseded_by: []
 
 ## Problem
 
-The current rule requires doing exactly the literal request, treating non-trivial changes as needing alignment, a proposed note, and explicit approval, and recording decisions under `.agents/notes/`. That makes undocumented mechanical consequences of an approved change look like out-of-scope additions requiring a separate approval round.
+The literal-request approval rule requires doing exactly the literal request, treating non-trivial changes as needing alignment, a proposed note, and explicit approval, and recording decisions under `.agents/notes/`. That makes undocumented mechanical consequences of an approved change look like out-of-scope additions requiring a separate approval round.
 
 The motivating case was the node-kinds feature docs update: it covered `docs/architecture.md`, `docs/scripting.md`, `docs/roadmap.md`, and `AGENTS.md`, but missed `docs/changelog.md` and `README.md`, requiring follow-up approvals (`README.md` landed as its own scope and `docs/changelog.md` became a follow-up in the node-kinds scope). Mechanical doc consequences of a landed change should not need another alignment cycle when they add no new decision.
 
-This scope (`docs-sync`) is a process/docs rule only. It changes no app behavior, code, tests, scripts, packaging, runtime state, or configuration. The user's global `~/.config/opencode/AGENTS.md` is outside this repository scope and remains unchanged; changing it would require a separate user-level request.
+This decision is a process/docs rule only. It changes no app behavior, code, tests, scripts, packaging, runtime state, or configuration. The user's global `~/.config/opencode/AGENTS.md` is outside this repository scope and remains unchanged; changing it would require a separate user-level request.
 
 ## Decision
 
@@ -37,17 +36,17 @@ These edits are authorized by the approval of the change they align with and do 
 
 **Eligible actors and timing.** Mechanical sync may be performed by the executor(s) of the approved scope during that scope's work (in their worktree/package) and by the central integrator executor during integration of that same approved change. Note transitions remain owned by the central integrator per the `agent-notes` skill. Unrelated agents or sessions, or later docs work after the change is integrated and its session closed, are not authorized by the old approval and need their own scope.
 
-**Reporting and safeguards.** Executors and the integrator report each sync-edited file and why it is entailed by the approved change in the execution/integration result. They keep the edits strictly within mechanical alignment: if a needed edit would introduce a substantive claim or commitment, they stop and seek approval instead. The user may veto or revert any sync edit. Historical artifacts `docs/reports/wheel-zoom-fix-audit.html` and `scripts/archive/workspace-controller/{README.md,init.js}` stay byte-identical unless the task explicitly changes history policy, and user work is preserved. Existing approval and note-lifecycle rules remain in force otherwise; this decision refines the approval baseline in [repository knowledge structure](../implemented/process/2026-12-24-knowledge-structure.md) rather than superseding it.
+**Reporting and safeguards.** Executors and the integrator report each sync-edited file and why it is entailed by the approved change in the execution/integration result. They keep the edits strictly within mechanical alignment: if a needed edit would introduce a substantive claim or commitment, they stop and seek approval instead. The user may veto or revert any sync edit. Historical artifacts `docs/reports/wheel-zoom-fix-audit.html` and `scripts/archive/workspace-controller/{README.md,init.js}` stay byte-identical unless the task explicitly changes history policy, and user work is preserved. Existing approval and note-lifecycle rules remain in force otherwise; this decision refines the approval baseline in [repository knowledge structure](2026-12-24-knowledge-structure.md) rather than superseding it.
 
-**Recording.** Add the rule to root `AGENTS.md` under **Scope and knowledge** as:
+**Recording.** Root `AGENTS.md` records under **Scope and knowledge**:
 
 > - **Mechanical doc alignment:** Edits that only bring existing docs/notes into line with an already-approved change — its changelog entry, affected current-fact docs (`README.md`, `docs/**`, `AGENTS.md`), index/link/anchor repairs, and required note transitions — are authorized by that change's approval (no separate approval round) when made by an executor of that scope or the central integrator during integration. They must stay strictly entailed by the approved change, be reported in the result, and add no new behavior, policy, rationale, alternatives, or commitments; substantive doc content still needs alignment and explicit approval. Historical artifacts remain byte-identical; never overwrite user work.
 
-And add to `docs/AGENTS.md` as:
+And `docs/AGENTS.md` records:
 
 > - Mechanical alignment to an already-approved change (its changelog entry, current-fact sync, index/link repair, or required note transition) is authorized by that change's approval; keep it factual and strictly entailed, report it, and do not add new rules, rationale, or unimplemented claims. Substantive doc changes still need separate approval.
 
-`docs/index.md` does not enumerate individual decision notes, so no entry is expected there; when the central integrator moves this note to `.agents/notes/implemented/process/`, it verifies relative links and anchors still resolve. Global `~/.config/opencode/AGENTS.md` is not edited.
+`docs/index.md` does not enumerate individual decision notes, so no entry is added there; relative links and anchors are verified when this note lives in `.agents/notes/implemented/process/`. Global `~/.config/opencode/AGENTS.md` is not edited.
 
 ## Alternatives considered
 
@@ -65,4 +64,4 @@ And add to `docs/AGENTS.md` as:
 ## Consequences
 
 - **Benefit:** Mechanical doc consequences of an approved change — changelog entries, current-fact sync in `README.md`/`docs/**`/`AGENTS.md`, index/link repairs, and required note transitions — can land with the change without extra approval rounds, keeping docs and changelog current.
-- **Cost / trade-off:** Reviewers and executors must judge whether an edit is strictly entailed or substantive; misclassification risk is mitigated by required reporting, the stop-and-seek-approval rule, and user veto. Proposals still need to name anticipated doc deliverables, and root `AGENTS.md` plus `docs/AGENTS.md` gain one rule bullet each. No runtime or code behavior changes; `docs/index.md` needs no note entry, and global `~/.config/opencode/AGENTS.md` remains untouched.
+- **Cost / trade-off:** Reviewers and executors must judge whether an edit is strictly entailed or substantive; misclassification risk is mitigated by required reporting, the stop-and-seek-approval rule, and user veto. Proposals still need to name anticipated doc deliverables, and root `AGENTS.md` plus `docs/AGENTS.md` each have one added rule bullet. No runtime or code behavior changes; `docs/index.md` needs no note entry, and global `~/.config/opencode/AGENTS.md` remains untouched.
