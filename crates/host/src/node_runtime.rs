@@ -153,6 +153,17 @@ impl NodeVm {
         now - self.clock_offset.get()
     }
 
+    /// Re-anchor an awake, healthy VM with no pending timers/tasks to host time so Rune's
+    /// wall-time-derived scheduler clock cannot retain a paused wall duration when later
+    /// entries schedule new timers. Paused VMs and VMs with pending work keep their frozen
+    /// virtual-clock offset.
+    fn reanchor_idle_clock(&self, paused: bool) {
+        if !paused && self.healthy() && self.script.next_deadline().is_none() {
+            self.clock_offset.set(0.0);
+            self.paused_at.set(None);
+        }
+    }
+
     fn healthy(&self) -> bool {
         !self.boot_failed.get() && self.script.error().is_none() && self.script.vm_id().is_some()
     }
@@ -1268,6 +1279,7 @@ impl NodeRuntime {
         };
         let paused = runtime.logic_paused;
         vm.update_clock(paused, now);
+        vm.reanchor_idle_clock(paused);
         let healthy = vm.healthy();
         let host_entered = snapshot.lifecycle.entered;
         let host_ready = snapshot.lifecycle.ready;
@@ -1475,6 +1487,7 @@ impl NodeRuntime {
             };
             let paused = runtime.logic_paused;
             vm.update_clock(paused, now);
+            vm.reanchor_idle_clock(paused);
             if paused || !vm.healthy() {
                 continue;
             }

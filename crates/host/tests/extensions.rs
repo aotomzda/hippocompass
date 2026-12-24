@@ -2,6 +2,7 @@ mod common;
 
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use common::TempDir;
 use hippocompass_host::paths::Paths;
@@ -3419,6 +3420,456 @@ fn node_vm_frozen_timers_pause_resume_and_background_wake_requiesce() {
     let _ = poll(&mut rt.state, 3.5, &mut tx);
     assert_eq!(log_count(&rt.state, "node-onetime-render"), 0);
     assert!(timer.0 < onetime.0);
+}
+
+const CLOCK_CARD_SOURCE: &str = include_str!("fixtures/node_clock_card.js");
+const CLOCK_INTERVAL_MS: f64 = 50.0;
+const CLOCK_PAUSE_MS: u64 = 220;
+
+const CLOCK_CARDS_CONTENT_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const signals = require("@app/signals");
+const ORIGINAL_BOUNDS = { x: -200, y: -90, width: 200, height: 70 };
+const COPY_BOUNDS = { x: -200, y: 10, width: 200, height: 70 };
+const OFFSCREEN_BOUNDS = { x: 6000, y: 6000, width: 200, height: 70 };
+let original = null;
+let copy = null;
+
+function attach(parentId, slot, bounds) {
+  return nodes.attachElement(parentId, "render", {
+    slot,
+    elapsedMs: 0,
+    ticks: 0,
+    running: true,
+    intervalMs: 50,
+  }, {
+    script: "node_clock_card.js",
+    bounds,
+    pause: { mode: "full", timeoutMs: 0 },
+  });
+}
+
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  enter() {},
+  setup() {
+    const content = nodes.list().nodes.find((node) => node.kind === "content");
+    if (!content) return null;
+    original = attach(content.id, "original", ORIGINAL_BOUNDS);
+    copy = attach(content.id, "copy", COPY_BOUNDS);
+    if (original === null || copy === null) return null;
+    signals.declareSignal(original, "time-stop");
+    signals.declareSignal(copy, "time-stop");
+    signals.declareSignal(original, "time-sync");
+    signals.declareSignal(copy, "time-sync");
+    signals.connect(original, "time-stop", original, "onTimeStop");
+    signals.connect(original, "time-stop", copy, "onTimeStop");
+    signals.connect(copy, "time-stop", copy, "onTimeStop");
+    signals.connect(copy, "time-stop", original, "onTimeStop");
+    signals.connect(original, "time-sync", copy, "onTimeSync");
+    signals.connect(copy, "time-sync", original, "onTimeSync");
+    return { original, copy };
+  },
+  moveCopyOffscreen() {
+    return copy !== null && nodes.setElement(copy, { bounds: OFFSCREEN_BOUNDS });
+  },
+  moveCopyOnscreen() {
+    return copy !== null && nodes.setElement(copy, { bounds: COPY_BOUNDS });
+  },
+  stop() {
+    return original !== null && signals.emit(original, "time-stop", { stopped: true });
+  },
+  startFromCopy() {
+    return copy !== null && signals.emit(copy, "time-stop", { stopped: false });
+  },
+  syncFromCopy() {
+    if (original === null || copy === null) return false;
+    const snapshot = nodes.get(copy);
+    const props = snapshot && snapshot.state && snapshot.state.props;
+    const elapsedMs = props && typeof props.elapsedMs === "number" ? props.elapsedMs : 0;
+    return signals.emit(copy, "time-sync", { kind: "request", elapsedMs });
+  },
+};
+"##;
+
+const PENDING_TIMER_CONTENT_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+let timer = null;
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  enter() {},
+  setup() {
+    const content = nodes.list().nodes.find((node) => node.kind === "content");
+    if (!content) return null;
+    timer = nodes.attachElement(content.id, "render", {}, {
+      script: "node_timer.js",
+      bounds: { x: -20, y: -20, width: 40, height: 40 },
+      pause: { mode: "full", timeoutMs: 0 },
+    });
+    return timer;
+  },
+  moveTimer(x, y) {
+    return timer !== null && nodes.setElement(timer, { bounds: { x, y, width: 40, height: 40 } });
+  },
+};
+"##;
+
+struct WallTime {
+    origin: Instant,
+}
+
+impl WallTime {
+    fn start() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+
+    fn now(&self) -> f64 {
+        self.origin.elapsed().as_secs_f64()
+    }
+}
+
+fn poll_wall(rt: &mut Runtime<State>, wall: &WallTime, tx: &mut rune::Tx) {
+    let now = wall.now();
+    let _ = poll(&mut rt.state, now, tx);
+}
+
+fn run_wall_frames(
+    rt: &mut Runtime<State>,
+    wall: &WallTime,
+    tx: &mut rune::Tx,
+    duration: Duration,
+    step: Duration,
+) {
+    let end = Instant::now() + duration;
+    loop {
+        poll_wall(rt, wall, tx);
+        let now = Instant::now();
+        if now >= end {
+            break;
+        }
+        let remaining = end.saturating_duration_since(now);
+        std::thread::sleep(remaining.min(step));
+    }
+    poll_wall(rt, wall, tx);
+}
+
+fn clock_cards_runtime(tag: &str) -> (TempDir, Runtime<State>, NodeId, NodeId) {
+    let temp = TempDir::new(tag);
+    let tool = temp.path().join("tool");
+    write_content_with_fixture(
+        &tool,
+        CLOCK_CARDS_CONTENT_SCRIPT,
+        Some("node_clock_card.js"),
+        Some(CLOCK_CARD_SOURCE),
+    );
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let rt = runtime(state);
+    let ids = query_json(&rt.state, "setup");
+    let original = NodeId(ids["original"].as_u64().expect("original id"));
+    let copy = NodeId(ids["copy"].as_u64().expect("copy id"));
+    (temp, rt, original, copy)
+}
+
+fn card_clock(state: &State, id: NodeId) -> (f64, u64, bool) {
+    let snapshot = state.root_scene.node(id).expect("card node");
+    let NodeStateSnapshot::Element { props, .. } = snapshot.state else {
+        panic!("card node {id:?} must be an Element");
+    };
+    let elapsed_ms = props["elapsedMs"].as_f64().expect("elapsedMs prop");
+    let ticks = props["ticks"].as_u64().expect("ticks prop");
+    let running = props["running"].as_bool().expect("running prop");
+    (elapsed_ms, ticks, running)
+}
+
+fn assert_clock_cards_aligned_after_start(
+    state: &State,
+    original: NodeId,
+    copy: NodeId,
+    original_before: f64,
+    copy_before: f64,
+    label: &str,
+) {
+    let (original_after, _, _) = card_clock(state, original);
+    let (copy_after, _, _) = card_clock(state, copy);
+    let original_progress = original_after - original_before;
+    let copy_progress = copy_after - copy_before;
+    let tolerance = CLOCK_INTERVAL_MS * 2.0;
+    assert!(
+        original_progress >= CLOCK_INTERVAL_MS * 2.0,
+        "{label}: original peer must advance at least two intervals, got {original_after} from {original_before}"
+    );
+    assert!(
+        copy_progress >= original_progress - tolerance,
+        "{label}: copy must advance with the never-paused peer; original += {original_progress}, copy += {copy_progress}"
+    );
+    assert!(
+        (copy_after - original_after).abs() <= tolerance,
+        "{label}: copy elapsed {copy_after} must stay within {tolerance} ms of peer {original_after} after a {CLOCK_PAUSE_MS} ms wall pause"
+    );
+}
+
+#[test]
+fn node_vm_timerless_clock_reanchors_after_offscreen_wall_pause_and_stop_sync_start() {
+    let (temp, mut rt, original, copy) = clock_cards_runtime("clock-drift-stop-offscreen");
+    let wall = WallTime::start();
+    let mut tx = rune::Tx::default();
+    let _ = &temp;
+
+    poll_wall(&mut rt, &wall, &mut tx);
+    run_wall_frames(
+        &mut rt,
+        &wall,
+        &mut tx,
+        Duration::from_millis(130),
+        Duration::from_millis(8),
+    );
+    let (original_initial, _, original_running) = card_clock(&rt.state, original);
+    let (copy_initial, _, copy_running) = card_clock(&rt.state, copy);
+    assert!(original_running && copy_running);
+    assert!(
+        original_initial > 0.0 && copy_initial > 0.0,
+        "both cards must start ticking before the pause: original={original_initial}, copy={copy_initial}"
+    );
+
+    assert_eq!(query_json(&rt.state, "moveCopyOffscreen"), json!(true));
+    poll_wall(&mut rt, &wall, &mut tx);
+    assert!(element_runtime(&rt.state, copy).logic_paused);
+    assert!(!element_runtime(&rt.state, original).logic_paused);
+    let (copy_paused_before, paused_ticks, _) = card_clock(&rt.state, copy);
+    let (original_before_pause, _, _) = card_clock(&rt.state, original);
+
+    run_wall_frames(
+        &mut rt,
+        &wall,
+        &mut tx,
+        Duration::from_millis(CLOCK_PAUSE_MS),
+        Duration::from_millis(8),
+    );
+    let (copy_paused_after, paused_ticks_after, _) = card_clock(&rt.state, copy);
+    assert_eq!(
+        paused_ticks_after, paused_ticks,
+        "off-screen full-paused copy must not tick during real wall time"
+    );
+    assert_eq!(
+        copy_paused_after, copy_paused_before,
+        "off-screen full-paused copy elapsed stays frozen"
+    );
+    let (original_after_pause, _, _) = card_clock(&rt.state, original);
+    assert!(
+        original_after_pause > original_before_pause,
+        "never-paused peer must keep ticking during the copy pause"
+    );
+
+    // Stop is emitted from the visible peer and delivered to the off-screen paused copy,
+    // exercising uniform background wake before the handler clears its only timer.
+    assert_eq!(query_json(&rt.state, "stop"), json!(true));
+    poll_wall(&mut rt, &wall, &mut tx);
+    let (_, _, original_running_stopped) = card_clock(&rt.state, original);
+    let (copy_stopped_elapsed, _, copy_running_stopped) = card_clock(&rt.state, copy);
+    assert!(!original_running_stopped && !copy_running_stopped);
+    assert_eq!(copy_stopped_elapsed, copy_paused_before);
+
+    assert_eq!(query_json(&rt.state, "moveCopyOnscreen"), json!(true));
+    poll_wall(&mut rt, &wall, &mut tx);
+    assert!(!element_runtime(&rt.state, copy).logic_paused);
+    assert_eq!(query_json(&rt.state, "syncFromCopy"), json!(true));
+    poll_wall(&mut rt, &wall, &mut tx);
+    let (original_synced, _, _) = card_clock(&rt.state, original);
+    let (copy_synced, _, _) = card_clock(&rt.state, copy);
+    assert_eq!(
+        copy_synced, original_synced,
+        "sync request/reply must align the stopped cards before Start"
+    );
+
+    let (original_before_start, _, _) = card_clock(&rt.state, original);
+    let (copy_before_start, _, _) = card_clock(&rt.state, copy);
+    assert_eq!(query_json(&rt.state, "startFromCopy"), json!(true));
+    poll_wall(&mut rt, &wall, &mut tx);
+    let (_, _, original_started) = card_clock(&rt.state, original);
+    let (_, _, copy_started) = card_clock(&rt.state, copy);
+    assert!(original_started && copy_started);
+
+    run_wall_frames(
+        &mut rt,
+        &wall,
+        &mut tx,
+        Duration::from_millis(360),
+        Duration::from_millis(8),
+    );
+    assert_clock_cards_aligned_after_start(
+        &rt.state,
+        original,
+        copy,
+        original_before_start,
+        copy_before_start,
+        "stop-offscreen-sync-start",
+    );
+}
+
+#[test]
+fn node_vm_timerless_clock_reanchors_after_stop_before_offscreen_wall_pause() {
+    let (temp, mut rt, original, copy) = clock_cards_runtime("clock-drift-stop-before-pause");
+    let wall = WallTime::start();
+    let mut tx = rune::Tx::default();
+    let _ = &temp;
+
+    poll_wall(&mut rt, &wall, &mut tx);
+    run_wall_frames(
+        &mut rt,
+        &wall,
+        &mut tx,
+        Duration::from_millis(130),
+        Duration::from_millis(8),
+    );
+    assert_eq!(query_json(&rt.state, "stop"), json!(true));
+    poll_wall(&mut rt, &wall, &mut tx);
+    let (_, _, original_running) = card_clock(&rt.state, original);
+    let (copy_stopped_elapsed, copy_stopped_ticks, copy_running) = card_clock(&rt.state, copy);
+    assert!(!original_running && !copy_running);
+
+    assert_eq!(query_json(&rt.state, "moveCopyOffscreen"), json!(true));
+    poll_wall(&mut rt, &wall, &mut tx);
+    assert!(element_runtime(&rt.state, copy).logic_paused);
+    run_wall_frames(
+        &mut rt,
+        &wall,
+        &mut tx,
+        Duration::from_millis(CLOCK_PAUSE_MS),
+        Duration::from_millis(8),
+    );
+    let (copy_after_pause, copy_ticks_after_pause, _) = card_clock(&rt.state, copy);
+    assert_eq!(
+        copy_after_pause, copy_stopped_elapsed,
+        "stopped copy stays frozen across wall-time off-screen pause"
+    );
+    assert_eq!(copy_ticks_after_pause, copy_stopped_ticks);
+
+    assert_eq!(query_json(&rt.state, "moveCopyOnscreen"), json!(true));
+    poll_wall(&mut rt, &wall, &mut tx);
+    assert!(!element_runtime(&rt.state, copy).logic_paused);
+    assert_eq!(query_json(&rt.state, "syncFromCopy"), json!(true));
+    poll_wall(&mut rt, &wall, &mut tx);
+    let (original_synced, _, _) = card_clock(&rt.state, original);
+    let (copy_synced, _, _) = card_clock(&rt.state, copy);
+    assert_eq!(copy_synced, original_synced);
+
+    let (original_before_start, _, _) = card_clock(&rt.state, original);
+    let (copy_before_start, _, _) = card_clock(&rt.state, copy);
+    assert_eq!(query_json(&rt.state, "startFromCopy"), json!(true));
+    poll_wall(&mut rt, &wall, &mut tx);
+    let (_, _, original_started) = card_clock(&rt.state, original);
+    let (_, _, copy_started) = card_clock(&rt.state, copy);
+    assert!(original_started && copy_started);
+
+    run_wall_frames(
+        &mut rt,
+        &wall,
+        &mut tx,
+        Duration::from_millis(360),
+        Duration::from_millis(8),
+    );
+    assert_clock_cards_aligned_after_start(
+        &rt.state,
+        original,
+        copy,
+        original_before_start,
+        copy_before_start,
+        "stop-before-pause",
+    );
+}
+
+#[test]
+fn node_vm_pending_timer_stays_frozen_without_catch_up_across_offscreen_wall_pause() {
+    let temp = TempDir::new("node-pending-timer-wall");
+    let tool = temp.path().join("tool");
+    write_content_with_fixture(
+        &tool,
+        PENDING_TIMER_CONTENT_SCRIPT,
+        Some("node_timer.js"),
+        Some(NODE_TIMER_SOURCE),
+    );
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let mut rt = runtime(state);
+    let timer = NodeId(query_json(&rt.state, "setup").as_u64().expect("timer id"));
+    let wall = WallTime::start();
+    let mut tx = rune::Tx::default();
+
+    poll_wall(&mut rt, &wall, &mut tx);
+    assert!(!element_runtime(&rt.state, timer).logic_paused);
+
+    // Move the pending timeout/interval VM off-screen so full pause freezes its timers.
+    let moved = query_data(
+        &rt.state,
+        "moveTimer",
+        vec![Data::from(6000.0), Data::from(6000.0)],
+    )
+    .to_json();
+    assert_eq!(moved, json!(true));
+    poll_wall(&mut rt, &wall, &mut tx);
+    assert!(element_runtime(&rt.state, timer).logic_paused);
+    let ticks_before_pause = log_count(&rt.state, "node-timer-tick:");
+    let timeouts_before_pause = log_count(&rt.state, "node-timer-timeout");
+    assert_eq!(ticks_before_pause, 0);
+    assert_eq!(timeouts_before_pause, 0);
+
+    run_wall_frames(
+        &mut rt,
+        &wall,
+        &mut tx,
+        Duration::from_millis(CLOCK_PAUSE_MS),
+        Duration::from_millis(8),
+    );
+    assert_eq!(log_count(&rt.state, "node-timer-tick:"), 0);
+    assert_eq!(log_count(&rt.state, "node-timer-timeout"), 0);
+
+    // Return on-screen while timers are still pending: the host keeps the frozen clock offset
+    // instead of re-anchoring a VM whose next_deadline is Some, so remaining delay resumes
+    // with no immediate catch-up burst.
+    let returned = query_data(
+        &rt.state,
+        "moveTimer",
+        vec![Data::from(-20.0), Data::from(-20.0)],
+    )
+    .to_json();
+    assert_eq!(returned, json!(true));
+    poll_wall(&mut rt, &wall, &mut tx);
+    assert!(!element_runtime(&rt.state, timer).logic_paused);
+    assert_eq!(
+        log_count(&rt.state, "node-timer-tick:"),
+        0,
+        "pending interval must not fire immediately on resume after a wall pause"
+    );
+    assert_eq!(
+        log_count(&rt.state, "node-timer-timeout"),
+        0,
+        "pending timeout must not fire immediately on resume after a wall pause"
+    );
+
+    run_wall_frames(
+        &mut rt,
+        &wall,
+        &mut tx,
+        Duration::from_millis(180),
+        Duration::from_millis(8),
+    );
+    assert_eq!(
+        log_count(&rt.state, "node-timer-timeout"),
+        1,
+        "pending timeout resumes once after its remaining delay"
+    );
+    let ticks_after_resume = log_count(&rt.state, "node-timer-tick:");
+    assert!(
+        (1..=3).contains(&ticks_after_resume),
+        "pending interval resumes without a catch-up burst, got {ticks_after_resume} ticks"
+    );
 }
 
 const PAUSED_LIFECYCLE_SCRIPT: &str = r##"
