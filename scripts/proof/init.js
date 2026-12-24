@@ -1,9 +1,9 @@
-// Hippocompass proof content (PsychoScript content with one content-owned Element node).
-// The element is attached under the mounted Content node in enter() with the renderProof export;
-// everything is positioned in world coordinates under the host camera transform. The host
-// provides @app/camera, @app/config, and content-only @app/nodes, renders the surface above the
-// grid, owns global input gestures (including the hold-left host menu), and handles hot reload +
-// config changes without touching this file.
+// Hippocompass proof content (main scene with content hot state and config sync).
+// The proof card is a reusable scene blueprint (cardScene/attachCard): enter() instances it twice
+// under the mounted Content node as scripted Element roots (card.js node VMs). Each card root
+// attaches its plain child Elements (spinner, press button, label) in its own enter(); the host
+// provides @app/camera, @app/config, and content-only @app/nodes, owns input gestures, and handles
+// hot reload + config changes without reloading this script.
 const ui = require("@rune/ui");
 const camera = require("@app/camera");
 const config = require("@app/config");
@@ -12,15 +12,24 @@ const nodes = require("@app/nodes");
 const DEFAULT_LABEL = "Hippocompass";
 const DEFAULT_ACCENT = "#4ade80";
 const DEFAULT_SPIN_SECONDS = 4;
+const COPY_OFFSET_Y = 152;
 
-const PRESS_LEFT = -48;
-const PRESS_TOP = 10;
-const PRESS_WIDTH = 140;
-const PRESS_HEIGHT = 56;
+const cardScene = {
+  export: "renderCard",
+  script: "card.js",
+  pause: { mode: "full", timeoutMs: 0 },
+  bounds(offsetY) {
+    return { x: -170, y: offsetY - 48, width: 340, height: 132 };
+  },
+  groups(slot) {
+    return ["proof-cards", slot === "original" ? "proof-original" : "proof-copy"];
+  },
+};
 
 let presses = 0;
 let copyPresses = 0;
-let elementId = null;
+let originalRootId = null;
+let copyRootId = null;
 
 function isHexColor(s) {
   if (typeof s !== "string") return false;
@@ -57,133 +66,99 @@ function sanitize(raw) {
   return { label, accent, spinSeconds };
 }
 
-let settings = sanitize(config.get());
-
-function currentProps() {
-  return {
-    label: settings.label,
-    accent: settings.accent,
-    spinSeconds: settings.spinSeconds,
-    presses,
-    copyPresses,
-  };
+function sanitizeCount(value, fallback) {
+  if (typeof value === "number" && isFinite(value) && value >= 0) {
+    return Math.floor(value);
+  }
+  return fallback;
 }
 
-function syncElement() {
-  if (elementId !== null) {
-    nodes.setElement(elementId, { props: currentProps() });
+let settings = sanitize(config.get());
+
+function propsObject(snapshot) {
+  if (!snapshot || !snapshot.state) return null;
+  const props = snapshot.state.props;
+  if (props && typeof props === "object") return props;
+  return {};
+}
+
+function syncCard(rootId) {
+  if (rootId === null) return;
+  const root = nodes.get(rootId);
+  const rootProps = propsObject(root);
+  if (!rootProps) return;
+  nodes.setElement(rootId, {
+    props: {
+      ...rootProps,
+      label: settings.label,
+      accent: settings.accent,
+      spinSeconds: settings.spinSeconds,
+    },
+  });
+  const stack = [];
+  if (Array.isArray(root.children)) {
+    for (const child of root.children) stack.push(child);
   }
+  while (stack.length > 0) {
+    const id = stack.pop();
+    const snapshot = nodes.get(id);
+    if (!snapshot || !snapshot.state) continue;
+    const props = propsObject(snapshot);
+    if (props && snapshot.state.export === "renderSpinner") {
+      nodes.setElement(id, {
+        props: {
+          ...props,
+          accent: settings.accent,
+          spinSeconds: settings.spinSeconds,
+        },
+      });
+    } else if (props && snapshot.state.export === "renderPress") {
+      nodes.setElement(id, {
+        props: {
+          ...props,
+          accent: settings.accent,
+        },
+      });
+    } else if (props && snapshot.state.export === "renderLabel") {
+      nodes.setElement(id, {
+        props: {
+          ...props,
+          label: settings.label,
+        },
+      });
+    }
+    if (Array.isArray(snapshot.children)) {
+      for (const child of snapshot.children) stack.push(child);
+    }
+  }
+}
+
+function syncScene() {
+  syncCard(originalRootId);
+  syncCard(copyRootId);
 }
 
 config.changed.Connect((next) => {
   settings = sanitize(next);
-  syncElement();
+  syncScene();
 });
 
-function renderProof(view, props) {
-  const accent = ui.hex(props.accent);
-  const panel = ui.hex("#0f172a");
-  const ink = ui.hex("#f8fafc");
-  return ui.box({ w: 1, h: 1 }, [
-    ui.box({ key: "proof.world", w: 1, h: 1 }, [
-      ui.box({
-        key: "proof.card",
-        pin: { left: -170, top: -48 },
-        w: 340,
-        h: 132,
-        radius: 16,
-        fill: panel,
-        border: accent,
-        borderWidth: 1,
-      }),
-      ui.box({
-        key: "proof.spinner",
-        pin: { left: -132, top: 10 },
-        w: 56,
-        h: 56,
-        radius: 14,
-        fill: accent,
-        loop: "spin:" + props.spinSeconds,
-      }),
-      ui.box(
-        {
-          key: "proof.press",
-          role: "button",
-          label: "Press proof",
-          pin: { left: PRESS_LEFT, top: PRESS_TOP },
-          w: PRESS_WIDTH,
-          h: PRESS_HEIGHT,
-          radius: 12,
-          fill: accent,
-          align: "center",
-          justify: "center",
-          onPress() {
-            presses += 1;
-            syncElement();
-          },
-        },
-        [ui.text("Press", { size: 16, weight: "semibold", color: panel })],
-      ),
-      ui.text(props.label + " \u00b7 presses " + props.presses, {
-        key: "proof.label",
-        pin: { left: -132, top: -30 },
-        w: 280,
-        h: 24,
-        size: 17,
-        weight: "semibold",
-        color: ink,
-      }),
-      ui.box({ key: "proof.copy.world", w: 1, h: 1 }, [
-        ui.box({
-          key: "proof.copy.card",
-          pin: { left: -170, top: 104 },
-          w: 340,
-          h: 132,
-          radius: 16,
-          fill: panel,
-          border: accent,
-          borderWidth: 1,
-        }),
-        ui.box({
-          key: "proof.copy.spinner",
-          pin: { left: -132, top: 162 },
-          w: 56,
-          h: 56,
-          radius: 14,
-          fill: accent,
-          loop: "spin:" + props.spinSeconds,
-        }),
-        ui.box(
-          {
-            key: "proof.copy.press",
-            role: "button",
-            label: "Press proof",
-            pin: { left: PRESS_LEFT, top: 162 },
-            w: PRESS_WIDTH,
-            h: PRESS_HEIGHT,
-            radius: 12,
-            fill: accent,
-            align: "center",
-            justify: "center",
-            onPress() {
-              copyPresses += 1;
-              syncElement();
-            },
-          },
-          [ui.text("Press", { size: 16, weight: "semibold", color: panel })],
-        ),
-        ui.text(props.label + " \u00b7 presses " + props.copyPresses, {
-          key: "proof.copy.label",
-          pin: { left: -132, top: 122 },
-          w: 280,
-          h: 24,
-          size: 17,
-          weight: "semibold",
-          color: ink,
-        }),
-      ]),
-    ]),
-  ]);
+function attachCard(contentId, instance) {
+  const rootProps = {
+    slot: instance.slot,
+    prefix: instance.prefix,
+    offsetY: instance.offsetY,
+    initialPresses: instance.initialPresses,
+    label: settings.label,
+    accent: settings.accent,
+    spinSeconds: settings.spinSeconds,
+  };
+  return nodes.attachElement(contentId, cardScene.export, rootProps, {
+    script: cardScene.script,
+    bounds: cardScene.bounds(instance.offsetY),
+    pause: cardScene.pause,
+    groups: cardScene.groups(instance.slot),
+  });
 }
 
 function render(view) {
@@ -193,8 +168,25 @@ function render(view) {
 function enter() {
   console.log("proof:enter");
   settings = sanitize(config.get());
-  const content = nodes.list().nodes.find((node) => node.kind === "content");
-  elementId = content ? nodes.attachElement(content.id, "renderProof", currentProps()) : null;
+  originalRootId = null;
+  copyRootId = null;
+  const scene = nodes.list();
+  const content = scene && Array.isArray(scene.nodes)
+    ? scene.nodes.find((node) => node.kind === "content")
+    : null;
+  if (!content) return;
+  originalRootId = attachCard(content.id, {
+    slot: "original",
+    prefix: "proof.",
+    offsetY: 0,
+    initialPresses: presses,
+  });
+  copyRootId = attachCard(content.id, {
+    slot: "copy",
+    prefix: "proof.copy.",
+    offsetY: COPY_OFFSET_Y,
+    initialPresses: copyPresses,
+  });
 }
 
 function ready() {
@@ -206,25 +198,30 @@ function exit() {
 }
 
 function saveHotState() {
+  if (originalRootId !== null) {
+    const root = nodes.get(originalRootId);
+    const props = propsObject(root);
+    if (props) presses = sanitizeCount(props.initialPresses, presses);
+  }
+  if (copyRootId !== null) {
+    const root = nodes.get(copyRootId);
+    const props = propsObject(root);
+    if (props) copyPresses = sanitizeCount(props.initialPresses, copyPresses);
+  }
   return { presses, copyPresses };
 }
 
 function loadHotState(saved) {
+  presses = 0;
+  copyPresses = 0;
   if (saved && typeof saved === "object") {
-    const count = saved.presses;
-    if (typeof count === "number" && isFinite(count) && count >= 0) {
-      presses = Math.floor(count);
-    }
-    const copyCount = saved.copyPresses;
-    if (typeof copyCount === "number" && isFinite(copyCount) && copyCount >= 0) {
-      copyPresses = Math.floor(copyCount);
-    }
+    presses = sanitizeCount(saved.presses, 0);
+    copyPresses = sanitizeCount(saved.copyPresses, 0);
   }
 }
 
 module.exports = {
   render,
-  renderProof,
   enter,
   ready,
   exit,
