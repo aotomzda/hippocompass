@@ -533,7 +533,7 @@ module.exports = {
     // Config change into a hook with no config.changed listener does not enter its VM.
     let hook = rt.state.input.hook("pass").expect("hook still mounted");
     let calls_before = hook.vm_calls();
-    write_config(&rt.state.paths.config, "{\"proof\":1}\n");
+    write_config(&rt.state.paths.config, "{\"probe\":1}\n");
     rt.frame(1.0 / 60.0);
     assert_eq!(
         rt.state.input.hook("pass").unwrap().vm_calls(),

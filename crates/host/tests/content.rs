@@ -3,9 +3,12 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use common::{TempDir, assert_close, assert_rect_close, wheel_factor};
+use common::{
+    PROBE_CONTENT_SOURCE, PROBE_MINIMAL_SOURCE, TempDir, assert_close, assert_rect_close,
+    probe_config_text, wheel_factor, write_fixture_tool,
+};
 use hippocompass_host::camera::ViewStore;
-use hippocompass_host::paths::{Paths, repo_root};
+use hippocompass_host::paths::Paths;
 use hippocompass_host::scene::{
     NodeId, NodeKind, NodeSnapshot, NodeStateSnapshot, generated_node_key,
 };
@@ -15,32 +18,13 @@ use rune::{Color, Env, Mods, PointerButton, Runtime, WheelEvent};
 use rune_psychoscript::{Data, LogLevel};
 use serde_json::json;
 
-const PRESS_WORLD: [f32; 4] = [-48.0, 10.0, 140.0, 56.0];
-const SPINNER_WORLD: [f32; 4] = [-132.0, 10.0, 56.0, 56.0];
+const PROBE_BUTTON_WORLD: [f32; 4] = [-60.0, 20.0, 140.0, 56.0];
+const PROBE_SPINNER_WORLD: [f32; 4] = [-120.0, 20.0, 40.0, 40.0];
 
-fn copy_dir(src: &Path, dst: &Path) {
-    fs::create_dir_all(dst).expect("create copy dir");
-    for entry in fs::read_dir(src).expect("read source dir") {
-        let entry = entry.expect("dir entry");
-        let target = dst.join(entry.file_name());
-        if entry.file_type().expect("file type").is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), &target).expect("copy file");
-        }
-    }
-}
-
-fn proof_dir(temp: &TempDir) -> PathBuf {
-    let dir = temp.path().join("proof");
-    copy_dir(&repo_root().join("scripts/proof"), &dir);
+fn fixture_dir(temp: &TempDir, source: &str) -> PathBuf {
+    let dir = temp.path().join("probe");
+    write_fixture_tool(&dir, source);
     dir
-}
-
-fn config_text(label: &str, accent: &str, spin_seconds: f32) -> String {
-    format!(
-        "{{\"proof\":{{\"label\":\"{label}\",\"accent\":\"{accent}\",\"spinSeconds\":{spin_seconds}}}}}\n"
-    )
 }
 
 fn write_config(path: &Path, text: &str) {
@@ -107,7 +91,7 @@ fn element_nodes(state: &State) -> Vec<NodeSnapshot> {
         .collect()
 }
 
-fn assert_single_proof_element(
+fn assert_single_probe_element(
     state: &State,
     label: &str,
     accent: &str,
@@ -150,7 +134,7 @@ fn assert_single_proof_element(
         panic!("expected element state, got {:?}", element.state);
     };
     assert_eq!(*owner_content, content_id);
-    assert_eq!(export, "renderProof");
+    assert_eq!(export, "renderProbe");
     assert_eq!(
         props.as_object().map(|object| object.len()),
         Some(4),
@@ -176,12 +160,12 @@ fn assert_single_proof_element(
     let state_json = element.state.to_json();
     assert_eq!(state_json["kind"], "element");
     assert_eq!(state_json["ownerContent"], content_id.0);
-    assert_eq!(state_json["export"], "renderProof");
+    assert_eq!(state_json["export"], "renderProbe");
     assert_eq!(&state_json["props"], props);
     element.id
 }
 
-fn assert_proof_view_layout(rt: &Runtime<State>, element_id: NodeId) {
+fn assert_probe_view_layout(rt: &Runtime<State>, element_id: NodeId) {
     let elements = rt.elements();
     let wrapper_key = generated_node_key(element_id);
     let export_key = format!("js:content:element-{}", element_id.0);
@@ -196,11 +180,11 @@ fn assert_proof_view_layout(rt: &Runtime<State>, element_id: NodeId) {
     assert!(key_index(rt, CONTENT_KEY) < key_index(rt, "js:content:render"));
     assert!(key_index(rt, "js:content:render") < key_index(rt, &wrapper_key));
     assert!(key_index(rt, &wrapper_key) < key_index(rt, &export_key));
-    assert!(key_index(rt, &export_key) < key_index(rt, "proof.world"));
-    assert!(key_index(rt, "proof.world") < key_index(rt, "proof.card"));
-    assert!(key_index(rt, "proof.card") < key_index(rt, "proof.spinner"));
-    assert!(key_index(rt, "proof.spinner") < key_index(rt, "proof.press"));
-    assert!(key_index(rt, "proof.press") < key_index(rt, "proof.label"));
+    assert!(key_index(rt, &export_key) < key_index(rt, "probe.world"));
+    assert!(key_index(rt, "probe.world") < key_index(rt, "probe.card"));
+    assert!(key_index(rt, "probe.card") < key_index(rt, "probe.spinner"));
+    assert!(key_index(rt, "probe.spinner") < key_index(rt, "probe.button"));
+    assert!(key_index(rt, "probe.button") < key_index(rt, "probe.label"));
 
     let render = elements
         .iter()
@@ -223,20 +207,20 @@ fn assert_proof_view_layout(rt: &Runtime<State>, element_id: NodeId) {
         .expect("element export root");
     assert_eq!(export.path, format!("{}/{}", wrapper.path, export_key));
     for key in [
-        "proof.world",
-        "proof.card",
-        "proof.spinner",
-        "proof.press",
-        "proof.label",
+        "probe.world",
+        "probe.card",
+        "probe.spinner",
+        "probe.button",
+        "probe.label",
     ] {
-        let proof = elements
+        let probe = elements
             .iter()
             .find(|element| element.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("missing {key}"));
         assert!(
-            proof.path.starts_with(&format!("{}/", export.path)),
+            probe.path.starts_with(&format!("{}/", export.path)),
             "{key} must render under the Element export root: {}",
-            proof.path
+            probe.path
         );
     }
     assert_rect_close(presented(rt, &wrapper_key), presented(rt, CONTENT_KEY), 0.5);
@@ -280,14 +264,6 @@ fn color_hex(hex: &str) -> Color {
     rune::color::hex(hex).unwrap_or_else(|| panic!("invalid test color {hex}"))
 }
 
-fn click_press(rt: &mut Runtime<State>) {
-    let (x, y) = rt.find("proof.press").expect("find proof.press");
-    rt.pointer_move(x, y);
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(1.0 / 60.0);
-}
-
 fn click_key(rt: &mut Runtime<State>, key: &str) {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("find {key}"));
     rt.pointer_move(x, y);
@@ -328,9 +304,12 @@ fn assert_error_surface_fits(rt: &Runtime<State>, viewport: [f32; 4], label: &st
     );
 }
 
-fn replace_press_text(tool_dir: &Path, new_text: &str, base_source: &str) {
-    let source = base_source.replace("ui.text(\"Press\",", &format!("ui.text(\"{new_text}\","));
-    assert_ne!(source, base_source, "press replacement must change source");
+fn replace_fixture_marker(tool_dir: &Path, new_text: &str, base_source: &str) {
+    let source = base_source.replace("ui.text(\"Probe v1\",", &format!("ui.text(\"{new_text}\","));
+    assert_ne!(
+        source, base_source,
+        "fixture replacement must change source"
+    );
     fs::write(tool_dir.join("init.js"), source).expect("write reload variant");
 }
 
@@ -385,7 +364,7 @@ fn empty_workspace_without_tool_has_no_content_vm_or_ui() {
         );
     }
     assert!(!keys.iter().any(|key| key == CONTENT_KEY));
-    assert!(!keys.iter().any(|key| key.contains("proof")));
+    assert!(!keys.iter().any(|key| key.contains("probe")));
     assert!(
         rt.elements()
             .iter()
@@ -394,11 +373,11 @@ fn empty_workspace_without_tool_has_no_content_vm_or_ui() {
     );
 
     // File changes with no tool mounted never mount content; config snapshot stays live.
-    write_config(&paths.config, &config_text("Ignored", "#ffffff", 1.0));
+    write_config(&paths.config, &probe_config_text("Ignored", "#ffffff", 1.0));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.elements().len(), 3);
     assert!(rt.state.content().is_none());
-    assert_eq!(rt.state.config()["proof"]["label"], "Ignored");
+    assert_eq!(rt.state.config()["probe"]["label"], "Ignored");
     assert!(
         rt.next_wake().is_some(),
         "no-content runtime should keep the periodic file-watch wake armed"
@@ -411,28 +390,28 @@ fn empty_workspace_without_tool_has_no_content_vm_or_ui() {
         rt.state
             .logs()
             .iter()
-            .filter(|l| l.contains("proof:"))
+            .filter(|l| l.contains("probe:"))
             .count(),
         0
     );
 
     // Public mounting helper can mount later without changing the empty invariants before it.
-    let tool = proof_dir(&temp);
+    let tool = fixture_dir(&temp, PROBE_MINIMAL_SOURCE);
     assert!(rt.state.mount_content(&tool));
     assert!(rt.state.content().is_some());
     assert_eq!(rt.state.paths.tool.as_deref(), Some(tool.as_path()));
     rt.frame(1.0 / 60.0);
-    assert!(rt.presented("proof.spinner").is_some());
+    assert!(rt.presented("probe.box").is_some());
     assert!(rt.state.unmount_content());
     assert!(rt.state.content().is_none());
 }
 
 #[test]
-fn proof_mount_lifecycle_render_click_and_exit() {
-    let temp = TempDir::new("proof-mount");
-    let tool = proof_dir(&temp);
+fn content_mount_lifecycle_render_click_and_exit() {
+    let temp = TempDir::new("probe-mount");
+    let tool = fixture_dir(&temp, PROBE_CONTENT_SOURCE);
     let paths = paths_with_tool(&temp, tool);
-    write_config(&paths.config, &config_text("Milestone 1", "#4ade80", 4.0));
+    write_config(&paths.config, &probe_config_text("Mount", "#60a5fa", 4.0));
 
     let state = State::with_paths(paths);
     assert!(state.content().is_some());
@@ -443,31 +422,36 @@ fn proof_mount_lifecycle_render_click_and_exit() {
     let logs = state.logs();
     let enter = logs
         .iter()
-        .position(|line| line == "proof:enter")
+        .position(|line| line == "probe:enter")
         .expect("enter log");
     let ready = logs
         .iter()
-        .position(|line| line == "proof:ready")
+        .position(|line| line == "probe:ready")
         .expect("ready log");
     assert!(enter < ready, "enter must run before ready: {logs:?}");
-    assert!(logs.iter().all(|line| line != "proof:exit"));
+    assert!(logs.iter().all(|line| line != "probe:exit"));
 
     let mut rt = runtime(state, 960.0, 640.0);
     rt.frame(0.0);
-    for key in ["proof.world", "proof.spinner", "proof.press", "proof.label"] {
-        assert!(rt.presented(key).is_some(), "missing proof element {key}");
+    for key in [
+        "probe.world",
+        "probe.spinner",
+        "probe.button",
+        "probe.label",
+    ] {
+        assert!(rt.presented(key).is_some(), "missing probe element {key}");
     }
-    let element_id = assert_single_proof_element(&rt.state, "Milestone 1", "#4ade80", 4.0, 0);
-    assert_proof_view_layout(&rt, element_id);
-    assert_eq!(element(&rt, "proof.press").role, "button");
+    let element_id = assert_single_probe_element(&rt.state, "Mount", "#60a5fa", 4.0, 0);
+    assert_probe_view_layout(&rt, element_id);
+    assert_eq!(element(&rt, "probe.button").role, "button");
     assert_eq!(
-        element(&rt, "proof.press").label.as_deref(),
-        Some("Press proof")
+        element(&rt, "probe.button").label.as_deref(),
+        Some("Press probe")
     );
-    let label = element_text(&rt, "proof.label");
-    assert!(label.contains("Milestone 1"), "label: {label}");
-    assert!(label.contains("presses 0"), "label: {label}");
-    assert_eq!(element(&rt, "proof.spinner").fill, color_hex("#4ade80"));
+    let label = element_text(&rt, "probe.label");
+    assert!(label.contains("Mount"), "label: {label}");
+    assert_eq!(label, "Mount [0]", "label: {label}");
+    assert_eq!(element(&rt, "probe.spinner").fill, color_hex("#60a5fa"));
 
     // Layer order: grid below content wrapper, content wrapper inside viewport.
     let elements = rt.elements();
@@ -489,25 +473,23 @@ fn proof_mount_lifecycle_render_click_and_exit() {
     assert!(element(&rt, VIEWPORT_KEY).clips);
 
     // Clicking the transformed world-space control increments the counter.
-    click_press(&mut rt);
-    let label = element_text(&rt, "proof.label");
-    assert!(label.contains("presses 1"), "label after click: {label}");
-    assert_eq!(
-        label, "Milestone 1 \u{00b7} presses 1",
-        "preserved inner proof.label key"
-    );
-    assert_single_proof_element(&rt.state, "Milestone 1", "#4ade80", 4.0, 1);
-    assert_eq!(log_count(&rt, "proof:exit"), 0);
+    click_key(&mut rt, "probe.button");
+    let label = element_text(&rt, "probe.label");
+    assert!(label.contains("[1]"), "label after click: {label}");
+    assert_eq!(label, "Mount [1]", "preserved inner probe.label key");
+    assert_single_probe_element(&rt.state, "Mount", "#60a5fa", 4.0, 1);
+    assert_eq!(log_count(&rt, "probe:exit"), 0);
 
     // A middle click on the same control neither presses it nor pans the camera.
     let center_before = rt.state.camera.center();
-    let (x, y) = rt.find("proof.press").expect("find proof.press");
+    let (x, y) = rt.find("probe.button").expect("find probe.button");
     rt.pointer_move(x, y);
     rt.button_down(x, y, PointerButton::Middle);
     rt.button_up(x, y, PointerButton::Middle);
     rt.frame(1.0 / 60.0);
-    assert!(
-        element_text(&rt, "proof.label").contains("presses 1"),
+    assert_eq!(
+        element_text(&rt, "probe.label"),
+        "Mount [1]",
         "middle click must not trigger onPress"
     );
     assert_eq!(
@@ -526,9 +508,9 @@ fn proof_mount_lifecycle_render_click_and_exit() {
         "shutdown must remove the content-owned Element node"
     );
     let logs = rt.state.logs();
-    assert_eq!(logs.iter().filter(|l| *l == "proof:exit").count(), 1);
-    let exit_index = logs.iter().position(|l| l == "proof:exit").unwrap();
-    let ready_index = logs.iter().rposition(|l| l == "proof:ready").unwrap();
+    assert_eq!(logs.iter().filter(|l| *l == "probe:exit").count(), 1);
+    let exit_index = logs.iter().position(|l| l == "probe:exit").unwrap();
+    let ready_index = logs.iter().rposition(|l| l == "probe:ready").unwrap();
     assert!(ready_index < exit_index, "exit after ready: {logs:?}");
     rt.frame(1.0 / 60.0);
     let keys: Vec<String> = rt
@@ -546,7 +528,7 @@ fn proof_mount_lifecycle_render_click_and_exit() {
         log_handle
             .borrow()
             .iter()
-            .filter(|l| *l == "proof:exit")
+            .filter(|l| *l == "probe:exit")
             .count(),
         1,
         "drop must not double-exit"
@@ -554,93 +536,45 @@ fn proof_mount_lifecycle_render_click_and_exit() {
 }
 
 #[test]
-fn proof_visual_is_single_content_owned_element_node() {
-    let temp = TempDir::new("proof-element");
-    let tool = proof_dir(&temp);
-    let paths = paths_with_tool(&temp, tool);
-    write_config(&paths.config, &config_text("Element", "#4ade80", 4.0));
-    let state = State::with_paths(paths);
-    let content_id = state.root_scene.content_id().expect("content node");
-    let mut rt = runtime(state, 960.0, 640.0);
-    rt.frame(0.0);
-
-    // One content-owned Element is attached under the Content node with host-generated key,
-    // entered/ready lifecycle, and plain-data props snapshot.
-    let element_id = assert_single_proof_element(&rt.state, "Element", "#4ade80", 4.0, 0);
-    assert_eq!(rt.state.root_scene.parent(element_id), Some(content_id));
-
-    // The content surface stays mounted and empty; the proof visual renders only through the
-    // Element wrapper and memoized export root in tree/view order.
-    assert_proof_view_layout(&rt, element_id);
-    let elements = rt.elements();
-    let content_surface = elements
-        .iter()
-        .find(|element| element.key.as_deref() == Some(CONTENT_KEY))
-        .expect("content layer");
-    let render = elements
-        .iter()
-        .find(|element| element.key.as_deref() == Some("js:content:render"))
-        .expect("render surface");
-    assert_eq!(
-        render.path,
-        format!("{}/js:content:render", content_surface.path),
-        "content render surface stays under editor.content"
-    );
-
-    // Proof geometry and hit-testing are unchanged under the world-space Element wrapper.
-    assert_rect_close(
-        presented(&rt, "proof.press"),
-        expected_screen_rect(&rt, PRESS_WORLD),
-        0.5,
-    );
-    click_press(&mut rt);
-    assert_eq!(
-        element_text(&rt, "proof.label"),
-        "Element \u{00b7} presses 1"
-    );
-    assert_single_proof_element(&rt.state, "Element", "#4ade80", 4.0, 1);
-}
-
-#[test]
-fn host_camera_moves_proof_content_without_entering_vm() {
+fn host_camera_moves_content_without_entering_vm() {
     let temp = TempDir::new("camera-content");
-    let tool = proof_dir(&temp);
+    let tool = fixture_dir(&temp, PROBE_CONTENT_SOURCE);
     let paths = paths_with_tool(&temp, tool);
-    write_config(&paths.config, &config_text("Milestone 1", "#4ade80", 4.0));
+    write_config(&paths.config, &probe_config_text("Camera", "#60a5fa", 4.0));
     let state = State::with_paths(paths.clone());
     let mut rt = runtime(state, 960.0, 640.0);
     rt.frame(0.0);
-    let element_id = assert_single_proof_element(&rt.state, "Milestone 1", "#4ade80", 4.0, 0);
-    assert_proof_view_layout(&rt, element_id);
+    let element_id = assert_single_probe_element(&rt.state, "Camera", "#60a5fa", 4.0, 0);
+    assert_probe_view_layout(&rt, element_id);
 
-    // World -> screen transform matches camera math for world-pinned proof children.
+    // World -> screen transform matches camera math for world-pinned fixture children.
     assert_rect_close(
-        presented(&rt, "proof.press"),
-        expected_screen_rect(&rt, PRESS_WORLD),
+        presented(&rt, "probe.button"),
+        expected_screen_rect(&rt, PROBE_BUTTON_WORLD),
         0.5,
     );
     assert_rect_close(
-        presented(&rt, "proof.spinner"),
-        expected_screen_rect(&rt, SPINNER_WORLD),
+        presented(&rt, "probe.spinner"),
+        expected_screen_rect(&rt, PROBE_SPINNER_WORLD),
         0.5,
     );
 
     // Host content placement uses the canonical layer transform, not a recomputed offset.
     let transform = rt.state.camera.view_transform();
     let layer = transform.layer_transform();
-    let placed_origin = layer.apply([PRESS_WORLD[0], PRESS_WORLD[1]]);
-    let press_rect = presented(&rt, "proof.press");
+    let placed_origin = layer.apply([PROBE_BUTTON_WORLD[0], PROBE_BUTTON_WORLD[1]]);
+    let press_rect = presented(&rt, "probe.button");
     assert_close(press_rect[0], placed_origin[0], 0.5, "layer offset x");
     assert_close(press_rect[1], placed_origin[1], 0.5, "layer offset y");
     assert_close(
         press_rect[2],
-        PRESS_WORLD[2] * layer.scale,
+        PROBE_BUTTON_WORLD[2] * layer.scale,
         0.5,
         "layer scale x",
     );
     assert_close(
         press_rect[3],
-        PRESS_WORLD[3] * layer.scale,
+        PROBE_BUTTON_WORLD[3] * layer.scale,
         0.5,
         "layer scale y",
     );
@@ -713,13 +647,17 @@ fn host_camera_moves_proof_content_without_entering_vm() {
     let world_after = zoomed.viewport_to_world(cursor);
     assert_close(world_after[0], world_before[0], 1e-2, "plain zoom anchor x");
     assert_close(world_after[1], world_before[1], 1e-2, "plain zoom anchor y");
-    let zoomed_rect = presented(&rt, "proof.press");
-    assert_rect_close(zoomed_rect, expected_screen_rect(&rt, PRESS_WORLD), 1.0);
+    let zoomed_rect = presented(&rt, "probe.button");
+    assert_rect_close(
+        zoomed_rect,
+        expected_screen_rect(&rt, PROBE_BUTTON_WORLD),
+        1.0,
+    );
     assert_close(
         zoomed_rect[2],
-        PRESS_WORLD[2] * zoomed.zoom(),
+        PROBE_BUTTON_WORLD[2] * zoomed.zoom(),
         0.5,
-        "press width scales with zoom",
+        "button width scales with zoom",
     );
     assert_rect_close(
         presented(&rt, &generated_node_key(element_id)),
@@ -751,8 +689,12 @@ fn host_camera_moves_proof_content_without_entering_vm() {
     let world_after = zoomed.viewport_to_world(cursor);
     assert_close(world_after[0], world_before[0], 1e-2, "zoom anchor x");
     assert_close(world_after[1], world_before[1], 1e-2, "zoom anchor y");
-    let zoomed_rect = presented(&rt, "proof.press");
-    assert_rect_close(zoomed_rect, expected_screen_rect(&rt, PRESS_WORLD), 1.0);
+    let zoomed_rect = presented(&rt, "probe.button");
+    assert_rect_close(
+        zoomed_rect,
+        expected_screen_rect(&rt, PROBE_BUTTON_WORLD),
+        1.0,
+    );
     assert_eq!(
         rt.state.content().unwrap().vm_calls(),
         calls_before,
@@ -760,14 +702,14 @@ fn host_camera_moves_proof_content_without_entering_vm() {
     );
 
     // Shift + wheel pans content without entering the content VM.
-    let before_pan = presented(&rt, "proof.press");
+    let before_pan = presented(&rt, "probe.button");
     rt.wheel_event(
         WheelEvent::new(20.0, -30.0)
             .at(480.0, 320.0)
             .mods(Mods::SHIFT),
     );
     rt.frame(1.0 / 60.0);
-    let after_pan = presented(&rt, "proof.press");
+    let after_pan = presented(&rt, "probe.button");
     assert_close(
         after_pan[0] - before_pan[0],
         20.0,
@@ -789,14 +731,14 @@ fn host_camera_moves_proof_content_without_entering_vm() {
     // Middle-button drag pans as well, still with no content script entry; the state file
     // updates on drag end.
     let store = ViewStore::new(paths.state.clone());
-    let before_drag = presented(&rt, "proof.press");
+    let before_drag = presented(&rt, "probe.button");
     rt.pointer_move(20.0, 20.0);
     rt.button_down(20.0, 20.0, PointerButton::Middle);
     rt.pointer_move(60.0, 40.0);
     rt.frame(1.0 / 60.0);
     rt.button_up(60.0, 40.0, PointerButton::Middle);
     rt.frame(1.0 / 60.0);
-    let after_drag = presented(&rt, "proof.press");
+    let after_drag = presented(&rt, "probe.button");
     assert_close(
         after_drag[0] - before_drag[0],
         40.0,
@@ -827,8 +769,8 @@ fn host_camera_moves_proof_content_without_entering_vm() {
     rt.invalidate();
     rt.frame(1.0 / 60.0);
     assert_rect_close(
-        presented(&rt, "proof.press"),
-        expected_screen_rect(&rt, PRESS_WORLD),
+        presented(&rt, "probe.button"),
+        expected_screen_rect(&rt, PROBE_BUTTON_WORLD),
         0.5,
     );
     assert_rect_close(
@@ -844,11 +786,11 @@ fn host_camera_moves_proof_content_without_entering_vm() {
 }
 
 #[test]
-fn proof_content_rect_returns_after_equal_opposite_wheel_pairs() {
+fn content_rect_returns_after_equal_opposite_wheel_pairs() {
     let temp = TempDir::new("wheel-cancel-content");
-    let tool = proof_dir(&temp);
+    let tool = fixture_dir(&temp, PROBE_CONTENT_SOURCE);
     let paths = paths_with_tool(&temp, tool);
-    write_config(&paths.config, &config_text("Cancel", "#4ade80", 4.0));
+    write_config(&paths.config, &probe_config_text("Cancel", "#60a5fa", 4.0));
     let state = State::with_paths(paths);
     let mut rt = runtime(state, 960.0, 640.0);
     rt.frame(0.0);
@@ -860,7 +802,7 @@ fn proof_content_rect_returns_after_equal_opposite_wheel_pairs() {
     let start_zoom = start_transform.zoom();
     let start_center = start_transform.center();
     let start_world_anchor = start_transform.viewport_to_world(cursor);
-    let start_rect = presented(&rt, "proof.press");
+    let start_rect = presented(&rt, "probe.button");
 
     // Equal opposite wheel pairs cancel through the native default wheel policy. The old linear
     // factor drifted by (1 + a)(1 - a) = 0.96 per +40/-40 pair, shrinking content cumulatively.
@@ -914,7 +856,7 @@ fn proof_content_rect_returns_after_equal_opposite_wheel_pairs() {
         1e-3,
         "repeated equal opposite pairs return world anchor y",
     );
-    let end_rect = presented(&rt, "proof.press");
+    let end_rect = presented(&rt, "probe.button");
     assert_rect_close(end_rect, start_rect, 0.5);
     assert_close(
         end_rect[2],
@@ -1078,8 +1020,8 @@ config.changed.Connect((next) => {
 module.exports = {
   render() {
     const current = config.get();
-    const label = current && current.proof && typeof current.proof.label === "string"
-      ? current.proof.label
+    const label = current && current.probe && typeof current.probe.label === "string"
+      ? current.probe.label
       : "none";
     return ui.box({ w: 100, h: 40 }, [ui.text(label, { key: "probe.cfg" })]);
   },
@@ -1093,7 +1035,7 @@ module.exports = {
     )
     .unwrap();
     let paths = paths_with_tool(&temp, tool);
-    write_config(&paths.config, "{\"proof\":{\"label\":\"Alpha\"},\"n\":1}\n");
+    write_config(&paths.config, "{\"probe\":{\"label\":\"Alpha\"},\"n\":1}\n");
     let state = State::with_paths(paths.clone());
     let mut rt = runtime(state, 400.0, 200.0);
     rt.frame(0.0);
@@ -1107,23 +1049,23 @@ module.exports = {
         1
     );
     let snap = rt.state.content().unwrap().query("snapshot", []).unwrap();
-    assert_eq!(snap.get("proof").get("label").as_str(), Some("Alpha"));
+    assert_eq!(snap.get("probe").get("label").as_str(), Some("Alpha"));
     assert_eq!(snap.get("n").as_i64(), Some(1));
-    assert_eq!(rt.state.config(), json!({"proof":{"label":"Alpha"},"n":1}));
+    assert_eq!(rt.state.config(), json!({"probe":{"label":"Alpha"},"n":1}));
 
     // Valid change: updates snapshot, fires signal with the new config, rerenders, no reload.
-    write_config(&paths.config, "{\"proof\":{\"label\":\"Beta\"},\"n\":2}\n");
+    write_config(&paths.config, "{\"probe\":{\"label\":\"Beta\"},\"n\":2}\n");
     rt.frame(1.0 / 60.0);
     assert_eq!(element_text(&rt, "probe.cfg"), "Beta");
     let fires = rt.state.content().unwrap().query("fires", []).unwrap();
     assert_eq!(fires.as_i64(), Some(1));
     let seen = rt.state.content().unwrap().query("seen", []).unwrap();
     assert_eq!(
-        seen.get("value").get("proof").get("label").as_str(),
+        seen.get("value").get("probe").get("label").as_str(),
         Some("Beta")
     );
     assert_eq!(seen.get("current").get("n").as_i64(), Some(2));
-    assert_eq!(rt.state.config(), json!({"proof":{"label":"Beta"},"n":2}));
+    assert_eq!(rt.state.config(), json!({"probe":{"label":"Beta"},"n":2}));
     assert_eq!(rt.state.content().unwrap().reload_count(), 0);
     assert_eq!(rt.state.content().unwrap().metrics().reloads, 0);
     assert_eq!(
@@ -1139,7 +1081,7 @@ module.exports = {
     write_config(&paths.config, "{ invalid");
     rt.frame(1.0 / 60.0);
     assert_eq!(element_text(&rt, "probe.cfg"), "Beta");
-    assert_eq!(rt.state.config(), json!({"proof":{"label":"Beta"},"n":2}));
+    assert_eq!(rt.state.config(), json!({"probe":{"label":"Beta"},"n":2}));
     assert_eq!(
         rt.state
             .content()
@@ -1165,7 +1107,7 @@ module.exports = {
     rt.frame(1.0 / 60.0);
     assert_eq!(log_count(&rt, "config unreadable"), 1);
 
-    write_config(&paths.config, "{\"proof\":{\"label\":\"Gamma\"}}\n");
+    write_config(&paths.config, "{\"probe\":{\"label\":\"Gamma\"}}\n");
     rt.frame(1.0 / 60.0);
     assert_eq!(element_text(&rt, "probe.cfg"), "Gamma");
     assert_eq!(
@@ -1177,31 +1119,31 @@ module.exports = {
             .as_i64(),
         Some(2)
     );
-    assert_eq!(rt.state.config(), json!({"proof":{"label":"Gamma"}}));
+    assert_eq!(rt.state.config(), json!({"probe":{"label":"Gamma"}}));
     assert_eq!(rt.state.content().unwrap().reload_count(), 0);
     assert_eq!(rt.state.content().unwrap().metrics().reloads, 0);
 }
 
 #[test]
-fn proof_config_changes_label_accent_loop_without_reload() {
-    let temp = TempDir::new("proof-config");
-    let tool = proof_dir(&temp);
+fn content_config_changes_props_and_loop_without_reload() {
+    let temp = TempDir::new("probe-config");
+    let tool = fixture_dir(&temp, PROBE_CONTENT_SOURCE);
     let paths = paths_with_tool(&temp, tool);
-    write_config(&paths.config, &config_text("Milestone 1", "#4ade80", 4.0));
+    write_config(&paths.config, &probe_config_text("First", "#60a5fa", 4.0));
     let state = State::with_paths(paths.clone());
     let mut rt = runtime(state, 960.0, 640.0);
     rt.frame(0.0);
-    click_press(&mut rt);
-    assert!(element_text(&rt, "proof.label").contains("presses 1"));
-    assert_single_proof_element(&rt.state, "Milestone 1", "#4ade80", 4.0, 1);
-    assert_eq!(element(&rt, "proof.spinner").fill, color_hex("#4ade80"));
+    click_key(&mut rt, "probe.button");
+    assert_eq!(element_text(&rt, "probe.label"), "First [1]");
+    assert_single_probe_element(&rt.state, "First", "#60a5fa", 4.0, 1);
+    assert_eq!(element(&rt, "probe.spinner").fill, color_hex("#60a5fa"));
 
     // Spin period 4s: phase advances 1/4 cycle per second.
-    let phase0 = element(&rt, "proof.spinner")
+    let phase0 = element(&rt, "probe.spinner")
         .loop_phase
         .expect("loop phase");
     rt.frame(0.05);
-    let phase1 = element(&rt, "proof.spinner")
+    let phase1 = element(&rt, "probe.spinner")
         .loop_phase
         .expect("loop phase");
     assert_close(
@@ -1212,31 +1154,26 @@ fn proof_config_changes_label_accent_loop_without_reload() {
     );
 
     // Valid config change updates label, accent, and loop period with no script reload.
-    write_config(&paths.config, &config_text("Second", "#f472b6", 2.0));
+    write_config(&paths.config, &probe_config_text("Second", "#f97316", 2.0));
     rt.frame(0.0);
-    let label = element_text(&rt, "proof.label");
-    assert!(label.contains("Second"), "label after config: {label}");
-    assert!(
-        label.contains("presses 1"),
-        "press count preserved: {label}"
-    );
-    assert_eq!(label, "Second \u{00b7} presses 1");
-    assert_eq!(element(&rt, "proof.spinner").fill, color_hex("#f472b6"));
+    let label = element_text(&rt, "probe.label");
+    assert_eq!(label, "Second [1]", "label after config: {label}");
+    assert_eq!(element(&rt, "probe.spinner").fill, color_hex("#f97316"));
     assert_eq!(
-        element(&rt, "proof.card").border_color,
-        Some(color_hex("#f472b6"))
+        element(&rt, "probe.card").border_color,
+        Some(color_hex("#f97316"))
     );
-    assert_eq!(element(&rt, "proof.press").fill, color_hex("#f472b6"));
-    assert_single_proof_element(&rt.state, "Second", "#f472b6", 2.0, 1);
+    assert_eq!(element(&rt, "probe.button").fill, color_hex("#f97316"));
+    assert_single_probe_element(&rt.state, "Second", "#f97316", 2.0, 1);
     assert_eq!(rt.state.content().unwrap().reload_count(), 0);
     assert_eq!(rt.state.content().unwrap().metrics().reloads, 0);
-    assert_eq!(log_count(&rt, "proof:enter"), 1);
-    assert_eq!(log_count(&rt, "proof:ready"), 1);
-    let phase_a = element(&rt, "proof.spinner")
+    assert_eq!(log_count(&rt, "probe:enter"), 1);
+    assert_eq!(log_count(&rt, "probe:ready"), 1);
+    let phase_a = element(&rt, "probe.spinner")
         .loop_phase
         .expect("loop phase");
     rt.frame(0.05);
-    let phase_b = element(&rt, "proof.spinner")
+    let phase_b = element(&rt, "probe.spinner")
         .loop_phase
         .expect("loop phase");
     assert_close(
@@ -1252,15 +1189,15 @@ fn proof_config_changes_label_accent_loop_without_reload() {
         .query("configInfo", [])
         .expect("configInfo");
     assert_eq!(
-        config_info.get("proof").get("label").as_str(),
+        config_info.get("probe").get("label").as_str(),
         Some("Second")
     );
     assert_eq!(
-        config_info.get("proof").get("accent").as_str(),
-        Some("#f472b6")
+        config_info.get("probe").get("accent").as_str(),
+        Some("#f97316")
     );
     assert_eq!(
-        config_info.get("proof").get("spinSeconds").as_f64(),
+        config_info.get("probe").get("spinSeconds").as_f64(),
         Some(2.0)
     );
 
@@ -1268,8 +1205,8 @@ fn proof_config_changes_label_accent_loop_without_reload() {
     write_config(&paths.config, "{ definitely not json");
     let calls_before = rt.state.content().unwrap().vm_calls();
     rt.frame(1.0 / 60.0);
-    assert_eq!(element_text(&rt, "proof.label"), label);
-    assert_eq!(element(&rt, "proof.spinner").fill, color_hex("#f472b6"));
+    assert_eq!(element_text(&rt, "probe.label"), label);
+    assert_eq!(element(&rt, "probe.spinner").fill, color_hex("#f97316"));
     assert_eq!(log_count(&rt, "invalid config"), 1);
     assert_eq!(rt.state.content().unwrap().vm_calls(), calls_before);
     rt.frame(1.0 / 60.0);
@@ -1277,35 +1214,37 @@ fn proof_config_changes_label_accent_loop_without_reload() {
     assert_eq!(rt.state.content().unwrap().reload_count(), 0);
 
     // Recovery after a valid fix.
-    write_config(&paths.config, &config_text("Recovered", "#a78bfa", 1.0));
+    write_config(
+        &paths.config,
+        &probe_config_text("Recovered", "#a855f7", 1.0),
+    );
     rt.frame(0.0);
-    let label = element_text(&rt, "proof.label");
-    assert!(label.contains("Recovered"), "recovered label: {label}");
-    assert!(label.contains("presses 1"));
-    assert_eq!(element(&rt, "proof.spinner").fill, color_hex("#a78bfa"));
-    assert_single_proof_element(&rt.state, "Recovered", "#a78bfa", 1.0, 1);
+    let label = element_text(&rt, "probe.label");
+    assert_eq!(label, "Recovered [1]", "recovered label: {label}");
+    assert_eq!(element(&rt, "probe.spinner").fill, color_hex("#a855f7"));
+    assert_single_probe_element(&rt.state, "Recovered", "#a855f7", 1.0, 1);
     assert_eq!(rt.state.content().unwrap().reload_count(), 0);
-    assert_eq!(log_count(&rt, "proof:enter"), 1);
-    assert_eq!(log_count(&rt, "proof:ready"), 1);
-    click_press(&mut rt);
-    assert!(element_text(&rt, "proof.label").contains("presses 2"));
-    assert_single_proof_element(&rt.state, "Recovered", "#a78bfa", 1.0, 2);
+    assert_eq!(log_count(&rt, "probe:enter"), 1);
+    assert_eq!(log_count(&rt, "probe:ready"), 1);
+    click_key(&mut rt, "probe.button");
+    assert_eq!(element_text(&rt, "probe.label"), "Recovered [2]");
+    assert_single_probe_element(&rt.state, "Recovered", "#a855f7", 1.0, 2);
 }
 
 #[test]
 fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
     let temp = TempDir::new("hot-reload");
-    let tool = proof_dir(&temp);
+    let tool = fixture_dir(&temp, PROBE_CONTENT_SOURCE);
     let paths = paths_with_tool(&temp, tool.clone());
-    write_config(&paths.config, &config_text("Hot", "#4ade80", 4.0));
-    let base_source = fs::read_to_string(tool.join("init.js")).expect("read proof source");
+    write_config(&paths.config, &probe_config_text("Hot", "#60a5fa", 4.0));
+    let base_source = fs::read_to_string(tool.join("init.js")).expect("read fixture source");
     let state = State::with_paths(paths.clone());
     let mut rt = runtime(state, 960.0, 640.0);
     rt.frame(0.0);
-    click_press(&mut rt);
-    click_press(&mut rt);
-    assert!(element_text(&rt, "proof.label").contains("presses 2"));
-    let old_element_id = assert_single_proof_element(&rt.state, "Hot", "#4ade80", 4.0, 2);
+    click_key(&mut rt, "probe.button");
+    click_key(&mut rt, "probe.button");
+    assert_eq!(element_text(&rt, "probe.label"), "Hot [2]");
+    let old_element_id = assert_single_probe_element(&rt.state, "Hot", "#60a5fa", 4.0, 2);
     let content_id = rt.state.root_scene.content_id().expect("content node");
 
     // Change camera, then reload; camera and persisted view stay put.
@@ -1313,34 +1252,34 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
     rt.frame(1.0 / 60.0);
     let camera_before = rt.state.camera.view_transform();
     let view_file_before = fs::read_to_string(&paths.state).expect("persisted camera state");
-    let rect_before = presented(&rt, "proof.press");
-    assert_eq!(log_count(&rt, "proof:exit"), 0);
+    let rect_before = presented(&rt, "probe.button");
+    assert_eq!(log_count(&rt, "probe:exit"), 0);
 
-    replace_press_text(&tool, "Reloaded", &base_source);
+    replace_fixture_marker(&tool, "Reloaded", &base_source);
     rt.frame(1.0 / 60.0);
     let content = rt.state.content().unwrap();
     assert_eq!(content.reload_count(), 1);
     assert_eq!(content.metrics().reloads, 1);
     assert!(content.error().is_none());
     let logs = rt.state.logs();
-    let enters: Vec<usize> = log_positions(&rt, "proof:enter");
-    let readies: Vec<usize> = log_positions(&rt, "proof:ready");
+    let enters: Vec<usize> = log_positions(&rt, "probe:enter");
+    let readies: Vec<usize> = log_positions(&rt, "probe:ready");
     assert_eq!(enters.len(), 2, "reload must rerun enter: {logs:?}");
     assert_eq!(readies.len(), 2, "reload must rerun ready: {logs:?}");
     assert!(enters[0] < readies[0] && readies[0] < enters[1] && enters[1] < readies[1]);
-    assert_eq!(log_count(&rt, "proof:exit"), 0, "reload must not exit");
+    assert_eq!(log_count(&rt, "probe:exit"), 0, "reload must not exit");
     assert!(
         rt.elements()
             .iter()
             .any(|e| e.text.as_deref() == Some("Reloaded")),
         "reloaded source content should render"
     );
-    assert!(
-        element_text(&rt, "proof.label").contains("presses 2"),
-        "hot state must carry press count: {}",
-        element_text(&rt, "proof.label")
+    assert_eq!(
+        element_text(&rt, "probe.label"),
+        "Hot [2]",
+        "hot state must carry press count"
     );
-    let new_element_id = assert_single_proof_element(&rt.state, "Hot", "#4ade80", 4.0, 2);
+    let new_element_id = assert_single_probe_element(&rt.state, "Hot", "#60a5fa", 4.0, 2);
     assert_ne!(new_element_id, old_element_id);
     assert!(
         rt.state.root_scene.node(old_element_id).is_none(),
@@ -1361,7 +1300,7 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
         view_file_before,
         "reload does not rewrite camera state"
     );
-    assert_rect_close(presented(&rt, "proof.press"), rect_before, 0.5);
+    assert_rect_close(presented(&rt, "probe.button"), rect_before, 0.5);
 
     // Broken source keeps the old VM/content/state, logs error, and does not retry on idle frames.
     fs::write(
@@ -1397,17 +1336,17 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
     );
     assert_eq!(rt.state.content().unwrap().reload_count(), 1);
     // The old VM and its Element stay live and clickable during the failed state.
-    let live_after_failure = assert_single_proof_element(&rt.state, "Hot", "#4ade80", 4.0, 2);
+    let live_after_failure = assert_single_probe_element(&rt.state, "Hot", "#60a5fa", 4.0, 2);
     assert_eq!(live_after_failure, new_element_id);
-    click_press(&mut rt);
-    assert!(element_text(&rt, "proof.label").contains("presses 3"));
+    click_key(&mut rt, "probe.button");
+    assert_eq!(element_text(&rt, "probe.label"), "Hot [3]");
     assert_eq!(
-        assert_single_proof_element(&rt.state, "Hot", "#4ade80", 4.0, 3),
+        assert_single_probe_element(&rt.state, "Hot", "#60a5fa", 4.0, 3),
         new_element_id
     );
 
     // Fixing the file reloads and carries the latest hot state (3 presses).
-    replace_press_text(&tool, "Fixed", &base_source);
+    replace_fixture_marker(&tool, "Fixed", &base_source);
     rt.frame(1.0 / 60.0);
     let content = rt.state.content().unwrap();
     assert_eq!(content.reload_count(), 2);
@@ -1418,24 +1357,24 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
             .any(|e| e.text.as_deref() == Some("Fixed")),
         "fixed source renders"
     );
-    assert!(
-        element_text(&rt, "proof.label").contains("presses 3"),
-        "hot state carried from old VM: {}",
-        element_text(&rt, "proof.label")
+    assert_eq!(
+        element_text(&rt, "probe.label"),
+        "Hot [3]",
+        "hot state carried from old VM"
     );
-    let fixed_element_id = assert_single_proof_element(&rt.state, "Hot", "#4ade80", 4.0, 3);
+    let fixed_element_id = assert_single_probe_element(&rt.state, "Hot", "#60a5fa", 4.0, 3);
     assert_ne!(fixed_element_id, new_element_id);
     assert!(
         rt.state.root_scene.node(new_element_id).is_none(),
         "failed-generation Element removed after recovery reload"
     );
-    assert_eq!(log_count(&rt, "proof:enter"), 3);
-    assert_eq!(log_count(&rt, "proof:ready"), 3);
-    assert_eq!(log_count(&rt, "proof:exit"), 0);
+    assert_eq!(log_count(&rt, "probe:enter"), 3);
+    assert_eq!(log_count(&rt, "probe:ready"), 3);
+    assert_eq!(log_count(&rt, "probe:exit"), 0);
     assert_eq!(rt.state.camera.view_transform(), camera_before);
 
     rt.state.unmount_content();
-    assert_eq!(log_count(&rt, "proof:exit"), 1);
+    assert_eq!(log_count(&rt, "probe:exit"), 1);
     assert!(
         element_nodes(&rt.state).is_empty(),
         "unmount must remove the content-owned Element"
@@ -1453,7 +1392,10 @@ fn initial_compile_failure_shows_error_card_and_recovers() {
     )
     .unwrap();
     let paths = paths_with_tool(&temp, tool.clone());
-    write_config(&paths.config, &config_text("Recovery", "#4ade80", 4.0));
+    write_config(
+        &paths.config,
+        &probe_config_text("Recovery", "#60a5fa", 4.0),
+    );
     let state = State::with_paths(paths);
     assert!(state.content().is_some());
     {
@@ -1472,8 +1414,8 @@ fn initial_compile_failure_shows_error_card_and_recovers() {
     let mut rt = runtime(state, 960.0, 640.0);
     rt.frame(0.0);
     assert!(
-        rt.presented("proof.press").is_none(),
-        "error card replaces proof content"
+        rt.presented("probe.button").is_none(),
+        "error card replaces content"
     );
     assert!(
         rt.elements().iter().any(|e| e.text.is_some()),
@@ -1483,38 +1425,37 @@ fn initial_compile_failure_shows_error_card_and_recovers() {
         element_nodes(&rt.state).is_empty(),
         "failed initial start runs no enter() and attaches no Element"
     );
-    assert_eq!(log_count(&rt, "proof:enter"), 0);
-    assert_eq!(log_count(&rt, "proof:ready"), 0);
+    assert_eq!(log_count(&rt, "probe:enter"), 0);
+    assert_eq!(log_count(&rt, "probe:ready"), 0);
 
     // Fixing init.js recovers on the next poll and then runs enter/ready.
-    let proof_source = fs::read_to_string(repo_root().join("scripts/proof/init.js")).unwrap();
-    fs::write(tool.join("init.js"), proof_source).unwrap();
+    fs::write(tool.join("init.js"), PROBE_CONTENT_SOURCE).unwrap();
     rt.frame(1.0 / 60.0);
     let content = rt.state.content().unwrap();
     assert_eq!(content.reload_count(), 1);
     assert!(content.error().is_none());
-    assert!(rt.presented("proof.press").is_some());
-    assert_eq!(log_count(&rt, "proof:enter"), 1);
-    assert_eq!(log_count(&rt, "proof:ready"), 1);
-    assert_eq!(log_count(&rt, "proof:exit"), 0);
-    assert!(element_text(&rt, "proof.label").contains("Recovery"));
-    assert_single_proof_element(&rt.state, "Recovery", "#4ade80", 4.0, 0);
+    assert!(rt.presented("probe.button").is_some());
+    assert_eq!(log_count(&rt, "probe:enter"), 1);
+    assert_eq!(log_count(&rt, "probe:ready"), 1);
+    assert_eq!(log_count(&rt, "probe:exit"), 0);
+    assert_eq!(element_text(&rt, "probe.label"), "Recovery [0]");
+    assert_single_probe_element(&rt.state, "Recovery", "#60a5fa", 4.0, 0);
 }
 
 #[test]
 fn native_animation_and_idle_poll_frames_do_not_enter_vm() {
     let temp = TempDir::new("idle-animation");
-    let tool = proof_dir(&temp);
+    let tool = fixture_dir(&temp, PROBE_CONTENT_SOURCE);
     let paths = paths_with_tool(&temp, tool);
-    write_config(&paths.config, &config_text("Idle", "#4ade80", 4.0));
+    write_config(&paths.config, &probe_config_text("Idle", "#60a5fa", 4.0));
     let state = State::with_paths(paths);
     let mut rt = runtime(state, 960.0, 640.0);
     rt.frame(0.0);
-    let phase0 = element(&rt, "proof.spinner")
+    let phase0 = element(&rt, "probe.spinner")
         .loop_phase
         .expect("spinner loop");
     assert!(
-        rt.presented_pose("proof.spinner")
+        rt.presented_pose("probe.spinner")
             .expect("spinner pose")
             .moving()
     );
@@ -1523,7 +1464,7 @@ fn native_animation_and_idle_poll_frames_do_not_enter_vm() {
     for _ in 0..120 {
         rt.frame(1.0 / 120.0);
     }
-    let phase1 = element(&rt, "proof.spinner")
+    let phase1 = element(&rt, "probe.spinner")
         .loop_phase
         .expect("spinner loop");
     assert!(
@@ -1531,7 +1472,7 @@ fn native_animation_and_idle_poll_frames_do_not_enter_vm() {
         "native loop should advance: {phase0} -> {phase1}"
     );
     assert!(
-        rt.presented_pose("proof.spinner")
+        rt.presented_pose("probe.spinner")
             .expect("spinner pose")
             .moving()
     );
@@ -1551,9 +1492,9 @@ fn native_animation_and_idle_poll_frames_do_not_enter_vm() {
 #[test]
 fn camera_persists_with_content_and_survives_reload() {
     let temp = TempDir::new("camera-persist-content");
-    let tool = proof_dir(&temp);
+    let tool = fixture_dir(&temp, PROBE_CONTENT_SOURCE);
     let paths = paths_with_tool(&temp, tool.clone());
-    write_config(&paths.config, &config_text("Persist", "#4ade80", 4.0));
+    write_config(&paths.config, &probe_config_text("Persist", "#60a5fa", 4.0));
     let base_source = fs::read_to_string(tool.join("init.js")).unwrap();
     let state = State::with_paths(paths.clone());
     let mut rt = runtime(state, 960.0, 640.0);
@@ -1566,8 +1507,8 @@ fn camera_persists_with_content_and_survives_reload() {
     assert!(paths.state.exists());
     let saved_text = fs::read_to_string(&paths.state).unwrap();
     assert_rect_close(
-        presented(&rt, "proof.press"),
-        expected_screen_rect(&rt, PRESS_WORLD),
+        presented(&rt, "probe.button"),
+        expected_screen_rect(&rt, PROBE_BUTTON_WORLD),
         0.5,
     );
 
@@ -1579,20 +1520,20 @@ fn camera_persists_with_content_and_survives_reload() {
     let mut rt2 = runtime(restored, 960.0, 640.0);
     rt2.frame(0.0);
     assert_rect_close(
-        presented(&rt2, "proof.press"),
-        expected_screen_rect(&rt2, PRESS_WORLD),
+        presented(&rt2, "probe.button"),
+        expected_screen_rect(&rt2, PROBE_BUTTON_WORLD),
         0.5,
     );
 
     // Content reload leaves camera and persisted view untouched.
-    replace_press_text(&tool, "Persisted", &base_source);
+    replace_fixture_marker(&tool, "Persisted", &base_source);
     rt2.frame(1.0 / 60.0);
     assert_eq!(rt2.state.content().unwrap().reload_count(), 1);
     assert_eq!(rt2.state.camera.view_transform(), transform);
     assert_eq!(fs::read_to_string(&paths.state).unwrap(), saved_text);
     assert_rect_close(
-        presented(&rt2, "proof.press"),
-        expected_screen_rect(&rt2, PRESS_WORLD),
+        presented(&rt2, "probe.button"),
+        expected_screen_rect(&rt2, PROBE_BUTTON_WORLD),
         0.5,
     );
     assert!(

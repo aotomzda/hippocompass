@@ -3,51 +3,35 @@ mod common;
 use std::fs;
 use std::path::Path;
 
-use common::{TempDir, assert_close, assert_rect_close};
+use common::{
+    PROBE_CONTENT_SOURCE, TempDir, assert_close, assert_rect_close, probe_config_text,
+    write_fixture_tool,
+};
 use hippocompass_host::camera::ViewStore;
-use hippocompass_host::paths::{Paths, repo_root};
-use hippocompass_host::scene::{NodeId, NodeKind, NodeStateSnapshot, generated_node_key};
+use hippocompass_host::paths::Paths;
+use hippocompass_host::scene::NodeId;
 use hippocompass_host::tools::{
     CaptureKind, DEFAULT_ACTIVE_TOOL, HOLD_MENU_TOOL, HOLD_MENU_TOOL_NAME, InputCapture,
     MENU_CONTAINER_LABEL, MENU_HEIGHT_PT, MENU_ITEM_LABELS, MENU_ITEM1_ACTION, MENU_ITEM1_KEY,
     MENU_ITEM2_ACTION, MENU_ITEM2_KEY, MENU_KEY, MENU_PADDING_PT, MENU_WIDTH_PT, MIDDLE_PAN_TOOL,
     MIDDLE_PAN_TOOL_NAME, NAVIGATION_TOOL, NAVIGATION_TOOL_NAME, ToolError, ToolId,
 };
-use hippocompass_host::view::{BACKGROUND_KEY, CONTENT_KEY, GRID_KEY, VIEWPORT_KEY};
+use hippocompass_host::view::{BACKGROUND_KEY, GRID_KEY, VIEWPORT_KEY};
 use hippocompass_host::{State, poll, view};
 use rune::{
     Env, GesturePhase, MagnifyEvent, Phase, PointerButton, PointerKind, PointerMetrics, Runtime,
     TouchPhase, WheelEvent,
 };
 
-fn copy_dir(src: &Path, dst: &Path) {
-    fs::create_dir_all(dst).expect("create copy dir");
-    for entry in fs::read_dir(src).expect("read source dir") {
-        let entry = entry.expect("dir entry");
-        let target = dst.join(entry.file_name());
-        if entry.file_type().expect("file type").is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), &target).expect("copy file");
-        }
-    }
-}
-
-fn config_text(label: &str, accent: &str, spin_seconds: f32) -> String {
-    format!(
-        "{{\"proof\":{{\"label\":\"{label}\",\"accent\":\"{accent}\",\"spinSeconds\":{spin_seconds}}}}}\n"
-    )
-}
-
-fn proof_state(temp: &TempDir, label: &str) -> State {
-    let tool = temp.path().join("proof");
-    copy_dir(&repo_root().join("scripts/proof"), &tool);
+fn fixture_state(temp: &TempDir, label: &str) -> State {
+    let tool = temp.path().join("probe");
+    write_fixture_tool(&tool, PROBE_CONTENT_SOURCE);
     let mut paths = temp.paths();
     paths.tool = Some(tool);
     if let Some(parent) = paths.config.parent() {
         fs::create_dir_all(parent).expect("create config dir");
     }
-    fs::write(&paths.config, config_text(label, "#4ade80", 4.0)).expect("write config");
+    fs::write(&paths.config, probe_config_text(label, "#60a5fa", 4.0)).expect("write config");
     State::with_paths(paths)
 }
 
@@ -877,48 +861,45 @@ fn hold_menu_short_click_movement_and_non_mouse_do_not_open() {
 }
 
 #[test]
-fn hold_menu_over_proof_press_suppresses_press_and_quick_click_increments() {
-    let temp = TempDir::new("tools-hold-proof");
-    let state = proof_state(&temp, "Tool test");
+fn hold_menu_over_content_press_suppresses_press_and_quick_click_increments() {
+    let temp = TempDir::new("tools-hold-content");
+    let state = fixture_state(&temp, "Tool test");
     let mut rt = runtime(state);
     let mut clock = 0.0;
-    let press = element(&rt, "proof.press").rect;
+    let press = element(&rt, "probe.button").rect;
     let press_center = [press[0] + press[2] * 0.5, press[1] + press[3] * 0.5];
-    let label = "Tool test \u{00b7} presses 0";
-    assert_eq!(element_text(&rt, "proof.label"), label);
+    let label = "Tool test [0]";
+    assert_eq!(element_text(&rt, "probe.label"), label);
 
-    // Quick click on the proof button still reaches its local onPress.
+    // Quick click on the content button still reaches its local onPress.
     click_pointer(&mut rt, &mut clock, press_center[0], press_center[1]);
     assert!(!rt.state.tools.menu_open());
-    assert_eq!(
-        element_text(&rt, "proof.label"),
-        "Tool test \u{00b7} presses 1"
-    );
+    assert_eq!(element_text(&rt, "probe.label"), "Tool test [1]");
 
-    // Long hold over the proof button opens the host menu and suppresses that press on release.
+    // Long hold over the content button opens the host menu and suppresses that press on release.
     hold_pointer(&mut rt, &mut clock, press_center[0], press_center[1], 0.45);
     assert!(
         rt.state.tools.menu_open(),
-        "long hold over proof press opens menu"
+        "long hold over content press opens menu"
     );
     rt.pointer_up(press_center[0], press_center[1]);
     advance(&mut rt, &mut clock, 0.1);
     assert!(rt.state.tools.menu_open(), "release keeps the menu open");
     assert_eq!(
-        element_text(&rt, "proof.label"),
-        "Tool test \u{00b7} presses 1",
-        "held press must not activate the proof button on release"
+        element_text(&rt, "probe.label"),
+        "Tool test [1]",
+        "held press must not activate the content button on release"
     );
     rt.state.tools.close_menu();
     advance(&mut rt, &mut clock, 0.02);
 
-    // Long hold over the proof card opens the menu too.
-    let card = element(&rt, "proof.card").rect;
+    // Long hold over the content card opens the menu too.
+    let card = element(&rt, "probe.card").rect;
     let card_point = [card[0] + 20.0, card[1] + 20.0];
     hold_pointer(&mut rt, &mut clock, card_point[0], card_point[1], 0.45);
     assert!(
         rt.state.tools.menu_open(),
-        "long hold over proof card opens menu"
+        "long hold over content card opens menu"
     );
     rt.pointer_up(card_point[0], card_point[1]);
     advance(&mut rt, &mut clock, 0.1);
@@ -939,10 +920,10 @@ fn hold_menu_over_proof_press_suppresses_press_and_quick_click_increments() {
 #[test]
 fn hold_menu_padding_outside_and_item_clicks() {
     let temp = TempDir::new("tools-hold-clicks");
-    let state = proof_state(&temp, "Tool test");
+    let state = fixture_state(&temp, "Tool test");
     let mut rt = runtime(state);
     let mut clock = 0.0;
-    let press = element(&rt, "proof.press").rect;
+    let press = element(&rt, "probe.button").rect;
     let press_center = [press[0] + press[2] * 0.5, press[1] + press[3] * 0.5];
 
     // Padding click on the menu container keeps the menu open and logs no item action.
@@ -961,20 +942,20 @@ fn hold_menu_padding_outside_and_item_clicks() {
         "padding click must not log a menu item action"
     );
 
-    // Primary press outside the menu closes it without consuming the press: the proof button
+    // Primary press outside the menu closes it without consuming the press: the content button
     // beneath receives the click.
     click_pointer(&mut rt, &mut clock, press_center[0], press_center[1]);
     assert!(!rt.state.tools.menu_open(), "outside press closes the menu");
     assert_eq!(
-        element_text(&rt, "proof.label"),
-        "Tool test \u{00b7} presses 1",
-        "outside press is not consumed and still reaches the proof button"
+        element_text(&rt, "probe.label"),
+        "Tool test [1]",
+        "outside press is not consumed and still reaches the content button"
     );
     assert!(!menu_keys_present(&rt));
 
-    // Re-open the menu over the proof button and click an overlapping item: the item click
+    // Re-open the menu over the content button and click an overlapping item: the item click
     // consumes the press, logs the generic host action, closes the menu, and does not press
-    // the proof button beneath it.
+    // the content button beneath it.
     hold_pointer(&mut rt, &mut clock, press_center[0], press_center[1], 0.45);
     rt.pointer_up(press_center[0], press_center[1]);
     advance(&mut rt, &mut clock, 0.05);
@@ -992,7 +973,7 @@ fn hold_menu_padding_outside_and_item_clicks() {
             && overlap[1] < item1[1] + item1[3],
         "test overlap point {overlap:?} must lie in both item1 {item1:?} and press {press:?}"
     );
-    let presses_before = element_text(&rt, "proof.label");
+    let presses_before = element_text(&rt, "probe.label");
     click_pointer(&mut rt, &mut clock, overlap[0], overlap[1]);
     assert!(!rt.state.tools.menu_open(), "item click closes the menu");
     assert!(!menu_keys_present(&rt));
@@ -1006,9 +987,9 @@ fn hold_menu_padding_outside_and_item_clicks() {
         "item1 click logs the generic host action"
     );
     assert_eq!(
-        element_text(&rt, "proof.label"),
+        element_text(&rt, "probe.label"),
         presses_before,
-        "item click must not fall through to the proof button"
+        "item click must not fall through to the content button"
     );
 
     // The second item logs its own action via the host handler and closes the menu.
@@ -1041,13 +1022,13 @@ fn hold_menu_padding_outside_and_item_clicks() {
 #[test]
 fn hold_menu_slow_press_stays_inside_menu_and_activates_items() {
     let temp = TempDir::new("tools-menu-slow-press");
-    let state = proof_state(&temp, "Tool test");
+    let state = fixture_state(&temp, "Tool test");
     let mut rt = runtime(state);
     let mut clock = 0.0;
-    let press = element(&rt, "proof.press").rect;
+    let press = element(&rt, "probe.button").rect;
     let press_center = [press[0] + press[2] * 0.5, press[1] + press[3] * 0.5];
 
-    // Open the host menu with a long hold over the proof button, then release.
+    // Open the host menu with a long hold over the content button, then release.
     hold_pointer(&mut rt, &mut clock, press_center[0], press_center[1], 0.45);
     rt.pointer_up(press_center[0], press_center[1]);
     advance(&mut rt, &mut clock, 0.05);
@@ -1088,9 +1069,9 @@ fn hold_menu_slow_press_stays_inside_menu_and_activates_items() {
         "slow item press logs the item action on release"
     );
     assert_eq!(
-        element_text(&rt, "proof.label"),
-        "Tool test · presses 0",
-        "the opening hold and menu item click must not press the proof button"
+        element_text(&rt, "probe.label"),
+        "Tool test [0]",
+        "the opening hold and menu item click must not press the content button"
     );
 
     // A normal quick item click still works on a freshly opened menu.
@@ -1115,7 +1096,7 @@ fn hold_menu_slow_press_stays_inside_menu_and_activates_items() {
     );
 
     // A slow press on the menu container padding keeps the menu open and unchanged, consumes
-    // the press (no proof press beneath), and logs no item action.
+    // the press (no content press beneath), and logs no item action.
     rt.state.tools.open_menu(&rt.state.camera, [0.0, 0.0]);
     advance(&mut rt, &mut clock, 0.05);
     assert!(rt.state.tools.menu_open());
@@ -1153,23 +1134,23 @@ fn hold_menu_slow_press_stays_inside_menu_and_activates_items() {
         "padding press logs no item action"
     );
     assert_eq!(
-        element_text(&rt, "proof.label"),
-        "Tool test · presses 0",
-        "slow padding press must not fall through to the proof button"
+        element_text(&rt, "probe.label"),
+        "Tool test [0]",
+        "slow padding press must not fall through to the content button"
     );
 }
 
 #[test]
-fn inactive_hold_menu_does_not_suppress_proof_press_and_reactivation_restores() {
+fn inactive_hold_menu_does_not_suppress_content_press_and_reactivation_restores() {
     let temp = TempDir::new("tools-hold-inactive-press");
-    let state = proof_state(&temp, "Tool test");
+    let state = fixture_state(&temp, "Tool test");
     let mut rt = runtime(state);
     let mut clock = 0.0;
-    let press = element(&rt, "proof.press").rect;
+    let press = element(&rt, "probe.button").rect;
     let press_center = [press[0] + press[2] * 0.5, press[1] + press[3] * 0.5];
 
     // Deactivate hold-menu and rebuild the view: the viewport must not arm long-press, so a
-    // long primary hold/release over proof.press behaves as an ordinary content press.
+    // long primary hold/release over content.press behaves as an ordinary content press.
     rt.state.deactivate_tool(HOLD_MENU_TOOL).unwrap();
     assert!(!rt.state.tools.tool(HOLD_MENU_TOOL).unwrap().active);
     advance(&mut rt, &mut clock, 0.05);
@@ -1183,15 +1164,15 @@ fn inactive_hold_menu_does_not_suppress_proof_press_and_reactivation_restores() 
     rt.pointer_up(press_center[0], press_center[1]);
     advance(&mut rt, &mut clock, 0.05);
     assert_eq!(
-        element_text(&rt, "proof.label"),
-        "Tool test · presses 1",
-        "inactive hold-menu must not suppress the proof press"
+        element_text(&rt, "probe.label"),
+        "Tool test [1]",
+        "inactive hold-menu must not suppress the content press"
     );
     assert!(!rt.state.tools.menu_open());
     assert!(!menu_keys_present(&rt));
 
     // Reactivate hold-menu and rebuild: long mouse hold opens the menu and suppresses the
-    // held proof press again.
+    // held content press again.
     rt.state.activate_tool(HOLD_MENU_TOOL).unwrap();
     assert!(rt.state.tools.tool(HOLD_MENU_TOOL).unwrap().active);
     advance(&mut rt, &mut clock, 0.05);
@@ -1204,8 +1185,8 @@ fn inactive_hold_menu_does_not_suppress_proof_press_and_reactivation_restores() 
     advance(&mut rt, &mut clock, 0.05);
     assert!(rt.state.tools.menu_open());
     assert_eq!(
-        element_text(&rt, "proof.label"),
-        "Tool test · presses 1",
+        element_text(&rt, "probe.label"),
+        "Tool test [1]",
         "reactivated hold-menu suppresses the held press again"
     );
 }
@@ -1367,129 +1348,6 @@ fn hold_menu_placement_is_constant_screen_size_clamped_and_world_anchored() {
     let center = layout.rect.center();
     assert_close(center[0], 60.0, 1e-2, "centered menu x");
     assert_close(center[1], 35.0, 1e-2, "centered menu y");
-}
-
-#[test]
-fn proof_mount_has_host_and_proof_keys_without_script_menu_workaround() {
-    let temp = TempDir::new("tools-proof-keys");
-    let state = proof_state(&temp, "Tool test");
-    let mut rt = runtime(state);
-    let all = keys(&rt);
-    for expected in [
-        VIEWPORT_KEY,
-        BACKGROUND_KEY,
-        GRID_KEY,
-        CONTENT_KEY,
-        "js:content:render",
-        "proof.world",
-        "proof.card",
-        "proof.spinner",
-        "proof.press",
-        "proof.label",
-    ] {
-        assert!(
-            all.iter().any(|key| key == expected),
-            "missing {expected}: {all:?}"
-        );
-    }
-
-    // One content-owned Element node under the Content node renders the proof visual; the
-    // view order is editor.content, js:content:render, wrapper, export root, proof.world.
-    let content_id = rt.state.root_scene.content_id().expect("content node");
-    let element_nodes: Vec<_> = rt
-        .state
-        .root_scene
-        .nodes()
-        .into_iter()
-        .filter(|node| node.kind == NodeKind::Element)
-        .collect();
-    assert_eq!(
-        element_nodes.len(),
-        1,
-        "expected one content-owned Element node: {element_nodes:?}"
-    );
-    let element_node = &element_nodes[0];
-    assert_eq!(element_node.parent, Some(content_id));
-    assert_eq!(element_node.key, generated_node_key(element_node.id));
-    let NodeStateSnapshot::Element {
-        owner_content,
-        export,
-        props,
-    } = &element_node.state
-    else {
-        panic!("expected element state, got {:?}", element_node.state);
-    };
-    assert_eq!(*owner_content, content_id);
-    assert_eq!(export, "renderProof");
-    assert_eq!(
-        props.get("label").and_then(|value| value.as_str()),
-        Some("Tool test")
-    );
-    assert_eq!(
-        props.get("accent").and_then(|value| value.as_str()),
-        Some("#4ade80")
-    );
-    assert_eq!(
-        props.get("spinSeconds").and_then(|value| value.as_f64()),
-        Some(4.0)
-    );
-    assert_eq!(
-        props.get("presses").and_then(|value| value.as_u64()),
-        Some(0)
-    );
-    let wrapper_key = generated_node_key(element_node.id);
-    let export_key = format!("js:content:element-{}", element_node.id.0);
-    let index_of = |key: &str| {
-        all.iter()
-            .position(|candidate| candidate == key)
-            .unwrap_or_else(|| panic!("missing {key}: {all:?}"))
-    };
-    assert_eq!(
-        all.iter()
-            .filter(|key| key.starts_with("editor.node."))
-            .count(),
-        1,
-        "exactly one Element wrapper key: {all:?}"
-    );
-    assert!(index_of(CONTENT_KEY) < index_of("js:content:render"));
-    assert!(index_of("js:content:render") < index_of(&wrapper_key));
-    assert!(index_of(&wrapper_key) < index_of(&export_key));
-    assert!(index_of(&export_key) < index_of("proof.world"));
-
-    assert!(
-        !all.iter()
-            .any(|key| key == "proof.surface" || key == "proof.menu"),
-        "proof script must not render the retired surface/menu workaround: {all:?}"
-    );
-    assert!(!menu_keys_present(&rt), "host menu is absent until opened");
-    assert_eq!(
-        element(&rt, "proof.press").label.as_deref(),
-        Some("Press proof")
-    );
-    assert_eq!(element(&rt, "proof.press").role, "button");
-    assert_eq!(
-        element(&rt, "proof.label").text.as_deref(),
-        Some("Tool test \u{00b7} presses 0")
-    );
-    assert!(rt.state.content().is_some());
-
-    // Long hold over the proof press opens host editor menu elements, still no proof menu.
-    let mut clock = 0.0;
-    let press = element(&rt, "proof.press").rect;
-    let press_center = [press[0] + press[2] * 0.5, press[1] + press[3] * 0.5];
-    hold_pointer(&mut rt, &mut clock, press_center[0], press_center[1], 0.45);
-    rt.pointer_up(press_center[0], press_center[1]);
-    advance(&mut rt, &mut clock, 0.05);
-    assert!(menu_keys_present(&rt));
-    let all = keys(&rt);
-    assert!(
-        !all.iter()
-            .any(|key| key == "proof.surface" || key == "proof.menu")
-    );
-    assert_eq!(
-        element(&rt, "proof.label").text.as_deref(),
-        Some("Tool test \u{00b7} presses 0")
-    );
 }
 
 #[test]

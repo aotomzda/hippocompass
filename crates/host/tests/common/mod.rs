@@ -67,3 +67,22 @@ pub fn assert_rect_close(actual: [f32; 4], expected: [f32; 4], tolerance: f32) {
         );
     }
 }
+
+#[allow(dead_code)]
+pub const PROBE_CONTENT_SOURCE: &str = include_str!("../fixtures/probe_content.js");
+
+#[allow(dead_code)]
+pub const PROBE_MINIMAL_SOURCE: &str = include_str!("../fixtures/probe_minimal.js");
+
+#[allow(dead_code)]
+pub fn write_fixture_tool(tool_dir: &Path, source: &str) {
+    std::fs::create_dir_all(tool_dir).expect("create fixture tool dir");
+    std::fs::write(tool_dir.join("init.js"), source).expect("write fixture script");
+}
+
+#[allow(dead_code)]
+pub fn probe_config_text(label: &str, accent: &str, spin_seconds: f32) -> String {
+    format!(
+        "{{\"probe\":{{\"label\":\"{label}\",\"accent\":\"{accent}\",\"spinSeconds\":{spin_seconds}}}}}\n"
+    )
+}
