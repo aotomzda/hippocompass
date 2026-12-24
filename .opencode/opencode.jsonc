@@ -12,6 +12,10 @@
     "codemode": {
       "path": "references/codemode",
       "description": "Code Mode: executing JavaScript against lazy-loaded tools to cut context and compose multi-step tool flows (Anoma notes article)."
+    },
+    "godot": {
+      "repository": "https://github.com/godotengine/godot-docs",
+      "description": "Godot Engine documentation source: tutorials, class reference, and engine details."
     }
   }
 }
