@@ -3872,6 +3872,82 @@ fn node_vm_pending_timer_stays_frozen_without_catch_up_across_offscreen_wall_pau
     );
 }
 
+const ENTER_TIMER_SOURCE: &str = include_str!("fixtures/node_enter_timer.js");
+
+const ENTER_TIMER_CONTENT_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+let timer = null;
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  enter() {},
+  attach() {
+    const bg = nodes.list().nodes.find((node) => node.kind === "background");
+    if (!bg) return null;
+    timer = nodes.attachElement(bg.id, "render", {}, {
+      script: "node_enter_timer.js",
+      bounds: { x: -20, y: -20, width: 40, height: 40 },
+      pause: { mode: "full", timeoutMs: 0 },
+    });
+    return timer;
+  },
+};
+"##;
+
+#[test]
+fn node_vm_created_at_nonzero_host_time_does_not_fire_enter_timers_immediately() {
+    let temp = TempDir::new("node-enter-timer-nonzero-host");
+    let tool = temp.path().join("tool");
+    write_content_with_fixture(
+        &tool,
+        ENTER_TIMER_CONTENT_SCRIPT,
+        Some("node_enter_timer.js"),
+        Some(ENTER_TIMER_SOURCE),
+    );
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let mut rt = runtime(state);
+    let mut tx = rune::Tx::default();
+
+    // Advance host time well past zero while there are no Elements or node VMs.
+    let _ = poll(&mut rt.state, 5.0, &mut tx);
+    assert_eq!(log_count(&rt.state, "node-enter-timer-enter"), 0);
+
+    // Attach a scripted Element at host now 5.0: the node VM is created at a nonzero host
+    // time and schedules its 100 ms timeout/interval in enter().
+    let timer = NodeId(query_json(&rt.state, "attach").as_u64().expect("timer id"));
+    assert!(timer.0 > 0);
+    assert_eq!(log_count(&rt.state, "node-enter-timer-enter"), 1);
+    assert_eq!(log_count(&rt.state, "node-enter-timer-ready"), 1);
+    assert_eq!(log_count(&rt.state, "node-enter-timer-timeout"), 0);
+    assert_eq!(log_count(&rt.state, "node-enter-timer-tick:"), 0);
+
+    // The first tick is only 10 ms after VM creation: the 100 ms timers must not fire
+    // immediately (virtual time must stay VM-relative, not absolute host time).
+    let _ = poll(&mut rt.state, 5.01, &mut tx);
+    assert_eq!(
+        log_count(&rt.state, "node-enter-timer-timeout"),
+        0,
+        "100 ms timeout must not fire on the first tick after a nonzero-host-time creation"
+    );
+    assert_eq!(
+        log_count(&rt.state, "node-enter-timer-tick:"),
+        0,
+        "100 ms interval must not fire on the first tick after a nonzero-host-time creation"
+    );
+
+    // Still mid-interval: no timer fires.
+    let _ = poll(&mut rt.state, 5.06, &mut tx);
+    assert_eq!(log_count(&rt.state, "node-enter-timer-timeout"), 0);
+    assert_eq!(log_count(&rt.state, "node-enter-timer-tick:"), 0);
+
+    // After the full 100 ms interval both due timers fire once.
+    let _ = poll(&mut rt.state, 5.11, &mut tx);
+    assert_eq!(log_count(&rt.state, "node-enter-timer-timeout"), 1);
+    assert_eq!(log_count(&rt.state, "node-enter-timer-tick:"), 1);
+}
+
 const PAUSED_LIFECYCLE_SCRIPT: &str = r##"
 const ui = require("@rune/ui");
 const nodes = require("@app/nodes");

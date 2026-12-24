@@ -119,6 +119,9 @@ struct NodeVm {
     node: NodeId,
     script_path: String,
     script: Script,
+    /// Host time at VM creation; the origin that keeps `virtual_now` aligned with Rune's
+    /// per-VM scheduler clock (0 at VM creation).
+    clock_origin: f64,
     clock_offset: Cell<f64>,
     paused_at: Cell<Option<f64>>,
     vm_entered: Cell<bool>,
@@ -153,13 +156,14 @@ impl NodeVm {
         now - self.clock_offset.get()
     }
 
-    /// Re-anchor an awake, healthy VM with no pending timers/tasks to host time so Rune's
-    /// wall-time-derived scheduler clock cannot retain a paused wall duration when later
-    /// entries schedule new timers. Paused VMs and VMs with pending work keep their frozen
-    /// virtual-clock offset.
+    /// Re-anchor an awake, healthy VM with no pending timers/tasks to its creation-time host
+    /// origin so Rune's wall-time-derived scheduler clock cannot retain a paused wall duration
+    /// when later entries schedule new timers, while `virtual_now` stays on the VM-relative
+    /// timeline Rune's scheduler started at 0. Paused VMs and VMs with pending work keep their
+    /// frozen virtual-clock offset.
     fn reanchor_idle_clock(&self, paused: bool) {
         if !paused && self.healthy() && self.script.next_deadline().is_none() {
-            self.clock_offset.set(0.0);
+            self.clock_offset.set(self.clock_origin);
             self.paused_at.set(None);
         }
     }
@@ -1391,11 +1395,13 @@ impl NodeRuntime {
             ));
             self.logs.borrow_mut().push(message);
         }
+        let clock_origin = self.now.get();
         let vm = Rc::new(NodeVm {
             node: id,
             script_path: script_path.to_owned(),
             script,
-            clock_offset: Cell::new(self.now.get()),
+            clock_origin,
+            clock_offset: Cell::new(clock_origin),
             paused_at: Cell::new(None),
             vm_entered: Cell::new(false),
             vm_ready: Cell::new(false),
