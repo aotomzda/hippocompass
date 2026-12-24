@@ -213,9 +213,9 @@
     counter-reset: toc;
   }
   nav.toc li { margin: 0; counter-increment: toc; }
-  nav.toc a { text-decoration: none; color: var(--ink); font-weight: 600; font-size: 0.92rem; }
+  nav.toc a { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; text-decoration-color: var(--teal); color: var(--ink); font-weight: 600; font-size: 0.92rem; }
   nav.toc a::before { content: counter(toc) ". "; color: var(--teal); }
-  nav.toc a:hover { text-decoration: underline; color: var(--link); }
+  nav.toc a:hover { color: var(--link); text-decoration-color: currentColor; }
 
   section {
     background: var(--surface);
@@ -1430,10 +1430,10 @@
         <line x1="34" y1="180" x2="390" y2="180" stroke="var(--line-strong)" stroke-width="1" stroke-dasharray="4 4"/>
         <text class="small" x="220" y="102">center (400, 300)</text>
         <circle cx="212" cy="180" r="5" fill="var(--blue)"/>
-        <text class="small" x="220" y="198">camera center → center</text>
-        <circle cx="270" cy="132" r="7" fill="var(--purple)"/>
-        <text class="small" x="282" y="124">v = (520, 420)</text>
-        <path class="arrow muted" d="M 212 180 L 264 136"/>
+        <text class="small" x="220" y="170">camera center → center</text>
+        <circle cx="270" cy="222" r="7" fill="var(--purple)"/>
+        <text class="small" x="282" y="228">v = (520, 420)</text>
+        <path class="arrow muted" d="M 212 180 L 264 216"/>
 
         <rect class="soft" x="408" y="64" width="220" height="232"/>
         <text class="title" x="422" y="88">Math</text>
@@ -1582,9 +1582,9 @@
         <rect class="soft" x="226" y="156" width="180" height="100"/>
         <text class="title" x="240" y="182">Ok(None)</text>
         <text class="small" x="240" y="202">empty keyed surface</text>
-        <text class="small" x="240" y="220">still healthy for error</text>
-        <text class="small" x="240" y="236">classification; proof uses</text>
-        <text class="small" x="240" y="250">this for its empty root</text>
+        <text class="small" x="240" y="220">healthy for error status</text>
+        <text class="small" x="240" y="236">host-created when</text>
+        <text class="small" x="240" y="250">render returns none</text>
 
         <rect class="errbox" x="420" y="156" width="222" height="100"/>
         <text class="title" x="430" y="182">Err / missing render</text>
@@ -1605,7 +1605,7 @@
       <h3>How <code>render(view)</code> becomes a placed surface or an error card</h3>
       <p><span class="lead-in">What the VM does not do:</span> constructing a <code>ContentUnit</code> creates and starts the script VM, but does not automatically call user lifecycle exports. Attaching the <code>Content</code> node runs node enter then ready, which invoke the script's optional <code>enter</code> and <code>ready</code> when the VM is live. Rendering is separate: the host asks for the surface during a view build, after the node is attached.</p>
       <p><span class="lead-in">What <code>ContentUnit::view</code> checks first:</span> it settles any failed candidate boot (rolling it back before rendering), then looks at VM state. If the script has a recorded error, or no live VM is running, it returns Rune's built-in framework error card and records that the surface is an error. A missing <code>render</code> export is also an error-card case — it is not treated as an empty healthy surface. Otherwise the host resolves and caches the module's <code>render</code> function for the current VM id and calls <code>Script::render_fn</code> with the script version.</p>
-      <p><span class="lead-in">Three outcomes matter:</span> <code>Ok(Some(el))</code> gives a healthy world-space surface; <code>Ok(None)</code> gives an empty keyed surface that is still considered healthy for error classification; <code>Err(error)</code> produces a framework error card with <code>surface_error = true</code>. The host then wraps that child. A healthy wrapper receives the canonical layer transform; an error wrapper omits the camera transform so the card stays screen-space and fitted at any pan or zoom.</p>
+      <p><span class="lead-in">Three outcomes matter:</span> <code>Ok(Some(el))</code> gives a healthy world-space surface — the proof's empty healthy <code>@rune/ui</code> root takes this path — <code>Ok(None)</code> gives a host-created empty keyed surface that is still considered healthy for error classification, and <code>Err(error)</code> produces a framework error card with <code>surface_error = true</code>. The host then wraps that child. A healthy wrapper receives the canonical layer transform; an error wrapper omits the camera transform so the card stays screen-space and fitted at any pan or zoom.</p>
       <p><span class="lead-in">Why log output is not used to decide:</span> error-card placement is driven by the actual <code>render_fn</code> result and recorded surface status, never by looking for new log lines. Healthy content that merely logs an error (for example <code>console.error</code>) stays in world space. On memo-hit frames the status is refreshed, but the surface itself comes from the cache. The card's Reload button is a Rune framework affordance; the host reconciles card reloads through the same candidate commit/rollback accounting as source reloads.</p>
     </div>
   </div>
@@ -2010,7 +2010,7 @@
         <title id="menu-title">Hold-left host menu is opened by a stationary primary mouse hold and anchored in world space</title>
         <desc id="menu-desc">A stationary primary mouse hold of 350 milliseconds with 6 points slop opens a 190 by 84 point menu at the pointer world point while hold-menu is active. Its world rect stays fixed across pan and zoom; screen_layout scales padding and items with zoom. Fixed keys and labels belong to host UI.</desc>
         <rect class="soft" x="18" y="18" width="574" height="298"/>
-        <text class="title" x="34" y="44">160 × 90 pt world view</text>
+        <text class="title" x="34" y="44">World-anchored host menu (schematic)</text>
         <rect x="44" y="56" width="316" height="196" fill="var(--surface)" stroke="var(--line-strong)"/>
         <text class="small" x="56" y="76">viewport (screen-space view)</text>
         <rect class="warnbox" x="166" y="110" width="190" height="90" stroke-dasharray="6 5"/>
@@ -2206,7 +2206,7 @@ python3 scripts/dev/fast-content-check.py</code></pre>
       <h3>What this page is — and is not — claiming</h3>
       <p><span class="lead-in">This page explains the rendering pipeline that exists.</span> Every interaction it describes — the seven node kinds, host-driven tree operations, tree-order rendering, world-space content and element wrappers, screen-space background/grid/error-card/menu, native wheel and middle-button pan, optional wheel hooks, scripted tools, hot reload, generation transactions, config scanning, and Rune's retained pipeline — is implemented in the current host and covered by tests. The visual notes are explanations, not new design proposals.</p>
       <p><span class="lead-in">The host stays deliberately small.</span> It is a thin generic native host for a 2D world-space workspace. It does not ship node or tool catalogs, does not interpret generic config keys, does not expose arbitrary node mutation, serialization, or undo to scripts, and does not grant filesystem, network, process, or OpenCode capabilities in Milestones 1–2. Deferred ideas in the roadmap are not commitments and would require a new explicit approval before implementation.</p>
-      <p><span class="lead-in">Some current limits are intentional constraints.</span> There is one mounted content node and one <code>World</code> reference; open UI beyond the host hold-left menu is deferred; the input hook point currently supports only <code>wheel</code>; selection/focus are validated when set but not auto-pruned on general host node detach (content generation cleanup prunes missing refs). The proof's Element props are hot state only and are not durable across process restart. Elements themselves are never durable; after restart or reload the owning content reconstructs them through its ops.</p>
+      <p><span class="lead-in">Some current limits are intentional constraints.</span> There is one mounted content node and one <code>World</code> reference; open UI beyond the host hold-left menu is deferred; the input hook point currently supports only <code>wheel</code>; selection/focus are validated when set but not auto-pruned on general host node detach (content generation cleanup prunes missing refs). Element node state is never durable; the proof's <code>presses</code> value is carried only through in-memory hot state (<code>saveHotState</code>/<code>loadHotState</code>), while its <code>label</code>, <code>accent</code>, and <code>spinSeconds</code> are re-read from <code>config.json</code> on <code>enter()</code>. After restart or reload the owning content reconstructs its Elements through its ops.</p>
     </div>
   </div>
 
