@@ -20,7 +20,7 @@ const cardScene = {
   export: "renderCard",
   script: "card.js",
   pause(instance) {
-    return { mode: instance.backgroundLogic ? "render" : "full", timeoutMs: 0 };
+    return { mode: instance.initialBackgroundLogic ? "render" : "full", timeoutMs: 0 };
   },
   bounds(offsetY) {
     return { x: -170, y: offsetY - 48, width: 340, height: 164 };
