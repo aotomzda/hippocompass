@@ -34,6 +34,6 @@ The menu has fixed keys, roles, and labels: `editor.menu` (role `menu`, label `T
 
 ## Consequences
 
-- **Benefit:** one host-owned menu works over any content, has explicit passive/consuming press rules, and keeps held presses local; proof content no longer implements global menu gestures.
+- **Benefit:** one host-owned menu works over any content, has explicit passive/consuming press rules, and keeps held presses local; proof content does not implement global menu/gesture behavior.
 - **Cost / trade-off:** labels/items/geometry are fixed placeholders and not customizable; exact constant/feedback design rationale is unrecorded (open question in the [roadmap](../../../../docs/roadmap.md)); host owns additional UI/gesture tests.
 - **Evidence:** commits `2311af3`, `66ab2ea`, `d8e5001`, and `76f2ea4`; `crates/host/tests/tools.rs`.

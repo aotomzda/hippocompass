@@ -20,7 +20,7 @@ superseded_by: []
 
 ## Problem
 
-The workspace wheel pan/zoom policy has both a disk-loaded PsychoScript controller and a native Rust fallback implementing the same behavior. Two live implementations duplicate policy, persistence, and failure semantics and violate the single-authoritative-implementation rule.
+The pre-decision wheel pan/zoom path had both a disk-loaded PsychoScript controller and a native Rust fallback implementing the same behavior. Two live implementations duplicated policy, persistence, and failure semantics and violated the single-authoritative-implementation rule.
 
 ## Decision
 
