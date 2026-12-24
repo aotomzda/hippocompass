@@ -1,0 +1,13 @@
+# Docs instructions
+
+Applies to `docs/` and documentation Markdown edits.
+
+- Write current facts in present tense: how the repository behaves now, not plans or history.
+- Keep implemented behavior separate from deferred/roadmap items. Do not describe unimplemented features as current behavior.
+- Put rationale, rejected alternatives, and costs in decision notes under `.agents/notes/`; link them instead of copying rationale into docs.
+- Link, do not duplicate: `docs/architecture.md`, `docs/scripting.md`, `README.md`, and `docs/index.md` own their scopes; prefer relative links over repeating contract detail.
+- Update `docs/index.md` and all affected links when adding, moving, or removing docs.
+- Preserve historical artifacts without rewriting them: `docs/reports/wheel-zoom-fix-audit.html` and `scripts/archive/workspace-controller/{README.md,init.js}` are evidence/reference snapshots (archive is non-live) and stay byte-identical unless the task explicitly changes history policy. Completed milestone history lives in `docs/history.md`; changes are recorded in `docs/changelog.md`.
+- Do not reintroduce separate target-design status documents. Current behavior belongs in architecture/scripting, deferred/next items in `docs/roadmap.md`, and decisions in `.agents/notes/`.
+- For a non-trivial behavior/process decision, add or update the relevant note in `.agents/notes/` using the `agent-notes` skill format, status folders, and categories. There is no global note index; frontmatter `scope` is the index.
+- Before finishing docs edits, check relative links/anchors, code fences, trailing whitespace, and final newlines.

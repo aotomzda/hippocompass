@@ -1,0 +1,56 @@
+# Changelog
+
+Forward-going changelog for Hippocompass. Entries record landed changes; completed milestone detail lives in [History](history.md) and rationale/alternatives live in `.agents/notes/`. Existing entries below are backfilled from actual git commits and dates in this repository.
+
+## 2026-12-24
+
+- **Repository knowledge structure migration** (docs/knowledge only): concise root `AGENTS.md`, `docs/AGENTS.md` current-fact rules, folded/removed target-design docs, trimmed README/promotion/roadmap, completed checklists moved to [History](history.md), forward [Changelog](changelog.md) created, and implemented decision notes added under `.agents/notes/implemented/` including [knowledge structure](../.agents/notes/implemented/process/2026-12-24-knowledge-structure.md).
+
+## Backfilled history (from git commits)
+
+### 2026-12-23
+
+- `2311af3` — tools: add host input/tool layer, native tools, and hold-left menu
+- `66ab2ea` — tools: keep menu presses local and arm hold-menu only while active
+- `37ab60b` — 2B: add scripted node/tool capabilities and controller event dispatch
+- `3f6ca00` — 2B: add generation transactions for reload safety
+- `c824537` — docs: update project documentation for Milestone 2
+- `aa23b0a` — docs: fix M2 documentation review findings
+
+### 2026-12-22
+
+- `a6b9ff7` — Build minimal Rune host shell with camera, background, and grid
+- `b762b0f` — Fix wheel modifier classification and coalesce camera persistence
+- `2b425e2` — Add mounted proof content, hot reload, config, and lifecycle
+- `0407118` — Fix error card placement, idle config wake, and reload lifecycle
+- `f314973` — Use render_fn status for error cards and reconcile reloads first
+- `c5e7410` — Document M1 thin Rune host architecture and contracts
+- `17b63af` — Clarify silent fallback for missing view state
+- `78b3033` — Add per-user dev desktop launcher and installer
+- `6144258` — Fix dev launcher Exec escaping and proof-default docs
+- `a725603` — Refactor viewport and camera boundaries
+- `63acf9f` — Add default invisible workspace controller for wheel input
+- `66861e3` — Fix workspace wheel fallback double application
+- `80bec97` — Use symmetric exponential wheel zoom factor
+- `8e9d822` — Add trace-driven wheel zoom fix audit report
+- `67fd14a` — Correct audit report for background Cargo jobs and test failure
+- `086f45e` — Clarify audit report trace reconciliation and rounding
+- `319c279` — docs: add implementation promotion model and trim workflow duplication
+- `6420458` — scripts: add isolated fast content check harness
+- `55bccc0` — host: load workspace controller from disk with live reload
+- `dc5adb1` — scripts: add controller fast checks and document disk controller reload
+- `2d81cd4` — Promote native wheel policy and retire workspace controller
+- `65a68be` — host: add direct input hooks before native wheel default
+- `5c42e03` — host: fix hook id ownership on failed reload and extend wheel envelope
+- `c15f753` — docs+harness: update fast checks and docs for native wheel and input hooks
+- `8176fbf` — host: pan only on middle mouse button drag
+- `4503784` — docs+harness: cover native middle-button pan drag
+- `d8e5001` — proof: add workspace left-button hold placeholder menu
+- `76f2ea4` — proof: center hold surface, preserve button click slop, clear stale suppression
+- `e8dd1fd` — docs: add RootScene/node tree and input/tool target design
+- `bba5487` — docs: trim trailing blank line in design index
+- `027b997` — scene: add RootScene node tree and content node migration
+
+### 2026-12-21
+
+- `ed5cec6` — Initial commit

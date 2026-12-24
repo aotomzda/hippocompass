@@ -1,19 +1,27 @@
 # Documentation
 
-Documentation for the thin Rune host experiment on `exp/thin-host`, covering Milestone 1 and the implemented Milestone 2 subset.
+Documentation map for the thin Rune host experiment on `exp/thin-host` (Milestones 1–2 implemented). Current behavior is described in present tense; completed milestone history and forward changes are kept separate.
 
-- [README](../README.md): quick start, commands, default `RootScene`/empty workspace, native wheel default, optional direct input hooks, hold-left host menu, content hot reload, config/state behavior, fast checks.
-- [AGENTS.md](../AGENTS.md): repo-specific agent guide, repository map, hard boundaries, and project-specific rules/pointers.
-- [Architecture](architecture.md): native host structure, `RootScene`/node tree/lifecycle, tree-order rendering, id-only `World`, empty-workspace invariant, host input/tool layer and session, hold-left menu, native default wheel policy, optional direct input hooks, camera, grid/background, content node/error cards/reload generation transactions, persistence.
-- [Scripting](scripting.md): host/script boundary, native wheel/tool precedence, direct input hooks contract/reload/errors/sandbox, proof contract, implemented node/content lifecycle subset, hot state rules, `@app/nodes`/`@app/tools` and scripted tool contracts, reload generation transactions, `@app/config`/`@app/camera` APIs (`@app/input` retired), error behavior, limits.
-- [Roadmap](roadmap.md): M1 and M2 done checklists and explicitly deferred/next ideas (including node/tool catalogs, 3D, arbitrary script node mutation, tool UI/custom menus, and input hook points beyond wheel).
-- [Promotion model](promotion.md): project design/process model for PsychoScript as the default live tier and deliberate promotion to native Rust (one active implementation, retire/archive, proof expectations); **applied to the workspace wheel policy on 2026-12-22** — the native default is authoritative, the retired controller is archived non-live under `scripts/archive/workspace-controller/`, and no duplicate fallback remains.
+## Current facts and guides
 
-## Design documents: implemented M2 subset and remaining target
+- [README](../README.md): quick start, commands, proof content, hot reload, input hooks, config/state, desktop launcher, headless verification, and fast checks.
+- [AGENTS.md](../AGENTS.md): concise always-on agent rules, scope/approval baseline, knowledge model, invariants, commands, and links.
+- [docs/AGENTS.md](AGENTS.md): docs current-fact editing rules.
+- [Architecture](architecture.md): implemented host structure, ownership boundaries, `RootScene`/nodes/lifecycle/tree-order rendering, empty-workspace invariant, tool layer/menu, native wheel/hooks, camera/grid, content node/error cards/reload transactions, persistence.
+- [Scripting](scripting.md): host/script boundary, native wheel default, input/tool dispatch, direct hooks contract, proof contract, `@app/nodes`/`@app/tools`/`@app/config`/`@app/camera` (retired `@app/input`), lifecycle subset, hot state, reload generation transactions, errors/limits.
+- [Roadmap](roadmap.md): current status, explicitly deferred/next ideas, and unrecorded-rationale open questions.
+- [Promotion process](promotion.md): current implementation tier/promotion process and applied native wheel policy status.
 
-Design documents describe the direction and separate **Implemented M2** current behavior from **Remaining target / deferred** parts that are not implemented. See [Design documents](design/index.md) for the status legend, scope, and implementation status:
+## History and changes
 
-- [Scene and nodes](design/scene-and-nodes.md): implemented M2 `RootScene`, default native nodes, generic node tree/envelope/lifecycle, content node migration, narrow controller commands, tree-order rendering; remaining target/deferrals.
-- [Input and tools](design/input-and-tools.md): implemented M2 host-owned tool layer, session state, precedence, scripted tools, hold-left host menu, and removed proof workaround; remaining target/deferrals.
+- [History](history.md): completed Milestone 1 and Milestone 2 checklists plus the historical target-design and increment record.
+- [Changelog](changelog.md): forward-going changelog with existing history backfilled from real git commits and dates.
 
-The implementation docs above and the **Implemented M2** sections of the design documents describe current host behavior; anything marked **Remaining target / deferred** is not implemented and is not promised.
+## Evidence and historical artifacts
+
+- [Wheel zoom fix audit](reports/wheel-zoom-fix-audit.html): historical trace-driven audit evidence for the symmetric exponential wheel zoom fix.
+- [Archived workspace controller](../scripts/archive/workspace-controller/README.md): archived/non-live provenance and retirement record (never loaded by the host).
+
+## Decision notes
+
+Decisions live under `.agents/notes/` by status (`proposed/`, `implemented/`, `rejected/`, `archived/`) and category (`feature`, `bug-fix`, `simplification`, `architecture`, `process`, `testing`). There is no global note index; frontmatter `scope` and topic are the retrieval index. Use the `agent-notes` skill and see [AGENTS.md](../AGENTS.md) for conventions. Implemented notes capture rationale, alternatives, and costs; this `docs/` tree holds current facts and pointers. See [docs/AGENTS.md](AGENTS.md).

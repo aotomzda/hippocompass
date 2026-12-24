@@ -9,19 +9,21 @@
 - A tool directory's entry is `init.js` (with Rune's `init.ts`, `init.tsx`, `init.jsx` fallbacks). The host loads a source snapshot recursively from the directory: `.js`, `.jsx`, `.ts`, `.tsx` (excluding `.d.ts`), and `.json` files. Local `require` of snapshot modules/JSON works. Keep live config files outside the tool directory so config edits do not also change the script source snapshot. Hook units use the same recursive snapshot rules under their unit directory, and `hook.json` is part of that snapshot; keep live config files outside hook unit directories too.
 - Scripts get Rune's built-in UI/timer/console environment and only the host-provided modules currently registered. Mounted content units get `@app/camera` and `@app/config`, plus content-only `@app/nodes` and `@app/tools`; they never receive raw global viewport input. Hook units get only `@app/camera` and `@app/config`, with UI nodes disabled (`with_ui(false)`), and never get `@app/nodes`/`@app/tools`; `@app/input` is retired and never registered. No filesystem, network, process, or OpenCode host capability is granted in Milestones 1–2.
 
-Script-owned behavior uses PsychoScript as the default live implementation tier; deliberate promotion to native Rust and retirement of the replaced script are described in [promotion.md](promotion.md). That model has been **applied to the workspace wheel policy** (2026-12-22): the native default is the single authoritative implementation, the retired controller is archived non-live at `scripts/archive/workspace-controller/` (never loaded, mounted, embedded, polled, watched, or used as a fallback), and no duplicate live implementation or native fallback remains. Optional direct input hooks are explicit opt-in extensions, not a duplicate default policy.
+Script-owned behavior uses PsychoScript as the default live implementation tier; deliberate promotion to native Rust and retirement of the replaced script are described in [promotion.md](promotion.md). That model has been **applied to the workspace wheel policy** (2026-12-22): the native default is the single authoritative implementation, the retired controller is archived non-live at `scripts/archive/workspace-controller/` (never loaded, mounted, embedded, polled, watched, or used as a fallback), and no duplicate live implementation or native fallback remains. Optional direct input hooks are explicit opt-in extensions, not a duplicate default policy. Rationale/evidence: [PsychoScript default live tier](../.agents/notes/implemented/process/2026-12-22-psychoscript-default-live-tier.md) and [native wheel policy promotion](../.agents/notes/implemented/architecture/2026-12-22-native-wheel-policy-promotion.md).
 
 ## Native wheel default
 
 Wheel policy is native Rust in `crates/host/src/input.rs`:
 
 - `WHEEL_ZOOM_POINTS_PER_UNIT = 200`, `WHEEL_ZOOM_FACTOR_MIN = 0.05`, `WHEEL_ZOOM_FACTOR_MAX = 20.0`.
-- `wheel_zoom_factor(dy)`: `exp(dy / 200)` clamped to `0.05..20`; non-finite or zero deltas produce `1.0` (no change). The symmetric exponential mapping makes equal opposite deltas reciprocal, so repeated scroll up/down cancels instead of drifting.
+- `wheel_zoom_factor(dy)`: `exp(dy / 200)` clamped to `0.05..20`; non-finite or zero deltas produce `1.0` (no change). The symmetric exponential mapping makes equal opposite deltas reciprocal, so repeated scroll up/down cancels instead of drifting. See [symmetric exponential wheel zoom](../.agents/notes/implemented/bug-fix/2026-12-22-symmetric-exponential-wheel-zoom.md).
 - `apply_wheel_default(camera, event)`: ignore `cancelled` and zero-delta events; sanitize non-finite numbers to zero; pan via `camera.pan_by_screen_delta(dx, dy)` for touch/precise scroll, Shift/Alt held, or horizontal-dominant deltas (`|dx| > |dy|`); otherwise zoom at the cursor via `camera.zoom_at_screen([x, y], factor)`, skipping `factor == 1`. Positive `dy` zooms in and negative zooms out; Ctrl/Cmd plain vertical wheel follows the same zoom branch. The camera service still clamps zoom to `0.1..=8.0` and owns anchor/state/persistence.
 - `view::on_wheel` calls `State::handle_wheel`. Active scripted tools run first in registration order under `camera.with_continuous_input`; if no scripted tool consumes, the `navigation` tool runs either `InputPipeline::dispatch_wheel` (`navigation` active: active direct hooks first, then `apply_wheel_default` once when no hook consumes) or `InputPipeline::dispatch_wheel_hooks_only` (`navigation` inactive: hooks run, no native fallback), all inside `camera.with_continuous_input`. `State::handle_wheel` requests redraw on change and calls `camera.flush()` on `GesturePhase::Ended`.
 - No script VM, source directory, disk load, controller lifecycle, or duplicate fallback is involved in the native default.
 
 ## Native input gestures and host tool layer
+
+Rationale/evidence: [host tool layer precedence](../.agents/notes/implemented/architecture/2026-12-23-host-tool-layer-precedence.md), [middle-button-only pan](../.agents/notes/implemented/architecture/2026-12-22-middle-button-only-pan.md), and [host hold-left menu](../.agents/notes/implemented/feature/2026-12-23-host-hold-left-menu.md).
 
 - `ToolLayer` (`crates/host/src/tools.rs`) is a host-owned controller above the scene/viewport. It is **not** a scene node and is independent of node lifecycle. Built-in native tools `navigation`, `middle-pan`, and `hold-menu` are active by default; session `active_tool` defaults to `Some(navigation)`. There is no tool catalog.
 - Middle-button hold-drag pans the camera through `middle-pan`: the viewport opts into `PointerButton::Middle`; the drag handler requires `tx.button() == PointerButton::Middle`, `!drag.touch()`, and `drag.pointer_kind() == PointerKind::Mouse`. Press captures the start center in `EditorSession::capture` (`CaptureKind::Pan`); movement pans; release ends the drag, releases capture, and flushes pending view persistence. Middle click without movement is a no-op; Rune holds pointer capture across leave/cancel, and cancel/Escape restores and persists the start center. Move/Up route to the captured pan even if the tool is deactivated. Primary drags are reserved for content/interaction; right/secondary and other mouse buttons, and touch/stylus/pen drags, do not pan natively.
@@ -30,6 +32,8 @@ Wheel policy is native Rust in `crates/host/src/input.rs`:
 - Scripted tools are registered through content-only `@app/tools`; their point dispatch is described under [Node and tool capabilities](#node-and-tool-capabilities-content-only). Scripted long-press dispatch exists only while native `hold-menu` is active.
 
 ## Direct input hooks
+
+Rationale/evidence: [direct input hooks optional extension](../.agents/notes/implemented/architecture/2026-12-22-direct-input-hooks-optional-extension.md).
 
 ### Root, units, and manifest
 
@@ -119,7 +123,7 @@ Lifecycle and hot state in the proof:
 
 ## Node and tool capabilities (content only)
 
-Mounted content VMs additionally receive `@app/nodes` and `@app/tools` (`crates/host/src/editor_api.rs`). Input hook VMs never receive these modules; `@app/input` remains retired. Capabilities return plain JSON/Data and never raw handles.
+Mounted content VMs additionally receive `@app/nodes` and `@app/tools` (`crates/host/src/editor_api.rs`). Input hook VMs never receive these modules; `@app/input` remains retired. Capabilities return plain JSON/Data and never raw handles. Rationale/evidence: [content-only node/tool capabilities](../.agents/notes/implemented/architecture/2026-12-23-content-only-node-tool-capabilities.md).
 
 ### `@app/nodes`
 
@@ -155,7 +159,7 @@ Module name: `@app/tools`.
 
 ## Reload generation transactions
 
-`ContentRuntime` (`crates/host/src/content_runtime.rs`) tracks per-VM boot generations and candidate-boot transactions for a mounted content unit.
+`ContentRuntime` (`crates/host/src/content_runtime.rs`) tracks per-VM boot generations and candidate-boot transactions for a mounted content unit. Rationale/evidence: [reload generation transactions](../.agents/notes/implemented/architecture/2026-12-23-reload-generation-transactions.md).
 
 - **Begin boot:** each VM boot's `ScriptOptions::setup` allocates a monotonic generation, captures baselines for the camera pose + pending-persist flag, editor session, and `Background`/`Grid` node state, and opens a candidate camera scope. Capability closures capture the generation and tag created controllers/tools. An earlier uncommitted candidate is rolled back first.
 - **Candidate reads:** `@app/nodes.root/get/list` hides old-generation content-owned controllers from nodes and parent children; `@app/tools.session()` hides old-generation scripted tools, falls back a hidden active tool to navigation when visible, clears hidden captures, and filters stale selected/focused refs; `selectNode`/`focusNode` and controller `removeController`/`command` reject hidden old-generation controllers. Top-level candidate code therefore sees a coherent new-generation view, including same-name tool registration and controller reads before old cleanup.
