@@ -185,7 +185,6 @@
     color: var(--navy);
     line-height: 1.3;
   }
-  h4 { font-size: 0.98rem; margin: 18px 0 8px; color: var(--navy); }
   .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
   .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
   .card {
@@ -194,7 +193,7 @@
     border-radius: 12px;
     padding: 15px 17px;
   }
-  .card h4 { margin-top: 0; }
+  .card h3 { font-size: 0.98rem; margin: 0 0 8px; line-height: 1.3; }
   .card p:last-child, .card ul:last-child { margin-bottom: 0; }
   .card.host { border-top: 3px solid var(--teal); }
   .card.rune { border-top: 3px solid var(--blue); }
@@ -275,14 +274,14 @@
     font-weight: 700;
     font-size: 0.9rem;
   }
-  .step h4 { margin: 1px 0 4px; }
+  .step h3 { margin: 1px 0 4px; font-size: 0.98rem; line-height: 1.3; }
   .step p { margin: 0; font-size: 0.93rem; }
   .step .detail { color: var(--muted); font-size: 0.86rem; margin-top: 5px; }
 
   /* Nested view tree */
   .tree-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin: 14px 0 16px; }
   .tree-card { background: var(--surface-alt); border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
-  .tree-card h4 { margin: 0 0 4px; }
+  .tree-card h3 { margin: 0 0 4px; font-size: 1rem; line-height: 1.3; }
   .tree-card .hint { font-size: 0.84rem; color: var(--muted); margin: 0 0 10px; }
   .node {
     border: 1.5px solid var(--line-strong);
@@ -446,7 +445,7 @@
   <div class="grid-3">
     <div class="card host">
       <span class="pill">Native host · Rust</span>
-      <h4>Owns workspace state and policy</h4>
+      <h3>Owns workspace state and policy</h3>
       <ul>
         <li><code>Viewport</code> runtime surface size only</li>
         <li>Camera pose and <code>CameraHandle</code> service with the canonical <code>ViewTransform</code></li>
@@ -458,7 +457,7 @@
     </div>
     <div class="card rune">
       <span class="pill blue">Rune · retained UI runtime</span>
-      <h4>Owns elements, layout, paint, and presentation</h4>
+      <h3>Owns elements, layout, paint, and presentation</h3>
       <ul>
         <li>Element builders (<code>El</code>) and the retained node tree</li>
         <li>Text shaping/measurement and layout (<code>rune-layout</code>)</li>
@@ -474,7 +473,7 @@
     </div>
     <div class="card script">
       <span class="pill purple">Script VMs · opt-in</span>
-      <h4>Own content behavior and narrow commands</h4>
+      <h3>Own content behavior and narrow commands</h3>
       <ul>
         <li><strong>Mounted content VM</strong> (one <code>Content</code> node): <code>@rune/ui</code>, <code>@app/camera</code>, <code>@app/config</code>, plus content-only <code>@app/nodes</code> and <code>@app/tools</code></li>
         <li><strong>Input hook VMs</strong> (optional <code>Paths.hooks</code> root): invisible UI (<code>with_ui(false)</code>), only <code>@app/camera</code> and <code>@app/config</code>, wheel-only <code>handleInput(event)</code></li>
@@ -637,14 +636,14 @@
     <div class="step">
       <div class="num">1</div>
       <div>
-        <h4>Rune invokes the host view callback</h4>
+        <h3>Rune invokes the host view callback</h3>
         <p><code>view::view(state, cx)</code> runs when Rune needs a new view commit (state/input/config/scene/viewport change). The callback does not iterate a fixed layer list; it asks the scene for renderable nodes.</p>
       </div>
     </div>
     <div class="step">
       <div class="num">2</div>
       <div>
-        <h4>Sync runtime viewport size and canonical transform</h4>
+        <h3>Sync runtime viewport size and canonical transform</h3>
         <p><code>state.viewport.set_size(window_width, window_height)</code> records the surface size in logical points. Then <code>state.camera.view_transform()</code> captures the immutable <code>ViewTransform</code> from that viewport and the current camera center/zoom.</p>
         <p class="detail">The viewport is runtime-only and never persisted; resizing changes surface geometry and element sizes, never camera pose.</p>
       </div>
@@ -652,7 +651,7 @@
     <div class="step">
       <div class="num">3</div>
       <div>
-        <h4>Flatten the scene in pre-order tree order</h4>
+        <h3>Flatten the scene in pre-order tree order</h3>
         <p><code>state.root_scene.render_nodes()</code> walks the whole tree pre-order (parents before children, siblings in order) and returns render records for <code>Background</code>, <code>Grid</code>, <code>Content</code>, and <code>Element</code>. <code>RootScene</code>, <code>Camera</code>, and <code>Controller</code> produce no element.</p>
         <p class="detail">A hidden <code>Grid</code> node (<code>visible == false</code>) still exists in the tree but is skipped by the view, so it emits no element. Reordering, attaching, or reparenting changes render order on the next view build.</p>
       </div>
@@ -660,14 +659,14 @@
     <div class="step">
       <div class="num">4</div>
       <div>
-        <h4>Build the root viewport element</h4>
+        <h3>Build the root viewport element</h3>
         <p>The host emits <code>editor.viewport</code> (a clipped full-window Rune column) with the full surface size, rounded clip, middle-button pointer opt-in, and the viewport input handlers: <code>on_wheel</code>, <code>on_magnify</code>, <code>on_drag</code>, <code>on_any_press</code>. Long-press arming is attached only while the native <code>hold-menu</code> tool is active (350 ms delay, 6 pt mouse-only click slop).</p>
       </div>
     </div>
     <div class="step">
       <div class="num">5</div>
       <div>
-        <h4>Append one host element per renderable node, in order</h4>
+        <h3>Append one host element per renderable node, in order</h3>
         <p>Each render node becomes a viewport child using its stable node key: background fill, grid canvas, content wrapper with its cached surface or screen-space error card, or element wrapper with the owning content's memoized export result. The children order is the scene's pre-order order.</p>
         <p class="detail">Content previews: if an <code>Element</code> appears before its owning <code>Content</code> in tree order, the host computes the content surface preview first so the element sees the same-frame error state, then emits the content surface at the <code>Content</code> node's own position.</p>
       </div>
@@ -675,14 +674,14 @@
     <div class="step">
       <div class="num">6</div>
       <div>
-        <h4>Append the host menu overlay when open</h4>
+        <h3>Append the host menu overlay when open</h3>
         <p>After every scene node child, <code>menu_view</code> emits <code>editor.menu</code> topmost when the tool layer says the hold-left menu is open. The menu is host editor UI, not a scene node; its world-space rect is mapped through the current transform into screen space.</p>
       </div>
     </div>
     <div class="step">
       <div class="num">7</div>
       <div>
-        <h4>Flush coalesced camera persistence and return the view</h4>
+        <h3>Flush coalesced camera persistence and return the view</h3>
         <p><code>state.camera.flush_frame()</code> writes pending continuous-input camera state at most once per view build. It is skipped during an active middle-button pan drag; pan drag Up flushes instead. The returned Rune <code>El</code> tree then goes through Rune's commit, layout, paint, and presentation pipeline.</p>
       </div>
     </div>
@@ -691,7 +690,7 @@
   <h3>Emitted view tree</h3>
   <div class="tree-grid">
     <div class="tree-card">
-      <h4>Empty workspace (default)</h4>
+      <h3>Empty workspace (default)</h3>
       <p class="hint">No tool, no hooks root: no content VM exists, the host menu is closed, and the view is exactly three keyed elements.</p>
       <div class="node viewport">editor.viewport
         <span class="role">clipped full-window viewport · input target</span>
@@ -702,7 +701,7 @@
       </div>
     </div>
     <div class="tree-card">
-      <h4>Mounted content + an Element</h4>
+      <h3>Mounted content + an Element</h3>
       <p class="hint">Illustrative order. Actual child order follows the <code>RootScene</code> pre-order walk, not a hardcoded layer stack.</p>
       <div class="node viewport">editor.viewport
         <span class="role">clipped full-window viewport · input target</span>
@@ -836,7 +835,7 @@
 
   <div class="grid-2">
     <div class="card plain">
-      <h4>Tree shape and ownership</h4>
+      <h3>Tree shape and ownership</h3>
       <ul>
         <li><strong>Root:</strong> node id <code>1</code>, key <code>editor.root</code>.</li>
         <li><strong>Default children:</strong> <code>Camera</code> (<code>editor.camera</code>), <code>Background</code> (<code>editor.background</code>), <code>Grid</code> (<code>editor.grid</code>).</li>
@@ -848,7 +847,7 @@
       </ul>
     </div>
     <div class="card plain">
-      <h4>Node envelope, snapshots, revisions</h4>
+      <h3>Node envelope, snapshots, revisions</h3>
       <ul>
         <li><strong>Kinds (seven):</strong> <code>RootScene</code>, <code>Camera</code>, <code>Background</code>, <code>Grid</code>, <code>Content</code>, <code>Controller</code>, <code>Element</code>. No node catalog.</li>
         <li><strong>Envelope:</strong> monotonic never-reused <code>NodeId</code>, kind, stable key, parent, ordered children, optional finite non-negative world bounds rect, lifecycle flags (<code>entered</code>/<code>ready</code>), kind state.</li>
@@ -888,28 +887,28 @@
     <div class="step">
       <div class="num">→</div>
       <div>
-        <h4>Enter: pre-order (parent before children)</h4>
+        <h3>Enter: pre-order (parent before children)</h3>
         <p>Node enter invokes content node <code>enter</code> lifecycle if relevant. Attaching under an already-ready parent enters/readies only the new subtree. Reparent to a different parent exits the moved subtree bottom-up, then enters/readies it under the new parent.</p>
       </div>
     </div>
     <div class="step">
       <div class="num">↗</div>
       <div>
-        <h4>Ready: bottom-up once per mount</h4>
+        <h3>Ready: bottom-up once per mount</h3>
         <p><code>ready</code> fires once after all descendants are entered. Reordering is lifecycle-free. Script optional <code>enter</code>/<code>ready</code> exports run from node lifecycle on mount (not automatically in <code>ContentUnit::load</code>).</p>
       </div>
     </div>
     <div class="step">
       <div class="num">↻</div>
       <div>
-        <h4>Poll: per-frame pre-order</h4>
+        <h3>Poll: per-frame pre-order</h3>
         <p><code>Content</code> nodes advance due script tasks/timers and reconcile error-card reloads; <code>Controller</code> and <code>Element</code> nodes queue <code>poll</code> events; native nodes are no-ops. Idle unchanged polls never enter a content/hook VM.</p>
       </div>
     </div>
     <div class="step">
       <div class="num">←</div>
       <div>
-        <h4>Exit: bottom-up on detach/unmount/shutdown</h4>
+        <h3>Exit: bottom-up on detach/unmount/shutdown</h3>
         <p>Node exit is bottom-up. Content optional <code>exit</code> runs once on explicit unmount, shutdown, content replacement, detach, or drop; it is never called on reload. Unmount removes owned controllers/elements and tools, prunes selection/focus refs, and settles any pending candidate scope.</p>
       </div>
     </div>
@@ -940,11 +939,11 @@
 
   <div class="grid-2">
     <div class="card host">
-      <h4>Viewport (runtime geometry only)</h4>
+      <h3>Viewport (runtime geometry only)</h3>
       <p><code>Rc&lt;Viewport&gt;</code> stores only the current surface width/height in logical points. <code>(0, 0)</code> is the viewport top-left; <code>(width, height)</code> is the bottom-right. It owns no content, nodes, camera pose, or persisted state; non-finite/non-positive extents sanitize to <code>0</code>.</p>
     </div>
     <div class="card host">
-      <h4>Camera pose and service</h4>
+      <h3>Camera pose and service</h3>
       <p><code>Camera</code> is low-level pose only: world center <code>(centerX, centerY)</code> and <code>zoom</code> clamped to <code>0.1..=8.0</code> (default center <code>(0, 0)</code>, zoom <code>1.0</code>). <code>CameraHandle</code> is the service/controller: shares the viewport, exposes the canonical <code>ViewTransform</code>, runs editor policy commands, persistence, continuous-input scopes, candidate boot scopes, and middle-button drag state.</p>
     </div>
   </div>
@@ -973,7 +972,7 @@
     <div class="formula">
       <div class="name">Visible world rect</div>
       <div class="expr">inverse_map(−padding, viewport + padding)</div>
-      <div class="note">Derived through the canonical inverse; non-finite/negative padding is treated as 0. Used by grid, hooks context, and camera fitting.</div>
+      <div class="note">Derived through the canonical inverse; non-finite/negative padding is treated as 0. Used by grid generation, hook visible-world context, <code>@app/camera</code> <code>visibleWorld</code>, and hold-menu placement/clamp.</div>
     </div>
     <div class="formula">
       <div class="name">WorldSpace convention</div>
@@ -1083,28 +1082,28 @@
 
 <section id="scripts">
   <h2>5. Script rendering, memoization, and reload safety</h2>
-  <p class="section-sub">Mounted content has one optional entry export <code>render(view)</code>. Generic <code>Element</code> nodes render by calling an owning content export <code>export(view, props)</code>. Both go through Rune's memoized <code>Script::render_fn</code> path; the host decides workspace placement and error-card policy from actual script/render status.</p>
+  <p class="section-sub">Mounted content renders through the entry export <code>render(view)</code>; a missing <code>render</code> export is a framework error-card case, not an empty healthy surface. Generic <code>Element</code> nodes render by calling an owning content export <code>export(view, props)</code>. Both go through Rune's memoized <code>Script::render_fn</code> path; the host decides workspace placement and error-card policy from actual script/render status.</p>
 
   <h3>Content surface: <code>render(view)</code></h3>
   <div class="flow">
     <div class="step">
       <div class="num">1</div>
       <div>
-        <h4>Content node and VM</h4>
+        <h3>Content node and VM</h3>
         <p>The content VM is constructed without auto-running <code>enter</code>/<code>ready</code>. Attaching the <code>Content</code> node runs node enter/ready, which invokes optional script <code>enter</code>/<code>ready</code> when the VM is live. On compile/start failure the node still attaches in error-card state with <code>script_live = false</code>; a later fixed source reload can recover.</p>
       </div>
     </div>
     <div class="step">
       <div class="num">2</div>
       <div>
-        <h4><code>ContentUnit::view(cx)</code> settles failed candidates and checks error state</h4>
+        <h3><code>ContentUnit::view(cx)</code> settles failed candidates and checks error state</h3>
         <p>If a pending candidate boot failed, it is rolled back before rendering. A recorded script error or a non-running VM returns Rune's built-in error card; the host records <code>surface_error = true</code>. Otherwise the host resolves and caches the module's <code>render</code> function for the current VM id.</p>
       </div>
     </div>
     <div class="step">
       <div class="num">3</div>
       <div>
-        <h4>Call <code>Script::render_fn("render", script_version, dark, fn, [])</code></h4>
+        <h3>Call <code>Script::render_fn("render", script_version, dark, fn, [])</code></h3>
         <p>The result is memoized by Rune for the script version. <code>Ok(Some(el))</code> is the healthy world-space surface; <code>Ok(None)</code> yields an empty keyed surface; <code>Err(error)</code> becomes a framework error card with <code>surface_error = true</code>.</p>
         <p class="detail">Error classification comes from the actual <code>render_fn</code> result, never a log-delta heuristic: healthy content that merely logs errors (for example <code>console.error</code>) stays world-space. Memo-hit frames still record the current error status.</p>
       </div>
@@ -1112,7 +1111,7 @@
     <div class="step">
       <div class="num">4</div>
       <div>
-        <h4>Host wrapper chooses world-space or screen-space</h4>
+        <h3>Host wrapper chooses world-space or screen-space</h3>
         <p>If the surface status is error, the wrapper omits the camera transform so the error card renders in screen space and fits at any pan/zoom. On a healthy surface, the wrapper receives the canonical layer transform and emits the cached surface as its child. The error card's Reload button is a Rune framework surface; the host reconciles its reload through the same candidate commit/rollback accounting.</p>
       </div>
     </div>
@@ -1127,21 +1126,21 @@
     <div class="step">
       <div class="num">1</div>
       <div>
-        <h4>Resolve owner and export</h4>
+        <h3>Resolve owner and export</h3>
         <p>For each <code>Element</code> render node, <code>scene.rs</code> resolves the owning <code>Content</code> node and its VM handle from <code>ownerContent</code>; the host never inspects the element's Rune <code>El</code>. <code>ContentUnit::render_element</code> checks pending reload / error-card / no-live-VM phases and resolves the export function from the owning content's module, caching it per VM/export name.</p>
       </div>
     </div>
     <div class="step">
       <div class="num">2</div>
       <div>
-        <h4>Memo identity per node</h4>
+        <h3>Memo identity per node</h3>
         <p>The memo id is <code>element-&lt;nodeId&gt;</code>. Its version combines VM id, script version, and the element node's state version. Changing <code>export</code> or <code>props</code> via <code>setElement</code> bumps the state version and invalidates the node memo. Props are passed as JSON/Data to the export.</p>
       </div>
     </div>
     <div class="step">
       <div class="num">3</div>
       <div>
-        <h4>Success or fail-closed empty wrapper</h4>
+        <h3>Success or fail-closed empty wrapper</h3>
         <p><code>Ok(Some(el))</code> is emitted as the wrapper child. Missing owner, error-card/reloading content, missing export, non-element result, or a failing throw logs a bounded diagnostic (deduplicated per node/state) and renders an empty world-space wrapper. There is no element error card, and the host does not panic.</p>
       </div>
     </div>
@@ -1246,11 +1245,11 @@
 
   <div class="grid-2">
     <div class="card plain">
-      <h4>Candidate reads see a coherent view</h4>
+      <h3>Candidate reads see a coherent view</h3>
       <p>During a candidate boot, <code>@app/nodes</code> reads (<code>root</code>, <code>get</code>, <code>list</code>) and <code>@app/tools.session()</code> hide old-generation content-owned controllers/elements/tools, rewrite stale session refs, and reject mutations against hidden old nodes. Top-level code can therefore register the same tool name again and inspect candidate nodes before old cleanup runs.</p>
     </div>
     <div class="card plain">
-      <h4>What reload does and does not do</h4>
+      <h3>What reload does and does not do</h3>
       <ul>
         <li>Successful reload commits the candidate and reruns script <code>enter</code>/<code>ready</code>; <code>exit</code> is not called and the <code>Content</code> node itself does not exit/re-enter.</li>
         <li>Hot state (<code>saveHotState</code>/<code>loadHotState</code>) is carried in memory only; unsupported values are bounded/converted, never persisted.</li>
@@ -1271,32 +1270,32 @@
   <div class="grid-3">
     <div class="card rune">
       <span class="pill blue">Stage 1 · View</span>
-      <h4>Build an <code>El</code> tree</h4>
+      <h3>Build an <code>El</code> tree</h3>
       <p>Host <code>view(state, cx)</code> returns one <code>El</code> tree rooted at <code>editor.viewport</code>. Rune elements are one retained node type built through builders/methods; there is no closed element-kind enum mirrored in the host. Children are plain ordered Rune children.</p>
     </div>
     <div class="card rune">
       <span class="pill blue">Stage 2 · Commit / measure</span>
-      <h4>Flatten, shape, lay out</h4>
+      <h3>Flatten, shape, lay out</h3>
       <p>If state, layout reads, viewport size, or virtual-list windows changed, Rune's commit/measure step runs the view callback, flattens <code>El</code> nodes into its retained node array, shapes and measures text, and runs <code>rune-layout</code> at the target state.</p>
     </div>
     <div class="card rune">
       <span class="pill blue">Stage 3 · Apply</span>
-      <h4>Reconcile retained state</h4>
+      <h3>Reconcile retained state</h3>
       <p>Apply accepts only measured results (never raw <code>El</code> trees): it reconciles the retained node array, motion scene, growth stacks, scroll viewports, live bindings, and exiting nodes.</p>
     </div>
     <div class="card rune">
       <span class="pill blue">Stage 4 · Motion + paint</span>
-      <h4>Build instances and hit lists</h4>
+      <h3>Build instances and hit lists</h3>
       <p>Rune advances motion/springs, scroll momentum, and reveals, then builds the frame's flat paint-instance stream (128-byte instance records in device pixels) and per-frame hit-test lists in paint order.</p>
     </div>
     <div class="card rune">
       <span class="pill blue">Stage 5 · Render / present</span>
-      <h4>GPU present or headless readback</h4>
+      <h3>GPU present or headless readback</h3>
       <p>Rune uploads glyph/image/instance data and draws via its GPU backends (or CPU/headless paths). <code>--snap</code> reads back pixels offscreen; <code>--tree</code> dumps the retained element tree as JSON. Headless flags are Rune tooling, not host flags.</p>
     </div>
     <div class="card rune">
       <span class="pill blue">Input side</span>
-      <h4>Hit-test and dispatch</h4>
+      <h3>Hit-test and dispatch</h3>
       <p>Rune resolves pointer events against the per-frame hit-test lists (UI/menus first) and invokes host view handlers or content control handlers that win; host handlers then route to the tool layer, camera, or scripted tools. A handled/change path calls <code>tx.instant()</code> to request immediate redraw.</p>
     </div>
   </div>
@@ -1326,28 +1325,28 @@
     <div class="step">
       <div class="num">1</div>
       <div>
-        <h4>UI and menus first</h4>
+        <h3>UI and menus first</h3>
         <p>The open host menu is topmost in the view and receives presses inside it. Its item clicks log <code>tool:menu:item1</code>/<code>tool:menu:item2</code> and close it; container padding presses are consumed locally; a local long-press stopper prevents slow menu presses from climbing to the viewport hold-menu trigger. A primary press outside the menu closes it passively without consuming the press, so it can still reach scene content.</p>
       </div>
     </div>
     <div class="step">
       <div class="num">2</div>
       <div>
-        <h4>Active scripted tools in registration order</h4>
+        <h3>Active scripted tools in registration order</h3>
         <p>Content-registered tools receive structured JSON events for <code>wheel</code>, <code>magnify</code>, <code>drag</code>, and <code>long_press</code> before hooks/native behavior. <code>true</code> or <code>{handled: true}</code> consumes and stops the chain; <code>false</code>, <code>{handled: false}</code>, <code>null</code>/<code>undefined</code> passes. Invalid results, throws, or missing exports log a tool-lifetime deduplicated diagnostic and pass. Drag Down by a consuming tool sets <code>CaptureKind::ToolDrag</code>; captured Move/Up route to that capture even if the tool is deactivated.</p>
       </div>
     </div>
     <div class="step">
       <div class="num">3</div>
       <div>
-        <h4>Hooks and native tool behavior</h4>
+        <h3>Hooks and native tool behavior</h3>
         <p>Wheel: when <code>navigation</code> is active, active hooks run in ascending <code>priority</code> then lexicographic <code>id</code>; if none consumes, the native default runs once. Handled/truthy hook results consume and skip the native default; throw/timeout/invalid result consumes the event with no native default or later hooks, with rate-limited diagnostics. When <code>navigation</code> is inactive, hooks run hooks-only with no native fallback. Magnify has no hook point and native magnify only applies while <code>navigation</code> is active. Middle-button pan only runs as native behavior when no capture, scripted tool, or other route consumed the drag.</p>
       </div>
     </div>
     <div class="step">
       <div class="num">4</div>
       <div>
-        <h4>Passed-through content/local handlers</h4>
+        <h3>Passed-through content/local handlers</h3>
         <p>Short clicks and other unconsumed events can reach content controls through Rune's normal hit testing. Mounted content never receives raw global input; direct hooks receive only the host-invoked <code>handleInput(event)</code> envelope for wheel when the unit is live and dispatchable.</p>
       </div>
     </div>
@@ -1371,11 +1370,11 @@
 
   <div class="grid-2">
     <div class="card host">
-      <h4>Middle-button pan</h4>
+      <h3>Middle-button pan</h3>
       <p>The viewport opts into <code>PointerButton::Middle</code>. Native <code>middle-pan</code> starts only for mouse middle-button, non-touch drags; primary drags are reserved for content/interaction, and right/secondary/other buttons and touch/stylus/pen drags do not pan natively. Pan capture stores the start camera center; Move computes from cumulative viewport delta at current zoom; cancelled drags (including Escape) restore the start center; Up releases capture and flushes. A middle click without movement is a no-op.</p>
     </div>
     <div class="card host">
-      <h4>Hold-left host menu</h4>
+      <h3>Hold-left host menu</h3>
       <p>Opened by a stationary primary mouse hold (350 ms delay, 6 pt click slop) through Rune ancestor long-press resolution. The viewport arms long-press only while native <code>hold-menu</code> is active. Active scripted <code>long_press</code> tools run first; consuming suppresses the menu, otherwise it opens at the pointer world point. Geometry: 190×84 pt at open zoom divided by zoom, +12 pt offset, 8 pt visible-world margin clamp, centered on an axis when larger than the visible range. World rect stays fixed; <code>screen_layout</code> maps it through the current transform and scales padding/gap/item/radius/border/text with zoom/open zoom. Keys/roles/labels: <code>editor.menu</code> (<code>menu</code>, “Tool menu”) with <code>editor.menu.item1</code>/<code>editor.menu.item2</code> (<code>menuitem</code>, “Placeholder item 1”/“Placeholder item 2”).</p>
     </div>
   </div>
@@ -1427,7 +1426,7 @@ python3 scripts/dev/fast-content-check.py</code></pre>
 
   <div class="grid-2">
     <div class="card plain">
-      <h4>What headless checks show</h4>
+      <h3>What headless checks show</h3>
       <ul>
         <li><code>--tree OUT.json</code>: writes the retained element tree as JSON (animated values included). In the empty workspace, expect only <code>editor.viewport</code> containing <code>editor.background</code> and <code>editor.grid</code>.</li>
         <li><code>--snap OUT.png</code>: renders offscreen to PNG; optional <code>--at SECONDS</code>, <code>--scale N</code>.</li>
@@ -1437,7 +1436,7 @@ python3 scripts/dev/fast-content-check.py</code></pre>
       </ul>
     </div>
     <div class="card plain">
-      <h4>What the proof contract exercises</h4>
+      <h3>What the proof contract exercises</h3>
       <ul>
         <li><code>scripts/proof/init.js</code> renders world-space card, spinner, press button, and label; uses <code>@rune/ui</code>, <code>@app/camera</code>, <code>@app/config</code> (not <code>@app/nodes</code>/<code>@app/tools</code>).</li>
         <li>Config edits update label, accent, spinner, and loop duration without reload and preserve press count.</li>
