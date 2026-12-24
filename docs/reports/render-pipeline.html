@@ -415,7 +415,7 @@
       <div class="chart-wrap">
         <svg class="flowchart-svg" viewBox="0 0 1240 1272" role="img" aria-labelledby="flow-title flow-desc">
           <title id="flow-title">Hippocompass end-to-end rendering pipeline flowchart</title>
-          <desc id="flow-desc">Lanes: native host, PsychoScript VMs, Rune runtime. Flow: loop entry and triggers; input routing; State::poll and reload generation commit or rollback; view::view syncs viewport and transform, flattens RootScene pre-order, builds editor.viewport, emits Background, Grid, Content, and Element wrappers calling Scripts for render and export, appends editor.menu, flushes camera, returns El tree to Rune; Rune flattens and measures, applies, builds motion and paint instances with hit-test lists, presents or reads back headlessly, and loops back to input or dirty frame.</desc>
+          <desc id="flow-desc">Lanes: native host, PsychoScript VMs (content, per-Element node VMs, input hooks), Rune runtime. Flow: loop entry and triggers; input routing; State::poll with node-runtime visibility/pause/culling, node-VM timers, config, source snapshot, node events and signal drain, and reload generation commit or rollback; view::view syncs viewport and transform, flattens RootScene pre-order (render-culled Elements and hidden Grid omitted), builds editor.viewport, emits Background, Grid, Content, and Element wrappers calling content or node VM exports, appends editor.menu, flushes camera, returns El tree to Rune; Rune flattens and measures, applies, builds motion and paint instances with hit-test lists, presents or reads back headlessly, and loops back to input or dirty frame.</desc>
 
           <!-- Lane backgrounds -->
           <rect class="lane rune" x="18" y="16" width="368" height="1240"/>
@@ -428,7 +428,7 @@
           <text class="lane-title lane-host-title" x="414" y="44">NATIVE HOST</text>
           <text class="lane-sub" x="414" y="62">Rust · state · policy · transforms · transactions</text>
           <text class="lane-title lane-script-title" x="870" y="44">PSYCHOSCRIPT VMs</text>
-          <text class="lane-sub" x="870" y="62">optional · content + input hooks</text>
+          <text class="lane-sub" x="870" y="62">optional · content, node VMs + hooks</text>
 
           <!-- Rune: input hit test -->
           <rect class="fbox rune" x="34" y="78" width="336" height="88"/>
@@ -450,7 +450,7 @@
           <text class="fb" x="46" y="494">wrapper transforms update from</text>
           <text class="fb" x="46" y="510">canonical ViewTransform</text>
           <text class="fb" x="46" y="526">render / export memo hits</text>
-          <text class="fb m" x="46" y="542">no content VM entry</text>
+          <text class="fb m" x="46" y="542">no VM entry (content / node)</text>
 
           <rect class="fbox inner dashed" x="34" y="574" width="336" height="80"/>
           <text class="ft sm" x="46" y="598">Idle host poll</text>
@@ -502,11 +502,11 @@
           <!-- Host: 3 poll -->
           <rect class="fbox host" x="414" y="302" width="412" height="148"/>
           <text class="ft" x="428" y="326">3 · Between frames — State::poll</text>
-          <text class="fb" x="428" y="346">• node poll: Content timers, error-card reconcile;</text>
-          <text class="fb" x="428" y="362">  Controller/Element queue poll · native no-op</text>
-          <text class="fb" x="428" y="378">• hooks poll · config scan → config-changed</text>
+          <text class="fb" x="428" y="346">• node runtime: visibility/pause/culling · awake node VMs</text>
+          <text class="fb" x="428" y="362">• Content timers / card reconcile · non-logic-paused queue poll</text>
+          <text class="fb" x="428" y="378">• hooks poll · config scan → config-changed (awake VMs)</text>
           <text class="fb" x="428" y="394">• source snapshot compare → reload branch (right)</text>
-          <text class="fb" x="428" y="410">• node events → @app/nodes.events if listening</text>
+          <text class="fb" x="428" y="410">• node events → @app/nodes.events · @app/signals drain</text>
           <text class="fb m" x="428" y="426">• revision change → dirty · arm 200 ms wake</text>
 
           <!-- Host: 4 frame build -->
@@ -539,8 +539,8 @@
           <text class="fb" x="442" y="804">child: render(view) memo or error card (Scripts lane)</text>
           <rect class="fbox script" x="430" y="820" width="380" height="44"/>
           <text class="ft sm" x="442" y="838">Element → world wrapper</text>
-          <text class="fb" x="442" y="854">child: export(view, props) memo or empty wrapper</text>
-          <text class="fb m" x="430" y="882">pre-order = paint / hit order · hidden Grid stays in tree</text>
+          <text class="fb" x="442" y="854">child: content/node VM export memo or empty wrapper</text>
+          <text class="fb m" x="430" y="882">culled Element omitted from view · hidden Grid stays in tree</text>
 
           <rect class="fbox inner" x="430" y="896" width="380" height="68"/>
           <text class="fb" x="442" y="916">4.5 Append editor.menu topmost only if open</text>
@@ -556,28 +556,29 @@
           <text class="fb m" x="428" y="1114">RootScene persists · default/content ids kept across reloads</text>
 
           <!-- Scripts: capabilities -->
-          <rect class="fbox script" x="870" y="78" width="336" height="86"/>
-          <text class="ft" x="882" y="102">Content VM capabilities</text>
-          <text class="fb" x="882" y="120">@rune/ui · @app/camera · @app/config</text>
-          <text class="fb" x="882" y="136">@app/nodes · @app/tools (content-only)</text>
-          <text class="fb m" x="882" y="152">no raw input · no fs / net / process</text>
+          <rect class="fbox script" x="870" y="78" width="336" height="102"/>
+          <text class="ft" x="882" y="102">Content / node VM capabilities</text>
+          <text class="fb" x="882" y="120">@rune/ui · @app/camera · @app/config · @app/signals</text>
+          <text class="fb" x="882" y="136">content: @app/nodes · @app/tools (content-only)</text>
+          <text class="fb" x="882" y="152">node VM: subtree @app/nodes · no tools/controllers</text>
+          <text class="fb m" x="882" y="168">no raw input · no fs / net / process</text>
 
-          <rect class="fbox script" x="870" y="178" width="336" height="84"/>
-          <text class="ft" x="882" y="202">Input hook VM (optional)</text>
-          <text class="fb" x="882" y="220">off by default: Paths.hooks == None</text>
-          <text class="fb" x="882" y="236">with_ui(false) · wheel handleInput(event)</text>
-          <text class="fb m" x="882" y="252">@app/camera · @app/config only</text>
+          <rect class="fbox script" x="870" y="194" width="336" height="84"/>
+          <text class="ft" x="882" y="218">Input hook VM (optional)</text>
+          <text class="fb" x="882" y="236">off by default: Paths.hooks == None</text>
+          <text class="fb" x="882" y="252">with_ui(false) · wheel handleInput(event)</text>
+          <text class="fb m" x="882" y="268">@app/camera · @app/config only · never @app/signals</text>
 
           <!-- Scripts: reload transaction -->
           <rect class="fbox script" x="870" y="302" width="336" height="362"/>
           <text class="ft" x="882" y="326">Reload generation transaction</text>
-          <text class="fb m" x="882" y="342">source snapshot changed → candidate VM</text>
+          <text class="fb m" x="882" y="342">source snapshot changed → candidate VM + node VMs</text>
 
           <rect class="fbox inner" x="884" y="354" width="308" height="96"/>
           <text class="ft sm" x="896" y="376">Candidate boot — new generation</text>
           <text class="fb" x="896" y="394">baseline: camera · session · bg/grid</text>
           <text class="fb" x="896" y="410">saveHotState → new top-level → loadHotState</text>
-          <text class="fb" x="896" y="426">staged controllers/elements/tools tagged</text>
+          <text class="fb" x="896" y="426">staged controllers/elements/node VMs/tools/signals</text>
           <text class="fb" x="896" y="442">candidate reads hide old generation</text>
 
           <!-- Fork to commit / rollback -->
@@ -586,8 +587,8 @@
 
           <rect class="fbox ok" x="884" y="470" width="148" height="112"/>
           <text class="ft sm" x="896" y="492">Commit (ok)</text>
-          <text class="fb" x="896" y="510">clean old-gen nodes</text>
-          <text class="fb" x="896" y="526">purge stale events</text>
+          <text class="fb" x="896" y="510">clean old nodes/VMs</text>
+          <text class="fb" x="896" y="526">signals/events purged</text>
           <text class="fb" x="896" y="542">rerun enter → ready</text>
           <text class="fb" x="896" y="558">Content stays mounted</text>
           <text class="fb" x="896" y="574">no exit · flush scope</text>
@@ -595,7 +596,7 @@
           <rect class="fbox err" x="1044" y="470" width="148" height="112"/>
           <text class="ft sm" x="1056" y="492">Rollback (fail)</text>
           <text class="fb" x="1056" y="510">remove candidate</text>
-          <text class="fb" x="1056" y="526">nodes + events</text>
+          <text class="fb" x="1056" y="526">nodes/VMs/signals</text>
           <text class="fb" x="1056" y="542">restore baseline</text>
           <text class="fb" x="1056" y="558">keep last-good live</text>
           <text class="fb" x="1056" y="574">no retry until edit</text>
@@ -615,21 +616,22 @@
 
           <!-- Scripts: element export -->
           <rect class="fbox script" x="870" y="876" width="336" height="142"/>
-          <text class="ft" x="882" y="900">Element surface — export(view, props)</text>
-          <text class="fb" x="882" y="918">owning content render_element(export, props)</text>
-          <text class="fb" x="882" y="934">memo element-&lt;id&gt; · version (vm, script, state)</text>
-          <text class="fb" x="882" y="950">setElement changes props / export → invalidates</text>
-          <text class="fb" x="882" y="966">fail: no owner / export · throw · non-element →</text>
-          <text class="fb" x="882" y="982">empty wrapper + bounded diagnostic (no card)</text>
-          <text class="fb m" x="882" y="1000">props are plain data; never a serialized Rune El</text>
+          <text class="ft" x="882" y="900">Element surface — VM export(view, props)</text>
+          <text class="fb" x="882" y="918">scripted root: own node VM render(view, props)</text>
+          <text class="fb" x="882" y="934">plain child → nearest scripted ancestor or content VM</text>
+          <text class="fb" x="882" y="950">per-VM memo element-&lt;id&gt; · (vm, script, state)</text>
+          <text class="fb" x="882" y="966">setElement props/export change → invalidates</text>
+          <text class="fb" x="882" y="982">fail: owner/export/throw/non-element → empty wrapper</text>
+          <text class="fb m" x="882" y="1000">+ bounded diagnostic · plain data, never Rune El</text>
 
           <!-- Scripts: element state & proof -->
-          <rect class="fbox inner dashed" x="870" y="1032" width="336" height="94"/>
-          <text class="ft sm" x="882" y="1056">Element state &amp; proof</text>
-          <text class="fb" x="882" y="1074">state {ownerContent, export, props}: plain data</text>
-          <text class="fb" x="882" y="1090">not durable · never serialized Rune El</text>
-          <text class="fb" x="882" y="1106">proof: one Element under Content → renderProof;</text>
-          <text class="fb m" x="882" y="1120">render(view) → empty healthy root</text>
+          <rect class="fbox inner dashed" x="870" y="1032" width="336" height="126"/>
+          <text class="ft sm" x="882" y="1056">Element state, node VM &amp; proof</text>
+          <text class="fb" x="882" y="1074">state: owner/export/props + pause/groups/script?</text>
+          <text class="fb" x="882" y="1090">runtime derived · content bounds · not durable</text>
+          <text class="fb" x="882" y="1106">never serialized Rune El · proof = 8 Elements</text>
+          <text class="fb" x="882" y="1122">2 scripted card roots (card.js) + 6 plain children</text>
+          <text class="fb m" x="882" y="1138">render(view) → empty healthy root</text>
 
           <!-- Cross-lane arrows -->
           <path class="arrow rune" d="M 370 122 C 392 122, 392 190, 412 190"/>
@@ -663,9 +665,9 @@
         <h3>RootScene &amp; lifecycle</h3>
         <ul>
           <li>Kinds: <code>RootScene · Camera · Background · Grid · Content · Controller · Element</code></li>
-          <li>Pre-order enter/poll · ready bottom-up once · exit bottom-up; content-script exit never on reload (old owned nodes still removed)</li>
+          <li>Pre-order enter/poll · ready bottom-up once · exit bottom-up; content-script exit never on reload (old owned nodes/VMs/signals removed)</li>
           <li>Controller: direct child of <code>Background</code>/<code>Grid</code> · Element: any non-Controller parent</li>
-          <li>Host-driven ops + snapshots; no arbitrary node mutation/undo</li>
+          <li>Host-driven ops + snapshots; content/node-scoped <code>@app/nodes</code> (bounds/pause/groups/wake) · no arbitrary mutation/undo</li>
         </ul>
       </article>
 
@@ -686,10 +688,13 @@
         <h3>Memo, errors, reload</h3>
         <ul>
           <li>Content: <code>render(view)</code> memo · missing/error → screen-space error card</li>
-          <li>Element: <code>export(view, props)</code> memo <code>element-&lt;id&gt;</code> · fail → empty wrapper + diagnostic</li>
+          <li>Element: scripted root → own node VM <code>render(view, props)</code>; plain child → nearest scripted ancestor VM; else content VM</li>
+          <li>Per-VM memo <code>element-&lt;id&gt;</code> · fail → empty wrapper + diagnostic</li>
+          <li>Node runtime: per-scripted-Element node VM (heap/timers) · Element bounds/pause/groups/script + derived runtime · culled subtrees omitted</li>
+          <li><code>@app/signals</code>: runtime-only per-node ports/connections · queued JSON FIFO delivery outside render/view · uniform wake / auto re-quiesce</li>
           <li>Camera-only frame: wrappers move, memo hits, no VM entry</li>
-          <li>Reload: candidate generation → commit cleanup + <code>enter/ready</code>, or rollback keeping last-good live</li>
-          <li>Proof: one Element under Content → <code>renderProof(view, props)</code>; <code>render(view)</code> → empty healthy root</li>
+          <li>Reload: candidate generation → commit cleanup (nodes/VMs/signals) + <code>enter/ready</code>, or rollback keeping last-good live</li>
+          <li>Proof: 2 card scenes = 8 Elements under Content (2 <code>card.js</code> roots with <code>renderCard</code> + 3 plain child exports each); <code>render(view)</code> → empty healthy root</li>
         </ul>
       </article>
 
@@ -720,7 +725,7 @@
         <h3>Current limits · deferred</h3>
         <ul>
           <li>2D only · one Content node · one World · no node/tool catalog · no fs/net/process/OpenCode capabilities · <code>@app/input</code> retired</li>
-          <li>Deferred (not current): 3D, extra node kinds/tools, overlays/panels, multiple content nodes, live agent wiring, pause/resume, hook points beyond wheel — see <a href="../roadmap.md">Roadmap</a></li>
+          <li>Deferred (not current): 3D, extra node kinds/tools, overlays/panels, multiple content nodes, live agent wiring, fixed time steps, group VMs/connections/signal broadcast, spatial culling beyond Element bounds, hook points beyond wheel — see <a href="../roadmap.md">Roadmap</a></li>
         </ul>
       </article>
 
@@ -731,7 +736,7 @@
           <li><code>cargo test -p hippocompass-host</code> · headless <code>--tree</code> / <code>--snap</code> / <code>--script</code> · prebuilt fast check: <code>python3 scripts/dev/fast-content-check.py</code> (15 scenarios)</li>
         </ul>
         <p class="links"><strong>Docs:</strong> <a href="../architecture.md">Architecture</a> · <a href="../scripting.md">Scripting</a> · <a href="../roadmap.md">Roadmap</a> · <a href="../promotion.md">Promotion</a> · <a href="../history.md">History</a> · <a href="../changelog.md">Changelog</a> · <a href="../index.md">Docs index</a> · <a href="../../README.md">README</a></p>
-        <p class="links"><strong>Notes:</strong> <a href="../../.agents/notes/implemented/architecture/2026-12-22-thin-native-host-boundary.md">thin host</a> · <a href="../../.agents/notes/implemented/architecture/2026-12-22-rootscene-owns-node-tree.md">RootScene tree</a> · <a href="../../.agents/notes/implemented/architecture/2026-12-22-native-nodes-tree-order.md">tree order</a> · <a href="../../.agents/notes/implemented/architecture/2026-12-24-generic-element-node.md">generic Element</a> · <a href="../../.agents/notes/implemented/architecture/2026-12-24-proof-visual-element-node.md">Element proof</a> · <a href="../../.agents/notes/implemented/architecture/2026-12-23-reload-generation-transactions.md">reload transactions</a> · <a href="../../.agents/notes/implemented/architecture/2026-12-23-host-tool-layer-precedence.md">tool layer</a> · <a href="../../.agents/notes/implemented/feature/2026-12-23-host-hold-left-menu.md">hold-left menu</a> · <a href="../../.agents/notes/implemented/architecture/2026-12-22-middle-button-only-pan.md">middle pan</a> · <a href="../../.agents/notes/implemented/architecture/2026-12-22-direct-input-hooks-optional-extension.md">input hooks</a> · <a href="../../.agents/notes/implemented/feature/2026-12-22-empty-workspace-invariant.md">empty workspace</a> · <a href="../../.agents/notes/implemented/architecture/2026-12-22-rune-lockstep-pin.md">Rune pin</a> · <a href="wheel-zoom-fix-audit.html">historical wheel-zoom audit</a></p>
+        <p class="links"><strong>Notes:</strong> <a href="../../.agents/notes/implemented/architecture/2026-12-22-thin-native-host-boundary.md">thin host</a> · <a href="../../.agents/notes/implemented/architecture/2026-12-22-rootscene-owns-node-tree.md">RootScene tree</a> · <a href="../../.agents/notes/implemented/architecture/2026-12-22-native-nodes-tree-order.md">tree order</a> · <a href="../../.agents/notes/implemented/architecture/2026-12-24-generic-element-node.md">generic Element</a> · <a href="../../.agents/notes/implemented/architecture/2026-12-24-proof-visual-element-node.md">proof Element v1</a> · <a href="../../.agents/notes/implemented/architecture/2026-12-24-proof-card-element-scene.md">proof card scene</a> · <a href="../../.agents/notes/implemented/architecture/2026-12-24-host-managed-node-runtime.md">node runtime</a> · <a href="../../.agents/notes/implemented/architecture/2026-12-24-host-managed-node-signals.md">node signals</a> · <a href="../../.agents/notes/implemented/architecture/2026-12-23-reload-generation-transactions.md">reload transactions</a> · <a href="../../.agents/notes/implemented/architecture/2026-12-23-host-tool-layer-precedence.md">tool layer</a> · <a href="../../.agents/notes/implemented/feature/2026-12-23-host-hold-left-menu.md">hold-left menu</a> · <a href="../../.agents/notes/implemented/architecture/2026-12-22-middle-button-only-pan.md">middle pan</a> · <a href="../../.agents/notes/implemented/architecture/2026-12-22-direct-input-hooks-optional-extension.md">input hooks</a> · <a href="../../.agents/notes/implemented/feature/2026-12-22-empty-workspace-invariant.md">empty workspace</a> · <a href="../../.agents/notes/implemented/architecture/2026-12-22-rune-lockstep-pin.md">Rune pin</a> · <a href="wheel-zoom-fix-audit.html">historical wheel-zoom audit</a></p>
         <p class="note">Rune and <code>rune-psychoscript</code> stay in lockstep at revision <code>7ef18eff12cd8e255715015061509fa46f07d5f1</code>. Historical audit and archived controller remain byte-identical evidence/non-live reference.</p>
       </article>
     </div>
