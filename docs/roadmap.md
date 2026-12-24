@@ -4,11 +4,11 @@ Current status and explicitly deferred/next ideas for the thin Rune host experim
 
 ## Current status
 
-- **Host and scene:** thin generic native Rune host (`crates/host`, `#![forbid(unsafe_code)]`); always-present `RootScene` with default native `Camera`, `Background`, `Grid`; host-driven node tree/envelope/lifecycle; tree-order rendering with no hardcoded layer order; id-only `World` referenced by `RootScene`; narrow `Background`/`Grid` controller commands; no node/tool catalog (add kinds/tools only on concrete need). See [Architecture](architecture.md) and [AGENTS.md](../AGENTS.md).
-- **Empty workspace:** no tool/hooks selected means default `RootScene` only, no `Content`/`Controller`, no scripted tools, no script VM, and view emits only `editor.viewport` containing `editor.background`/`editor.grid`. See [Architecture: Empty workspace invariant](architecture.md#empty-workspace-invariant).
+- **Host and scene:** thin generic native Rune host (`crates/host`, `#![forbid(unsafe_code)]`); always-present `RootScene` with default native `Camera`, `Background`, `Grid`; host-driven node tree/envelope/lifecycle with seven `NodeKind`s including one generic content-owned `Element`; tree-order rendering with no hardcoded layer order (`Element` nodes render through host-owned world-space wrappers via their owning content's memoized export); id-only `World` referenced by `RootScene`; narrow `Background`/`Grid` controller commands; content-owned `Element` attach/update/remove ops; no node/tool catalog (add kinds/tools only on concrete need). See [Architecture](architecture.md), [generic Element scene node](../.agents/notes/implemented/architecture/2026-12-24-generic-element-node.md), and [AGENTS.md](../AGENTS.md).
+- **Empty workspace:** no tool/hooks selected means default `RootScene` only, no `Content`/`Controller`/`Element`, no scripted tools, no script VM, and view emits only `editor.viewport` containing `editor.background`/`editor.grid`. See [Architecture: Empty workspace invariant](architecture.md#empty-workspace-invariant).
 - **Input and tools:** host-owned `ToolLayer`/`EditorSession` (not a node); built-in `navigation`/`middle-pan`/`hold-menu`; UI/menus → active scripted tools → hooks/native behavior → passed-through content handling; mouse middle-button-only pan; host hold-left menu; optional direct input hooks (wheel-only, opt-in). See [Scripting](scripting.md) and [Architecture](architecture.md).
-- **Content and reload safety:** content mounts as a real `Content` node; node lifecycle drives script `enter`/`ready`/`exit`; hot reload/hot state; error cards; per-VM generation transactions for commit/rollback cleanup; content-only `@app/nodes`/`@app/tools`; `@app/camera`/`@app/config`; `@app/input` retired. See [Scripting](scripting.md).
-- **Testing and verification:** 113 in-process tests; 15-scenario isolated prebuilt-host fast harness ([harness decision note](../.agents/notes/implemented/testing/2026-12-22-isolated-prebuilt-headless-harness.md)); Rune headless `--tree`/`--snap`/`--script` workflow. See [README](../README.md).
+- **Content and reload safety:** content mounts as a real `Content` node; node lifecycle drives script `enter`/`ready`/`exit`; hot reload/hot state; error cards; per-VM generation transactions for commit/rollback cleanup of generation-tagged controllers/elements/tools; content-only `@app/nodes`/`@app/tools`; `@app/camera`/`@app/config`; `@app/input` retired. See [Scripting](scripting.md).
+- **Testing and verification:** in-process host tests; 15-scenario isolated prebuilt-host fast harness ([harness decision note](../.agents/notes/implemented/testing/2026-12-22-isolated-prebuilt-headless-harness.md)); Rune headless `--tree`/`--snap`/`--script` workflow. See [README](../README.md).
 - **Implementation tiers:** PsychoScript is the default live tier; native promotion is deliberate/evidence-driven; native wheel policy is authoritative and the retired workspace controller is archived non-live. See [Promotion](promotion.md).
 
 ## Deferred / next ideas
@@ -28,9 +28,10 @@ Unchecked items are explicitly deferred or next-idea candidates, not commitments
 
 ### Nodes, input, and tools
 
-- [ ] Node catalog or additional node kinds (current kinds: `RootScene`, `Camera`, `Background`, `Grid`, `Content`, `Controller`; no catalog).
+- [ ] Node catalog or additional node kinds beyond the generic `Element` (current kinds: `RootScene`, `Camera`, `Background`, `Grid`, `Content`, `Controller`, `Element`; no catalog).
 - [ ] 3D editor, 3D nodes/transforms, or 3D navigation/tools (2D only).
-- [ ] Arbitrary script node mutation, general node serialization, or undo/history (scripts only attach/remove/command their own `Controller` nodes under `Background`/`Grid`).
+- [ ] Arbitrary script node mutation, general node serialization, or undo/history (scripts only attach/update/remove their content-owned `Controller` nodes under `Background`/`Grid` and `Element` nodes anywhere except under a `Controller`, through narrow `@app/nodes` ops).
+- [ ] Live coding-agent wiring or no-reload live execution of agent-authored PsychoScript UI (`Element` state is pure data reconstructed through content ops; agent tooling/execution model/IPC/security, `Script::watch`, and VM snapshot remain deferred).
 - [ ] Input hook points beyond `wheel` (hook pipeline is generic, but manifests currently accept only `"wheel"` and only wheel dispatch is wired).
 - [ ] Separate runtime/gameplay input layer and scripted long-press dispatch while native `hold-menu` is inactive.
 - [ ] Selection/focus auto-pruning on general host node detach beyond content generation cleanup.
