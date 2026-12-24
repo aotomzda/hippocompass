@@ -46,6 +46,7 @@
 //! Handlers invalidate the render with `tx.instant()` when camera/menu state changes and
 //! flush coalesced view state on gesture end or drag Up.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use rune::tok;
@@ -57,7 +58,7 @@ use rune::{
 use crate::State;
 use crate::content::bounded_element_diagnostic;
 use crate::grid::grid_shape;
-use crate::scene::{GridState, RenderNode};
+use crate::scene::{GridState, NodeId, RenderNode};
 use crate::tools::{MENU_CONTAINER_LABEL, MENU_ITEM_LABELS, MenuScreenLayout, NativeTool};
 pub use crate::tools::{MENU_ITEM1_KEY, MENU_ITEM2_KEY, MENU_KEY};
 
@@ -111,7 +112,12 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
 
     // Tree-order rendering: flatten the scene in pre-order; each renderable node appends its
-    // element to the viewport in tree order. No layer ordering is hardcoded here.
+    // element to the viewport in tree order. No layer ordering is hardcoded here. Content
+    // surfaces are evaluated before any Element that precedes them in tree order so the
+    // owning content's current error-card/error status is applied to Elements on the same
+    // frame; the computed surface is then emitted at the Content node's own tree position.
+    let mut content_rendered: HashSet<NodeId> = HashSet::new();
+    let mut content_previews: HashMap<NodeId, El> = HashMap::new();
     for node in state.root_scene.render_nodes() {
         match node {
             RenderNode::Background { key, color, .. } => {
@@ -150,8 +156,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                     .motion(Spring::NONE);
                 viewport = viewport.child(grid);
             }
-            RenderNode::Content { key, unit, .. } => {
-                let surface = unit.view(&*cx);
+            RenderNode::Content { id, key, unit } => {
+                let surface = content_previews
+                    .remove(&id)
+                    .unwrap_or_else(|| unit.view(&*cx));
+                content_rendered.insert(id);
                 let error_surface = unit.surface_is_error() || unit.error().is_some();
                 let mut layer = el()
                     .key(key)
@@ -180,7 +189,16 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 state_version,
             } => {
                 let surface = match unit {
-                    Some(unit) => unit.render_element(&*cx, id, &export, &props, state_version),
+                    Some(unit) => {
+                        let owner = unit.owner_node_id();
+                        if !content_rendered.contains(&owner)
+                            && !content_previews.contains_key(&owner)
+                        {
+                            let preview = unit.view(&*cx);
+                            content_previews.insert(owner, preview);
+                        }
+                        unit.render_element(&*cx, id, &export, &props, state_version)
+                    }
                     None => {
                         let message = bounded_element_diagnostic(&format!(
                             "element node#{} render unavailable: owning content is not mounted",

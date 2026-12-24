@@ -64,10 +64,17 @@ const MAX_ELEMENT_DIAGNOSTIC_CHARS: usize = 256;
 #[derive(Clone, PartialEq, Eq)]
 struct ElementFailureSignature {
     vm_id: Option<u64>,
-    script_version: u64,
+    content_generation: u64,
     state_version: u64,
     export: String,
     phase_tag: u8,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ElementDiagnosticKey {
+    state_version: u64,
+    export: String,
+    message: String,
 }
 
 /// One mounted content unit held by a `Content` node in `RootScene`.
@@ -94,9 +101,12 @@ pub struct ContentUnit {
     /// Cached entry-module `render` function for the current VM id (avoids pinning a new
     /// root on every memo-hit camera frame while still refreshing after a reload).
     render_fn: RefCell<Option<(u64, JsFn)>>,
-    /// Per-Element failed/unavailable render outcomes cached by node/state so steady frames do
-    /// not repeatedly enter the VM or log diagnostics.
+    /// Per-Element failed/unavailable render outcomes cached by node/state/VM generation so
+    /// unrelated script execution does not retry the export or spam diagnostics.
     element_failures: RefCell<HashMap<NodeId, ElementFailureSignature>>,
+    /// Last emitted Element diagnostic per node/state/export/message, independent of retry
+    /// signature so repeated same failures log once.
+    element_diagnostics: RefCell<HashMap<NodeId, ElementDiagnosticKey>>,
     /// Cached module export functions for Element rendering, keyed by VM id and export name.
     element_fns: RefCell<HashMap<(u64, String), JsFn>>,
     logs: LogBuffer,
@@ -205,6 +215,7 @@ impl ContentUnit {
             surface_error: Cell::new(surface_error),
             render_fn: RefCell::new(None),
             element_failures: RefCell::new(HashMap::new()),
+            element_diagnostics: RefCell::new(HashMap::new()),
             element_fns: RefCell::new(HashMap::new()),
             logs,
             suppress_log,
@@ -484,10 +495,10 @@ impl ContentUnit {
         } else {
             0
         };
-        let script_version = self.script.version();
+        let content_generation = self.runtime.active_generation();
         let signature = ElementFailureSignature {
             vm_id,
-            script_version,
+            content_generation,
             state_version,
             export: export.to_owned(),
             phase_tag,
@@ -554,6 +565,7 @@ impl ContentUnit {
         let dark = cx.system_dark();
         let reduced = cx.is_reduced_motion();
         self.script.set_reduced_motion(reduced);
+        let script_version = self.script.version();
         let memo_id = format!("element-{}", node.0);
         let version = element_memo_version(vm_id_value, script_version, state_version);
         let args = [Data::from_json(props)];
@@ -611,11 +623,26 @@ impl ContentUnit {
         signature: ElementFailureSignature,
         reason: &str,
     ) {
-        self.element_failures.borrow_mut().insert(node, signature);
         let body = format!("element node#{} {reason}", node.0);
-        self.logs
-            .borrow_mut()
-            .push(bounded_element_diagnostic(&body));
+        let message = bounded_element_diagnostic(&body);
+        let key = ElementDiagnosticKey {
+            state_version: signature.state_version,
+            export: signature.export.clone(),
+            message: message.clone(),
+        };
+        self.element_failures.borrow_mut().insert(node, signature);
+        let should_log = {
+            let mut diagnostics = self.element_diagnostics.borrow_mut();
+            if diagnostics.get(&node) == Some(&key) {
+                false
+            } else {
+                diagnostics.insert(node, key);
+                true
+            }
+        };
+        if should_log {
+            self.logs.borrow_mut().push(message);
+        }
     }
 
     /// Whether the most recently rendered surface is Rune's built-in error card.

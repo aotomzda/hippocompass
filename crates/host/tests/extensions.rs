@@ -1657,6 +1657,218 @@ fn element_lifecycle_events_use_node_event_queue_and_deliver_to_owner_content() 
     assert!(scene.controller_events().is_empty());
 }
 
+const ELEMENT_LISTENER_FAILURE_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+let ids = {};
+let counts = { boom: 0, null: 0, invalid: 0, events: 0 };
+nodes.events.Connect((ev) => {
+  counts.events += 1;
+});
+module.exports = {
+  render() {
+    return ui.box({ key: "probe.world", w: 1, h: 1 }, []);
+  },
+  renderBoom(view, props) {
+    counts.boom += 1;
+    console.log("listener-export:boom");
+    throw new Error("listener boom");
+  },
+  renderNull(view, props) {
+    counts.null += 1;
+    console.log("listener-export:null");
+    return null;
+  },
+  renderInvalid(view, props) {
+    counts.invalid += 1;
+    console.log("listener-export:invalid");
+    return 42;
+  },
+  attach() {
+    const bg = nodes.list().nodes.find((n) => n.kind === "background");
+    ids.missing = nodes.attachElement(bg.id, "missingListenerExport", {});
+    ids.boom = nodes.attachElement(bg.id, "renderBoom", {});
+    ids.null = nodes.attachElement(bg.id, "renderNull", {});
+    ids.invalid = nodes.attachElement(bg.id, "renderInvalid", {});
+    return ids;
+  },
+  counts() {
+    return counts;
+  },
+};
+"##;
+
+#[test]
+fn element_failure_cache_survives_unrelated_script_versions_with_event_listener() {
+    let temp = TempDir::new("ext-element-listener-failure");
+    let tool = temp.path().join("tool");
+    write_content(&tool, ELEMENT_LISTENER_FAILURE_SCRIPT);
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let ids = query_json(&rt.state, "attach");
+    let missing_el = NodeId(ids["missing"].as_u64().unwrap());
+    let boom_el = NodeId(ids["boom"].as_u64().unwrap());
+    let null_el = NodeId(ids["null"].as_u64().unwrap());
+    let invalid_el = NodeId(ids["invalid"].as_u64().unwrap());
+
+    rt.frame(1.0 / 60.0);
+    for id in [missing_el, boom_el, null_el, invalid_el] {
+        assert_eq!(
+            log_count(&rt.state, &format!("element node#{}", id.0)),
+            1,
+            "one diagnostic for {:?}: {:?}",
+            id,
+            rt.state.logs()
+        );
+    }
+    assert_eq!(log_count(&rt.state, "listener-export:boom"), 1);
+    assert_eq!(log_count(&rt.state, "listener-export:null"), 1);
+    assert_eq!(log_count(&rt.state, "listener-export:invalid"), 1);
+    assert_eq!(log_count(&rt.state, "element node#"), 4);
+
+    let logs_after_first = rt.state.logs().len();
+    let renders_after_first = rt.state.content().unwrap().metrics().renders;
+    for step in 0..4 {
+        rt.frame((2.0 + step as f64) / 60.0);
+    }
+    assert_eq!(
+        rt.state.logs().len(),
+        logs_after_first,
+        "steady listener/poll frames must not append repeated diagnostics: {:?}",
+        rt.state.logs()
+    );
+    assert_eq!(log_count(&rt.state, "listener-export:boom"), 1);
+    assert_eq!(log_count(&rt.state, "listener-export:null"), 1);
+    assert_eq!(log_count(&rt.state, "listener-export:invalid"), 1);
+    assert_eq!(log_count(&rt.state, "element node#"), 4);
+    assert!(
+        rt.state.content().unwrap().metrics().renders <= renders_after_first + 4,
+        "cached failures must not retry exports each frame: {} -> {}",
+        renders_after_first,
+        rt.state.content().unwrap().metrics().renders
+    );
+    let counts = query_json(&rt.state, "counts");
+    assert_eq!(counts["boom"], json!(1));
+    assert_eq!(counts["null"], json!(1));
+    assert_eq!(counts["invalid"], json!(1));
+    assert!(
+        counts["events"].as_u64().expect("event deliveries") > 0,
+        "listener received lifecycle events: {counts:?}"
+    );
+}
+
+const ELEMENT_RENDER_ERROR_CARD_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+let ids = {};
+let shouldThrow = true;
+module.exports = {
+  render() {
+    if (shouldThrow) {
+      throw new Error("element render-time boom");
+    }
+    return ui.box({ key: "probe.world", w: 1, h: 1 }, []);
+  },
+  renderCard(view, props) {
+    return ui.box({ key: "inner.card", w: 8, h: 8, fill: ui.hex("#ff0000") });
+  },
+  enter() {
+    const bg = nodes.list().nodes.find((n) => n.kind === "background");
+    ids.el = nodes.attachElement(bg.id, "renderCard", {});
+  },
+  recover() {
+    shouldThrow = false;
+    return true;
+  },
+  info() {
+    return ids;
+  },
+};
+"##;
+
+#[test]
+fn element_before_content_matches_render_time_error_card_same_frame_and_recovers() {
+    let temp = TempDir::new("ext-element-render-error-card");
+    let tool = temp.path().join("tool");
+    write_content(&tool, ELEMENT_RENDER_ERROR_CARD_SCRIPT);
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let mut rt = runtime(state);
+    let ids = query_json(&rt.state, "info");
+    let element = NodeId(ids["el"].as_u64().expect("element"));
+    let wrapper_key = generated_node_key(element);
+    let inner_key = format!("js:content:element-{}", element.0);
+
+    // First frame: Element under Background is visited before Content in tree order, yet main
+    // render throws; the same frame must show the error card and an empty Element wrapper.
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.presented("js-reload").is_some(),
+        "main content error card"
+    );
+    let keys = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.key)
+        .collect::<Vec<_>>();
+    assert!(keys.iter().any(|key| key == &wrapper_key));
+    assert!(
+        !keys.iter().any(|key| key == &inner_key),
+        "error-card frame renders empty element: {keys:?}"
+    );
+    let diagnostic = |state: &State| {
+        state
+            .logs()
+            .into_iter()
+            .filter(|line| line.contains(&format!("element node#{}", element.0)))
+            .collect::<Vec<_>>()
+    };
+    let diagnostics = diagnostic(&rt.state);
+    assert_eq!(diagnostics.len(), 1, "logs: {:?}", rt.state.logs());
+    assert!(diagnostics[0].contains("error-card"));
+    assert!(diagnostics[0].chars().count() <= 256);
+
+    // Still failing: no repeat diagnostic, wrapper stays empty.
+    rt.frame(2.0 / 60.0);
+    assert!(rt.presented("js-reload").is_some());
+    assert_eq!(diagnostic(&rt.state).len(), 1);
+    let keys = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.key)
+        .collect::<Vec<_>>();
+    assert!(keys.iter().any(|key| key == &wrapper_key));
+    assert!(!keys.iter().any(|key| key == &inner_key));
+
+    // Recovery frame: main render succeeds; Element export renders on that same frame.
+    assert_eq!(query_json(&rt.state, "recover"), json!(true));
+    rt.invalidate();
+    rt.frame(3.0 / 60.0);
+    assert!(!rt.state.content().unwrap().surface_is_error());
+    let keys = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.key)
+        .collect::<Vec<_>>();
+    assert!(keys.iter().any(|key| key == &wrapper_key));
+    assert!(
+        keys.iter().any(|key| key == &inner_key),
+        "recovery frame must not render a symmetric empty Element: {keys:?}"
+    );
+    assert_eq!(diagnostic(&rt.state).len(), 1);
+    rt.frame(4.0 / 60.0);
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|el| el.key.as_deref() == Some("js-reload") && !el.exiting),
+        "main content error card replaced after recovery"
+    );
+}
+
 const ERROR_CARD_SCRIPT: &str = r##"
 const ui = require("@rune/ui");
 const nodes = require("@app/nodes");
