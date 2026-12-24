@@ -1,0 +1,13 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "references": {
+    "rune": {
+      "repository": "https://github.com/anomalyco/rune",
+      "description": "Rune: GPU-rendered native Rust UI framework with a retained element tree, layout, animation, and tooling."
+    },
+    "psychoscript": {
+      "repository": "https://github.com/anomalyco/psychoscript",
+      "description": "PsychoScript: pure-Rust JS/TS runtime and sandboxed bytecode VM."
+    }
+  }
+}
