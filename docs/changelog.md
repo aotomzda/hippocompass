@@ -4,6 +4,7 @@ Forward-going changelog for Hippocompass. Entries record landed changes; complet
 
 ## 2026-12-24
 
+- **Generic Element scene node** (host + docs): added one generic content-owned `Element` node kind (seventh `NodeKind`, state `{ownerContent, export, props}`, no host inspection of Rune `El`), content-only `@app/nodes` `attachElement`/`setElement`/`removeElement` ops, tree-order world-space memoized export rendering, `node-event` lifecycle, and generation-tagged reload/rollback/unmount cleanup; updated architecture, scripting, roadmap, `AGENTS.md`, and README. See [generic Element scene node](../.agents/notes/implemented/architecture/2026-12-24-generic-element-node.md).
 - **Repository knowledge structure migration** (docs/knowledge only): concise root `AGENTS.md`, `docs/AGENTS.md` current-fact rules, folded/removed target-design docs, trimmed README/promotion/roadmap, completed checklists moved to [History](history.md), forward [Changelog](changelog.md) created, and implemented decision notes added under `.agents/notes/implemented/` including [knowledge structure](../.agents/notes/implemented/process/2026-12-24-knowledge-structure.md).
 
 ## Backfilled history (from git commits)
