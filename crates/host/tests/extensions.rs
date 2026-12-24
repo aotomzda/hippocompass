@@ -3557,6 +3557,25 @@ fn run_wall_frames(
     poll_wall(rt, wall, tx);
 }
 
+/// Advance the Rune test runtime by the real wall time elapsed since the previous frame so its
+/// frame clock stays aligned with WallTime when host polling is exercised directly.
+fn frame_wall(rt: &mut Runtime<State>, wall: &WallTime, last: &mut f64) {
+    let now = wall.now();
+    let dt = (now - *last).max(0.0);
+    *last = now;
+    rt.frame(dt);
+}
+
+/// Render through the Rune runtime and click a keyed element at the current wall time.
+fn click_key_at_wall(rt: &mut Runtime<State>, wall: &WallTime, last: &mut f64, key: &str) {
+    frame_wall(rt, wall, last);
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("find {key}"));
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    frame_wall(rt, wall, last);
+}
+
 fn clock_cards_runtime(tag: &str) -> (TempDir, Runtime<State>, NodeId, NodeId) {
     let temp = TempDir::new(tag);
     let tool = temp.path().join("tool");
@@ -3976,6 +3995,107 @@ fn node_vm_new_timer_scheduled_while_pending_timer_frozen_uses_authoritative_clo
     assert!(
         b_early >= 1,
         "new 60 ms timer scheduled from a signal handler must fire at its delay, not after the {CLOCK_PAUSE_MS} ms pause"
+    );
+    assert_eq!(
+        log_count(&rt.state, "node-pending-a-tick:"),
+        0,
+        "pending 300 ms interval must not catch up or fire early after the pause"
+    );
+
+    run_wall_frames(
+        &mut rt,
+        &wall,
+        &mut tx,
+        Duration::from_millis(180),
+        Duration::from_millis(8),
+    );
+    let a_after = log_count(&rt.state, "node-pending-a-tick:");
+    assert!(
+        (1..=2).contains(&a_after),
+        "pending interval resumes remaining delay without a catch-up burst, got {a_after} ticks"
+    );
+    assert!(
+        log_count(&rt.state, "node-pending-b-tick:") > b_early,
+        "new interval keeps ticking after resume"
+    );
+}
+
+#[test]
+fn node_vm_new_timer_scheduled_from_ui_callback_while_pending_timer_frozen_uses_authoritative_clock()
+ {
+    let temp = TempDir::new("node-pending-ui-timer");
+    let tool = temp.path().join("tool");
+    write_content_with_fixture(
+        &tool,
+        PENDING_NEW_TIMER_CONTENT_SCRIPT,
+        Some("node_pending_new_timer.js"),
+        Some(PENDING_NEW_TIMER_SOURCE),
+    );
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let mut rt = runtime(state);
+    let timer = NodeId(query_json(&rt.state, "setup").as_u64().expect("timer id"));
+    let wall = WallTime::start();
+    let mut tx = rune::Tx::default();
+    let mut frame_wall = 0.0;
+
+    poll_wall(&mut rt, &wall, &mut tx);
+    assert!(!element_runtime(&rt.state, timer).logic_paused);
+    assert_eq!(log_count(&rt.state, "node-pending-enter"), 1);
+    // Keep the 300 ms interval A alive and pending before the off-screen pause.
+    run_wall_frames(
+        &mut rt,
+        &wall,
+        &mut tx,
+        Duration::from_millis(60),
+        Duration::from_millis(8),
+    );
+    assert_eq!(log_count(&rt.state, "node-pending-a-tick:"), 0);
+
+    // Move off-screen for a real wall pause while A remains registered and pending.
+    assert_eq!(query_json(&rt.state, "moveOffscreen"), json!(true));
+    poll_wall(&mut rt, &wall, &mut tx);
+    assert!(element_runtime(&rt.state, timer).logic_paused);
+    run_wall_frames(
+        &mut rt,
+        &wall,
+        &mut tx,
+        Duration::from_millis(CLOCK_PAUSE_MS),
+        Duration::from_millis(8),
+    );
+    assert_eq!(log_count(&rt.state, "node-pending-a-tick:"), 0);
+
+    // Return on-screen and click the node-rendered button so its UI callback schedules a new
+    // 60 ms interval B while A is still pending. With the authoritative frame clock B must start
+    // without the pause lag.
+    assert_eq!(query_json(&rt.state, "moveOnscreen"), json!(true));
+    poll_wall(&mut rt, &wall, &mut tx);
+    assert!(!element_runtime(&rt.state, timer).logic_paused);
+    assert_eq!(log_count(&rt.state, "node-pending-a-tick:"), 0);
+    click_key_at_wall(&mut rt, &wall, &mut frame_wall, "node-pending-press");
+    assert_eq!(
+        log_count(&rt.state, "node-pending-press:"),
+        1,
+        "UI click must reach the node button onPress callback"
+    );
+    assert_eq!(
+        log_count(&rt.state, "node-pending-b-scheduled:60"),
+        1,
+        "UI callback must schedule the new timer"
+    );
+
+    run_wall_frames(
+        &mut rt,
+        &wall,
+        &mut tx,
+        Duration::from_millis(140),
+        Duration::from_millis(8),
+    );
+    let b_early = log_count(&rt.state, "node-pending-b-tick:");
+    assert!(
+        b_early >= 1,
+        "new 60 ms timer scheduled from a UI callback must fire at its delay, not after the {CLOCK_PAUSE_MS} ms pause"
     );
     assert_eq!(
         log_count(&rt.state, "node-pending-a-tick:"),
