@@ -1386,11 +1386,6 @@ fn proof_mount_has_host_and_proof_keys_without_script_menu_workaround() {
         "proof.spinner",
         "proof.press",
         "proof.label",
-        "proof.copy.world",
-        "proof.copy.card",
-        "proof.copy.spinner",
-        "proof.copy.press",
-        "proof.copy.label",
     ] {
         assert!(
             all.iter().any(|key| key == expected),
@@ -1442,10 +1437,6 @@ fn proof_mount_has_host_and_proof_keys_without_script_menu_workaround() {
         props.get("presses").and_then(|value| value.as_u64()),
         Some(0)
     );
-    assert_eq!(
-        props.get("copyPresses").and_then(|value| value.as_u64()),
-        Some(0)
-    );
     let wrapper_key = generated_node_key(element_node.id);
     let export_key = format!("js:content:element-{}", element_node.id.0);
     let index_of = |key: &str| {
@@ -1464,26 +1455,6 @@ fn proof_mount_has_host_and_proof_keys_without_script_menu_workaround() {
     assert!(index_of("js:content:render") < index_of(&wrapper_key));
     assert!(index_of(&wrapper_key) < index_of(&export_key));
     assert!(index_of(&export_key) < index_of("proof.world"));
-    let proof_order = [
-        "proof.world",
-        "proof.card",
-        "proof.spinner",
-        "proof.press",
-        "proof.label",
-        "proof.copy.world",
-        "proof.copy.card",
-        "proof.copy.spinner",
-        "proof.copy.press",
-        "proof.copy.label",
-    ];
-    for pair in proof_order.windows(2) {
-        assert!(
-            index_of(pair[0]) < index_of(pair[1]),
-            "{} must precede {}: {all:?}",
-            pair[0],
-            pair[1]
-        );
-    }
 
     assert!(
         !all.iter()
@@ -1497,26 +1468,8 @@ fn proof_mount_has_host_and_proof_keys_without_script_menu_workaround() {
     );
     assert_eq!(element(&rt, "proof.press").role, "button");
     assert_eq!(
-        element(&rt, "proof.copy.press").label.as_deref(),
-        Some("Press proof")
-    );
-    assert_eq!(element(&rt, "proof.copy.press").role, "button");
-    assert_eq!(
         element(&rt, "proof.label").text.as_deref(),
         Some("Tool test \u{00b7} presses 0")
-    );
-    assert_eq!(
-        element(&rt, "proof.copy.label").text.as_deref(),
-        Some("Tool test \u{00b7} presses 0")
-    );
-    let press_text_count = rt
-        .elements()
-        .into_iter()
-        .filter(|candidate| candidate.text.as_deref() == Some("Press"))
-        .count();
-    assert_eq!(
-        press_text_count, 2,
-        "original and copy press buttons both render Press text"
     );
     assert!(rt.state.content().is_some());
 

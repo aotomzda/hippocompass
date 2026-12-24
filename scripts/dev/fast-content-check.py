@@ -91,11 +91,6 @@ REQUIRED_PROOF_KEYS = (
     "proof.spinner",
     "proof.press",
     "proof.label",
-    "proof.copy.world",
-    "proof.copy.card",
-    "proof.copy.spinner",
-    "proof.copy.press",
-    "proof.copy.label",
 )
 
 MENU_KEYS = ("editor.menu", "editor.menu.item1", "editor.menu.item2")
@@ -861,29 +856,14 @@ def label_text(label: str, presses: int) -> str:
     return f"{label} \u00b7 presses {presses}"
 
 
-def check_proof_core(
-    checker: TreeChecker,
-    expected_label: str,
-    expected_copy_label: str,
-    accent: str,
-) -> None:
+def check_proof_core(checker: TreeChecker, expected_label: str, accent: str) -> None:
     checker.require_keys(REQUIRED_PROOF_KEYS)
     checker.expect_no_error_keys()
     checker.expect("proof.label", "text", expected_label)
-    checker.expect("proof.copy.label", "text", expected_copy_label)
     expected_color = rune_color(accent)
-    for key in (
-        "proof.card",
-        "proof.copy.card",
-    ):
-        checker.expect(key, "borderColor", expected_color)
-    for key in (
-        "proof.spinner",
-        "proof.press",
-        "proof.copy.spinner",
-        "proof.copy.press",
-    ):
-        checker.expect(key, "fill", expected_color)
+    checker.expect("proof.card", "borderColor", expected_color)
+    checker.expect("proof.spinner", "fill", expected_color)
+    checker.expect("proof.press", "fill", expected_color)
 
     all_keys = set(checker.by_key)
     wrapper_keys = sorted(
@@ -903,11 +883,6 @@ def check_proof_core(
         ("proof.card", "proof.spinner"),
         ("proof.spinner", "proof.press"),
         ("proof.press", "proof.label"),
-        ("proof.label", "proof.copy.world"),
-        ("proof.copy.world", "proof.copy.card"),
-        ("proof.copy.card", "proof.copy.spinner"),
-        ("proof.copy.spinner", "proof.copy.press"),
-        ("proof.copy.press", "proof.copy.label"),
     ):
         checker.expect_order(earlier, later)
     if wrapper_key is not None:
@@ -938,11 +913,6 @@ def check_proof_core(
                     "proof.spinner",
                     "proof.press",
                     "proof.label",
-                    "proof.copy.world",
-                    "proof.copy.card",
-                    "proof.copy.spinner",
-                    "proof.copy.press",
-                    "proof.copy.label",
                 ):
                     element = checker.by_key.get(key)
                     path = element.get("path") if isinstance(element, dict) else None
@@ -991,10 +961,9 @@ def scenario_baseline(host_bin: Path, ws_root: Path) -> None:
         "baseline",
     )
     checker = load_tree(ws.tree, "baseline")
-    check_proof_core(checker, label_text(label, 0), label_text(label, 0), accent)
-    for key in ("proof.press", "proof.copy.press"):
-        checker.expect(key, "role", "button")
-        checker.expect(key, "label", "Press proof")
+    check_proof_core(checker, label_text(label, 0), accent)
+    checker.expect("proof.press", "role", "button")
+    checker.expect("proof.press", "label", "Press proof")
     raise_if_failures([checker])
 
 
@@ -1006,7 +975,6 @@ def scenario_press(host_bin: Path, ws_root: Path) -> None:
         [
             {"t": 0.05, "type": "tap", "key": "proof.press"},
             {"t": 0.15, "type": "tap", "key": "proof.press"},
-            {"t": 0.25, "type": "tap", "key": "proof.copy.press"},
         ],
         ws.root,
     )
@@ -1024,10 +992,9 @@ def scenario_press(host_bin: Path, ws_root: Path) -> None:
         "press",
     )
     checker = load_tree(ws.tree, "press")
-    check_proof_core(checker, label_text(label, 2), label_text(label, 1), accent)
-    for key in ("proof.press", "proof.copy.press"):
-        checker.expect(key, "role", "button")
-        checker.expect(key, "label", "Press proof")
+    check_proof_core(checker, label_text(label, 2), accent)
+    checker.expect("proof.press", "role", "button")
+    checker.expect("proof.press", "label", "Press proof")
     raise_if_failures([checker])
 
 
@@ -1076,19 +1043,9 @@ def scenario_config_reload(host_bin: Path, ws_root: Path) -> None:
     before_checker = load_tree(
         tree_checkpoint_path(ws.tree, 0), "config-reload checkpoint (mark:before)"
     )
-    check_proof_core(
-        before_checker,
-        label_text(before_label, 1),
-        label_text(before_label, 0),
-        before_accent,
-    )
+    check_proof_core(before_checker, label_text(before_label, 1), before_accent)
     final_checker = load_tree(ws.tree, "config-reload final (mark:end)")
-    check_proof_core(
-        final_checker,
-        label_text(after_label, 2),
-        label_text(after_label, 0),
-        after_accent,
-    )
+    check_proof_core(final_checker, label_text(after_label, 2), after_accent)
     raise_if_failures([before_checker, final_checker])
 
 
@@ -1098,11 +1055,11 @@ def scenario_source_reload(host_bin: Path, ws_root: Path) -> None:
     source_path = ws.tool / "init.js"
     original_source = source_path.read_text(encoding="utf-8")
     occurrences = original_source.count(PRESS_LABEL_SNIPPET)
-    if occurrences != 2:
+    if occurrences != 1:
         raise ScenarioFailure(
-            f"source-reload: expected exactly two {PRESS_LABEL_SNIPPET!r} occurrences "
-            f"(original card first, then copy card) in copied scripts/proof/init.js, "
-            f"found {occurrences}; update fast-content-check.py for the new proof contract"
+            f"source-reload: expected exactly one {PRESS_LABEL_SNIPPET!r} in copied "
+            f"scripts/proof/init.js, found {occurrences}; update fast-content-check.py "
+            "for the new proof contract"
         )
     reloaded_source = original_source.replace(
         PRESS_LABEL_SNIPPET, RELOADED_PRESS_LABEL_SNIPPET, 1
@@ -1148,15 +1105,11 @@ def scenario_source_reload(host_bin: Path, ws_root: Path) -> None:
     before_checker = load_tree(
         tree_checkpoint_path(ws.tree, 0), "source-reload checkpoint (mark:before)"
     )
-    check_proof_core(
-        before_checker, label_text(label, 1), label_text(label, 0), accent
-    )
+    check_proof_core(before_checker, label_text(label, 1), accent)
     before_checker.expect("proof.press", "label", "Press proof")
-    before_checker.expect("proof.copy.press", "label", "Press proof")
     final_checker = load_tree(ws.tree, "source-reload final (mark:end)")
-    check_proof_core(final_checker, label_text(label, 2), label_text(label, 0), accent)
+    check_proof_core(final_checker, label_text(label, 2), accent)
     final_checker.expect("proof.press", "label", "Press proof (reloaded)")
-    final_checker.expect("proof.copy.press", "label", "Press proof")
     raise_if_failures([before_checker, final_checker])
 
 
@@ -1495,38 +1448,30 @@ def scenario_hold_left_menu(host_bin: Path, ws_root: Path) -> None:
     short_checker = load_tree(
         tree_checkpoint_path(ws.tree, 0), "hold-left-menu checkpoint (mark:short)"
     )
-    check_proof_core(
-        short_checker, label_text(label, 1), label_text(label, 0), accent
-    )
+    check_proof_core(short_checker, label_text(label, 1), accent)
     short_checker.expect_no_host_menu()
 
     opened_checker = load_tree(
         tree_checkpoint_path(ws.tree, 1), "hold-left-menu checkpoint (mark:opened)"
     )
-    check_proof_core(
-        opened_checker, label_text(label, 1), label_text(label, 0), accent
-    )
+    check_proof_core(opened_checker, label_text(label, 1), accent)
     opened_checker.expect_host_menu()
     opened_checker.expect_key_after("proof.label", "editor.menu")
 
     released_checker = load_tree(
         tree_checkpoint_path(ws.tree, 2), "hold-left-menu checkpoint (mark:released)"
     )
-    check_proof_core(
-        released_checker, label_text(label, 1), label_text(label, 0), accent
-    )
+    check_proof_core(released_checker, label_text(label, 1), accent)
     released_checker.expect_host_menu()
 
     closed_checker = load_tree(
         tree_checkpoint_path(ws.tree, 3), "hold-left-menu checkpoint (mark:closed)"
     )
-    check_proof_core(
-        closed_checker, label_text(label, 1), label_text(label, 0), accent
-    )
+    check_proof_core(closed_checker, label_text(label, 1), accent)
     closed_checker.expect_no_host_menu()
 
     final_checker = load_tree(ws.tree, "hold-left-menu final")
-    check_proof_core(final_checker, label_text(label, 1), label_text(label, 0), accent)
+    check_proof_core(final_checker, label_text(label, 1), accent)
     final_checker.expect_no_host_menu()
     raise_if_failures([
         short_checker,
@@ -1592,12 +1537,12 @@ def scenario_hook_reload(host_bin: Path, ws_root: Path) -> None:
         tree_checkpoint_path(ws.tree, 0),
         "hook-reload checkpoint (mark:before)",
     )
-    check_proof_core(before_checker, label_text(label, 0), label_text(label, 0), accent)
+    check_proof_core(before_checker, label_text(label, 0), accent)
     before_checker.expect("proof.press", "label", "Press proof")
     before_checker.rect_width("proof.card", 340.0 * math.exp(0.2), 0.25)
     expected_zoom = math.exp(0.2) * 2.0
     final_checker = load_tree(ws.tree, "hook-reload final (mark:end)")
-    check_proof_core(final_checker, label_text(label, 0), label_text(label, 0), accent)
+    check_proof_core(final_checker, label_text(label, 0), accent)
     final_checker.expect("proof.press", "label", "Press proof")
     final_checker.rect_width("proof.card", 340.0 * expected_zoom, 0.25)
     raise_if_failures([before_checker, final_checker])
@@ -1618,7 +1563,7 @@ SCENARIOS = [
     ),
     (
         "press",
-        "two headless taps on proof.press and one on proof.copy.press keep independent counts",
+        "two headless taps on proof.press reach two presses",
         scenario_press,
     ),
     (

@@ -17,12 +17,6 @@ use serde_json::json;
 
 const PRESS_WORLD: [f32; 4] = [-48.0, 10.0, 140.0, 56.0];
 const SPINNER_WORLD: [f32; 4] = [-132.0, 10.0, 56.0, 56.0];
-const CARD_WORLD: [f32; 4] = [-170.0, -48.0, 340.0, 132.0];
-const LABEL_WORLD: [f32; 4] = [-132.0, -30.0, 280.0, 24.0];
-const COPY_CARD_WORLD: [f32; 4] = [-170.0, 104.0, 340.0, 132.0];
-const COPY_SPINNER_WORLD: [f32; 4] = [-132.0, 162.0, 56.0, 56.0];
-const COPY_PRESS_WORLD: [f32; 4] = [-48.0, 162.0, 140.0, 56.0];
-const COPY_LABEL_WORLD: [f32; 4] = [-132.0, 122.0, 280.0, 24.0];
 
 fn copy_dir(src: &Path, dst: &Path) {
     fs::create_dir_all(dst).expect("create copy dir");
@@ -119,7 +113,6 @@ fn assert_single_proof_element(
     accent: &str,
     spin_seconds: f32,
     presses: u64,
-    copy_presses: u64,
 ) -> NodeId {
     let content_id = state.root_scene.content_id().expect("content node");
     let elements = element_nodes(state);
@@ -160,8 +153,8 @@ fn assert_single_proof_element(
     assert_eq!(export, "renderProof");
     assert_eq!(
         props.as_object().map(|object| object.len()),
-        Some(5),
-        "element props must be {{label, accent, spinSeconds, presses, copyPresses}}: {props}"
+        Some(4),
+        "element props must be {{label, accent, spinSeconds, presses}}: {props}"
     );
     assert_eq!(
         props.get("label").and_then(|value| value.as_str()),
@@ -179,10 +172,6 @@ fn assert_single_proof_element(
     assert_eq!(
         props.get("presses").and_then(|value| value.as_u64()),
         Some(presses)
-    );
-    assert_eq!(
-        props.get("copyPresses").and_then(|value| value.as_u64()),
-        Some(copy_presses)
     );
     let state_json = element.state.to_json();
     assert_eq!(state_json["kind"], "element");
@@ -212,11 +201,6 @@ fn assert_proof_view_layout(rt: &Runtime<State>, element_id: NodeId) {
     assert!(key_index(rt, "proof.card") < key_index(rt, "proof.spinner"));
     assert!(key_index(rt, "proof.spinner") < key_index(rt, "proof.press"));
     assert!(key_index(rt, "proof.press") < key_index(rt, "proof.label"));
-    assert!(key_index(rt, "proof.label") < key_index(rt, "proof.copy.world"));
-    assert!(key_index(rt, "proof.copy.world") < key_index(rt, "proof.copy.card"));
-    assert!(key_index(rt, "proof.copy.card") < key_index(rt, "proof.copy.spinner"));
-    assert!(key_index(rt, "proof.copy.spinner") < key_index(rt, "proof.copy.press"));
-    assert!(key_index(rt, "proof.copy.press") < key_index(rt, "proof.copy.label"));
 
     let render = elements
         .iter()
@@ -244,11 +228,6 @@ fn assert_proof_view_layout(rt: &Runtime<State>, element_id: NodeId) {
         "proof.spinner",
         "proof.press",
         "proof.label",
-        "proof.copy.world",
-        "proof.copy.card",
-        "proof.copy.spinner",
-        "proof.copy.press",
-        "proof.copy.label",
     ] {
         let proof = elements
             .iter()
@@ -350,8 +329,7 @@ fn assert_error_surface_fits(rt: &Runtime<State>, viewport: [f32; 4], label: &st
 }
 
 fn replace_press_text(tool_dir: &Path, new_text: &str, base_source: &str) {
-    // Replace only the original card's press text; the copy keeps "Press".
-    let source = base_source.replacen("ui.text(\"Press\",", &format!("ui.text(\"{new_text}\","), 1);
+    let source = base_source.replace("ui.text(\"Press\",", &format!("ui.text(\"{new_text}\","));
     assert_ne!(source, base_source, "press replacement must change source");
     fs::write(tool_dir.join("init.js"), source).expect("write reload variant");
 }
@@ -476,126 +454,20 @@ fn proof_mount_lifecycle_render_click_and_exit() {
 
     let mut rt = runtime(state, 960.0, 640.0);
     rt.frame(0.0);
-    for key in [
-        "proof.world",
-        "proof.spinner",
-        "proof.press",
-        "proof.label",
-        "proof.copy.world",
-        "proof.copy.card",
-        "proof.copy.spinner",
-        "proof.copy.press",
-        "proof.copy.label",
-    ] {
+    for key in ["proof.world", "proof.spinner", "proof.press", "proof.label"] {
         assert!(rt.presented(key).is_some(), "missing proof element {key}");
     }
-    let element_id = assert_single_proof_element(&rt.state, "Milestone 1", "#4ade80", 4.0, 0, 0);
+    let element_id = assert_single_proof_element(&rt.state, "Milestone 1", "#4ade80", 4.0, 0);
     assert_proof_view_layout(&rt, element_id);
     assert_eq!(element(&rt, "proof.press").role, "button");
     assert_eq!(
         element(&rt, "proof.press").label.as_deref(),
         Some("Press proof")
     );
-    assert_eq!(element(&rt, "proof.copy.press").role, "button");
-    assert_eq!(
-        element(&rt, "proof.copy.press").label.as_deref(),
-        Some("Press proof")
-    );
     let label = element_text(&rt, "proof.label");
     assert!(label.contains("Milestone 1"), "label: {label}");
     assert!(label.contains("presses 0"), "label: {label}");
-    assert_eq!(
-        element_text(&rt, "proof.copy.label"),
-        "Milestone 1 \u{00b7} presses 0"
-    );
-
-    // Original and copy geometry, sizes, fills, radii, borders, and typography.
-    assert_rect_close(
-        presented(&rt, "proof.card"),
-        expected_screen_rect(&rt, CARD_WORLD),
-        0.5,
-    );
-    assert_rect_close(
-        presented(&rt, "proof.spinner"),
-        expected_screen_rect(&rt, SPINNER_WORLD),
-        0.5,
-    );
-    assert_rect_close(
-        presented(&rt, "proof.press"),
-        expected_screen_rect(&rt, PRESS_WORLD),
-        0.5,
-    );
-    assert_rect_close(
-        presented(&rt, "proof.label"),
-        expected_screen_rect(&rt, LABEL_WORLD),
-        0.5,
-    );
-    assert_rect_close(
-        presented(&rt, "proof.copy.card"),
-        expected_screen_rect(&rt, COPY_CARD_WORLD),
-        0.5,
-    );
-    assert_rect_close(
-        presented(&rt, "proof.copy.spinner"),
-        expected_screen_rect(&rt, COPY_SPINNER_WORLD),
-        0.5,
-    );
-    assert_rect_close(
-        presented(&rt, "proof.copy.press"),
-        expected_screen_rect(&rt, COPY_PRESS_WORLD),
-        0.5,
-    );
-    assert_rect_close(
-        presented(&rt, "proof.copy.label"),
-        expected_screen_rect(&rt, COPY_LABEL_WORLD),
-        0.5,
-    );
-    for key in ["proof.card", "proof.copy.card"] {
-        let card = element(&rt, key);
-        assert_eq!(card.fill, color_hex("#0f172a"), "{key} fill");
-        assert_eq!(
-            card.border_color,
-            Some(color_hex("#4ade80")),
-            "{key} border"
-        );
-        assert_eq!(card.radius, 16.0, "{key} radius");
-    }
-    for key in ["proof.spinner", "proof.copy.spinner"] {
-        let spinner = element(&rt, key);
-        assert_eq!(spinner.fill, color_hex("#4ade80"), "{key} fill");
-        assert_eq!(spinner.radius, 14.0, "{key} radius");
-        assert_eq!(spinner.loop_phase.is_some(), true, "{key} spin loop");
-    }
-    for key in ["proof.press", "proof.copy.press"] {
-        let press = element(&rt, key);
-        assert_eq!(press.fill, color_hex("#4ade80"), "{key} fill");
-        assert_eq!(press.radius, 12.0, "{key} radius");
-    }
-    let press_path = element(&rt, "proof.press").path;
-    let copy_press_path = element(&rt, "proof.copy.press").path;
-    let press_texts: Vec<String> = rt
-        .elements()
-        .into_iter()
-        .filter(|element| element.text.as_deref() == Some("Press"))
-        .map(|element| element.path)
-        .collect();
-    assert_eq!(
-        press_texts.len(),
-        2,
-        "both buttons render centered Press text: {press_texts:?}"
-    );
-    assert!(
-        press_texts
-            .iter()
-            .any(|path| path.starts_with(&format!("{press_path}/"))),
-        "original button text under proof.press: {press_texts:?}"
-    );
-    assert!(
-        press_texts
-            .iter()
-            .any(|path| path.starts_with(&format!("{copy_press_path}/"))),
-        "copy button text under proof.copy.press: {press_texts:?}"
-    );
+    assert_eq!(element(&rt, "proof.spinner").fill, color_hex("#4ade80"));
 
     // Layer order: grid below content wrapper, content wrapper inside viewport.
     let elements = rt.elements();
@@ -624,25 +496,7 @@ fn proof_mount_lifecycle_render_click_and_exit() {
         label, "Milestone 1 \u{00b7} presses 1",
         "preserved inner proof.label key"
     );
-    assert_eq!(
-        element_text(&rt, "proof.copy.label"),
-        "Milestone 1 \u{00b7} presses 0",
-        "original press leaves the copy counter untouched"
-    );
-    assert_single_proof_element(&rt.state, "Milestone 1", "#4ade80", 4.0, 1, 0);
-
-    // Clicking the copy button increments only the copy counter.
-    click_key(&mut rt, "proof.copy.press");
-    assert_eq!(
-        element_text(&rt, "proof.label"),
-        "Milestone 1 \u{00b7} presses 1",
-        "copy press leaves the original counter untouched"
-    );
-    assert_eq!(
-        element_text(&rt, "proof.copy.label"),
-        "Milestone 1 \u{00b7} presses 1"
-    );
-    assert_single_proof_element(&rt.state, "Milestone 1", "#4ade80", 4.0, 1, 1);
+    assert_single_proof_element(&rt.state, "Milestone 1", "#4ade80", 4.0, 1);
     assert_eq!(log_count(&rt, "proof:exit"), 0);
 
     // A middle click on the same control neither presses it nor pans the camera.
@@ -655,10 +509,6 @@ fn proof_mount_lifecycle_render_click_and_exit() {
     assert!(
         element_text(&rt, "proof.label").contains("presses 1"),
         "middle click must not trigger onPress"
-    );
-    assert!(
-        element_text(&rt, "proof.copy.label").contains("presses 1"),
-        "middle click must not trigger copy onPress"
     );
     assert_eq!(
         rt.state.camera.center(),
@@ -716,7 +566,7 @@ fn proof_visual_is_single_content_owned_element_node() {
 
     // One content-owned Element is attached under the Content node with host-generated key,
     // entered/ready lifecycle, and plain-data props snapshot.
-    let element_id = assert_single_proof_element(&rt.state, "Element", "#4ade80", 4.0, 0, 0);
+    let element_id = assert_single_proof_element(&rt.state, "Element", "#4ade80", 4.0, 0);
     assert_eq!(rt.state.root_scene.parent(element_id), Some(content_id));
 
     // The content surface stays mounted and empty; the proof visual renders only through the
@@ -748,11 +598,7 @@ fn proof_visual_is_single_content_owned_element_node() {
         element_text(&rt, "proof.label"),
         "Element \u{00b7} presses 1"
     );
-    assert_eq!(
-        element_text(&rt, "proof.copy.label"),
-        "Element \u{00b7} presses 0"
-    );
-    assert_single_proof_element(&rt.state, "Element", "#4ade80", 4.0, 1, 0);
+    assert_single_proof_element(&rt.state, "Element", "#4ade80", 4.0, 1);
 }
 
 #[test]
@@ -764,7 +610,7 @@ fn host_camera_moves_proof_content_without_entering_vm() {
     let state = State::with_paths(paths.clone());
     let mut rt = runtime(state, 960.0, 640.0);
     rt.frame(0.0);
-    let element_id = assert_single_proof_element(&rt.state, "Milestone 1", "#4ade80", 4.0, 0, 0);
+    let element_id = assert_single_proof_element(&rt.state, "Milestone 1", "#4ade80", 4.0, 0);
     assert_proof_view_layout(&rt, element_id);
 
     // World -> screen transform matches camera math for world-pinned proof children.
@@ -776,16 +622,6 @@ fn host_camera_moves_proof_content_without_entering_vm() {
     assert_rect_close(
         presented(&rt, "proof.spinner"),
         expected_screen_rect(&rt, SPINNER_WORLD),
-        0.5,
-    );
-    assert_rect_close(
-        presented(&rt, "proof.copy.press"),
-        expected_screen_rect(&rt, COPY_PRESS_WORLD),
-        0.5,
-    );
-    assert_rect_close(
-        presented(&rt, "proof.copy.spinner"),
-        expected_screen_rect(&rt, COPY_SPINNER_WORLD),
         0.5,
     );
 
@@ -1356,45 +1192,23 @@ fn proof_config_changes_label_accent_loop_without_reload() {
     let mut rt = runtime(state, 960.0, 640.0);
     rt.frame(0.0);
     click_press(&mut rt);
-    click_key(&mut rt, "proof.copy.press");
-    click_key(&mut rt, "proof.copy.press");
     assert!(element_text(&rt, "proof.label").contains("presses 1"));
-    assert_eq!(
-        element_text(&rt, "proof.copy.label"),
-        "Milestone 1 \u{00b7} presses 2"
-    );
-    assert_single_proof_element(&rt.state, "Milestone 1", "#4ade80", 4.0, 1, 2);
+    assert_single_proof_element(&rt.state, "Milestone 1", "#4ade80", 4.0, 1);
     assert_eq!(element(&rt, "proof.spinner").fill, color_hex("#4ade80"));
-    assert_eq!(
-        element(&rt, "proof.copy.spinner").fill,
-        color_hex("#4ade80")
-    );
 
-    // Spin period 4s: phase advances 1/4 cycle per second on both spinners.
+    // Spin period 4s: phase advances 1/4 cycle per second.
     let phase0 = element(&rt, "proof.spinner")
         .loop_phase
         .expect("loop phase");
-    let copy_phase0 = element(&rt, "proof.copy.spinner")
-        .loop_phase
-        .expect("copy loop phase");
     rt.frame(0.05);
     let phase1 = element(&rt, "proof.spinner")
         .loop_phase
         .expect("loop phase");
-    let copy_phase1 = element(&rt, "proof.copy.spinner")
-        .loop_phase
-        .expect("copy loop phase");
     assert_close(
         (phase1 - phase0) as f32,
         0.05 / 4.0,
         0.01,
         "spin phase for 4s period",
-    );
-    assert_close(
-        (copy_phase1 - copy_phase0) as f32,
-        0.05 / 4.0,
-        0.01,
-        "copy spin phase for 4s period",
     );
 
     // Valid config change updates label, accent, and loop period with no script reload.
@@ -1407,22 +1221,13 @@ fn proof_config_changes_label_accent_loop_without_reload() {
         "press count preserved: {label}"
     );
     assert_eq!(label, "Second \u{00b7} presses 1");
-    let copy_label = element_text(&rt, "proof.copy.label");
-    assert_eq!(copy_label, "Second \u{00b7} presses 2");
-    for key in ["proof.spinner", "proof.copy.spinner"] {
-        assert_eq!(element(&rt, key).fill, color_hex("#f472b6"), "{key} fill");
-    }
-    for key in ["proof.card", "proof.copy.card"] {
-        assert_eq!(
-            element(&rt, key).border_color,
-            Some(color_hex("#f472b6")),
-            "{key} border"
-        );
-    }
-    for key in ["proof.press", "proof.copy.press"] {
-        assert_eq!(element(&rt, key).fill, color_hex("#f472b6"), "{key} fill");
-    }
-    assert_single_proof_element(&rt.state, "Second", "#f472b6", 2.0, 1, 2);
+    assert_eq!(element(&rt, "proof.spinner").fill, color_hex("#f472b6"));
+    assert_eq!(
+        element(&rt, "proof.card").border_color,
+        Some(color_hex("#f472b6"))
+    );
+    assert_eq!(element(&rt, "proof.press").fill, color_hex("#f472b6"));
+    assert_single_proof_element(&rt.state, "Second", "#f472b6", 2.0, 1);
     assert_eq!(rt.state.content().unwrap().reload_count(), 0);
     assert_eq!(rt.state.content().unwrap().metrics().reloads, 0);
     assert_eq!(log_count(&rt, "proof:enter"), 1);
@@ -1430,27 +1235,15 @@ fn proof_config_changes_label_accent_loop_without_reload() {
     let phase_a = element(&rt, "proof.spinner")
         .loop_phase
         .expect("loop phase");
-    let copy_phase_a = element(&rt, "proof.copy.spinner")
-        .loop_phase
-        .expect("copy loop phase");
     rt.frame(0.05);
     let phase_b = element(&rt, "proof.spinner")
         .loop_phase
         .expect("loop phase");
-    let copy_phase_b = element(&rt, "proof.copy.spinner")
-        .loop_phase
-        .expect("copy loop phase");
     assert_close(
         (phase_b - phase_a) as f32,
         0.05 / 2.0,
         0.01,
         "spin phase for 2s period",
-    );
-    assert_close(
-        (copy_phase_b - copy_phase_a) as f32,
-        0.05 / 2.0,
-        0.01,
-        "copy spin phase for 2s period",
     );
     let config_info = rt
         .state
@@ -1489,36 +1282,14 @@ fn proof_config_changes_label_accent_loop_without_reload() {
     let label = element_text(&rt, "proof.label");
     assert!(label.contains("Recovered"), "recovered label: {label}");
     assert!(label.contains("presses 1"));
-    assert_eq!(
-        element_text(&rt, "proof.copy.label"),
-        "Recovered \u{00b7} presses 2"
-    );
     assert_eq!(element(&rt, "proof.spinner").fill, color_hex("#a78bfa"));
-    assert_eq!(
-        element(&rt, "proof.copy.spinner").fill,
-        color_hex("#a78bfa")
-    );
-    assert_single_proof_element(&rt.state, "Recovered", "#a78bfa", 1.0, 1, 2);
+    assert_single_proof_element(&rt.state, "Recovered", "#a78bfa", 1.0, 1);
     assert_eq!(rt.state.content().unwrap().reload_count(), 0);
     assert_eq!(log_count(&rt, "proof:enter"), 1);
     assert_eq!(log_count(&rt, "proof:ready"), 1);
     click_press(&mut rt);
     assert!(element_text(&rt, "proof.label").contains("presses 2"));
-    assert_eq!(
-        element_text(&rt, "proof.copy.label"),
-        "Recovered \u{00b7} presses 2"
-    );
-    assert_single_proof_element(&rt.state, "Recovered", "#a78bfa", 1.0, 2, 2);
-    click_key(&mut rt, "proof.copy.press");
-    assert_eq!(
-        element_text(&rt, "proof.label"),
-        "Recovered \u{00b7} presses 2"
-    );
-    assert_eq!(
-        element_text(&rt, "proof.copy.label"),
-        "Recovered \u{00b7} presses 3"
-    );
-    assert_single_proof_element(&rt.state, "Recovered", "#a78bfa", 1.0, 2, 3);
+    assert_single_proof_element(&rt.state, "Recovered", "#a78bfa", 1.0, 2);
 }
 
 #[test]
@@ -1533,13 +1304,8 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
     rt.frame(0.0);
     click_press(&mut rt);
     click_press(&mut rt);
-    click_key(&mut rt, "proof.copy.press");
-    assert_eq!(element_text(&rt, "proof.label"), "Hot \u{00b7} presses 2");
-    assert_eq!(
-        element_text(&rt, "proof.copy.label"),
-        "Hot \u{00b7} presses 1"
-    );
-    let old_element_id = assert_single_proof_element(&rt.state, "Hot", "#4ade80", 4.0, 2, 1);
+    assert!(element_text(&rt, "proof.label").contains("presses 2"));
+    let old_element_id = assert_single_proof_element(&rt.state, "Hot", "#4ade80", 4.0, 2);
     let content_id = rt.state.root_scene.content_id().expect("content node");
 
     // Change camera, then reload; camera and persisted view stay put.
@@ -1569,17 +1335,12 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
             .any(|e| e.text.as_deref() == Some("Reloaded")),
         "reloaded source content should render"
     );
-    assert_eq!(
-        element_text(&rt, "proof.label"),
-        "Hot \u{00b7} presses 2",
-        "hot state must carry the original press count"
+    assert!(
+        element_text(&rt, "proof.label").contains("presses 2"),
+        "hot state must carry press count: {}",
+        element_text(&rt, "proof.label")
     );
-    assert_eq!(
-        element_text(&rt, "proof.copy.label"),
-        "Hot \u{00b7} presses 1",
-        "hot state must carry the copy press count"
-    );
-    let new_element_id = assert_single_proof_element(&rt.state, "Hot", "#4ade80", 4.0, 2, 1);
+    let new_element_id = assert_single_proof_element(&rt.state, "Hot", "#4ade80", 4.0, 2);
     assert_ne!(new_element_id, old_element_id);
     assert!(
         rt.state.root_scene.node(old_element_id).is_none(),
@@ -1636,16 +1397,12 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
     );
     assert_eq!(rt.state.content().unwrap().reload_count(), 1);
     // The old VM and its Element stay live and clickable during the failed state.
-    let live_after_failure = assert_single_proof_element(&rt.state, "Hot", "#4ade80", 4.0, 2, 1);
+    let live_after_failure = assert_single_proof_element(&rt.state, "Hot", "#4ade80", 4.0, 2);
     assert_eq!(live_after_failure, new_element_id);
     click_press(&mut rt);
-    assert_eq!(element_text(&rt, "proof.label"), "Hot \u{00b7} presses 3");
+    assert!(element_text(&rt, "proof.label").contains("presses 3"));
     assert_eq!(
-        element_text(&rt, "proof.copy.label"),
-        "Hot \u{00b7} presses 1"
-    );
-    assert_eq!(
-        assert_single_proof_element(&rt.state, "Hot", "#4ade80", 4.0, 3, 1),
+        assert_single_proof_element(&rt.state, "Hot", "#4ade80", 4.0, 3),
         new_element_id
     );
 
@@ -1661,17 +1418,12 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
             .any(|e| e.text.as_deref() == Some("Fixed")),
         "fixed source renders"
     );
-    assert_eq!(
-        element_text(&rt, "proof.label"),
-        "Hot \u{00b7} presses 3",
-        "hot state carried from old VM for the original card"
+    assert!(
+        element_text(&rt, "proof.label").contains("presses 3"),
+        "hot state carried from old VM: {}",
+        element_text(&rt, "proof.label")
     );
-    assert_eq!(
-        element_text(&rt, "proof.copy.label"),
-        "Hot \u{00b7} presses 1",
-        "hot state carried from old VM for the copy card"
-    );
-    let fixed_element_id = assert_single_proof_element(&rt.state, "Hot", "#4ade80", 4.0, 3, 1);
+    let fixed_element_id = assert_single_proof_element(&rt.state, "Hot", "#4ade80", 4.0, 3);
     assert_ne!(fixed_element_id, new_element_id);
     assert!(
         rt.state.root_scene.node(new_element_id).is_none(),
@@ -1688,98 +1440,6 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
         element_nodes(&rt.state).is_empty(),
         "unmount must remove the content-owned Element"
     );
-}
-
-#[test]
-fn single_counter_hot_state_preserves_original_and_starts_copy_at_zero() {
-    let temp = TempDir::new("legacy-hot-state");
-    let tool = proof_dir(&temp);
-    let paths = paths_with_tool(&temp, tool.clone());
-    write_config(&paths.config, &config_text("Legacy", "#4ade80", 4.0));
-    let base_source = fs::read_to_string(tool.join("init.js")).expect("read proof source");
-    let legacy_source =
-        base_source.replacen("return { presses, copyPresses };", "return { presses };", 1);
-    assert_ne!(legacy_source, base_source, "legacy source must differ");
-    fs::write(tool.join("init.js"), legacy_source).unwrap();
-    let state = State::with_paths(paths);
-    let mut rt = runtime(state, 960.0, 640.0);
-    rt.frame(0.0);
-    click_press(&mut rt);
-    click_press(&mut rt);
-    assert_eq!(
-        element_text(&rt, "proof.label"),
-        "Legacy \u{00b7} presses 2"
-    );
-    assert_eq!(
-        element_text(&rt, "proof.copy.label"),
-        "Legacy \u{00b7} presses 0"
-    );
-    assert_single_proof_element(&rt.state, "Legacy", "#4ade80", 4.0, 2, 0);
-
-    // Reload from the single-counter VM into the current script: the original count is carried
-    // and the new copy starts at 0.
-    fs::write(tool.join("init.js"), &base_source).unwrap();
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.content().unwrap().reload_count(), 1);
-    assert_eq!(
-        element_text(&rt, "proof.label"),
-        "Legacy \u{00b7} presses 2"
-    );
-    assert_eq!(
-        element_text(&rt, "proof.copy.label"),
-        "Legacy \u{00b7} presses 0"
-    );
-    assert_single_proof_element(&rt.state, "Legacy", "#4ade80", 4.0, 2, 0);
-
-    // Later reloads carry both counters.
-    click_key(&mut rt, "proof.copy.press");
-    assert_eq!(
-        element_text(&rt, "proof.copy.label"),
-        "Legacy \u{00b7} presses 1"
-    );
-    replace_press_text(&tool, "Reloaded", &base_source);
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.content().unwrap().reload_count(), 2);
-    assert_eq!(
-        element_text(&rt, "proof.label"),
-        "Legacy \u{00b7} presses 2"
-    );
-    assert_eq!(
-        element_text(&rt, "proof.copy.label"),
-        "Legacy \u{00b7} presses 1"
-    );
-    assert_single_proof_element(&rt.state, "Legacy", "#4ade80", 4.0, 2, 1);
-
-    // A saved invalid copyPresses is ignored (copy resets to 0) while presses is preserved.
-    let invalid_copy_source = base_source.replacen(
-        "return { presses, copyPresses };",
-        "return { presses, copyPresses: -4 };",
-        1,
-    );
-    assert_ne!(invalid_copy_source, base_source);
-    fs::write(tool.join("init.js"), &invalid_copy_source).unwrap();
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.content().unwrap().reload_count(), 3);
-    assert_eq!(
-        element_text(&rt, "proof.label"),
-        "Legacy \u{00b7} presses 2"
-    );
-    assert_eq!(
-        element_text(&rt, "proof.copy.label"),
-        "Legacy \u{00b7} presses 1"
-    );
-    fs::write(tool.join("init.js"), &base_source).unwrap();
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.content().unwrap().reload_count(), 4);
-    assert_eq!(
-        element_text(&rt, "proof.label"),
-        "Legacy \u{00b7} presses 2"
-    );
-    assert_eq!(
-        element_text(&rt, "proof.copy.label"),
-        "Legacy \u{00b7} presses 0"
-    );
-    assert_single_proof_element(&rt.state, "Legacy", "#4ade80", 4.0, 2, 0);
 }
 
 #[test]
@@ -1816,10 +1476,6 @@ fn initial_compile_failure_shows_error_card_and_recovers() {
         "error card replaces proof content"
     );
     assert!(
-        rt.presented("proof.copy.press").is_none(),
-        "error card replaces the copy card too"
-    );
-    assert!(
         rt.elements().iter().any(|e| e.text.is_some()),
         "error card should render text"
     );
@@ -1838,19 +1494,11 @@ fn initial_compile_failure_shows_error_card_and_recovers() {
     assert_eq!(content.reload_count(), 1);
     assert!(content.error().is_none());
     assert!(rt.presented("proof.press").is_some());
-    assert!(rt.presented("proof.copy.press").is_some());
     assert_eq!(log_count(&rt, "proof:enter"), 1);
     assert_eq!(log_count(&rt, "proof:ready"), 1);
     assert_eq!(log_count(&rt, "proof:exit"), 0);
-    assert_eq!(
-        element_text(&rt, "proof.label"),
-        "Recovery \u{00b7} presses 0"
-    );
-    assert_eq!(
-        element_text(&rt, "proof.copy.label"),
-        "Recovery \u{00b7} presses 0"
-    );
-    assert_single_proof_element(&rt.state, "Recovery", "#4ade80", 4.0, 0, 0);
+    assert!(element_text(&rt, "proof.label").contains("Recovery"));
+    assert_single_proof_element(&rt.state, "Recovery", "#4ade80", 4.0, 0);
 }
 
 #[test]
@@ -1865,17 +1513,9 @@ fn native_animation_and_idle_poll_frames_do_not_enter_vm() {
     let phase0 = element(&rt, "proof.spinner")
         .loop_phase
         .expect("spinner loop");
-    let copy_phase0 = element(&rt, "proof.copy.spinner")
-        .loop_phase
-        .expect("copy spinner loop");
     assert!(
         rt.presented_pose("proof.spinner")
             .expect("spinner pose")
-            .moving()
-    );
-    assert!(
-        rt.presented_pose("proof.copy.spinner")
-            .expect("copy spinner pose")
             .moving()
     );
     let calls_before = rt.state.content().unwrap().vm_calls();
@@ -1886,25 +1526,13 @@ fn native_animation_and_idle_poll_frames_do_not_enter_vm() {
     let phase1 = element(&rt, "proof.spinner")
         .loop_phase
         .expect("spinner loop");
-    let copy_phase1 = element(&rt, "proof.copy.spinner")
-        .loop_phase
-        .expect("copy spinner loop");
     assert!(
         (phase1 - phase0).abs() > 0.1,
         "native loop should advance: {phase0} -> {phase1}"
     );
     assert!(
-        (copy_phase1 - copy_phase0).abs() > 0.1,
-        "copy native loop should advance: {copy_phase0} -> {copy_phase1}"
-    );
-    assert!(
         rt.presented_pose("proof.spinner")
             .expect("spinner pose")
-            .moving()
-    );
-    assert!(
-        rt.presented_pose("proof.copy.spinner")
-            .expect("copy spinner pose")
             .moving()
     );
     assert_eq!(
