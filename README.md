@@ -157,6 +157,8 @@ The stdlib-only Python 3 harness runs these 15 scenarios in fresh temporary work
 
 Content scenarios mount no hooks and cover baseline rendering, press taps, live config reload, and live source reload. Native scenarios mount no tool or hooks and cover plain-wheel zoom-at-cursor with persisted state, equal opposite wheel cancellation with no drift, and mouse middle-button hold-drag panning with persisted state while primary drag, middle click without movement, and post-release no-button moves do not pan. `node-controller` and `scripted-tool` replace the temp copy's `init.js` with source exercising `@app/nodes` controller commands (background fill override and hidden grid) and a scripted `@app/tools` handler that consumes wheel input without moving the camera. `hold-left-menu` mounts proof content and drives a timed mouse hold/release/item tap to verify the host-owned menu, held-press suppression, and menu-item closing. Hook scenarios mount a temp hook unit and cover pass-through to the native default, handled direct camera zoom skipping the default, stateful pass-then-handle dispatch, error-after-mutation consuming the event without default double-application, and editing the temp hook source live (with proof content mounted) to prove hook source reload and changed wheel handling without rebuilding the host.
 
+Design rationale and evidence for the harness are recorded in the [isolated prebuilt-host headless harness note](.agents/notes/implemented/testing/2026-12-22-isolated-prebuilt-headless-harness.md).
+
 ## Documentation
 
 - [Documentation map](docs/index.md)
