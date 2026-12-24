@@ -8,6 +8,10 @@
     "psychoscript": {
       "repository": "https://github.com/anomalyco/psychoscript",
       "description": "PsychoScript: pure-Rust JS/TS runtime and sandboxed bytecode VM."
+    },
+    "codemode": {
+      "path": "references/codemode",
+      "description": "Code Mode: executing JavaScript against lazy-loaded tools to cut context and compose multi-step tool flows (Anoma notes article)."
     }
   }
 }
