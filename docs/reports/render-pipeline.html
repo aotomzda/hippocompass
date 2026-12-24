@@ -196,7 +196,7 @@
     -webkit-overflow-scrolling: touch;
   }
   .flowchart-svg { display: block; width: 100%; min-width: 1120px; height: auto; }
-  .chart-wrap figcaption { margin: 10px 4px 2px; font-size: 0.84rem; color: var(--muted); }
+  figure > figcaption { margin: 10px 4px 2px; font-size: 0.84rem; color: var(--muted); }
 
   /* Flowchart styling; all colors via variables for print fallback */
   .flowchart-svg text { font-family: var(--font-sans); fill: var(--ink); }
@@ -663,7 +663,7 @@
         <h3>RootScene &amp; lifecycle</h3>
         <ul>
           <li>Kinds: <code>RootScene · Camera · Background · Grid · Content · Controller · Element</code></li>
-          <li>Pre-order enter/poll · ready bottom-up once · exit bottom-up (never on reload)</li>
+          <li>Pre-order enter/poll · ready bottom-up once · exit bottom-up; content-script exit never on reload (old owned nodes still removed)</li>
           <li>Controller: direct child of <code>Background</code>/<code>Grid</code> · Element: any non-Controller parent</li>
           <li>Host-driven ops + snapshots; no arbitrary node mutation/undo</li>
         </ul>
