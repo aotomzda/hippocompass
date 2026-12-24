@@ -2,7 +2,7 @@
 
 Hippocompass is a **thin, generic native Rune host** for a 2D world-space workspace with optional mounted **PsychoScript content** and optional **direct input hooks** (Milestones 1–2 implemented). The host owns the default `RootScene` with native `Camera`, `Background`, and `Grid` nodes, the camera/grid/background services, the native default wheel policy, the host input/tool layer and hold-left menu, narrow script capabilities, and content reload safety.
 
-With no tool or hooks root selected, the workspace is native-only: the default `RootScene` has no `Content` or `Controller` nodes, no scripted tools, no content VM, and no hook VM or hook directory scan. The rendered view tree is exactly `editor.viewport` containing `editor.background` and `editor.grid`. Mounting is explicit via `--tool`/`HIPPOCOMPASS_TOOL` and `--hooks`/`HIPPOCOMPASS_HOOKS`.
+With no tool or hooks root selected, the workspace is native-only: the default `RootScene` has no `Content`, `Controller`, or `Element` nodes, no scripted tools, no content VM, and no hook VM or hook directory scan. The rendered view tree is exactly `editor.viewport` containing `editor.background` and `editor.grid`. Mounting is explicit via `--tool`/`HIPPOCOMPASS_TOOL` and `--hooks`/`HIPPOCOMPASS_HOOKS`.
 
 Only `scripts/proof` provides proof content. The host and CLI never load a tool implicitly. (The opt-in dev desktop launcher `packaging/hippocompass-dev-launch` defaults to `--tool scripts/proof` when that entry exists; see [Launch from the desktop (dev)](#launch-from-the-desktop-dev).) Run commands from the repository root so relative paths such as `scripts/proof` resolve; default config/state paths are rooted at the repository root.
 
@@ -39,8 +39,8 @@ Input follows the native host rules: plain vertical wheel zooms at the cursor, t
 Edit `scripts/proof/init.js` while the host is running. The host polls the tool source directory each frame (with a 200 ms periodic wake in a real window) and reloads when its source snapshot changes (script files and `.json` files under the directory, excluding `.d.ts`).
 
 - The mounted content is a real `Content` node; `ContentUnit::load` does not auto-run `enter`/`ready`. Node lifecycle drives script `enter`/`ready` on attach and `exit` on unmount/detach (never on reload). `RootScene`, default nodes, and the `Content` node keep their ids across reloads.
-- The new VM runs top-level code, then `loadHotState(saved)` if the old VM exported `saveHotState`. A successful reload commits the new generation (removing old-generation controllers, scripted tools, and stale queued controller events, then rerunning `enter`/`ready`). `exit` is not called on reload. Hot state (in the proof, `{ presses }`) and camera state survive successful reloads.
-- Failed reloads and failed error-card candidates roll back candidate controllers/tools/events, `Background`/`Grid` state, editor session, and candidate camera pose without persisting; when a last-good generation exists it stays live. Failed initial starts attach the `Content` node in error-card state with `script_live = false` (`enter`/`ready` do not run); a fixed source reload recovers. Bad snapshots are not retried until a distinct source edit.
+- The new VM runs top-level code, then `loadHotState(saved)` if the old VM exported `saveHotState`. A successful reload commits the new generation (removing old-generation controllers, elements, scripted tools, and stale queued controller/element events, then rerunning `enter`/`ready`). `exit` is not called on reload. Hot state (in the proof, `{ presses }`) and camera state survive successful reloads.
+- Failed reloads and failed error-card candidates roll back candidate controllers/elements/tools/events, `Background`/`Grid` state, editor session, and candidate camera pose without persisting; when a last-good generation exists it stays live. Failed initial starts attach the `Content` node in error-card state with `script_live = false` (`enter`/`ready` do not run); a fixed source reload recovers. Bad snapshots are not retried until a distinct source edit.
 - Syntax/compile errors log `content reload failed` and keep the old VM/content live. Error cards render in screen space; the card's **Reload** button reconciles through the same commit/rollback accounting. Optional lifecycle/hot-state exports are quiet no-ops when absent.
 
 Full reload and generation transaction rules: [Scripting: Reload generation transactions](docs/scripting.md#reload-generation-transactions).
@@ -115,7 +115,7 @@ Caveats: the wrapper needs a working Cargo/Rust toolchain and expects the checko
 cargo test -p hippocompass-host
 ```
 
-The in-process suite currently has 113 tests: integration tests across `camera`, `content`, `extensions`, `extensions_tools`, `extensions_generation`, `input_default`, `input_gestures`, `input_hooks`, `nodes`, `tools`, and `workspace`, plus the camera unit test.
+The in-process suite currently has 101 tests: integration tests across `camera`, `content`, `extensions`, `extensions_tools`, `extensions_generation`, `input_default`, `input_gestures`, `input_hooks`, `nodes`, `tools`, and `workspace`, plus the camera unit test.
 
 Rune's headless tooling flags work with the host; combine them with `--tool scripts/proof` (or `HIPPOCOMPASS_TOOL`) for proof content:
 
@@ -129,7 +129,7 @@ cargo run -p hippocompass-host -- --tool scripts/proof --snap /tmp/hippocompass.
 # Replay timestamped input events headlessly; can be paired with --tree/--snap
 cargo run -p hippocompass-host -- --tool scripts/proof --script /tmp/hippocompass-events.json --tree /tmp/hippocompass-after.json
 
-# Empty workspace check: view emits viewport/background/grid; default RootScene has Camera/Background/Grid nodes; no Content/Controller nodes or script VM
+# Empty workspace check: view emits viewport/background/grid; default RootScene has Camera/Background/Grid nodes; no Content/Controller/Element nodes or script VM
 cargo run -p hippocompass-host -- --tree /tmp/empty-tree.json
 
 # Optional hooks root (each immediate subdirectory has hook.json + script sources)
