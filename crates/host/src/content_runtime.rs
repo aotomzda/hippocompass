@@ -149,6 +149,17 @@ impl ContentRuntime {
             .insert(id, generation);
     }
 
+    /// Generation tag recorded for an Element node, if it was created through a tagged
+    /// capability call.
+    pub(crate) fn element_generation(&self, id: NodeId) -> Option<u64> {
+        self.0.borrow().element_generations.get(&id).copied()
+    }
+
+    /// Remove a provisional Element generation tag (used when attach validation fails).
+    pub(crate) fn untag_element(&self, id: NodeId) {
+        self.0.borrow_mut().element_generations.remove(&id);
+    }
+
     /// Whether a content-owned Element is visible/actionable to a VM of `boot_generation`
     /// (same generation rule as controllers: tagged generations must match; untracked host
     /// elements are visible only to the active committed generation).

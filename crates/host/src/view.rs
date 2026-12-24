@@ -187,6 +187,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 export,
                 props,
                 state_version,
+                node_vm,
+                own_script,
             } => {
                 let surface = match unit {
                     Some(unit) => {
@@ -197,7 +199,20 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                             let preview = unit.view(&*cx);
                             content_previews.insert(owner, preview);
                         }
-                        unit.render_element(&*cx, id, &export, &props, state_version)
+                        match node_vm {
+                            Some(vm_node) => unit.node_runtime().render_element(
+                                &*cx,
+                                vm_node,
+                                id,
+                                &export,
+                                &props,
+                                state_version,
+                                own_script,
+                            ),
+                            None => {
+                                unit.render_element(&*cx, id, &export, &props, state_version)
+                            }
+                        }
                     }
                     None => {
                         let message = bounded_element_diagnostic(&format!(

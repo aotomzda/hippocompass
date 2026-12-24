@@ -129,6 +129,7 @@ fn assert_single_probe_element(
         owner_content,
         export,
         props,
+        ..
     } = &element.state
     else {
         panic!("expected element state, got {:?}", element.state);

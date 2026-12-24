@@ -48,6 +48,7 @@ use crate::capabilities::{self, CONFIG_CHANGED_SIGNAL};
 use crate::config::{ConfigStore, LogBuffer};
 use crate::content_runtime::ContentRuntime;
 use crate::editor_api::{NODE_EVENT_SIGNAL, drain_controller_events};
+use crate::node_runtime::NodeRuntime;
 use crate::scene::{NodeId, RootScene, SceneHandle};
 use crate::tools::ToolLayer;
 
@@ -86,6 +87,8 @@ pub struct ContentUnit {
     weak_scene: Weak<RefCell<RootScene>>,
     /// Generation/transaction state shared with this content's capability closures.
     runtime: ContentRuntime,
+    /// Per-content host node runtime (pause/culling state and scripted node VMs).
+    node_runtime: Rc<NodeRuntime>,
     script: Script,
     last_sources: RefCell<Sources>,
     last_scan_error: RefCell<Option<String>>,
@@ -128,6 +131,7 @@ impl ContentUnit {
         config: Rc<ConfigStore>,
         tools: ToolLayer,
         logs: LogBuffer,
+        initial_now: f64,
     ) -> Self {
         let source_dir = source_dir.into();
         let suppress_log = Rc::new(RefCell::new(None::<String>));
@@ -135,6 +139,26 @@ impl ContentUnit {
         let log_capture = Rc::new(RefCell::new(None::<Vec<(LogLevel, String)>>));
         let on_log_capture = Rc::clone(&log_capture);
         let on_log_logs = Rc::clone(&logs);
+        let (sources, scan_error) = match Sources::from_dir(&source_dir) {
+            Ok(sources) => (sources, None),
+            Err(error) => {
+                let message = format!(
+                    "hippocompass-host: could not read content directory {}: {error}",
+                    source_dir.display()
+                );
+                logs.borrow_mut().push(message.clone());
+                (Sources::new(), Some(message))
+            }
+        };
+        let node_runtime = NodeRuntime::new(
+            owner_node,
+            weak_scene.clone(),
+            Rc::clone(&camera),
+            Rc::clone(&config),
+            Rc::clone(&logs),
+            sources.clone(),
+            initial_now,
+        );
         let runtime = ContentRuntime::new(
             owner_node,
             weak_scene.clone(),
@@ -146,6 +170,7 @@ impl ContentUnit {
         let setup_scene = weak_scene.clone();
         let setup_tools = tools.clone();
         let setup_runtime = runtime.clone();
+        let setup_node_runtime = Rc::clone(&node_runtime);
         let options = ScriptOptions::new()
             .setup(move |host| {
                 let generation = setup_runtime.begin_boot();
@@ -157,6 +182,7 @@ impl ContentUnit {
                     &setup_scene,
                     &setup_tools,
                     &setup_runtime,
+                    &setup_node_runtime,
                     generation,
                 )
             })
@@ -173,17 +199,6 @@ impl ContentUnit {
                 on_log_logs.borrow_mut().push(message.to_owned());
             });
 
-        let (sources, scan_error) = match Sources::from_dir(&source_dir) {
-            Ok(sources) => (sources, None),
-            Err(error) => {
-                let message = format!(
-                    "hippocompass-host: could not read content directory {}: {error}",
-                    source_dir.display()
-                );
-                logs.borrow_mut().push(message.clone());
-                (Sources::new(), Some(message))
-            }
-        };
         let script = Script::with_options(CONTENT_NAME, sources.clone(), options);
         let observed_script_reloads = script.metrics().reloads;
         let start_error = script.error();
@@ -191,6 +206,9 @@ impl ContentUnit {
             let _ = runtime.commit_pending();
         } else {
             let _ = runtime.rollback_pending();
+            if let Some(scene) = SceneHandle::from_weak(&weak_scene) {
+                node_runtime.prune_missing_vms(&scene);
+            }
         }
         let surface_error = start_error.is_some();
         if let Some(error) = &start_error {
@@ -205,6 +223,7 @@ impl ContentUnit {
             owner_node,
             weak_scene,
             runtime,
+            node_runtime,
             script,
             last_sources: RefCell::new(sources),
             last_scan_error: RefCell::new(scan_error),
@@ -226,6 +245,36 @@ impl ContentUnit {
     /// Owner `Content` node id in `RootScene`.
     pub fn owner_node_id(&self) -> NodeId {
         self.owner_node
+    }
+
+    /// Per-content host node runtime.
+    pub(crate) fn node_runtime(&self) -> Rc<NodeRuntime> {
+        Rc::clone(&self.node_runtime)
+    }
+
+    /// Shared content generation/transaction state.
+    pub(crate) fn content_runtime(&self) -> ContentRuntime {
+        self.runtime.clone()
+    }
+
+    /// Resolve Element pause/culling runtime and synchronize node VMs immediately at the
+    /// current stored host time (initial mount / editor ops).
+    pub(crate) fn sync_node_runtime(&self, scene: &SceneHandle) {
+        let _ = self
+            .node_runtime
+            .resolve_and_sync(scene, &self.runtime);
+    }
+
+    /// Per-frame node runtime tick: resolve visibility/timeouts, poll awake node VMs with a
+    /// frozen per-node clock, then auto re-quiesce background-woken VMs.
+    pub(crate) fn tick_node_runtime(&self, scene: &SceneHandle, now: f64, tx: &mut Tx) -> bool {
+        self.node_runtime
+            .tick(scene, &self.runtime, now, tx)
+    }
+
+    /// Deliver a valid config snapshot to awake scripted node VMs only.
+    pub(crate) fn fire_node_config_changed(&self, value: &serde_json::Value) -> bool {
+        self.node_runtime.fire_config_changed(value)
     }
 
     /// Currently active committed content generation (0 before a successful VM boot).
@@ -691,8 +740,11 @@ impl ContentUnit {
         // Record the attempted snapshot before reloading so a failing snapshot is not
         // retried every poll; the next distinct file change can recover. Candidate boot
         // side effects are generation-tagged and either committed (old generation cleanup)
-        // or rolled back below.
+        // or rolled back below. Node runtime sources swap in lockstep with the content VM so
+        // node VMs created by candidate top-level/enter use the attempted snapshot.
         *self.last_sources.borrow_mut() = sources.clone();
+        let previous_sources = self.node_runtime.sources();
+        self.node_runtime.set_sources(sources.clone());
         match self.script.reload(sources) {
             Ok(_) => {
                 let after = self.script.metrics().reloads;
@@ -701,6 +753,7 @@ impl ContentUnit {
                 self.script_live.set(true);
                 self.exited.set(false);
                 let _ = self.runtime.commit_pending();
+                self.node_runtime.set_sources(self.script.sources());
                 self.call_optional("enter");
                 self.call_optional("ready");
                 self.drain_node_events();
@@ -708,6 +761,7 @@ impl ContentUnit {
             }
             Err(error) => {
                 let _ = self.runtime.rollback_pending();
+                self.node_runtime.set_sources(previous_sources);
                 let message = format!(
                     "hippocompass-host: content reload failed for {}: {}",
                     self.source_dir.display(),
@@ -731,6 +785,7 @@ impl ContentUnit {
             }
         }
         self.runtime.cleanup_all_owned();
+        self.node_runtime.dispose_all();
     }
 
     fn drain_node_events(&self) {
@@ -754,6 +809,7 @@ impl ContentUnit {
         self.reloads
             .set(self.reloads.get().saturating_add(current - observed));
         let _ = self.runtime.commit_pending();
+        self.node_runtime.set_sources(self.script.sources());
         self.script_live.set(true);
         self.exited.set(false);
         self.call_optional("enter");

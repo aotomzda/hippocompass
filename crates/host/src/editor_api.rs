@@ -50,18 +50,21 @@
 //! result, handler query error, or missing handler logs a host diagnostic (once per distinct
 //! message per tool) and is treated as a pass without panicking.
 
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use rune::{MagnifyEvent, Phase, PointerButton, PointerKind, WheelEvent};
-use rune_psychoscript::{Data, Host, HostCtx, JsResult, Val};
+use rune_psychoscript::{Data, Host, HostCtx, JsResult, Sources, Val};
 use serde_json::{Value, json};
 
 use crate::content::ContentUnit;
 use crate::content_runtime::ContentRuntime;
+use crate::node_runtime::NodeRuntime;
 use crate::scene::{
-    ControllerCommand, ControllerState, ElementState, LifecyclePhase, NodeId, NodeKind, NodeSpec,
-    NodeState, NodeStateSnapshot, SceneHandle, WeakScene,
+    ControllerCommand, ControllerState, ElementPause, ElementState, ElementUpdate, LifecyclePhase,
+    ManualPause, NodeId, NodeKind, NodeSpec, NodeState, NodeStateSnapshot, PauseMode, SceneHandle,
+    WeakScene,
 };
+use crate::viewport::Rect;
 use crate::tools::{NAVIGATION_TOOL, ToolDescriptor, ToolId, ToolLayer};
 
 /// Capability module name for host node tree snapshots and controller operations.
@@ -84,12 +87,20 @@ pub const MAX_TOOL_HANDLER_CHARS: usize = 128;
 /// Maximum controller events processed in one drain loop (guards against event storms).
 const MAX_EVENTS_PER_DRAIN: usize = 4096;
 
+/// Maximum Element script path length in characters.
+pub const MAX_ELEMENT_SCRIPT_CHARS: usize = 256;
+/// Maximum group tag length in characters after trimming.
+pub const MAX_ELEMENT_GROUP_CHARS: usize = 64;
+/// Maximum group tags per Element.
+pub const MAX_ELEMENT_GROUPS: usize = 32;
+
 /// Register the content-only `@app/nodes` capability module plus its `node-event` signal.
 pub(crate) fn register_nodes_module(
     host: &mut Host<'_>,
     owner: NodeId,
     weak_scene: &WeakScene,
     runtime: &ContentRuntime,
+    node_runtime: &Rc<NodeRuntime>,
     generation: u64,
 ) -> JsResult<()> {
     let node_event_signal = host.signal(NODE_EVENT_SIGNAL)?;
@@ -98,11 +109,76 @@ pub(crate) fn register_nodes_module(
         owner,
         weak_scene.clone(),
         runtime.clone(),
+        NodeRuntimeAccess::Strong(Rc::clone(node_runtime)),
         generation,
-        node_event_signal,
+        NodeScope::content(),
+        Some(node_event_signal),
     );
     host.register_module(NODES_MODULE, module);
     Ok(())
+}
+
+/// Register the node-scoped `@app/nodes` capability module for one scripted Element VM. The
+/// module is limited to the scripted Element's own subtree, exposes no controller operations,
+/// and captures a weak runtime handle so node VMs never form ownership cycles.
+pub(crate) fn register_node_nodes_module(
+    host: &mut Host<'_>,
+    owner: NodeId,
+    scope_root: NodeId,
+    weak_scene: &WeakScene,
+    runtime: &ContentRuntime,
+    node_runtime: &Weak<NodeRuntime>,
+    generation: u64,
+) -> JsResult<()> {
+    let module = build_nodes_module(
+        host,
+        owner,
+        weak_scene.clone(),
+        runtime.clone(),
+        NodeRuntimeAccess::Weak(node_runtime.clone()),
+        generation,
+        NodeScope::subtree(scope_root),
+        None,
+    );
+    host.register_module(NODES_MODULE, module);
+    Ok(())
+}
+
+#[derive(Clone)]
+enum NodeRuntimeAccess {
+    Strong(Rc<NodeRuntime>),
+    Weak(Weak<NodeRuntime>),
+}
+
+impl NodeRuntimeAccess {
+    fn get(&self) -> Option<Rc<NodeRuntime>> {
+        match self {
+            Self::Strong(runtime) => Some(Rc::clone(runtime)),
+            Self::Weak(weak) => weak.upgrade(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NodeScope {
+    root: Option<NodeId>,
+}
+
+impl NodeScope {
+    fn content() -> Self {
+        Self { root: None }
+    }
+
+    fn subtree(root: NodeId) -> Self {
+        Self { root: Some(root) }
+    }
+
+    fn includes(self, scene: &SceneHandle, id: NodeId) -> bool {
+        match self.root {
+            Some(root) => scene.is_in_subtree(root, id),
+            None => true,
+        }
+    }
 }
 
 /// Register the content-only `@app/tools` capability module.
@@ -126,23 +202,35 @@ pub(crate) fn register_tools_module(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_nodes_module(
     host: &mut Host<'_>,
     owner: NodeId,
     weak_scene: WeakScene,
     runtime: ContentRuntime,
+    node_runtime: NodeRuntimeAccess,
     generation: u64,
-    node_event_signal: Val,
+    scope: NodeScope,
+    node_event_signal: Option<Val>,
 ) -> Val {
     let ctx = host.ctx();
-    let module = ctx.new_object(10);
+    let module = ctx.new_object(20);
 
     let root_scene = weak_scene.clone();
     let root_runtime = runtime.clone();
     let root = ctx.new_local_fn("root", move |ctx, _args| {
         let value = match upgrade_scene(&root_scene) {
-            Some(scene) => filtered_node_json(&scene, &root_runtime, generation, scene.root_id())
-                .unwrap_or(Value::Null),
+            Some(scene) => {
+                let root_id = scope.root.unwrap_or_else(|| scene.root_id());
+                if scope.root.is_some()
+                    && !root_runtime.node_visible_for(&scene, root_id, generation)
+                {
+                    Value::Null
+                } else {
+                    filtered_node_json(&scene, &root_runtime, generation, root_id)
+                        .unwrap_or(Value::Null)
+                }
+            }
             None => Value::Null,
         };
         Ok(json_to_val(ctx, &value))
@@ -159,7 +247,12 @@ fn build_nodes_module(
             };
             let value = match upgrade_scene(&get_scene) {
                 Some(scene) => {
-                    filtered_node_json(&scene, &get_runtime, generation, id).unwrap_or(Value::Null)
+                    if scope.root.is_some() && !scope.includes(&scene, id) {
+                        Value::Null
+                    } else {
+                        filtered_node_json(&scene, &get_runtime, generation, id)
+                            .unwrap_or(Value::Null)
+                    }
                 }
                 None => Value::Null,
             };
@@ -172,119 +265,125 @@ fn build_nodes_module(
     let list_runtime = runtime.clone();
     let list = ctx.new_local_fn("list", move |ctx, _args| {
         let value = match upgrade_scene(&list_scene) {
-            Some(scene) => filtered_scene_json(&scene, &list_runtime, generation),
+            Some(scene) => match scope.root {
+                Some(root) => scoped_scene_json(&scene, &list_runtime, generation, root),
+                None => filtered_scene_json(&scene, &list_runtime, generation),
+            },
             None => Value::Null,
         };
         Ok(json_to_val(ctx, &value))
     });
     ctx.obj_set_str(module, "list", list);
 
-    let attach_scene = weak_scene.clone();
-    let attach_runtime = runtime.clone();
-    let attach = ctx.new_local_fn(
-        "attachController",
-        move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
-            let Some(parent_id) = parse_node_id(args.get(0)) else {
-                return Ok(Val::Null);
-            };
-            let label_val = args.get(1);
-            let label = if label_val.is_nullish() {
-                None
-            } else {
-                let Some(raw) = ctx.as_str(label_val) else {
+    if scope.root.is_none() {
+        let attach_scene = weak_scene.clone();
+        let attach_runtime = runtime.clone();
+        let attach = ctx.new_local_fn(
+            "attachController",
+            move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
+                let Some(parent_id) = parse_node_id(args.get(0)) else {
                     return Ok(Val::Null);
                 };
-                sanitize_label(&raw)
-            };
-            let Some(scene) = upgrade_scene(&attach_scene) else {
-                return Ok(Val::Null);
-            };
-            if !content_can_mutate(&scene, owner) {
-                return Ok(Val::Null);
-            }
-            let Some(parent) = scene.node(parent_id) else {
-                return Ok(Val::Null);
-            };
-            if !matches!(parent.kind, NodeKind::Background | NodeKind::Grid) {
-                return Ok(Val::Null);
-            }
-            let spec = NodeSpec::new(NodeState::Controller(ControllerState {
-                owner_content: Some(owner),
-                label,
-            }));
-            match scene.attach(parent_id, spec) {
-                Ok(id) => {
-                    attach_runtime.tag_controller(id, generation);
-                    Ok(Val::Num(id.0 as f64))
+                let label_val = args.get(1);
+                let label = if label_val.is_nullish() {
+                    None
+                } else {
+                    let Some(raw) = ctx.as_str(label_val) else {
+                        return Ok(Val::Null);
+                    };
+                    sanitize_label(&raw)
+                };
+                let Some(scene) = upgrade_scene(&attach_scene) else {
+                    return Ok(Val::Null);
+                };
+                if !content_can_mutate(&scene, owner) {
+                    return Ok(Val::Null);
                 }
-                Err(_) => Ok(Val::Null),
-            }
-        },
-    );
-    ctx.obj_set_str(module, "attachController", attach);
+                let Some(parent) = scene.node(parent_id) else {
+                    return Ok(Val::Null);
+                };
+                if !matches!(parent.kind, NodeKind::Background | NodeKind::Grid) {
+                    return Ok(Val::Null);
+                }
+                let spec = NodeSpec::new(NodeState::Controller(ControllerState {
+                    owner_content: Some(owner),
+                    label,
+                }));
+                match scene.attach(parent_id, spec) {
+                    Ok(id) => {
+                        attach_runtime.tag_controller(id, generation);
+                        Ok(Val::Num(id.0 as f64))
+                    }
+                    Err(_) => Ok(Val::Null),
+                }
+            },
+        );
+        ctx.obj_set_str(module, "attachController", attach);
 
-    let remove_scene = weak_scene.clone();
-    let remove_runtime = runtime.clone();
-    let remove = ctx.new_local_fn(
-        "removeController",
-        move |_ctx, args: rune_psychoscript::DirectArgs<'_>| {
-            let Some(controller_id) = parse_node_id(args.get(0)) else {
-                return Ok(Val::Bool(false));
-            };
-            let Some(scene) = upgrade_scene(&remove_scene) else {
-                return Ok(Val::Bool(false));
-            };
-            if !content_can_mutate(&scene, owner) {
-                return Ok(Val::Bool(false));
-            }
-            if !controller_owned_by(&scene, controller_id, owner) {
-                return Ok(Val::Bool(false));
-            }
-            if !remove_runtime.controller_visible(controller_id, generation) {
-                return Ok(Val::Bool(false));
-            }
-            Ok(Val::Bool(scene.detach(controller_id).is_ok()))
-        },
-    );
-    ctx.obj_set_str(module, "removeController", remove);
+        let remove_scene = weak_scene.clone();
+        let remove_runtime = runtime.clone();
+        let remove = ctx.new_local_fn(
+            "removeController",
+            move |_ctx, args: rune_psychoscript::DirectArgs<'_>| {
+                let Some(controller_id) = parse_node_id(args.get(0)) else {
+                    return Ok(Val::Bool(false));
+                };
+                let Some(scene) = upgrade_scene(&remove_scene) else {
+                    return Ok(Val::Bool(false));
+                };
+                if !content_can_mutate(&scene, owner) {
+                    return Ok(Val::Bool(false));
+                }
+                if !controller_owned_by(&scene, controller_id, owner) {
+                    return Ok(Val::Bool(false));
+                }
+                if !remove_runtime.controller_visible(controller_id, generation) {
+                    return Ok(Val::Bool(false));
+                }
+                Ok(Val::Bool(scene.detach(controller_id).is_ok()))
+            },
+        );
+        ctx.obj_set_str(module, "removeController", remove);
 
-    let command_scene = weak_scene.clone();
-    let command_runtime = runtime.clone();
-    let command = ctx.new_local_fn(
-        "command",
-        move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
-            let Some(controller_id) = parse_node_id(args.get(0)) else {
-                return Ok(Val::Bool(false));
-            };
-            let Some(name) = ctx.as_str(args.get(1)) else {
-                return Ok(Val::Bool(false));
-            };
-            let Some(scene) = upgrade_scene(&command_scene) else {
-                return Ok(Val::Bool(false));
-            };
-            if !content_can_mutate(&scene, owner) {
-                return Ok(Val::Bool(false));
-            }
-            if !controller_owned_by(&scene, controller_id, owner) {
-                return Ok(Val::Bool(false));
-            }
-            if !command_runtime.controller_visible(controller_id, generation) {
-                return Ok(Val::Bool(false));
-            }
-            let payload = Data::from_val(ctx, args.get(2)).to_json();
-            let Some(parsed) = parse_controller_command(&name, &payload) else {
-                return Ok(Val::Bool(false));
-            };
-            match scene.apply_controller_command(controller_id, parsed) {
-                Ok(changed) => Ok(Val::Bool(changed)),
-                Err(_) => Ok(Val::Bool(false)),
-            }
-        },
-    );
-    ctx.obj_set_str(module, "command", command);
+        let command_scene = weak_scene.clone();
+        let command_runtime = runtime.clone();
+        let command = ctx.new_local_fn(
+            "command",
+            move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
+                let Some(controller_id) = parse_node_id(args.get(0)) else {
+                    return Ok(Val::Bool(false));
+                };
+                let Some(name) = ctx.as_str(args.get(1)) else {
+                    return Ok(Val::Bool(false));
+                };
+                let Some(scene) = upgrade_scene(&command_scene) else {
+                    return Ok(Val::Bool(false));
+                };
+                if !content_can_mutate(&scene, owner) {
+                    return Ok(Val::Bool(false));
+                }
+                if !controller_owned_by(&scene, controller_id, owner) {
+                    return Ok(Val::Bool(false));
+                }
+                if !command_runtime.controller_visible(controller_id, generation) {
+                    return Ok(Val::Bool(false));
+                }
+                let payload = Data::from_val(ctx, args.get(2)).to_json();
+                let Some(parsed) = parse_controller_command(&name, &payload) else {
+                    return Ok(Val::Bool(false));
+                };
+                match scene.apply_controller_command(controller_id, parsed) {
+                    Ok(changed) => Ok(Val::Bool(changed)),
+                    Err(_) => Ok(Val::Bool(false)),
+                }
+            },
+        );
+        ctx.obj_set_str(module, "command", command);
+    }
 
     let attach_element_scene = weak_scene.clone();
     let attach_element_runtime = runtime.clone();
+    let attach_element_node_runtime = node_runtime.clone();
     let attach_element = ctx.new_local_fn(
         "attachElement",
         move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
@@ -306,9 +405,24 @@ fn build_nodes_module(
             let Some(scene) = upgrade_scene(&attach_element_scene) else {
                 return Ok(Val::Null);
             };
+            let Some(node_runtime_value) = attach_element_node_runtime.get() else {
+                return Ok(Val::Null);
+            };
             if !content_can_mutate(&scene, owner) {
                 return Ok(Val::Null);
             }
+            let options_val = args.get(3);
+            let options = if options_val.is_nullish() {
+                AttachElementOptions::default()
+            } else {
+                let payload = Data::from_val(ctx, options_val).to_json();
+                let Some(parsed) =
+                    parse_attach_options(&payload, &node_runtime_value.sources())
+                else {
+                    return Ok(Val::Null);
+                };
+                parsed
+            };
             let Some(parent) = scene.node(parent_id) else {
                 return Ok(Val::Null);
             };
@@ -318,13 +432,29 @@ fn build_nodes_module(
             if !attach_element_runtime.node_visible_for(&scene, parent_id, generation) {
                 return Ok(Val::Null);
             }
-            let spec = NodeSpec::new(NodeState::Element(ElementState::new(owner, export, props)));
-            match scene.attach(parent_id, spec) {
+            if scope.root.is_some() && !scope.includes(&scene, parent_id) {
+                return Ok(Val::Null);
+            }
+            let id = scene.reserve_node_id();
+            attach_element_runtime.tag_element(id, generation);
+            let mut spec = NodeSpec::new(NodeState::Element(
+                ElementState::new(owner, export, props)
+                    .with_pause(options.pause)
+                    .with_groups(options.groups)
+                    .with_script(options.script),
+            ));
+            if let Some(bounds) = options.bounds {
+                spec = spec.with_bounds(bounds);
+            }
+            match scene.attach_with_id(parent_id, id, spec) {
                 Ok(id) => {
-                    attach_element_runtime.tag_element(id, generation);
+                    node_runtime_value.resolve_and_sync(&scene, &attach_element_runtime);
                     Ok(Val::Num(id.0 as f64))
                 }
-                Err(_) => Ok(Val::Null),
+                Err(_) => {
+                    attach_element_runtime.untag_element(id);
+                    Ok(Val::Null)
+                }
             }
         },
     );
@@ -332,6 +462,7 @@ fn build_nodes_module(
 
     let set_element_scene = weak_scene.clone();
     let set_element_runtime = runtime.clone();
+    let set_element_node_runtime = node_runtime.clone();
     let set_element = ctx.new_local_fn(
         "setElement",
         move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
@@ -342,9 +473,20 @@ fn build_nodes_module(
             let Some(object) = payload.as_object() else {
                 return Ok(Val::Bool(false));
             };
+            if object.contains_key("script") {
+                return Ok(Val::Bool(false));
+            }
             let export_present = object.contains_key("export");
             let props_present = object.contains_key("props");
-            if !export_present && !props_present {
+            let bounds_present = object.contains_key("bounds");
+            let pause_present = object.contains_key("pause");
+            let groups_present = object.contains_key("groups");
+            if !export_present
+                && !props_present
+                && !bounds_present
+                && !pause_present
+                && !groups_present
+            {
                 return Ok(Val::Bool(false));
             }
             let export = if export_present {
@@ -363,27 +505,76 @@ fn build_nodes_module(
             } else {
                 None
             };
+            let bounds = if bounds_present {
+                let Some(parsed) = parse_bounds_field(object.get("bounds").unwrap_or(&Value::Null))
+                else {
+                    return Ok(Val::Bool(false));
+                };
+                Some(parsed)
+            } else {
+                None
+            };
+            let pause = if pause_present {
+                let Some(parsed) = parse_pause_patch(object.get("pause").unwrap_or(&Value::Null))
+                else {
+                    return Ok(Val::Bool(false));
+                };
+                Some(parsed)
+            } else {
+                None
+            };
+            let groups = if groups_present {
+                let Some(parsed) = parse_groups_field(object.get("groups").unwrap_or(&Value::Null))
+                else {
+                    return Ok(Val::Bool(false));
+                };
+                Some(parsed)
+            } else {
+                None
+            };
             let Some(scene) = upgrade_scene(&set_element_scene) else {
+                return Ok(Val::Bool(false));
+            };
+            let Some(node_runtime_value) = set_element_node_runtime.get() else {
                 return Ok(Val::Bool(false));
             };
             if !content_can_mutate(&scene, owner) {
                 return Ok(Val::Bool(false));
             }
-            if !element_owned_by(&scene, element_id, owner) {
+            if validate_element_target(
+                &scene,
+                &set_element_runtime,
+                owner,
+                generation,
+                scope,
+                element_id,
+                true,
+            )
+            .is_none()
+            {
                 return Ok(Val::Bool(false));
             }
-            if !set_element_runtime.node_visible_for(&scene, element_id, generation) {
-                return Ok(Val::Bool(false));
+            let update = ElementUpdate {
+                export,
+                props,
+                bounds,
+                pause_mode: pause.as_ref().and_then(|p| p.mode),
+                pause_timeout_ms: pause.as_ref().and_then(|p| p.timeout_ms),
+                manual_pause: pause.as_ref().and_then(|p| p.manual),
+                groups,
+            };
+            let changed = scene.update_element(element_id, update);
+            if changed {
+                node_runtime_value.resolve_and_sync(&scene, &set_element_runtime);
             }
-            Ok(Val::Bool(
-                scene.set_element_payload(element_id, export, props),
-            ))
+            Ok(Val::Bool(changed))
         },
     );
     ctx.obj_set_str(module, "setElement", set_element);
 
     let remove_element_scene = weak_scene.clone();
     let remove_element_runtime = runtime.clone();
+    let remove_element_node_runtime = node_runtime.clone();
     let remove_element = ctx.new_local_fn(
         "removeElement",
         move |_ctx, args: rune_psychoscript::DirectArgs<'_>| {
@@ -393,22 +584,587 @@ fn build_nodes_module(
             let Some(scene) = upgrade_scene(&remove_element_scene) else {
                 return Ok(Val::Bool(false));
             };
+            let Some(node_runtime_value) = remove_element_node_runtime.get() else {
+                return Ok(Val::Bool(false));
+            };
             if !content_can_mutate(&scene, owner) {
                 return Ok(Val::Bool(false));
             }
-            if !element_owned_by(&scene, element_id, owner) {
+            if scope.root == Some(element_id) {
                 return Ok(Val::Bool(false));
             }
-            if !remove_element_runtime.node_visible_for(&scene, element_id, generation) {
+            if validate_element_target(
+                &scene,
+                &remove_element_runtime,
+                owner,
+                generation,
+                scope,
+                element_id,
+                false,
+            )
+            .is_none()
+            {
                 return Ok(Val::Bool(false));
             }
-            Ok(Val::Bool(scene.detach(element_id).is_ok()))
+            if scene.detach(element_id).is_err() {
+                return Ok(Val::Bool(false));
+            }
+            node_runtime_value.resolve_and_sync(&scene, &remove_element_runtime);
+            Ok(Val::Bool(true))
         },
     );
     ctx.obj_set_str(module, "removeElement", remove_element);
 
-    ctx.obj_set_str(module, "events", node_event_signal);
+    let pause_element_scene = weak_scene.clone();
+    let pause_element_runtime = runtime.clone();
+    let pause_element_node_runtime = node_runtime.clone();
+    let pause_element = ctx.new_local_fn(
+        "pauseElement",
+        move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
+            let Some(element_id) = parse_node_id(args.get(0)) else {
+                return Ok(Val::Bool(false));
+            };
+            let mode = match parse_pause_op_mode(args.get(1), ctx) {
+                Some(mode) => mode,
+                None => return Ok(Val::Bool(false)),
+            };
+            let Some(scene) = upgrade_scene(&pause_element_scene) else {
+                return Ok(Val::Bool(false));
+            };
+            let Some(node_runtime_value) = pause_element_node_runtime.get() else {
+                return Ok(Val::Bool(false));
+            };
+            if !content_can_mutate(&scene, owner) {
+                return Ok(Val::Bool(false));
+            }
+            if validate_element_target(
+                &scene,
+                &pause_element_runtime,
+                owner,
+                generation,
+                scope,
+                element_id,
+                true,
+            )
+            .is_none()
+            {
+                return Ok(Val::Bool(false));
+            }
+            Ok(Val::Bool(node_runtime_value.pause_element(
+                &scene,
+                &pause_element_runtime,
+                element_id,
+                mode,
+            )))
+        },
+    );
+    ctx.obj_set_str(module, "pauseElement", pause_element);
+
+    let resume_element_scene = weak_scene.clone();
+    let resume_element_runtime = runtime.clone();
+    let resume_element_node_runtime = node_runtime.clone();
+    let resume_element = ctx.new_local_fn(
+        "resumeElement",
+        move |_ctx, args: rune_psychoscript::DirectArgs<'_>| {
+            let Some(element_id) = parse_node_id(args.get(0)) else {
+                return Ok(Val::Bool(false));
+            };
+            let Some(scene) = upgrade_scene(&resume_element_scene) else {
+                return Ok(Val::Bool(false));
+            };
+            let Some(node_runtime_value) = resume_element_node_runtime.get() else {
+                return Ok(Val::Bool(false));
+            };
+            if !content_can_mutate(&scene, owner) {
+                return Ok(Val::Bool(false));
+            }
+            if validate_element_target(
+                &scene,
+                &resume_element_runtime,
+                owner,
+                generation,
+                scope,
+                element_id,
+                true,
+            )
+            .is_none()
+            {
+                return Ok(Val::Bool(false));
+            }
+            Ok(Val::Bool(node_runtime_value.resume_element(
+                &scene,
+                &resume_element_runtime,
+                element_id,
+            )))
+        },
+    );
+    ctx.obj_set_str(module, "resumeElement", resume_element);
+
+    let wake_element_scene = weak_scene.clone();
+    let wake_element_runtime = runtime.clone();
+    let wake_element_node_runtime = node_runtime.clone();
+    let wake_element = ctx.new_local_fn(
+        "wakeElement",
+        move |_ctx, args: rune_psychoscript::DirectArgs<'_>| {
+            let Some(element_id) = parse_node_id(args.get(0)) else {
+                return Ok(Val::Bool(false));
+            };
+            let Some(scene) = upgrade_scene(&wake_element_scene) else {
+                return Ok(Val::Bool(false));
+            };
+            let Some(node_runtime_value) = wake_element_node_runtime.get() else {
+                return Ok(Val::Bool(false));
+            };
+            if !content_can_mutate(&scene, owner) {
+                return Ok(Val::Bool(false));
+            }
+            if validate_element_target(
+                &scene,
+                &wake_element_runtime,
+                owner,
+                generation,
+                scope,
+                element_id,
+                true,
+            )
+            .is_none()
+            {
+                return Ok(Val::Bool(false));
+            }
+            Ok(Val::Bool(node_runtime_value.wake_element(
+                &scene,
+                &wake_element_runtime,
+                element_id,
+            )))
+        },
+    );
+    ctx.obj_set_str(module, "wakeElement", wake_element);
+
+    let pause_group_scene = weak_scene.clone();
+    let pause_group_runtime = runtime.clone();
+    let pause_group_node_runtime = node_runtime.clone();
+    let pause_group = ctx.new_local_fn(
+        "pauseGroup",
+        move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
+            let Some(group) = parse_group_arg(args.get(0), ctx) else {
+                return Ok(Val::Bool(false));
+            };
+            let mode = match parse_pause_op_mode(args.get(1), ctx) {
+                Some(mode) => mode,
+                None => return Ok(Val::Bool(false)),
+            };
+            let Some(scene) = upgrade_scene(&pause_group_scene) else {
+                return Ok(Val::Bool(false));
+            };
+            let Some(node_runtime_value) = pause_group_node_runtime.get() else {
+                return Ok(Val::Bool(false));
+            };
+            if !content_can_mutate(&scene, owner) {
+                return Ok(Val::Bool(false));
+            }
+            let matched = matched_group_elements(
+                &scene,
+                &pause_group_runtime,
+                owner,
+                generation,
+                scope,
+                &group,
+            );
+            if matched.is_empty() {
+                return Ok(Val::Bool(false));
+            }
+            let mut changed = false;
+            for id in matched {
+                changed |= node_runtime_value.pause_element(
+                    &scene,
+                    &pause_group_runtime,
+                    id,
+                    mode,
+                );
+            }
+            Ok(Val::Bool(changed))
+        },
+    );
+    ctx.obj_set_str(module, "pauseGroup", pause_group);
+
+    let resume_group_scene = weak_scene.clone();
+    let resume_group_runtime = runtime.clone();
+    let resume_group_node_runtime = node_runtime.clone();
+    let resume_group = ctx.new_local_fn(
+        "resumeGroup",
+        move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
+            let Some(group) = parse_group_arg(args.get(0), ctx) else {
+                return Ok(Val::Bool(false));
+            };
+            let Some(scene) = upgrade_scene(&resume_group_scene) else {
+                return Ok(Val::Bool(false));
+            };
+            let Some(node_runtime_value) = resume_group_node_runtime.get() else {
+                return Ok(Val::Bool(false));
+            };
+            if !content_can_mutate(&scene, owner) {
+                return Ok(Val::Bool(false));
+            }
+            let matched = matched_group_elements(
+                &scene,
+                &resume_group_runtime,
+                owner,
+                generation,
+                scope,
+                &group,
+            );
+            if matched.is_empty() {
+                return Ok(Val::Bool(false));
+            }
+            let mut changed = false;
+            for id in matched {
+                changed |= node_runtime_value.resume_element(
+                    &scene,
+                    &resume_group_runtime,
+                    id,
+                );
+            }
+            Ok(Val::Bool(changed))
+        },
+    );
+    ctx.obj_set_str(module, "resumeGroup", resume_group);
+
+    let wake_group_scene = weak_scene.clone();
+    let wake_group_runtime = runtime.clone();
+    let wake_group_node_runtime = node_runtime.clone();
+    let wake_group = ctx.new_local_fn(
+        "wakeGroup",
+        move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
+            let Some(group) = parse_group_arg(args.get(0), ctx) else {
+                return Ok(Val::Bool(false));
+            };
+            let Some(scene) = upgrade_scene(&wake_group_scene) else {
+                return Ok(Val::Bool(false));
+            };
+            let Some(node_runtime_value) = wake_group_node_runtime.get() else {
+                return Ok(Val::Bool(false));
+            };
+            if !content_can_mutate(&scene, owner) {
+                return Ok(Val::Bool(false));
+            }
+            let matched = matched_group_elements(
+                &scene,
+                &wake_group_runtime,
+                owner,
+                generation,
+                scope,
+                &group,
+            );
+            if matched.is_empty() {
+                return Ok(Val::Bool(false));
+            }
+            let mut changed = false;
+            for id in matched {
+                changed |= node_runtime_value.wake_element(
+                    &scene,
+                    &wake_group_runtime,
+                    id,
+                );
+            }
+            Ok(Val::Bool(changed))
+        },
+    );
+    ctx.obj_set_str(module, "wakeGroup", wake_group);
+
+    let nodes_in_group_scene = weak_scene.clone();
+    let nodes_in_group_runtime = runtime.clone();
+    let nodes_in_group = ctx.new_local_fn(
+        "nodesInGroup",
+        move |ctx, args: rune_psychoscript::DirectArgs<'_>| {
+            let ids: Vec<Value> = match parse_group_arg(args.get(0), ctx) {
+                Some(group) => match upgrade_scene(&nodes_in_group_scene) {
+                    Some(scene) => matched_group_elements(
+                        &scene,
+                        &nodes_in_group_runtime,
+                        owner,
+                        generation,
+                        scope,
+                        &group,
+                    )
+                    .into_iter()
+                    .map(|id| json!(id.0))
+                    .collect(),
+                    None => Vec::new(),
+                },
+                None => Vec::new(),
+            };
+            Ok(json_to_val(ctx, &Value::Array(ids)))
+        },
+    );
+    ctx.obj_set_str(module, "nodesInGroup", nodes_in_group);
+
+    if let Some(signal) = node_event_signal {
+        ctx.obj_set_str(module, "events", signal);
+    }
     module
+}
+
+#[derive(Clone, Debug, Default)]
+struct AttachElementOptions {
+    bounds: Option<Rect>,
+    pause: ElementPause,
+    groups: Vec<String>,
+    script: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PausePatch {
+    mode: Option<PauseMode>,
+    timeout_ms: Option<f64>,
+    manual: Option<ManualPause>,
+}
+
+fn parse_pause_op_mode(val: Val, ctx: &mut HostCtx<'_>) -> Option<PauseMode> {
+    if val.is_nullish() {
+        return Some(PauseMode::Full);
+    }
+    let raw = ctx.as_str(val)?;
+    match raw.as_str() {
+        "render" => Some(PauseMode::Render),
+        "full" => Some(PauseMode::Full),
+        _ => None,
+    }
+}
+
+fn parse_group_arg(val: Val, ctx: &mut HostCtx<'_>) -> Option<String> {
+    let raw = ctx.as_str(val)?;
+    validate_group_name(&raw)
+}
+
+fn parse_attach_options(payload: &Value, sources: &Sources) -> Option<AttachElementOptions> {
+    if payload.is_null() {
+        return Some(AttachElementOptions::default());
+    }
+    let object = payload.as_object()?;
+    let mut options = AttachElementOptions::default();
+    if let Some(value) = object.get("bounds") {
+        if !value.is_null() {
+            options.bounds = Some(parse_rect_json(value)?);
+        }
+    }
+    if let Some(value) = object.get("pause") {
+        let pause_object = value.as_object()?;
+        let mut pause = ElementPause::default();
+        if let Some(mode) = pause_object.get("mode") {
+            pause.mode = parse_pause_mode_value(mode)?;
+        }
+        if let Some(timeout) = pause_object.get("timeoutMs") {
+            pause.timeout_ms = parse_timeout_ms_value(timeout)?;
+        }
+        if let Some(manual) = pause_object.get("manual") {
+            pause.manual = parse_manual_pause_value(manual)?;
+        }
+        options.pause = pause;
+    }
+    if let Some(value) = object.get("groups") {
+        options.groups = parse_groups_field(value)?;
+    }
+    if let Some(value) = object.get("script") {
+        let raw = value.as_str()?;
+        options.script = Some(validate_element_script_path(raw, sources)?);
+    }
+    Some(options)
+}
+
+fn parse_bounds_field(value: &Value) -> Option<Option<Rect>> {
+    if value.is_null() {
+        return Some(None);
+    }
+    Some(Some(parse_rect_json(value)?))
+}
+
+fn parse_rect_json(value: &Value) -> Option<Rect> {
+    let object = value.as_object()?;
+    let x = object.get("x")?.as_f64()? as f32;
+    let y = object.get("y")?.as_f64()? as f32;
+    let width = object.get("width")?.as_f64()? as f32;
+    let height = object.get("height")?.as_f64()? as f32;
+    let rect = Rect::new(x, y, width, height);
+    if rect.is_valid() && width >= 0.0 && height >= 0.0 {
+        Some(rect)
+    } else {
+        None
+    }
+}
+
+fn parse_pause_patch(value: &Value) -> Option<PausePatch> {
+    let object = value.as_object()?;
+    let mut patch = PausePatch::default();
+    if let Some(mode) = object.get("mode") {
+        patch.mode = Some(parse_pause_mode_value(mode)?);
+    }
+    if let Some(timeout) = object.get("timeoutMs") {
+        patch.timeout_ms = Some(parse_timeout_ms_value(timeout)?);
+    }
+    if let Some(manual) = object.get("manual") {
+        patch.manual = Some(parse_manual_pause_value(manual)?);
+    }
+    Some(patch)
+}
+
+fn parse_pause_mode_value(value: &Value) -> Option<PauseMode> {
+    PauseMode::parse(value.as_str()?)
+}
+
+fn parse_manual_pause_value(value: &Value) -> Option<ManualPause> {
+    ManualPause::parse(value.as_str()?)
+}
+
+fn parse_timeout_ms_value(value: &Value) -> Option<f64> {
+    let number = value.as_f64()?;
+    if number.is_finite() && number >= 0.0 {
+        Some(number)
+    } else {
+        None
+    }
+}
+
+fn validate_group_name(raw: &str) -> Option<String> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_ELEMENT_GROUP_CHARS {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn parse_groups_field(value: &Value) -> Option<Vec<String>> {
+    let items = value.as_array()?;
+    if items.len() > MAX_ELEMENT_GROUPS {
+        return None;
+    }
+    let mut groups = Vec::with_capacity(items.len());
+    let mut seen = std::collections::HashSet::new();
+    for item in items {
+        let group = validate_group_name(item.as_str()?)?;
+        if !seen.insert(group.clone()) {
+            return None;
+        }
+        groups.push(group);
+    }
+    Some(groups)
+}
+
+fn validate_element_script_path(raw: &str, sources: &Sources) -> Option<String> {
+    if raw.is_empty()
+        || raw.chars().count() > MAX_ELEMENT_SCRIPT_CHARS
+        || raw.chars().any(char::is_control)
+        || raw.trim() != raw
+    {
+        return None;
+    }
+    if raw.starts_with('/') || raw.contains('\\') {
+        return None;
+    }
+    let segments: Vec<&str> = raw.split('/').collect();
+    if segments.is_empty()
+        || segments
+            .iter()
+            .any(|segment| segment.is_empty() || *segment == "." || *segment == "..")
+    {
+        return None;
+    }
+    let is_script = raw.ends_with(".js")
+        || raw.ends_with(".jsx")
+        || raw.ends_with(".tsx")
+        || (raw.ends_with(".ts") && !raw.ends_with(".d.ts"));
+    if !is_script || raw.ends_with(".d.ts") {
+        return None;
+    }
+    if sources.get(raw).is_none() && sources.psbc(raw).is_none() {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
+fn validate_element_target(
+    scene: &SceneHandle,
+    runtime: &ContentRuntime,
+    owner: NodeId,
+    generation: u64,
+    scope: NodeScope,
+    id: NodeId,
+    allow_scope_root: bool,
+) -> Option<NodeId> {
+    if !element_owned_by(scene, id, owner) {
+        return None;
+    }
+    if !runtime.node_visible_for(scene, id, generation) {
+        return None;
+    }
+    if let Some(root) = scope.root {
+        if !scene.is_in_subtree(root, id) {
+            return None;
+        }
+        if !allow_scope_root && id == root {
+            return None;
+        }
+    }
+    Some(id)
+}
+
+fn matched_group_elements(
+    scene: &SceneHandle,
+    runtime: &ContentRuntime,
+    owner: NodeId,
+    generation: u64,
+    scope: NodeScope,
+    group: &str,
+) -> Vec<NodeId> {
+    let hidden = runtime.hidden_owned_ids(scene, generation);
+    scene
+        .order()
+        .into_iter()
+        .filter(|id| {
+            if hidden.contains(id) || !scope.includes(scene, *id) {
+                return false;
+            }
+            if !runtime.node_visible_for(scene, *id, generation) {
+                return false;
+            }
+            scene.node(*id).is_some_and(|snapshot| {
+                matches!(
+                    snapshot.state,
+                    NodeStateSnapshot::Element {
+                        owner_content,
+                        ref groups,
+                        ..
+                    } if owner_content == owner && groups.iter().any(|tag| tag == group)
+                )
+            })
+        })
+        .collect()
+}
+
+fn scoped_scene_json(
+    scene: &SceneHandle,
+    runtime: &ContentRuntime,
+    generation: u64,
+    scope_root: NodeId,
+) -> Value {
+    if !runtime.node_visible_for(scene, scope_root, generation) {
+        return Value::Null;
+    }
+    let hidden = runtime.hidden_owned_ids(scene, generation);
+    let subtree: std::collections::HashSet<NodeId> =
+        scene.subtree_order(scope_root).into_iter().collect();
+    let mut snapshot = scene.snapshot();
+    snapshot.root = scope_root;
+    snapshot
+        .nodes
+        .retain(|node| subtree.contains(&node.id) && !hidden.contains(&node.id));
+    for node in &mut snapshot.nodes {
+        node.children
+            .retain(|child| subtree.contains(child) && !hidden.contains(child));
+    }
+    snapshot.to_json()
 }
 
 fn build_tools_module(

@@ -7,8 +7,9 @@ use common::TempDir;
 use hippocompass_host::paths::Paths;
 use hippocompass_host::scene::{
     BACKGROUND_NODE_KEY, CAMERA_NODE_KEY, CONTENT_NODE_KEY, ControllerCommand, ControllerState,
-    ElementState, GRID_NODE_KEY, GridState, LifecyclePhase, NodeId, NodeKind, NodeSpec, NodeState,
-    NodeStateSnapshot, ROOT_NODE_KEY, RenderNode, SceneError, SceneHandle, generated_node_key,
+    ElementPause, ElementRuntimeState, ElementState, GRID_NODE_KEY, GridState, LifecyclePhase,
+    ManualPause, NodeId, NodeKind, NodeSpec, NodeState, NodeStateSnapshot, PauseMode,
+    ROOT_NODE_KEY, RenderNode, SceneError, SceneHandle, generated_node_key,
 };
 use hippocompass_host::view::{BACKGROUND_KEY, CONTENT_KEY, GRID_KEY, VIEWPORT_KEY, grid_colors};
 use hippocompass_host::viewport::Rect;
@@ -1476,6 +1477,14 @@ fn element_node_host_attach_snapshot_lifecycle_render_and_missing_owner_log() {
             owner_content: owner_missing,
             export: "renderCard".to_owned(),
             props: json!({"label": "x", "count": 2}),
+            pause: ElementPause {
+                mode: PauseMode::Off,
+                timeout_ms: 0.0,
+                manual: ManualPause::None,
+            },
+            groups: Vec::new(),
+            script: None,
+            runtime: ElementRuntimeState::default(),
         }
     );
     assert_eq!(
@@ -1485,6 +1494,15 @@ fn element_node_host_attach_snapshot_lifecycle_render_and_missing_owner_log() {
             "ownerContent": owner_missing.0,
             "export": "renderCard",
             "props": {"label": "x", "count": 2},
+            "pause": {"mode": "off", "timeoutMs": 0.0, "manual": "none"},
+            "groups": [],
+            "runtime": {
+                "visible": true,
+                "renderCulled": false,
+                "logicPaused": false,
+                "backgroundWake": false,
+                "effectiveMode": "off",
+            },
         })
     );
     assert_eq!(snapshot.to_json()["kind"], json!("element"));
@@ -1644,4 +1662,92 @@ fn write_config(path: &Path, text: &str) {
         fs::create_dir_all(parent).expect("create config dir");
     }
     fs::write(path, text).expect("write config");
+}
+
+#[test]
+fn host_scene_render_culling_omits_subtree_and_poll_skips_logic_paused_elements() {
+    let temp = TempDir::new("scene-element-culling");
+    let paths = temp.paths();
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let scene = state.root_scene.clone();
+    let root = scene.root_id();
+    let mut culled_state = ElementState::new(NodeId(999), "renderCard", json!({}));
+    culled_state.runtime = ElementRuntimeState {
+        visible: false,
+        render_culled: true,
+        logic_paused: true,
+        background_wake: false,
+        effective_mode: PauseMode::Full,
+    };
+    let culled = scene
+        .attach(
+            root,
+            NodeSpec::new(NodeState::Element(culled_state)).with_key("test.culled"),
+        )
+        .unwrap();
+    let mut child_state = ElementState::new(NodeId(999), "renderCard", json!({}));
+    child_state.runtime.logic_paused = true;
+    let child = scene
+        .attach(
+            culled,
+            NodeSpec::new(NodeState::Element(child_state)).with_key("test.culled.child"),
+        )
+        .unwrap();
+    let visible = scene
+        .attach(
+            root,
+            NodeSpec::new(NodeState::Element(ElementState::new(
+                NodeId(999),
+                "renderCard",
+                json!({}),
+            )))
+            .with_key("test.visible"),
+        )
+        .unwrap();
+    let mut paused_state = ElementState::new(NodeId(999), "renderCard", json!({}));
+    paused_state.runtime.logic_paused = true;
+    let paused = scene
+        .attach(
+            root,
+            NodeSpec::new(NodeState::Element(paused_state)).with_key("test.paused"),
+        )
+        .unwrap();
+    let enter_ready: Vec<(NodeId, LifecyclePhase)> = scene
+        .take_controller_events()
+        .into_iter()
+        .map(|event| (event.controller, event.phase))
+        .collect();
+    assert!(enter_ready.contains(&(paused, LifecyclePhase::Enter)));
+    assert!(enter_ready.contains(&(paused, LifecyclePhase::Ready)));
+    assert!(enter_ready.contains(&(culled, LifecyclePhase::Enter)));
+    assert!(enter_ready.contains(&(culled, LifecyclePhase::Ready)));
+    assert!(enter_ready.contains(&(child, LifecyclePhase::Enter)));
+    assert!(enter_ready.contains(&(child, LifecyclePhase::Ready)));
+
+    // A render-culled Element omits itself and its entire subtree from render_nodes.
+    let rendered_ids: Vec<NodeId> = scene
+        .borrow()
+        .render_nodes()
+        .into_iter()
+        .filter_map(|node| match node {
+            RenderNode::Element { id, .. } => Some(id),
+            _ => None,
+        })
+        .collect();
+    assert!(!rendered_ids.contains(&culled));
+    assert!(!rendered_ids.contains(&child));
+    assert!(rendered_ids.contains(&visible));
+    assert!(rendered_ids.contains(&paused));
+
+    // Per-frame poll events skip logic-paused Elements (enter/ready/exit still queue).
+    let mut tx = Tx::default();
+    let _ = scene.poll(0.0, &mut tx);
+    let polled: Vec<NodeId> = scene
+        .take_controller_events()
+        .into_iter()
+        .filter(|event| event.phase == LifecyclePhase::Poll)
+        .map(|event| event.controller)
+        .collect();
+    assert_eq!(polled, vec![visible]);
 }

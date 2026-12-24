@@ -62,17 +62,25 @@ pub(crate) fn register_content(
     weak_scene: &WeakScene,
     tools: &ToolLayer,
     runtime: &crate::content_runtime::ContentRuntime,
+    node_runtime: &Rc<crate::node_runtime::NodeRuntime>,
     generation: u64,
 ) -> JsResult<()> {
     register_camera_and_config(host, camera, config)?;
-    crate::editor_api::register_nodes_module(host, owner_node, weak_scene, runtime, generation)?;
+    crate::editor_api::register_nodes_module(
+        host,
+        owner_node,
+        weak_scene,
+        runtime,
+        node_runtime,
+        generation,
+    )?;
     crate::editor_api::register_tools_module(
         host, owner_node, weak_scene, tools, runtime, generation,
     )?;
     Ok(())
 }
 
-fn register_camera_and_config(
+pub(crate) fn register_camera_and_config(
     host: &mut Host<'_>,
     camera: &Rc<CameraHandle>,
     config: &Rc<ConfigStore>,

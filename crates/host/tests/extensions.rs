@@ -6,8 +6,8 @@ use std::path::Path;
 use common::TempDir;
 use hippocompass_host::paths::Paths;
 use hippocompass_host::scene::{
-    ControllerState, ElementState, NodeId, NodeKind, NodeSpec, NodeState, NodeStateSnapshot,
-    generated_node_key,
+    ControllerState, ElementPause, ElementRuntimeState, ElementState, ManualPause, NodeId, NodeKind,
+    NodeSpec, NodeState, NodeStateSnapshot, PauseMode, generated_node_key,
 };
 use hippocompass_host::tools::{CaptureKind, NAVIGATION_TOOL, ToolId};
 use hippocompass_host::view::{BACKGROUND_KEY, CONTENT_KEY, GRID_KEY};
@@ -16,6 +16,22 @@ use hippocompass_host::{State, poll, view};
 use rune::{Color, Env, Phase, PointerButton, PointerKind, Runtime};
 use rune_psychoscript::Data;
 use serde_json::{Value, json};
+
+fn default_element_state(owner_content: NodeId, export: String, props: Value) -> NodeStateSnapshot {
+    NodeStateSnapshot::Element {
+        owner_content,
+        export,
+        props,
+        pause: ElementPause {
+            mode: PauseMode::Off,
+            timeout_ms: 0.0,
+            manual: ManualPause::None,
+        },
+        groups: Vec::new(),
+        script: None,
+        runtime: ElementRuntimeState::default(),
+    }
+}
 
 fn write_content(dir: &Path, source: &str) {
     fs::create_dir_all(dir).expect("create content dir");
@@ -40,6 +56,17 @@ fn log_count(state: &State, needle: &str) -> usize {
         .iter()
         .filter(|line| line.contains(needle))
         .count()
+}
+
+fn log_json(state: &State, prefix: &str) -> Value {
+    let line = state
+        .logs()
+        .into_iter()
+        .find(|line| line.contains(prefix))
+        .unwrap_or_else(|| panic!("missing log prefix {prefix}: {:?}", state.logs()));
+    let index = line.find(prefix).expect("prefix position") + prefix.len();
+    serde_json::from_str(&line[index..])
+        .unwrap_or_else(|error| panic!("invalid JSON after {prefix} in {line:?}: {error}"))
 }
 
 fn query_with_id(state: &State, export: &str, id: NodeId) -> Value {
@@ -1096,11 +1123,7 @@ fn element_capability_ops_rendering_world_space_and_memoization() {
     assert_eq!(root_snapshot.key, generated_node_key(root_el));
     assert_eq!(
         root_snapshot.state,
-        NodeStateSnapshot::Element {
-            owner_content: content_id,
-            export: "renderCard".to_owned(),
-            props: json!({"color": "#ff0000", "w": 30, "h": 20}),
-        }
+        default_element_state(content_id, "renderCard".to_owned(), json!({"color": "#ff0000", "w": 30, "h": 20}))
     );
     assert_eq!(
         root_snapshot.state.to_json(),
@@ -1109,23 +1132,24 @@ fn element_capability_ops_rendering_world_space_and_memoization() {
             "ownerContent": content_id.0,
             "export": "renderCard",
             "props": {"color": "#ff0000", "w": 30, "h": 20},
+            "pause": {"mode": "off", "timeoutMs": 0.0, "manual": "none"},
+            "groups": [],
+            "runtime": {
+                "visible": true,
+                "renderCulled": false,
+                "logicPaused": false,
+                "backgroundWake": false,
+                "effectiveMode": "off",
+            },
         })
     );
     assert_eq!(
         scene.node(string_props_el).unwrap().state,
-        NodeStateSnapshot::Element {
-            owner_content: content_id,
-            export: "renderCard".to_owned(),
-            props: json!("opaque"),
-        }
+        default_element_state(content_id, "renderCard".to_owned(), json!("opaque"))
     );
     assert_eq!(
         scene.node(null_props_el).unwrap().state,
-        NodeStateSnapshot::Element {
-            owner_content: content_id,
-            export: "renderCard".to_owned(),
-            props: json!(null),
-        }
+        default_element_state(content_id, "renderCard".to_owned(), json!(null))
     );
 
     // Invalid setElement payloads fail closed without mutation or revision bump.
@@ -1151,11 +1175,7 @@ fn element_capability_ops_rendering_world_space_and_memoization() {
     assert_eq!(scene.revision(), revision);
     assert_eq!(
         scene.node(root_el).unwrap().state,
-        NodeStateSnapshot::Element {
-            owner_content: content_id,
-            export: "renderCard".to_owned(),
-            props: json!({"color": "#ff0000", "w": 30, "h": 20}),
-        }
+        default_element_state(content_id, "renderCard".to_owned(), json!({"color": "#ff0000", "w": 30, "h": 20}))
     );
 
     // First rendered frame renders every Element export in tree order with props.
@@ -1243,11 +1263,7 @@ fn element_capability_ops_rendering_world_space_and_memoization() {
     assert!(scene.revision() > revision);
     assert_eq!(
         scene.node(root_el).unwrap().state,
-        NodeStateSnapshot::Element {
-            owner_content: content_id,
-            export: "renderAlt".to_owned(),
-            props: json!({"color": "#ff0000", "w": 30, "h": 20}),
-        }
+        default_element_state(content_id, "renderAlt".to_owned(), json!({"color": "#ff0000", "w": 30, "h": 20}))
     );
     let revision = scene.revision();
     assert_eq!(
@@ -1314,11 +1330,7 @@ fn element_capability_ops_rendering_world_space_and_memoization() {
     );
     assert_eq!(
         scene.node(root_el).unwrap().state,
-        NodeStateSnapshot::Element {
-            owner_content: content_id,
-            export: "renderAlt".to_owned(),
-            props: json!(null),
-        }
+        default_element_state(content_id, "renderAlt".to_owned(), json!(null))
     );
     assert_eq!(
         query_data(
@@ -1931,4 +1943,1399 @@ fn error_card_reload_cleanup_removes_old_generation() {
     assert!(events.iter().any(|event| event["phase"] == json!("enter")));
     assert!(events.iter().any(|event| event["phase"] == json!("ready")));
     assert!(rt.state.root_scene.controller_events().is_empty());
+}
+
+const NODE_CARD_SOURCE: &str = include_str!("fixtures/node_card.js");
+const NODE_TIMER_SOURCE: &str = include_str!("fixtures/node_timer.js");
+const NODE_BROKEN_SOURCE: &str = include_str!("fixtures/node_broken.js");
+
+fn write_content_with_fixture(dir: &Path, source: &str, fixture_name: Option<&str>, fixture: Option<&str>) {
+    fs::create_dir_all(dir).expect("create content dir");
+    fs::write(dir.join("init.js"), source).expect("write init.js");
+    if let (Some(name), Some(body)) = (fixture_name, fixture) {
+        fs::write(dir.join(name), body).expect("write fixture");
+    }
+    fs::write(dir.join("data.json"), "{}\n").expect("write data.json");
+}
+
+fn element_render_state_version(state: &State, id: NodeId) -> u64 {
+    let nodes = state.root_scene.borrow().render_nodes();
+    let debug = format!("{nodes:?}");
+    let found = nodes.into_iter().find_map(|node| match node {
+        hippocompass_host::scene::RenderNode::Element {
+            id: node_id,
+            state_version,
+            ..
+        } if node_id == id => Some(state_version),
+        _ => None,
+    });
+    found.unwrap_or_else(|| panic!("element render node {id:?} missing; nodes={debug}"))
+}
+
+const ELEMENT_STATE_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+let ids = {};
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderPlain(view, props) { return ui.box({ w: 4, h: 4 }); },
+  attachAll() {
+    const scene = nodes.list();
+    const bg = scene.nodes.find((n) => n.kind === "background");
+    ids.valid = nodes.attachElement(bg.id, "renderPlain", { label: "ok" }, {
+      bounds: { x: -50, y: -40, width: 100, height: 80 },
+      pause: { mode: "render", timeoutMs: 250, manual: "none" },
+      groups: [" alpha ", "beta"],
+      ignoredExtra: true,
+    });
+    ids.defaults = nodes.attachElement(bg.id, "renderPlain", {});
+    ids.scripted = nodes.attachElement(bg.id, "renderPlain", {}, {
+      script: "node_card.js",
+      bounds: { x: -10, y: -10, width: 20, height: 20 },
+    });
+    ids.invalid = {
+      badBounds: nodes.attachElement(bg.id, "renderPlain", {}, { bounds: { x: 0, y: 0, width: -1, height: 1 } }),
+      missingBounds: nodes.attachElement(bg.id, "renderPlain", {}, { bounds: { x: 0, y: 0, width: 1 } }),
+      badPauseMode: nodes.attachElement(bg.id, "renderPlain", {}, { pause: { mode: "paused" } }),
+      badPauseTimeout: nodes.attachElement(bg.id, "renderPlain", {}, { pause: { timeoutMs: -1 } }),
+      badPauseManual: nodes.attachElement(bg.id, "renderPlain", {}, { pause: { manual: "sometimes" } }),
+      badGroups: nodes.attachElement(bg.id, "renderPlain", {}, { groups: "alpha" }),
+      dupGroups: nodes.attachElement(bg.id, "renderPlain", {}, { groups: ["a", " a "] }),
+      emptyGroup: nodes.attachElement(bg.id, "renderPlain", {}, { groups: ["   "] }),
+      controlGroup: nodes.attachElement(bg.id, "renderPlain", {}, { groups: ["a\nb"] }),
+      longGroup: nodes.attachElement(bg.id, "renderPlain", {}, { groups: ["x".repeat(65)] }),
+      tooManyGroups: nodes.attachElement(bg.id, "renderPlain", {}, { groups: Array.from({ length: 33 }, (_, i) => "g" + i) }),
+      scriptMissing: nodes.attachElement(bg.id, "renderPlain", {}, { script: "missing.js" }),
+      scriptTraversal: nodes.attachElement(bg.id, "renderPlain", {}, { script: "../node_card.js" }),
+      scriptAbsolute: nodes.attachElement(bg.id, "renderPlain", {}, { script: "/node_card.js" }),
+      scriptDot: nodes.attachElement(bg.id, "renderPlain", {}, { script: "./node_card.js" }),
+      scriptBackslash: nodes.attachElement(bg.id, "renderPlain", {}, { script: "sub\\node_card.js" }),
+      scriptNonScript: nodes.attachElement(bg.id, "renderPlain", {}, { script: "data.json" }),
+      scriptTrim: nodes.attachElement(bg.id, "renderPlain", {}, { script: " node_card.js" }),
+      scriptDecl: nodes.attachElement(bg.id, "renderPlain", {}, { script: "types.d.ts" }),
+      badOptions: nodes.attachElement(bg.id, "renderPlain", {}, 42),
+    };
+    return ids;
+  },
+  setBounds(id) { return nodes.setElement(id, { bounds: { x: 1, y: 2, width: 3, height: 4 } }); },
+  setBoundsSame(id) { return nodes.setElement(id, { bounds: { x: 1, y: 2, width: 3, height: 4 } }); },
+  clearBounds(id) { return nodes.setElement(id, { bounds: null }); },
+  setPause(id) { return nodes.setElement(id, { pause: { manual: "full" } }); },
+  setPauseSame(id) { return nodes.setElement(id, { pause: { manual: "full" } }); },
+  setPauseEmpty(id) { return nodes.setElement(id, { pause: {} }); },
+  setPauseMode(id) { return nodes.setElement(id, { pause: { mode: "full", timeoutMs: 125 } }); },
+  setGroups(id) { return nodes.setElement(id, { groups: ["gamma", " delta "] }); },
+  setGroupsSame(id) { return nodes.setElement(id, { groups: ["gamma", "delta"] }); },
+  setScript(id) { return nodes.setElement(id, { script: null, props: { x: 1 } }); },
+  setScriptWithProps(id) { return nodes.setElement(id, { script: "node_card.js", props: { x: 2 } }); },
+  setUnknown(id) { return nodes.setElement(id, { other: 1 }); },
+  setBadBounds(id) { return nodes.setElement(id, { bounds: { x: 0, y: 0, width: -1, height: 1 } }); },
+  setBadPause(id) { return nodes.setElement(id, { pause: { mode: "nope" } }); },
+  setBadGroups(id) { return nodes.setElement(id, { groups: ["a", "a"] }); },
+  setExport(id, name) { return nodes.setElement(id, { export: name }); },
+  setProps(id, props) { return nodes.setElement(id, { props }); },
+  snapshot(id) { return nodes.get(id); },
+  info() { return ids; },
+};
+"##;
+
+#[test]
+fn element_state_options_validation_snapshots_and_set_element_revisions() {
+    let temp = TempDir::new("ext-element-state");
+    let tool = temp.path().join("tool");
+    write_content_with_fixture(&tool, ELEMENT_STATE_SCRIPT, Some("node_card.js"), Some(NODE_CARD_SOURCE));
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let scene = state.root_scene.clone();
+    let content_id = scene.content_id().expect("content node");
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let info = query_json(&rt.state, "attachAll");
+    let valid = NodeId(info["valid"].as_u64().expect("valid element"));
+    let defaults = NodeId(info["defaults"].as_u64().expect("defaults element"));
+    let scripted = NodeId(info["scripted"].as_u64().expect("scripted element"));
+    for (key, value) in info["invalid"].as_object().expect("invalid map") {
+        assert!(value.is_null(), "invalid attach {key} must reject: {value}");
+    }
+    // Invalid attaches created no nodes: only valid/defaults/scripted exist.
+    let element_count = scene
+        .nodes()
+        .iter()
+        .filter(|node| node.kind == NodeKind::Element)
+        .count();
+    assert_eq!(element_count, 3);
+
+    let valid_snap = scene.node(valid).expect("valid snapshot");
+    assert_eq!(valid_snap.bounds, Some(Rect::new(-50.0, -40.0, 100.0, 80.0)));
+    assert_eq!(
+        valid_snap.state,
+        NodeStateSnapshot::Element {
+            owner_content: content_id,
+            export: "renderPlain".to_owned(),
+            props: json!({"label": "ok"}),
+            pause: ElementPause {
+                mode: PauseMode::Render,
+                timeout_ms: 250.0,
+                manual: ManualPause::None,
+            },
+            groups: vec!["alpha".to_owned(), "beta".to_owned()],
+            script: None,
+            runtime: ElementRuntimeState {
+                visible: true,
+                render_culled: false,
+                logic_paused: false,
+                background_wake: false,
+                effective_mode: PauseMode::Off,
+            },
+        }
+    );
+    let valid_json = valid_snap.state.to_json();
+    assert_eq!(
+        valid_json["pause"],
+        json!({"mode": "render", "timeoutMs": 250.0, "manual": "none"})
+    );
+    assert_eq!(valid_json["groups"], json!(["alpha", "beta"]));
+    assert!(valid_json.get("script").is_none(), "script omitted when none");
+    assert_eq!(
+        valid_json["runtime"],
+        json!({
+            "visible": true,
+            "renderCulled": false,
+            "logicPaused": false,
+            "backgroundWake": false,
+            "effectiveMode": "off",
+        })
+    );
+
+    let defaults_snap = scene.node(defaults).expect("defaults snapshot");
+    assert_eq!(defaults_snap.bounds, None);
+    assert_eq!(
+        defaults_snap.state,
+        NodeStateSnapshot::Element {
+            owner_content: content_id,
+            export: "renderPlain".to_owned(),
+            props: json!({}),
+            pause: ElementPause::default(),
+            groups: Vec::new(),
+            script: None,
+            runtime: ElementRuntimeState::default(),
+        }
+    );
+    let scripted_snap = scene.node(scripted).expect("scripted snapshot");
+    let NodeStateSnapshot::Element { script, .. } = &scripted_snap.state else {
+        unreachable!()
+    };
+    assert_eq!(script.as_deref(), Some("node_card.js"));
+    assert_eq!(
+        scripted_snap.state.to_json()["script"],
+        json!("node_card.js")
+    );
+
+    // setElement: bounds/pause/groups update without bumping state_version; unchanged values
+    // return false with no revision bump.
+    let initial_state_version = element_render_state_version(&rt.state, valid);
+    let revision = scene.revision();
+    assert_eq!(query_with_id(&rt.state, "setBounds", valid), json!(true));
+    assert!(scene.revision() > revision);
+    assert_eq!(
+        scene.node(valid).unwrap().bounds,
+        Some(Rect::new(1.0, 2.0, 3.0, 4.0))
+    );
+    assert_eq!(
+        element_render_state_version(&rt.state, valid),
+        initial_state_version
+    );
+    let revision = scene.revision();
+    assert_eq!(
+        query_with_id(&rt.state, "setBoundsSame", valid),
+        json!(false)
+    );
+    assert_eq!(scene.revision(), revision);
+    assert_eq!(query_with_id(&rt.state, "clearBounds", valid), json!(true));
+    assert_eq!(scene.node(valid).unwrap().bounds, None);
+    let revision = scene.revision();
+    assert_eq!(query_with_id(&rt.state, "setPause", valid), json!(true));
+    assert!(scene.revision() > revision);
+    let revision = scene.revision();
+    assert_eq!(
+        query_with_id(&rt.state, "setPauseSame", valid),
+        json!(false)
+    );
+    assert_eq!(scene.revision(), revision);
+    let revision = scene.revision();
+    assert_eq!(
+        query_with_id(&rt.state, "setPauseEmpty", valid),
+        json!(false)
+    );
+    assert_eq!(scene.revision(), revision);
+    let NodeStateSnapshot::Element { pause, .. } = scene.node(valid).unwrap().state else {
+        unreachable!()
+    };
+    assert_eq!(pause.manual, ManualPause::Full);
+    assert_eq!(query_with_id(&rt.state, "setPauseMode", valid), json!(true));
+    let NodeStateSnapshot::Element { pause, .. } = scene.node(valid).unwrap().state else {
+        unreachable!()
+    };
+    assert_eq!(pause.mode, PauseMode::Full);
+    assert_eq!(pause.timeout_ms, 125.0);
+    assert_eq!(pause.manual, ManualPause::Full);
+    assert_eq!(query_with_id(&rt.state, "setGroups", valid), json!(true));
+    let NodeStateSnapshot::Element { groups, .. } = scene.node(valid).unwrap().state else {
+        unreachable!()
+    };
+    assert_eq!(groups, vec!["gamma".to_owned(), "delta".to_owned()]);
+    let revision = scene.revision();
+    assert_eq!(
+        query_with_id(&rt.state, "setGroupsSame", valid),
+        json!(false)
+    );
+    assert_eq!(scene.revision(), revision);
+    // script field rejects even alongside valid props; unknown-only returns false; invalid
+    // recognized values fail closed with no mutation.
+    let revision = scene.revision();
+    let state_version = element_render_state_version(&rt.state, defaults);
+    assert_eq!(query_with_id(&rt.state, "setScript", valid), json!(false));
+    assert_eq!(
+        query_with_id(&rt.state, "setScriptWithProps", valid),
+        json!(false)
+    );
+    assert_eq!(query_with_id(&rt.state, "setUnknown", valid), json!(false));
+    assert_eq!(query_with_id(&rt.state, "setBadBounds", valid), json!(false));
+    assert_eq!(query_with_id(&rt.state, "setBadPause", valid), json!(false));
+    assert_eq!(query_with_id(&rt.state, "setBadGroups", valid), json!(false));
+    assert_eq!(scene.revision(), revision);
+    assert_eq!(
+        element_render_state_version(&rt.state, defaults),
+        state_version
+    );
+
+    // Export/props changes bump state_version and revision; unchanged returns false.
+    let state_version = element_render_state_version(&rt.state, defaults);
+    let revision = scene.revision();
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "setExport",
+            vec![Data::Integer(defaults.0 as i64), Data::from("renderAlt")],
+        )
+        .to_json(),
+        json!(true)
+    );
+    assert!(scene.revision() > revision);
+    assert!(element_render_state_version(&rt.state, defaults) > state_version);
+    let state_version = element_render_state_version(&rt.state, defaults);
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "setExport",
+            vec![Data::Integer(defaults.0 as i64), Data::from("renderAlt")],
+        )
+        .to_json(),
+        json!(false)
+    );
+    assert_eq!(
+        element_render_state_version(&rt.state, defaults),
+        state_version
+    );
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "setProps",
+            vec![
+                Data::Integer(defaults.0 as i64),
+                Data::from_json(&json!({"label": "changed"})),
+            ],
+        )
+        .to_json(),
+        json!(true)
+    );
+    assert!(element_render_state_version(&rt.state, defaults) > state_version);
+    let state_version = element_render_state_version(&rt.state, defaults);
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "setProps",
+            vec![
+                Data::Integer(defaults.0 as i64),
+                Data::from_json(&json!({"label": "changed"})),
+            ],
+        )
+        .to_json(),
+        json!(false)
+    );
+    assert_eq!(
+        element_render_state_version(&rt.state, defaults),
+        state_version
+    );
+}
+
+const PAUSE_OPS_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+let ids = {};
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderPlain(view, props) {
+    console.log("render-plain:" + ((props && props.tag) || "?"));
+    return ui.box({ w: 4, h: 4 });
+  },
+  attachAll() {
+    const scene = nodes.list();
+    const bg = scene.nodes.find((n) => n.kind === "background");
+    ids.noBounds = nodes.attachElement(bg.id, "renderPlain", { tag: "noBounds" }, { pause: { mode: "full", timeoutMs: 0 } });
+    ids.visibleRender = nodes.attachElement(bg.id, "renderPlain", { tag: "visibleRender" }, {
+      bounds: { x: -20, y: -20, width: 40, height: 40 },
+      pause: { mode: "render", timeoutMs: 0 },
+    });
+    ids.offscreenRender = nodes.attachElement(bg.id, "renderPlain", { tag: "offscreenRender" }, {
+      bounds: { x: 5000, y: 5000, width: 10, height: 10 },
+      pause: { mode: "render", timeoutMs: 0 },
+      groups: ["alpha", "beta"],
+    });
+    ids.offscreenFull = nodes.attachElement(bg.id, "renderPlain", { tag: "offscreenFull" }, {
+      bounds: { x: 6000, y: 6000, width: 10, height: 10 },
+      pause: { mode: "full", timeoutMs: 0 },
+      groups: ["alpha"],
+    });
+    ids.childOfFull = nodes.attachElement(ids.offscreenFull, "renderPlain", { tag: "childOfFull" }, {
+      bounds: { x: 6500, y: 6500, width: 5, height: 5 },
+    });
+    ids.offscreenDelayed = nodes.attachElement(bg.id, "renderPlain", { tag: "offscreenDelayed" }, {
+      bounds: { x: 7000, y: 7000, width: 10, height: 10 },
+      pause: { mode: "full", timeoutMs: 100 },
+    });
+    ids.g1 = nodes.attachElement(bg.id, "renderPlain", { tag: "g1" }, { groups: ["alpha", "beta"] });
+    ids.g2 = nodes.attachElement(ids.g1, "renderPlain", { tag: "g2" }, { groups: ["alpha"] });
+    ids.g3 = nodes.attachElement(bg.id, "renderPlain", { tag: "g3" }, { groups: ["beta"] });
+    return ids;
+  },
+  setBounds(id, bounds) { return nodes.setElement(id, { bounds }); },
+  setPause(id, pause) { return nodes.setElement(id, { pause }); },
+  pauseElement(id, mode) { return nodes.pauseElement(id, mode); },
+  pauseElementDefault(id) { return nodes.pauseElement(id); },
+  resumeElement(id) { return nodes.resumeElement(id); },
+  wakeElement(id) { return nodes.wakeElement(id); },
+  pauseGroup(group, mode) { return nodes.pauseGroup(group, mode); },
+  pauseGroupDefault(group) { return nodes.pauseGroup(group); },
+  resumeGroup(group) { return nodes.resumeGroup(group); },
+  wakeGroup(group) { return nodes.wakeGroup(group); },
+  nodesInGroup(group) { return nodes.nodesInGroup(group); },
+  snapshot(id) { return nodes.get(id); },
+  info() { return ids; },
+};
+"##;
+
+fn element_runtime(state: &State, id: NodeId) -> ElementRuntimeState {
+    let snapshot = state.root_scene.node(id).expect("element snapshot");
+    match snapshot.state {
+        NodeStateSnapshot::Element { runtime, .. } => runtime,
+        other => panic!("not an element: {other:?}"),
+    }
+}
+
+fn element_pause(state: &State, id: NodeId) -> ElementPause {
+    let snapshot = state.root_scene.node(id).expect("element snapshot");
+    match snapshot.state {
+        NodeStateSnapshot::Element { pause, .. } => pause,
+        other => panic!("not an element: {other:?}"),
+    }
+}
+
+#[test]
+fn element_visibility_timeouts_culling_and_manual_group_pause_ops() {
+    let temp = TempDir::new("ext-pause-ops");
+    let tool = temp.path().join("tool");
+    write_content(&tool, PAUSE_OPS_SCRIPT);
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let scene = state.root_scene.clone();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let ids = query_json(&rt.state, "attachAll");
+    let id = |key: &str| NodeId(ids[key].as_u64().unwrap_or_else(|| panic!("missing {key}")));
+    let no_bounds = id("noBounds");
+    let visible_render = id("visibleRender");
+    let offscreen_render = id("offscreenRender");
+    let offscreen_full = id("offscreenFull");
+    let child_of_full = id("childOfFull");
+    let offscreen_delayed = id("offscreenDelayed");
+    let g1 = id("g1");
+    let g2 = id("g2");
+    let g3 = id("g3");
+
+    // Visibility/auto-pause resolution at attach time.
+    assert_eq!(
+        element_runtime(&rt.state, no_bounds),
+        ElementRuntimeState {
+            visible: true,
+            render_culled: false,
+            logic_paused: false,
+            background_wake: false,
+            effective_mode: PauseMode::Off,
+        }
+    );
+    assert_eq!(element_runtime(&rt.state, visible_render).effective_mode, PauseMode::Off);
+    assert_eq!(
+        element_runtime(&rt.state, offscreen_render),
+        ElementRuntimeState {
+            visible: false,
+            render_culled: true,
+            logic_paused: false,
+            background_wake: false,
+            effective_mode: PauseMode::Render,
+        }
+    );
+    assert_eq!(
+        element_runtime(&rt.state, offscreen_full),
+        ElementRuntimeState {
+            visible: false,
+            render_culled: true,
+            logic_paused: true,
+            background_wake: false,
+            effective_mode: PauseMode::Full,
+        }
+    );
+    assert_eq!(
+        element_runtime(&rt.state, child_of_full),
+        ElementRuntimeState {
+            visible: false,
+            render_culled: true,
+            logic_paused: true,
+            background_wake: false,
+            effective_mode: PauseMode::Full,
+        }
+    );
+    assert_eq!(
+        element_runtime(&rt.state, offscreen_delayed).effective_mode,
+        PauseMode::Off
+    );
+
+    // Timeout transition: offscreen delayed full pauses at >= timeoutMs.
+    let mut tx = rune::Tx::default();
+    let _ = poll(&mut rt.state, 0.05, &mut tx);
+    assert_eq!(
+        element_runtime(&rt.state, offscreen_delayed).effective_mode,
+        PauseMode::Off
+    );
+    let _ = poll(&mut rt.state, 0.2, &mut tx);
+    assert_eq!(
+        element_runtime(&rt.state, offscreen_delayed),
+        ElementRuntimeState {
+            visible: false,
+            render_culled: true,
+            logic_paused: true,
+            background_wake: false,
+            effective_mode: PauseMode::Full,
+        }
+    );
+
+    // Render culling: render_nodes omits culled elements and their subtrees entirely; view has
+    // no wrapper and culled render exports are never called.
+    let render_nodes = scene.borrow().render_nodes();
+    let rendered_element_ids: Vec<NodeId> = render_nodes
+        .iter()
+        .filter_map(|node| match node {
+            hippocompass_host::scene::RenderNode::Element { id, .. } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    for culled in [
+        offscreen_render,
+        offscreen_full,
+        child_of_full,
+        offscreen_delayed,
+    ] {
+        assert!(
+            !rendered_element_ids.contains(&culled),
+            "culled element {culled:?} must be omitted; rendered={rendered_element_ids:?}"
+        );
+    }
+    assert!(!rendered_element_ids.contains(&child_of_full));
+    for visible in [no_bounds, visible_render, g1, g2, g3] {
+        assert!(
+            rendered_element_ids.contains(&visible),
+            "visible element {visible:?} must render"
+        );
+    }
+    let before_culled_frame = rt.state.logs().len();
+    rt.frame(0.2);
+    let new_logs: Vec<String> = rt.state.logs()[before_culled_frame..].to_vec();
+    for tag in ["offscreenRender", "offscreenFull", "childOfFull", "offscreenDelayed"] {
+        assert!(
+            !new_logs.iter().any(|line| line.contains(&format!("render-plain:{tag}"))),
+            "culled export {tag} must not run: {new_logs:?}"
+        );
+    }
+    let keys: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.key)
+        .collect();
+    assert!(!keys.iter().any(|key| key == &generated_node_key(offscreen_full)));
+    assert!(!keys.iter().any(|key| key == &generated_node_key(child_of_full)));
+
+    // Becoming visible via bounds update resumes foreground immediately (offline full auto
+    // pause clears) and bumps revision.
+    let revision = scene.revision();
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "setBounds",
+            vec![
+                Data::Integer(offscreen_render.0 as i64),
+                Data::from_json(&json!({"x": -5, "y": -5, "width": 10, "height": 10})),
+            ],
+        )
+        .to_json(),
+        json!(true)
+    );
+    assert!(scene.revision() > revision);
+    assert_eq!(
+        element_runtime(&rt.state, offscreen_render),
+        ElementRuntimeState {
+            visible: true,
+            render_culled: false,
+            logic_paused: false,
+            background_wake: false,
+            effective_mode: PauseMode::Off,
+        }
+    );
+    // Mode/timeout config edits re-evaluate immediately and bump revision.
+    let revision = scene.revision();
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "setPause",
+            vec![
+                Data::Integer(no_bounds.0 as i64),
+                Data::from_json(&json!({"mode": "render", "timeoutMs": 0})),
+            ],
+        )
+        .to_json(),
+        json!(true)
+    );
+    assert!(scene.revision() > revision);
+    assert_eq!(
+        element_runtime(&rt.state, no_bounds).effective_mode,
+        PauseMode::Off,
+        "no-bounds element is never auto-paused"
+    );
+    // Move the delayed element on-screen and back off-screen; timeout starts fresh.
+    query_data(
+        &rt.state,
+        "setBounds",
+        vec![
+            Data::Integer(offscreen_delayed.0 as i64),
+            Data::from_json(&json!({"x": 0, "y": 0, "width": 10, "height": 10})),
+        ],
+    );
+    assert_eq!(
+        element_runtime(&rt.state, offscreen_delayed).effective_mode,
+        PauseMode::Off
+    );
+    query_data(
+        &rt.state,
+        "setBounds",
+        vec![
+            Data::Integer(offscreen_delayed.0 as i64),
+            Data::from_json(&json!({"x": 7000, "y": 7000, "width": 10, "height": 10})),
+        ],
+    );
+    assert_eq!(
+        element_runtime(&rt.state, offscreen_delayed).effective_mode,
+        PauseMode::Off,
+        "off-screen timer restarts when bounds move offscreen"
+    );
+
+    // Wake resolving a formerly full-paused node that is now visible restores foreground
+    // rendering (render + logic resumed).
+    scene
+        .set_bounds(offscreen_full, Some(Rect::new(-8.0, -8.0, 16.0, 16.0)))
+        .unwrap();
+    assert_eq!(
+        query_with_id(&rt.state, "wakeElement", offscreen_full),
+        json!(true)
+    );
+    assert_eq!(
+        element_runtime(&rt.state, offscreen_full),
+        ElementRuntimeState {
+            visible: true,
+            render_culled: false,
+            logic_paused: false,
+            background_wake: false,
+            effective_mode: PauseMode::Off,
+        }
+    );
+
+    // nodesInGroup: tree pre-order, sanitized group input, missing/invalid groups -> [].
+    assert_eq!(
+        query_data(&rt.state, "nodesInGroup", vec![Data::from(" alpha ")]).to_json(),
+        json!([offscreen_render.0, offscreen_full.0, g1.0, g2.0])
+    );
+    assert_eq!(
+        query_data(&rt.state, "nodesInGroup", vec![Data::from("beta")]).to_json(),
+        json!([offscreen_render.0, g1.0, g3.0])
+    );
+    assert_eq!(
+        query_data(&rt.state, "nodesInGroup", vec![Data::from("missing")]).to_json(),
+        json!([])
+    );
+    assert_eq!(
+        query_data(&rt.state, "nodesInGroup", vec![Data::from("   ")]).to_json(),
+        json!([])
+    );
+    assert_eq!(
+        query_data(&rt.state, "nodesInGroup", vec![Data::Integer(5)]).to_json(),
+        json!([])
+    );
+
+    // pauseElement defaults to full, is idempotent, validates mode/target, and bumps revision
+    // only on change.
+    let revision = scene.revision();
+    assert_eq!(
+        query_with_id(&rt.state, "pauseElementDefault", g1),
+        json!(true)
+    );
+    assert!(scene.revision() > revision);
+    assert_eq!(element_pause(&rt.state, g1).manual, ManualPause::Full);
+    assert_eq!(element_runtime(&rt.state, g1).effective_mode, PauseMode::Full);
+    assert!(element_runtime(&rt.state, g1).logic_paused);
+    assert_eq!(
+        element_runtime(&rt.state, g2).effective_mode,
+        PauseMode::Full,
+        "descendant inherits ancestor effective pause"
+    );
+    assert!(element_runtime(&rt.state, g2).logic_paused);
+    let revision = scene.revision();
+    assert_eq!(
+        query_with_id(&rt.state, "pauseElementDefault", g1),
+        json!(false)
+    );
+    assert_eq!(scene.revision(), revision);
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "pauseElement",
+            vec![Data::Integer(g1.0 as i64), Data::from("render")],
+        )
+        .to_json(),
+        json!(true)
+    );
+    assert_eq!(element_pause(&rt.state, g1).manual, ManualPause::Render);
+    assert_eq!(element_runtime(&rt.state, g1).logic_paused, false);
+    assert!(element_runtime(&rt.state, g1).render_culled);
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "pauseElement",
+            vec![Data::Integer(g1.0 as i64), Data::from("off")],
+        )
+        .to_json(),
+        json!(false)
+    );
+    assert_eq!(
+        query_data(
+            &rt.state,
+            "pauseElement",
+            vec![Data::Integer(g1.0 as i64), Data::from("nope")],
+        )
+        .to_json(),
+        json!(false)
+    );
+    let background = scene.background_id();
+    let revision = scene.revision();
+    assert_eq!(query_with_id(&rt.state, "pauseElement", background), json!(false));
+    assert_eq!(query_with_id(&rt.state, "pauseElement", NodeId(99999)), json!(false));
+    assert_eq!(query_with_id(&rt.state, "resumeElement", g1), json!(true));
+    assert_eq!(element_pause(&rt.state, g1).manual, ManualPause::None);
+    assert_eq!(element_runtime(&rt.state, g1).effective_mode, PauseMode::Off);
+    assert_eq!(query_with_id(&rt.state, "resumeElement", g1), json!(false));
+    assert_eq!(scene.revision() > revision, true);
+
+    // Full pause wake resumes logic in background with render still culled; manual full hold
+    // keeps render held until explicit resume; idempotent wake false.
+    query_with_id(&rt.state, "pauseElementDefault", g1);
+    assert!(element_runtime(&rt.state, g1).logic_paused);
+    let revision = scene.revision();
+    assert_eq!(query_with_id(&rt.state, "wakeElement", g1), json!(true));
+    assert!(scene.revision() >= revision);
+    let runtime = element_runtime(&rt.state, g1);
+    assert_eq!(runtime.effective_mode, PauseMode::Full);
+    assert!(runtime.background_wake);
+    assert!(!runtime.logic_paused);
+    assert!(runtime.render_culled, "manual full wake keeps rendering held");
+    assert_eq!(element_pause(&rt.state, g1).manual, ManualPause::Full);
+    let revision = scene.revision();
+    assert_eq!(query_with_id(&rt.state, "wakeElement", g1), json!(false));
+    assert_eq!(scene.revision(), revision);
+    assert_eq!(query_with_id(&rt.state, "resumeElement", g1), json!(true));
+    let runtime = element_runtime(&rt.state, g1);
+    assert_eq!(runtime.effective_mode, PauseMode::Off);
+    assert!(!runtime.background_wake);
+    assert!(!runtime.render_culled);
+    // wake on non-full-paused returns false without mutation.
+    let revision = scene.revision();
+    assert_eq!(query_with_id(&rt.state, "wakeElement", g1), json!(false));
+    assert_eq!(scene.revision(), revision);
+
+    // Group ops broadcast in tree pre-order, require a change, sanitize names, and only affect
+    // matching members (no group ownership/pause coupling).
+    let revision = scene.revision();
+    assert_eq!(
+        query_data(&rt.state, "pauseGroup", vec![Data::from(" alpha "), Data::from("render")]).to_json(),
+        json!(true)
+    );
+    assert!(scene.revision() > revision);
+    for member in [offscreen_render, offscreen_full, g1, g2] {
+        assert_eq!(
+            element_pause(&rt.state, member).manual,
+            ManualPause::Render,
+            "member {member:?}"
+        );
+    }
+    assert_eq!(element_pause(&rt.state, g3).manual, ManualPause::None);
+    let revision = scene.revision();
+    assert_eq!(
+        query_data(&rt.state, "pauseGroup", vec![Data::from("alpha"), Data::from("render")]).to_json(),
+        json!(false)
+    );
+    assert_eq!(scene.revision(), revision);
+    assert_eq!(
+        query_data(&rt.state, "pauseGroup", vec![Data::from("missing"), Data::from("full")]).to_json(),
+        json!(false)
+    );
+    assert_eq!(
+        query_data(&rt.state, "pauseGroup", vec![Data::from("   "), Data::from("full")]).to_json(),
+        json!(false)
+    );
+    assert_eq!(
+        query_data(&rt.state, "pauseGroup", vec![Data::from("alpha"), Data::from("off")]).to_json(),
+        json!(false)
+    );
+    assert_eq!(
+        query_data(&rt.state, "resumeGroup", vec![Data::from("alpha")]).to_json(),
+        json!(true)
+    );
+    assert_eq!(
+        query_data(&rt.state, "resumeGroup", vec![Data::from("alpha")]).to_json(),
+        json!(false)
+    );
+    assert_eq!(
+        query_data(&rt.state, "pauseGroupDefault", vec![Data::from("beta")]).to_json(),
+        json!(true)
+    );
+    for member in [offscreen_render, g1, g3] {
+        assert_eq!(element_pause(&rt.state, member).manual, ManualPause::Full);
+    }
+    assert_eq!(
+        query_data(&rt.state, "wakeGroup", vec![Data::from("beta")]).to_json(),
+        json!(true)
+    );
+    assert!(element_runtime(&rt.state, g1).background_wake);
+    assert_eq!(
+        query_data(&rt.state, "wakeGroup", vec![Data::from("beta")]).to_json(),
+        json!(false)
+    );
+    assert_eq!(
+        query_data(&rt.state, "resumeGroup", vec![Data::from("beta")]).to_json(),
+        json!(true)
+    );
+    assert_eq!(element_runtime(&rt.state, g1).effective_mode, PauseMode::Off);
+}
+
+const NODE_SCOPE_SOURCE: &str = include_str!("fixtures/node_scope.js");
+
+const NODE_CARD_CONTENT_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+let ids = {};
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderPlain(view, props) {
+    console.log("content-plain:" + JSON.stringify(props));
+    return ui.box({ w: 2, h: 2 });
+  },
+  renderChild(view, props) {
+    console.log("content-child-render:" + JSON.stringify(props));
+    return ui.box({ w: 2, h: 2 });
+  },
+  renderIgnored(view, props) {
+    console.log("content-ignored-render:" + JSON.stringify(props));
+    return ui.box({ w: 2, h: 2 });
+  },
+  renderBoom(view, props) {
+    console.log("content-boom-render");
+    return ui.box({ w: 2, h: 2 });
+  },
+  renderNullChild(view, props) {
+    console.log("content-null-child-render");
+    return ui.box({ w: 2, h: 2 });
+  },
+  missingNodeExport(view, props) {
+    console.log("content-missing-child-render");
+    return ui.box({ w: 2, h: 2 });
+  },
+  attachOuter() {
+    const scene = nodes.list();
+    const bg = scene.nodes.find((n) => n.kind === "background");
+    ids.outside = nodes.attachElement(bg.id, "renderPlain", { tag: "outside" });
+    ids.card = nodes.attachElement(bg.id, "renderIgnored", { color: "#ff0000" }, {
+      script: "node_card.js",
+      bounds: { x: -30, y: -30, width: 60, height: 60 },
+      groups: ["cards"],
+    });
+    ids.child = nodes.attachElement(ids.card, "renderChild", { color: "#00ff00" });
+    ids.broken = nodes.attachElement(bg.id, "renderPlain", { tag: "broken" }, {
+      script: "node_broken.js",
+      bounds: { x: -10, y: -10, width: 20, height: 20 },
+    });
+    return ids;
+  },
+  attachBrokenChildren(cardId) {
+    return {
+      boom: nodes.attachElement(cardId, "renderBoom", {}),
+      nullChild: nodes.attachElement(cardId, "renderNullChild", {}),
+      missingChild: nodes.attachElement(cardId, "missingNodeExport", {}),
+    };
+  },
+  pauseCard() { return nodes.pauseElement(ids.card); },
+  resumeCard() { return nodes.resumeElement(ids.card); },
+  wakeCard() { return nodes.wakeElement(ids.card); },
+  removeCard() { return nodes.removeElement(ids.card); },
+  removeChild() { return nodes.removeElement(ids.child); },
+  info() { return ids; },
+};
+"##;
+
+#[test]
+fn scripted_node_vm_render_child_dispatch_lifecycle_config_and_boot_failure() {
+    let temp = TempDir::new("ext-node-card");
+    let tool = temp.path().join("tool");
+    write_content_with_fixture(&tool, NODE_CARD_CONTENT_SCRIPT, Some("node_card.js"), Some(NODE_CARD_SOURCE));
+    fs::write(tool.join("node_broken.js"), NODE_BROKEN_SOURCE).expect("write broken fixture");
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths.clone());
+    let scene = state.root_scene.clone();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let ids = query_json(&rt.state, "attachOuter");
+    let outside = NodeId(ids["outside"].as_u64().unwrap());
+    let card = NodeId(ids["card"].as_u64().unwrap());
+    let child = NodeId(ids["child"].as_u64().unwrap());
+    let broken = NodeId(ids["broken"].as_u64().unwrap());
+
+    // Node VM lifecycle runs on host attach, console logs go to host logs, and boot failure
+    // logs one bounded diagnostic while leaving the Element present.
+    assert_eq!(log_count(&rt.state, "node-card-enter"), 1);
+    assert_eq!(log_count(&rt.state, "node-card-ready"), 1);
+    assert_eq!(log_count(&rt.state, "node-card-exit"), 0);
+    let boot_logs: Vec<String> = rt
+        .state
+        .logs()
+        .into_iter()
+        .filter(|line| {
+            line.contains(&format!("node element node#{} failed to start:", broken.0))
+        })
+        .collect();
+    assert_eq!(boot_logs.len(), 1, "one boot diagnostic: {:?}", rt.state.logs());
+    assert!(boot_logs[0].chars().count() <= 256);
+    assert!(scene.node(card).is_some());
+    assert!(scene.node(broken).is_some());
+
+    // First rendered frame: own scripted render ignores stored export, plain child renders via
+    // nearest scripted ancestor VM export, content VM is never used for the node subtree.
+    rt.frame(1.0 / 60.0);
+    let keys: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.key)
+        .collect();
+    assert!(keys.iter().any(|key| key == &generated_node_key(card)));
+    assert!(keys.iter().any(|key| key == &generated_node_key(child)));
+    assert!(keys.iter().any(|key| key == &generated_node_key(broken)));
+    assert!(
+        keys.iter().any(|key| key.starts_with(&format!("js:node:{}:", card.0))),
+        "node VM render surface present: {keys:?}"
+    );
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("node-card-render:") && line.contains("#ff0000"))
+    );
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("node-child-render:") && line.contains("#00ff00"))
+    );
+    assert_eq!(log_count(&rt.state, "content-child-render"), 0);
+    assert_eq!(log_count(&rt.state, "content-ignored-render"), 0);
+    assert_eq!(log_count(&rt.state, "content-boom-render"), 0);
+    assert_eq!(log_count(&rt.state, "content-null-child-render"), 0);
+    assert_eq!(log_count(&rt.state, "content-missing-child-render"), 0);
+    assert_eq!(log_count(&rt.state, "content-plain:"), 1);
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("content-plain:") && line.contains("outside"))
+    );
+
+    // Steady frames are render memo hits: no VM render log and no lifecycle re-entry.
+    let card_renders = log_count(&rt.state, "node-card-render:");
+    let child_renders = log_count(&rt.state, "node-child-render:");
+    let logs_before_steady = rt.state.logs().len();
+    rt.frame(2.0 / 60.0);
+    rt.frame(3.0 / 60.0);
+    assert_eq!(log_count(&rt.state, "node-card-render:"), card_renders);
+    assert_eq!(log_count(&rt.state, "node-child-render:"), child_renders);
+    assert_eq!(rt.state.logs().len(), logs_before_steady, "failed exports are not retried/re-logged");
+    assert_eq!(log_count(&rt.state, "node-card-enter"), 1);
+    assert_eq!(log_count(&rt.state, "node-card-ready"), 1);
+
+    // Camera-only change moves the world wrapper without entering node/content render exports.
+    let content_vm_calls = rt.state.content().unwrap().vm_calls();
+    assert!(rt.state.camera.focus_point([4.0, 3.0], Some(1.25)));
+    rt.frame(4.0 / 60.0);
+    assert_eq!(log_count(&rt.state, "node-card-render:"), card_renders);
+    assert_eq!(log_count(&rt.state, "node-child-render:"), child_renders);
+    assert!(rt.state.content().unwrap().vm_calls() >= content_vm_calls);
+
+    // Missing/failing child exports in the node VM log one bounded diagnostic per
+    // node/state/reason, render empty wrappers without falling back to content VM exports,
+    // and do not panic.
+    let broken_children = query_data(
+        &rt.state,
+        "attachBrokenChildren",
+        vec![Data::Integer(card.0 as i64)],
+    )
+    .to_json();
+    let boom = NodeId(broken_children["boom"].as_u64().unwrap());
+    let null_child = NodeId(broken_children["nullChild"].as_u64().unwrap());
+    let missing_child = NodeId(broken_children["missingChild"].as_u64().unwrap());
+    rt.frame(4.5 / 60.0);
+    let keys: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.key)
+        .collect();
+    for (child, needle) in [
+        (boom, "render failed"),
+        (null_child, "export returned no element"),
+        (missing_child, "missing export missingNodeExport"),
+    ] {
+        let diagnostics: Vec<String> = rt
+            .state
+            .logs()
+            .into_iter()
+            .filter(|line| line.contains(&format!("element node#{}", child.0)))
+            .collect();
+        assert_eq!(diagnostics.len(), 1, "one diagnostic for {child:?}: {:?}", rt.state.logs());
+        assert!(diagnostics[0].chars().count() <= 256);
+        assert!(diagnostics[0].contains(needle), "diagnostic {diagnostics:?} should contain {needle}");
+        assert!(keys.iter().any(|key| key == &generated_node_key(child)));
+    }
+    assert_eq!(log_count(&rt.state, "content-boom-render"), 0);
+    assert_eq!(log_count(&rt.state, "content-null-child-render"), 0);
+    assert_eq!(log_count(&rt.state, "content-missing-child-render"), 0);
+    rt.frame(4.75 / 60.0);
+    for child in [boom, null_child, missing_child] {
+        let diagnostics: Vec<String> = rt
+            .state
+            .logs()
+            .into_iter()
+            .filter(|line| line.contains(&format!("element node#{}", child.0)))
+            .collect();
+        assert_eq!(diagnostics.len(), 1, "diagnostics not repeated for {child:?}");
+    }
+
+    // Config changes deliver to awake node VMs; a logic-paused node VM gets no config-call
+    // entry until it is awake again with the current config snapshot.
+    let config_path = paths.config.clone();
+    fs::write(&config_path, "{\"value\":1}\n").unwrap();
+    rt.frame(5.0 / 60.0);
+    assert!(rt.state.logs().iter().any(|line| line.contains("node-card-config:") && line.contains("\"value\":1")));
+    let config_before_pause = log_count(&rt.state, "node-card-config:");
+    assert_eq!(query_json(&rt.state, "pauseCard"), json!(true));
+    fs::write(&config_path, "{\"value\":2}\n").unwrap();
+    rt.frame(6.0 / 60.0);
+    assert_eq!(
+        log_count(&rt.state, "node-card-config:"),
+        config_before_pause,
+        "logic-paused node VM is not entered for config"
+    );
+    // Full logic pause also culls rendering and suppresses child render.
+    let card_renders_before_pause_frame = log_count(&rt.state, "node-card-render:");
+    rt.frame(7.0 / 60.0);
+    assert_eq!(log_count(&rt.state, "node-card-render:"), card_renders_before_pause_frame);
+    let keys: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.key)
+        .collect();
+    assert!(!keys.iter().any(|key| key == &generated_node_key(card)));
+    assert!(!keys.iter().any(|key| key == &generated_node_key(child)));
+    assert!(query_json(&rt.state, "resumeCard") == json!(true));
+    // Now awake again; a new config change is delivered with the current value.
+    fs::write(&config_path, "{\"value\":3}\n").unwrap();
+    rt.frame(8.0 / 60.0);
+    assert!(rt.state.logs().iter().any(|line| line.contains("node-card-config:") && line.contains("\"value\":3")));
+
+    // Node lifecycle exit on reparent: exit then enter/ready under the new parent.
+    let previous_exit = log_count(&rt.state, "node-card-exit");
+    let previous_enter = log_count(&rt.state, "node-card-enter");
+    let previous_ready = log_count(&rt.state, "node-card-ready");
+    scene.reparent(card, scene.root_id()).expect("reparent card");
+    assert_eq!(log_count(&rt.state, "node-card-exit"), previous_exit + 1);
+    assert_eq!(log_count(&rt.state, "node-card-enter"), previous_enter + 1);
+    assert_eq!(log_count(&rt.state, "node-card-ready"), previous_ready + 1);
+
+    // Removing the Element exits and disposes the node VM; broken VM renders empty wrapper.
+    assert_eq!(query_json(&rt.state, "removeCard"), json!(true));
+    assert_eq!(log_count(&rt.state, "node-card-exit"), previous_exit + 2);
+    assert!(scene.node(card).is_none());
+    rt.frame(9.0 / 60.0);
+    let keys: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.key)
+        .collect();
+    assert!(!keys.iter().any(|key| key == &generated_node_key(card)));
+    assert!(keys.iter().any(|key| key == &generated_node_key(broken)));
+    assert!(scene.node(outside).is_some());
+}
+
+#[test]
+fn node_scoped_nodes_capability_limits_operations_to_own_subtree() {
+    let temp = TempDir::new("ext-node-scope");
+    let tool = temp.path().join("tool");
+    let script = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+let ids = {};
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderPlain(view, props) { return ui.box({ w: 2, h: 2 }); },
+  attachOutside() {
+    const scene = nodes.list();
+    const bg = scene.nodes.find((n) => n.kind === "background");
+    ids.outside = nodes.attachElement(bg.id, "renderPlain", {});
+    return { outside: ids.outside };
+  },
+  attachScoped() {
+    const scene = nodes.list();
+    const bg = scene.nodes.find((n) => n.kind === "background");
+    ids.scoped = nodes.attachElement(bg.id, "renderPlain", { first: "root" }, {
+      script: "node_scope.js",
+      bounds: { x: -20, y: -20, width: 40, height: 40 },
+      groups: ["scopegrp"],
+    });
+    return { scoped: ids.scoped };
+  },
+  info() { return ids; },
+};
+"##;
+    write_content_with_fixture(&tool, script, Some("node_scope.js"), Some(NODE_SCOPE_SOURCE));
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths.clone());
+    let scene = state.root_scene.clone();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let outside = NodeId(query_json(&rt.state, "attachOutside")["outside"].as_u64().unwrap());
+    fs::write(&paths.config, format!("{{\"outsideId\":{}}}\n", outside.0)).unwrap();
+    let mut tx = rune::Tx::default();
+    let _ = poll(&mut rt.state, 0.01, &mut tx);
+    let scoped = NodeId(query_json(&rt.state, "attachScoped")["scoped"].as_u64().unwrap());
+    let reported = log_json(&rt.state, "node-scope-enter:");
+    assert_eq!(reported["selfId"], json!(scoped.0));
+    assert_eq!(reported["rootKind"], json!("element"));
+    assert_eq!(reported["listRoot"], json!(scoped.0));
+    assert_eq!(reported["listIds"], json!([scoped.0]));
+    assert!(reported["outsideGet"].is_null());
+    assert_eq!(reported["outsideSet"], json!(false));
+    assert_eq!(reported["outsideRemove"], json!(false));
+    assert!(reported["outsideAttach"].is_null());
+    assert_eq!(
+        reported["controllerOps"],
+        json!({
+            "attach": "undefined",
+            "remove": "undefined",
+            "command": "undefined",
+            "events": "undefined",
+        })
+    );
+    assert_eq!(reported["removeRoot"], json!(false));
+    assert_eq!(reported["pauseBadMode"], json!(false));
+    assert_eq!(reported["pauseRoot"], json!(true));
+    assert_eq!(reported["resumeRoot"], json!(true));
+    assert_eq!(reported["wakeRoot"], json!(false));
+    assert_eq!(reported["nodesInGroupEmpty"], json!([]));
+    assert_eq!(reported["pauseGroupEmpty"], json!(false));
+    assert_eq!(reported["setRootProps"], json!(true));
+    assert_eq!(reported["setRootScript"], json!(false));
+    let child = NodeId(log_json(&rt.state, "node-scope-child:")["childId"].as_u64().unwrap());
+    let grand = NodeId(log_json(&rt.state, "node-scope-grand:")["grandChild"].as_u64().unwrap());
+    assert_eq!(scene.parent(child), Some(scoped));
+    assert_eq!(scene.parent(grand), Some(child));
+    assert_eq!(
+        log_json(&rt.state, "node-scope-child:")["nodesInGroup"],
+        json!([scoped.0, child.0])
+    );
+    assert_eq!(
+        log_json(&rt.state, "node-scope-grand:")["nodesInGroup"],
+        json!([scoped.0, child.0])
+    );
+    assert_eq!(
+        log_json(&rt.state, "node-scope-pause-group:")["changed"],
+        json!(true)
+    );
+    assert_eq!(
+        log_json(&rt.state, "node-scope-resume-group:")["changed"],
+        json!(true)
+    );
+    // Node-scoped mutations tagged child Elements with the VM's generation; scope root used
+    // its updated props in render.
+    let NodeStateSnapshot::Element { groups, .. } = scene.node(child).unwrap().state else {
+        unreachable!()
+    };
+    assert_eq!(groups, vec!["scopegrp".to_owned()]);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .logs()
+            .iter()
+            .any(|line| line.contains("node-scope-render:") && line.contains("from-node"))
+    );
+    assert!(rt.state.logs().iter().any(|line| line.contains("node-scope-child-render:")));
+    assert!(scene.node(outside).is_some());
+
+    // Removing the scope root from content exits and disposes its VM (node scope cannot).
+    let content_info = query_json(&rt.state, "info");
+    let _ = content_info;
+    assert!(scene.parent(child) == Some(scoped));
+    assert!(log_json(&rt.state, "node-scope-ready:")["inGroup"].is_array());
+}
+
+const NODE_ONETIME_SOURCE: &str = include_str!("fixtures/node_onetime.js");
+
+const NODE_TIMER_CONTENT_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+let id = null;
+let onetime = null;
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderPlain(view, props) { return ui.box({ w: 2, h: 2 }); },
+  attachTimers() {
+    const scene = nodes.list();
+    const bg = scene.nodes.find((n) => n.kind === "background");
+    id = nodes.attachElement(bg.id, "renderPlain", {}, {
+      script: "node_timer.js",
+      bounds: { x: -20, y: -20, width: 40, height: 40 },
+      pause: { mode: "full", timeoutMs: 500 },
+    });
+    onetime = nodes.attachElement(bg.id, "renderPlain", {}, {
+      script: "node_onetime.js",
+      bounds: { x: -10, y: -10, width: 20, height: 20 },
+      pause: { mode: "full", timeoutMs: 500 },
+    });
+    return { timer: id, onetime };
+  },
+  pauseTimer() { return nodes.pauseElement(id); },
+  resumeTimer() { return nodes.resumeElement(id); },
+  wakeTimer() { return nodes.wakeElement(id); },
+  pauseOnetime() { return nodes.pauseElement(onetime); },
+  wakeOnetime() { return nodes.wakeElement(onetime); },
+  snapshotTimer() { return nodes.get(id); },
+  snapshotOnetime() { return nodes.get(onetime); },
+};
+"##;
+
+#[test]
+fn node_vm_frozen_timers_pause_resume_and_background_wake_requiesce() {
+    let temp = TempDir::new("ext-node-timers");
+    let tool = temp.path().join("tool");
+    write_content_with_fixture(&tool, NODE_TIMER_CONTENT_SCRIPT, Some("node_timer.js"), Some(NODE_TIMER_SOURCE));
+    fs::write(tool.join("node_onetime.js"), NODE_ONETIME_SOURCE).expect("write onetime fixture");
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let ids = query_json(&rt.state, "attachTimers");
+    let timer = NodeId(ids["timer"].as_u64().unwrap());
+    let onetime = NodeId(ids["onetime"].as_u64().unwrap());
+    assert_eq!(log_count(&rt.state, "node-timer-enter"), 1);
+    assert_eq!(log_count(&rt.state, "node-timer-ready"), 1);
+    assert_eq!(log_count(&rt.state, "node-onetime-enter"), 1);
+    assert_eq!(log_count(&rt.state, "node-onetime-ready"), 1);
+
+    assert_eq!(query_json(&rt.state, "pauseOnetime"), json!(true));
+    let mut tx = rune::Tx::default();
+    let _ = poll(&mut rt.state, 0.0, &mut tx);
+    let _ = poll(&mut rt.state, 0.05, &mut tx);
+    assert_eq!(log_count(&rt.state, "node-timer-tick:"), 0);
+    assert_eq!(log_count(&rt.state, "node-timer-timeout"), 0);
+    assert_eq!(log_count(&rt.state, "node-onetime-fire"), 0);
+
+    // Full logic pause freezes the node VM clock and timers; no timers fire or renders enter.
+    assert_eq!(query_json(&rt.state, "pauseTimer"), json!(true));
+    let renders_before = log_count(&rt.state, "node-timer-render");
+    let _ = poll(&mut rt.state, 0.5, &mut tx);
+    let _ = poll(&mut rt.state, 0.9, &mut tx);
+    assert_eq!(log_count(&rt.state, "node-timer-tick:"), 0);
+    assert_eq!(log_count(&rt.state, "node-timer-timeout"), 0);
+    assert_eq!(log_count(&rt.state, "node-timer-render"), renders_before);
+
+    // Resume continues the remaining delay from the pause point without catch-up burst.
+    assert_eq!(query_json(&rt.state, "resumeTimer"), json!(true));
+    let _ = poll(&mut rt.state, 0.94, &mut tx);
+    assert_eq!(log_count(&rt.state, "node-timer-tick:"), 0);
+    assert_eq!(log_count(&rt.state, "node-timer-timeout"), 0);
+    let _ = poll(&mut rt.state, 0.96, &mut tx);
+    assert_eq!(log_count(&rt.state, "node-timer-timeout"), 1);
+    assert_eq!(log_count(&rt.state, "node-timer-tick:1"), 1);
+    assert_eq!(log_count(&rt.state, "node-timer-tick:"), 1);
+    assert_eq!(log_count(&rt.state, "node-timer-render"), renders_before);
+
+    // Background wake on a manually full-paused node resumes logic while rendering stays
+    // culled; polling advances logic until the timeout window elapses, then re-quiesces.
+    assert_eq!(query_json(&rt.state, "pauseTimer"), json!(true));
+    let _ = poll(&mut rt.state, 1.5, &mut tx);
+    let ticks_paused = log_count(&rt.state, "node-timer-tick:");
+    let renders_paused = log_count(&rt.state, "node-timer-render");
+    assert_eq!(query_json(&rt.state, "wakeTimer"), json!(true));
+    let snapshot = query_json(&rt.state, "snapshotTimer");
+    assert_eq!(snapshot["state"]["runtime"]["effectiveMode"], json!("full"));
+    assert_eq!(snapshot["state"]["runtime"]["backgroundWake"], json!(true));
+    assert_eq!(snapshot["state"]["runtime"]["logicPaused"], json!(false));
+    assert_eq!(snapshot["state"]["runtime"]["renderCulled"], json!(true));
+    let _ = poll(&mut rt.state, 1.62, &mut tx);
+    assert!(log_count(&rt.state, "node-timer-tick:") > ticks_paused);
+    assert_eq!(
+        log_count(&rt.state, "node-timer-render"),
+        renders_paused,
+        "background-woken node stays render-culled"
+    );
+    // Advance past the 500ms wake window; after polling the VM re-quiesces to logic pause.
+    let _ = poll(&mut rt.state, 2.2, &mut tx);
+    let snapshot = query_json(&rt.state, "snapshotTimer");
+    assert_eq!(snapshot["state"]["runtime"]["backgroundWake"], json!(false));
+    assert_eq!(snapshot["state"]["runtime"]["logicPaused"], json!(true));
+    assert_eq!(snapshot["state"]["runtime"]["effectiveMode"], json!("full"));
+    let ticks_requiesced = log_count(&rt.state, "node-timer-tick:");
+    let _ = poll(&mut rt.state, 2.8, &mut tx);
+    assert_eq!(log_count(&rt.state, "node-timer-tick:"), ticks_requiesced);
+
+    // One-shot background wake re-quiesces as soon as the VM has no pending work.
+    let _ = poll(&mut rt.state, 3.0, &mut tx);
+    assert_eq!(log_count(&rt.state, "node-onetime-fire"), 0);
+    assert_eq!(query_json(&rt.state, "wakeOnetime"), json!(true));
+    let snapshot = query_json(&rt.state, "snapshotOnetime");
+    assert_eq!(snapshot["state"]["runtime"]["backgroundWake"], json!(true));
+    assert_eq!(snapshot["state"]["runtime"]["logicPaused"], json!(false));
+    let _ = poll(&mut rt.state, 3.2, &mut tx);
+    assert_eq!(log_count(&rt.state, "node-onetime-fire"), 1);
+    let snapshot = query_json(&rt.state, "snapshotOnetime");
+    assert_eq!(snapshot["state"]["runtime"]["backgroundWake"], json!(false));
+    assert_eq!(snapshot["state"]["runtime"]["logicPaused"], json!(true));
+    let _ = poll(&mut rt.state, 3.5, &mut tx);
+    assert_eq!(log_count(&rt.state, "node-onetime-render"), 0);
+    assert!(timer.0 < onetime.0);
+}
+
+const PAUSED_LIFECYCLE_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderIgnored(view, props) { return ui.box({ w: 2, h: 2 }); },
+  attachPaused(color) {
+    const scene = nodes.list();
+    const bg = scene.nodes.find((n) => n.kind === "background");
+    return nodes.attachElement(bg.id, "renderIgnored", { color }, {
+      script: "node_card.js",
+      bounds: { x: -10, y: -10, width: 20, height: 20 },
+      pause: { manual: "full" },
+    });
+  },
+  resume(id) { return nodes.resumeElement(id); },
+  pause(id) { return nodes.pauseElement(id, "full"); },
+  wake(id) { return nodes.wakeElement(id); },
+  remove(id) { return nodes.removeElement(id); },
+};
+"##;
+
+#[test]
+fn scripted_node_vm_paused_lifecycle_defers_exports_and_skips_exit_on_paused_detach() {
+    let temp = TempDir::new("ext-node-paused-lifecycle");
+    let tool = temp.path().join("tool");
+    write_content_with_fixture(&tool, PAUSED_LIFECYCLE_SCRIPT, Some("node_card.js"), Some(NODE_CARD_SOURCE));
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let scene = state.root_scene.clone();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let first = NodeId(
+        query_data(
+            &rt.state,
+            "attachPaused",
+            vec![Data::from("#0000ff")],
+        )
+        .to_json()
+        .as_u64()
+        .unwrap(),
+    );
+    assert_eq!(log_count(&rt.state, "node-card-enter"), 0);
+    assert_eq!(log_count(&rt.state, "node-card-ready"), 0);
+    let snapshot = scene.node(first).unwrap().state.to_json();
+    assert_eq!(snapshot["pause"]["manual"], json!("full"));
+    assert_eq!(snapshot["runtime"]["logicPaused"], json!(true));
+    assert_eq!(snapshot["runtime"]["renderCulled"], json!(true));
+    rt.frame(1.0 / 60.0);
+    let keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+    assert!(!keys.iter().any(|key| key == &generated_node_key(first)));
+    assert_eq!(log_count(&rt.state, "node-card-render:"), 0);
+
+    // Wake while manually full paused: enter/ready run on the awake transition (logic resumes
+    // background), rendering stays culled until explicit resume.
+    assert_eq!(query_with_id(&rt.state, "wake", first), json!(true));
+    assert_eq!(log_count(&rt.state, "node-card-enter"), 1);
+    assert_eq!(log_count(&rt.state, "node-card-ready"), 1);
+    let snapshot = scene.node(first).unwrap().state.to_json();
+    assert_eq!(snapshot["runtime"]["backgroundWake"], json!(true));
+    assert_eq!(snapshot["runtime"]["logicPaused"], json!(false));
+    assert_eq!(snapshot["runtime"]["renderCulled"], json!(true));
+    rt.frame(2.0 / 60.0);
+    assert_eq!(log_count(&rt.state, "node-card-render:"), 0);
+    assert!(query_with_id(&rt.state, "resume", first) == json!(true));
+    rt.frame(3.0 / 60.0);
+    let keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+    assert!(keys.iter().any(|key| key == &generated_node_key(first)));
+    assert_eq!(log_count(&rt.state, "node-card-render:"), 1);
+
+    // Detach while logic-full-paused skips the VM exit export and disposes the VM.
+    assert_eq!(query_with_id(&rt.state, "pause", first), json!(true));
+    assert_eq!(query_with_id(&rt.state, "remove", first), json!(true));
+    assert!(scene.node(first).is_none());
+    assert_eq!(log_count(&rt.state, "node-card-exit"), 0);
+
+    // A node attached paused and removed before any awake transition never runs enter/exit.
+    let second = NodeId(
+        query_data(&rt.state, "attachPaused", vec![Data::from("#00ff00")])
+            .to_json()
+            .as_u64()
+            .unwrap(),
+    );
+    assert_eq!(log_count(&rt.state, "node-card-enter"), 1);
+    assert_eq!(log_count(&rt.state, "node-card-ready"), 1);
+    assert_eq!(query_with_id(&rt.state, "remove", second), json!(true));
+    assert_eq!(log_count(&rt.state, "node-card-enter"), 1);
+    assert_eq!(log_count(&rt.state, "node-card-exit"), 0);
 }

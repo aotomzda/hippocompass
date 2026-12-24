@@ -36,6 +36,7 @@ pub mod editor_api;
 pub mod grid;
 pub mod input;
 pub mod input_hooks;
+pub mod node_runtime;
 pub mod paths;
 pub mod scene;
 pub mod tools;
@@ -103,6 +104,7 @@ pub struct State {
     last_camera: Cell<[f32; 3]>,
     last_scene_revision: Cell<u64>,
     last_tool_revision: Cell<u64>,
+    host_now: Cell<f64>,
     dirty: Cell<bool>,
 }
 
@@ -124,6 +126,7 @@ fn mount_content_unit(
     tools: &ToolLayer,
     logs: &LogBuffer,
     dir: PathBuf,
+    now: f64,
 ) -> Rc<ContentUnit> {
     let node_id = root_scene.reserve_node_id();
     let unit = Rc::new(ContentUnit::load(
@@ -134,6 +137,7 @@ fn mount_content_unit(
         Rc::clone(config),
         tools.clone(),
         Rc::clone(logs),
+        now,
     ));
     let spec = NodeSpec::new(NodeState::Content(ContentState {
         unit: Rc::clone(&unit),
@@ -144,6 +148,8 @@ fn mount_content_unit(
             "hippocompass-host: could not attach content node: {error}"
         ));
     }
+    editor_api::drain_controller_events(root_scene);
+    unit.sync_node_runtime(root_scene);
     editor_api::drain_controller_events(root_scene);
     unit
 }
@@ -174,7 +180,7 @@ impl State {
         let root_scene = SceneHandle::new(world.id());
         let tools = ToolLayer::new(Rc::clone(&logs));
         if let Some(tool) = paths.tool.clone() {
-            mount_content_unit(&root_scene, &camera, &config, &tools, &logs, tool);
+            mount_content_unit(&root_scene, &camera, &config, &tools, &logs, tool, 0.0);
         }
         let input = InputPipeline::new(
             paths.hooks.clone(),
@@ -199,6 +205,7 @@ impl State {
             last_camera,
             last_scene_revision,
             last_tool_revision,
+            host_now: Cell::new(0.0),
             dirty: Cell::new(false),
         }
     }
@@ -269,6 +276,7 @@ impl State {
             &self.tools,
             &self.logs,
             dir.clone(),
+            self.host_now.get(),
         );
         if let Some(waker) = &self.waker {
             content.set_waker(waker.clone());
@@ -315,9 +323,20 @@ impl State {
     /// tool-layer revisions, and file watchers. `now` is the frame clock in seconds. Returns
     /// true when rendered state may have changed.
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
+        self.host_now.set(now);
         let mut changed = self.dirty.replace(false);
 
-        // 1. Tree-order node poll: Content nodes advance due script tasks/timers and reconcile
+        // 1. Host-managed node runtime tick: resolve Element visibility/timeouts/effective
+        // pause state, synchronize scripted node VMs, poll awake node VMs with frozen per-node
+        // clocks, and auto re-quiesce background-woken VMs. Runs before tree-order poll so
+        // logic-paused Elements do not queue per-frame poll events.
+        if let Some(content) = self.content()
+            && content.tick_node_runtime(&self.root_scene, now, tx)
+        {
+            changed = true;
+        }
+
+        // 1b. Tree-order node poll: Content nodes advance due script tasks/timers and reconcile
         // error-card reloads; Controller nodes queue poll events; native nodes are no-ops. Idle
         // content scripts never enter their VM.
         if self.root_scene.poll(now, tx) {
@@ -343,6 +362,7 @@ impl State {
         if let ConfigChange::Valid(value) = self.config.scan() {
             if let Some(content) = self.content() {
                 content.fire_config_changed(&value);
+                content.fire_node_config_changed(&value);
             }
             self.input.fire_config_changed(&value);
             changed = true;

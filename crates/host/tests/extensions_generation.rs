@@ -1223,3 +1223,232 @@ fn failed_error_card_candidate_top_level_rolls_back_and_recovers() {
     assert!(events.iter().any(|event| event["phase"] == json!("enter")));
     assert!(events.iter().any(|event| event["phase"] == json!("ready")));
 }
+
+const GEN_NODE_CARD_SOURCE: &str = include_str!("fixtures/node_card.js");
+const GEN_NODE_TIMER_SOURCE: &str = include_str!("fixtures/node_timer.js");
+const GEN_NODE_SCOPE_SOURCE: &str = include_str!("fixtures/node_scope.js");
+
+fn write_tool_file(dir: &Path, name: &str, text: &str) {
+    fs::create_dir_all(dir).expect("create tool dir");
+    fs::write(dir.join(name), text).unwrap_or_else(|error| panic!("write {name}: {error}"));
+}
+
+fn gen_element_nodes(state: &State) -> Vec<NodeId> {
+    state
+        .root_scene
+        .nodes()
+        .into_iter()
+        .filter(|node| node.kind == NodeKind::Element)
+        .map(|node| node.id)
+        .collect()
+}
+
+fn gen_log_count(state: &State, needle: &str) -> usize {
+    state
+        .logs()
+        .iter()
+        .filter(|line| line.contains(needle))
+        .count()
+}
+
+const GEN_NODE_V1: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+let ids = {};
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderCard(view, props) { return ui.box({ w: 2, h: 2 }); },
+  enter() {
+    const scene = nodes.list();
+    const bg = scene.nodes.find((n) => n.kind === "background");
+    ids.card = nodes.attachElement(bg.id, "renderCard", { color: "#ff0000", v: 1 }, {
+      script: "node_card.js",
+      bounds: { x: -20, y: -20, width: 40, height: 40 },
+      groups: ["keep"],
+      pause: { mode: "render", timeoutMs: 50 },
+    });
+    console.log("gen-v1-enter:" + JSON.stringify({ card: ids.card }));
+  },
+  info() { return ids; },
+  setKeep(id) { return nodes.setElement(id, { pause: { mode: "full", timeoutMs: 500 }, groups: ["kept"] }); },
+};
+"##;
+
+const GEN_NODE_V2: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+let ids = {};
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderCard(view, props) { return ui.box({ w: 2, h: 2 }); },
+  enter() {
+    const scene = nodes.list();
+    const bg = scene.nodes.find((n) => n.kind === "background");
+    ids.timer = nodes.attachElement(bg.id, "renderCard", { v: 2 }, {
+      script: "node_timer.js",
+      bounds: { x: -10, y: -10, width: 20, height: 20 },
+      groups: ["tgroup"],
+    });
+    console.log("gen-v2-enter:" + JSON.stringify({ timer: ids.timer }));
+  },
+  info() { return ids; },
+  setKeep(id) { return nodes.setElement(id, { pause: { mode: "full", timeoutMs: 500 }, groups: ["tkeep"] }); },
+};
+"##;
+
+const GEN_NODE_V3_FAIL: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const scene = nodes.list();
+const bg = scene.nodes.find((n) => n.kind === "background");
+const bad = nodes.attachElement(bg.id, "renderCard", { v: 3 }, {
+  script: "node_scope.js",
+  bounds: { x: -5, y: -5, width: 10, height: 10 },
+});
+console.log("gen-v3-candidate:" + JSON.stringify({ bad }));
+throw new Error("gen-v3 reload boom");
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderCard(view, props) { return ui.box({ w: 2, h: 2 }); },
+};
+"##;
+
+#[test]
+fn node_runtime_reload_rollback_and_unmount_cleanup() {
+    let temp = TempDir::new("ext-generation-node-runtime");
+    let tool = temp.path().join("tool");
+    write_content(&tool, GEN_NODE_V1);
+    write_tool_file(&tool, "node_card.js", GEN_NODE_CARD_SOURCE);
+    let paths = paths_with_tool(&temp, &tool);
+    write_config(&paths.config, "{}\n");
+    let state = State::with_paths(paths.clone());
+    let scene = state.root_scene.clone();
+    let mut rt = runtime(state);
+    rt.frame(0.0);
+    let v1 = log_json(&rt.state, "gen-v1-enter:");
+    let old_card = NodeId(v1["card"].as_u64().unwrap());
+    assert_eq!(scene.node(old_card).map(|node| node.kind), Some(NodeKind::Element));
+    assert_eq!(gen_log_count(&rt.state, "node-card-enter"), 1);
+    assert_eq!(gen_log_count(&rt.state, "node-card-ready"), 1);
+    let before_render = gen_log_count(&rt.state, "node-card-render:");
+    assert!(before_render >= 1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(gen_log_count(&rt.state, "node-card-render:"), before_render);
+    assert_eq!(
+        query_data(&rt.state, "setKeep", vec![Data::Integer(old_card.0 as i64)]).to_json(),
+        json!(true)
+    );
+
+    // Successful content reload with new sources removes old Elements/node VMs and creates
+    // new node VMs from the new source snapshot.
+    write_content(&tool, GEN_NODE_V2);
+    write_tool_file(&tool, "node_timer.js", GEN_NODE_TIMER_SOURCE);
+    let _ = fs::remove_file(tool.join("node_card.js"));
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.state.content().unwrap().reload_count(), 1);
+    assert!(scene.node(old_card).is_none(), "old generation element removed");
+    assert!(gen_log_count(&rt.state, "node-card-exit") >= 1);
+    let v2 = log_json(&rt.state, "gen-v2-enter:");
+    let timer_node = NodeId(v2["timer"].as_u64().unwrap());
+    assert_eq!(scene.node(timer_node).map(|node| node.kind), Some(NodeKind::Element));
+    assert_eq!(gen_log_count(&rt.state, "node-timer-enter"), 1);
+    assert_eq!(gen_log_count(&rt.state, "node-timer-ready"), 1);
+    // New node VM uses the new sources: timer JS module loaded in its node VM.
+    let timer_renders = gen_log_count(&rt.state, "node-timer-render");
+    assert!(timer_renders >= 1);
+    rt.frame(3.0 / 60.0);
+    assert_eq!(gen_log_count(&rt.state, "node-timer-render"), timer_renders);
+
+    // Failed reload keeps the last-good Element, node VM, pause/groups, and rendered state;
+    // candidate Element/node VM is rolled back.
+    assert_eq!(
+        query_data(&rt.state, "setKeep", vec![Data::Integer(timer_node.0 as i64)]).to_json(),
+        json!(true)
+    );
+    let timer_state = scene.node(timer_node).unwrap().state.to_json();
+    assert_eq!(timer_state["groups"], json!(["tkeep"]));
+    assert_eq!(timer_state["pause"]["mode"], json!("full"));
+    assert_eq!(timer_state["pause"]["timeoutMs"], json!(500.0));
+    write_content(&tool, GEN_NODE_V3_FAIL);
+    write_tool_file(&tool, "node_scope.js", GEN_NODE_SCOPE_SOURCE);
+    rt.frame(4.0 / 60.0);
+    assert_eq!(rt.state.content().unwrap().reload_count(), 1);
+    assert!(rt.state.logs().iter().any(|line| line.contains("content reload failed")));
+    let v3 = log_json(&rt.state, "gen-v3-candidate:");
+    let bad = NodeId(v3["bad"].as_u64().unwrap());
+    assert!(scene.node(bad).is_none(), "candidate node removed on rollback");
+    assert!(gen_log_count(&rt.state, "node-scope-exit") >= 1);
+    assert!(scene.node(timer_node).is_some(), "last-good node preserved");
+    let after_fail_state = scene.node(timer_node).unwrap().state.to_json();
+    assert_eq!(after_fail_state["groups"], json!(["tkeep"]));
+    assert_eq!(after_fail_state["pause"]["mode"], json!("full"));
+    assert_eq!(after_fail_state["pause"]["timeoutMs"], json!(500.0));
+    let keys: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.key)
+        .collect();
+    assert!(keys.iter().any(|key| key == &format!("editor.node.{}", timer_node.0)));
+    assert!(!keys.iter().any(|key| key == &format!("editor.node.{}", bad.0)));
+    assert!(scene.controller_events().is_empty());
+
+    // Unmount removes all owned Elements/node VMs and exits awake VMs once; no node VM runs
+    // after unmount. Pause/groups live only in memory (never durable state).
+    assert!(!paths.state.exists(), "runtime pause/groups must not persist state");
+    let exits_before = gen_log_count(&rt.state, "node-timer-exit");
+    assert!(rt.state.unmount_content());
+    assert!(gen_element_nodes(&rt.state).is_empty());
+    assert_eq!(gen_log_count(&rt.state, "node-timer-exit"), exits_before + 1);
+    let logs_after_unmount = rt.state.logs().len();
+    let mut tx = rune::Tx::default();
+    let _ = poll(&mut rt.state, 5.0, &mut tx);
+    let _ = poll(&mut rt.state, 5.1, &mut tx);
+    assert_eq!(
+        rt.state.logs().len(),
+        logs_after_unmount,
+        "no node VM work after unmount"
+    );
+    assert!(!paths.state.exists());
+}
+
+#[test]
+fn failed_initial_start_leaves_no_live_scripted_node_vms() {
+    let temp = TempDir::new("ext-generation-node-initial-fail");
+    let tool = temp.path().join("tool");
+    let script = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const scene = nodes.list();
+const bg = scene.nodes.find((n) => n.kind === "background");
+const bad = nodes.attachElement(bg.id, "renderCard", {}, {
+  script: "node_card.js",
+  bounds: { x: -10, y: -10, width: 20, height: 20 },
+});
+console.log("initial-fail-element:" + JSON.stringify({ bad }));
+throw new Error("initial fail after attach");
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderCard(view, props) { return ui.box({ w: 2, h: 2 }); },
+};
+"##;
+    write_content(&tool, script);
+    write_tool_file(&tool, "node_card.js", GEN_NODE_CARD_SOURCE);
+    let paths = paths_with_tool(&temp, &tool);
+    write_config(&paths.config, "{}\n");
+    let state = State::with_paths(paths);
+    let scene = state.root_scene.clone();
+    let mut rt = runtime(state);
+    assert!(rt.state.content().unwrap().error().is_some());
+    rt.frame(0.0);
+    assert!(
+        gen_element_nodes(&rt.state).is_empty(),
+        "failed initial candidate Elements removed"
+    );
+    let logs = rt.state.logs().len();
+    let mut tx = rune::Tx::default();
+    let _ = poll(&mut rt.state, 0.1, &mut tx);
+    let _ = poll(&mut rt.state, 0.2, &mut tx);
+    assert_eq!(rt.state.logs().len(), logs, "no live node VM work after failed initial start");
+    assert!(scene.content_id().is_some());
+    assert!(scene.node(scene.content_id().unwrap()).is_some());
+}

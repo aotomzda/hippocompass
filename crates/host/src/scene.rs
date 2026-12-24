@@ -41,6 +41,7 @@ use std::rc::{Rc, Weak};
 use rune::{Color, Tx};
 
 use crate::content::ContentUnit;
+use crate::node_runtime::NodeRuntime;
 use crate::viewport::Rect;
 use crate::world::WorldId;
 
@@ -158,15 +159,168 @@ pub struct ControllerState {
     pub label: Option<String>,
 }
 
-/// Generic Element node state: content-owned export name and opaque JSON props. The host
-/// never inspects or serializes a Rune `El`; snapshots expose only owner/export/props. The
-/// internal state version invalidates view memoization when the payload changes and is omitted
-/// from snapshots.
+/// Auto-pause mode for an off-screen Element subtree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PauseMode {
+    #[default]
+    Off,
+    Render,
+    Full,
+}
+
+impl PauseMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Render => "render",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "off" => Some(Self::Off),
+            "render" => Some(Self::Render),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Render => 1,
+            Self::Full => 2,
+        }
+    }
+
+    /// Strongest pause wins (`full` > `render` > `off`).
+    pub fn strongest(self, other: Self) -> Self {
+        if other.rank() > self.rank() {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+impl fmt::Display for PauseMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Explicit manual pause state set through `@app/nodes` pause/resume operations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ManualPause {
+    #[default]
+    None,
+    Render,
+    Full,
+}
+
+impl ManualPause {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Render => "render",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "none" => Some(Self::None),
+            "render" => Some(Self::Render),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    pub const fn to_pause_mode(self) -> PauseMode {
+        match self {
+            Self::None => PauseMode::Off,
+            Self::Render => PauseMode::Render,
+            Self::Full => PauseMode::Full,
+        }
+    }
+}
+
+impl fmt::Display for ManualPause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Element pause configuration: optional off-screen auto-pause mode/timeout and explicit
+/// manual pause. Configuration is runtime-only Element state (never durable state).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ElementPause {
+    pub mode: PauseMode,
+    pub timeout_ms: f64,
+    pub manual: ManualPause,
+}
+
+impl Default for ElementPause {
+    fn default() -> Self {
+        Self {
+            mode: PauseMode::Off,
+            timeout_ms: 0.0,
+            manual: ManualPause::None,
+        }
+    }
+}
+
+/// Host-derived read-only Element runtime status stored for coherent snapshots/revisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ElementRuntimeState {
+    pub visible: bool,
+    pub render_culled: bool,
+    pub logic_paused: bool,
+    pub background_wake: bool,
+    pub effective_mode: PauseMode,
+}
+
+impl Default for ElementRuntimeState {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            render_culled: false,
+            logic_paused: false,
+            background_wake: false,
+            effective_mode: PauseMode::Off,
+        }
+    }
+}
+
+/// Patch applied to Element state through host-driven update operations. All fields are
+/// optional; provided values are validated before any mutation.
+#[derive(Clone, Debug, Default)]
+pub struct ElementUpdate {
+    pub export: Option<String>,
+    pub props: Option<serde_json::Value>,
+    /// `Some(bounds)` sets/clears the node-envelope bounds; `None` leaves them unchanged.
+    pub bounds: Option<Option<Rect>>,
+    pub pause_mode: Option<PauseMode>,
+    pub pause_timeout_ms: Option<f64>,
+    pub manual_pause: Option<ManualPause>,
+    pub groups: Option<Vec<String>>,
+}
+
+/// Generic Element node state: content-owned export name, opaque JSON props, pause config,
+/// group tags, optional node VM script path, and host-derived runtime status. The host never
+/// inspects or serializes a Rune `El`; snapshots expose only plain data. The internal state
+/// version invalidates view memoization when the export/props payload changes and is omitted
+/// from snapshots; pause/groups/bounds/runtime changes never bump it.
 #[derive(Clone, Debug)]
 pub struct ElementState {
     pub owner_content: NodeId,
     pub export: String,
     pub props: serde_json::Value,
+    pub pause: ElementPause,
+    pub groups: Vec<String>,
+    pub script: Option<String>,
+    pub runtime: ElementRuntimeState,
     state_version: u64,
 }
 
@@ -176,30 +330,31 @@ impl ElementState {
             owner_content,
             export: export.into(),
             props,
+            pause: ElementPause::default(),
+            groups: Vec::new(),
+            script: None,
+            runtime: ElementRuntimeState::default(),
             state_version: 1,
         }
     }
 
-    pub fn state_version(&self) -> u64 {
-        self.state_version
+    pub fn with_pause(mut self, pause: ElementPause) -> Self {
+        self.pause = pause;
+        self
     }
 
-    /// Update the payload fields that were provided; (export, props) equality returns false
-    /// without bumping the state version.
-    pub(crate) fn update_payload(
-        &mut self,
-        export: Option<String>,
-        props: Option<serde_json::Value>,
-    ) -> bool {
-        let export = export.unwrap_or_else(|| self.export.clone());
-        let props = props.unwrap_or_else(|| self.props.clone());
-        if export == self.export && props == self.props {
-            return false;
-        }
-        self.export = export;
-        self.props = props;
-        self.state_version = self.state_version.saturating_add(1);
-        true
+    pub fn with_groups(mut self, groups: Vec<String>) -> Self {
+        self.groups = groups;
+        self
+    }
+
+    pub fn with_script(mut self, script: Option<String>) -> Self {
+        self.script = script;
+        self
+    }
+
+    pub fn state_version(&self) -> u64 {
+        self.state_version
     }
 }
 
@@ -463,7 +618,29 @@ pub enum NodeStateSnapshot {
         owner_content: NodeId,
         export: String,
         props: serde_json::Value,
+        pause: ElementPause,
+        groups: Vec<String>,
+        script: Option<String>,
+        runtime: ElementRuntimeState,
     },
+}
+
+fn pause_json(pause: &ElementPause) -> serde_json::Value {
+    serde_json::json!({
+        "mode": pause.mode.as_str(),
+        "timeoutMs": pause.timeout_ms,
+        "manual": pause.manual.as_str(),
+    })
+}
+
+fn runtime_json(runtime: &ElementRuntimeState) -> serde_json::Value {
+    serde_json::json!({
+        "visible": runtime.visible,
+        "renderCulled": runtime.render_culled,
+        "logicPaused": runtime.logic_paused,
+        "backgroundWake": runtime.background_wake,
+        "effectiveMode": runtime.effective_mode.as_str(),
+    })
 }
 
 fn color_json(color: Color) -> serde_json::Value {
@@ -530,12 +707,24 @@ impl NodeStateSnapshot {
                 owner_content,
                 export,
                 props,
-            } => serde_json::json!({
-                "kind": "element",
-                "ownerContent": owner_content.0,
-                "export": export,
-                "props": props,
-            }),
+                pause,
+                groups,
+                script,
+                runtime,
+            } => {
+                let mut object = serde_json::Map::new();
+                object.insert("kind".to_owned(), serde_json::json!("element"));
+                object.insert("ownerContent".to_owned(), serde_json::json!(owner_content.0));
+                object.insert("export".to_owned(), serde_json::json!(export));
+                object.insert("props".to_owned(), props.clone());
+                object.insert("pause".to_owned(), pause_json(pause));
+                object.insert("groups".to_owned(), serde_json::json!(groups));
+                if let Some(script) = script {
+                    object.insert("script".to_owned(), serde_json::json!(script));
+                }
+                object.insert("runtime".to_owned(), runtime_json(runtime));
+                serde_json::Value::Object(object)
+            }
         }
     }
 }
@@ -620,6 +809,11 @@ pub enum RenderNode {
         export: String,
         props: serde_json::Value,
         state_version: u64,
+        /// Scripted Element node whose node VM renders this Element (itself when scripted or
+        /// the nearest scripted ancestor).
+        node_vm: Option<NodeId>,
+        /// Whether this Element is the scripted root whose own `render` export is dispatched.
+        own_script: bool,
     },
 }
 
@@ -659,6 +853,8 @@ impl fmt::Debug for RenderNode {
                 export,
                 props,
                 state_version,
+                node_vm,
+                own_script,
             } => f
                 .debug_struct("Element")
                 .field("id", id)
@@ -667,6 +863,8 @@ impl fmt::Debug for RenderNode {
                 .field("export", export)
                 .field("props", props)
                 .field("state_version", state_version)
+                .field("node_vm", node_vm)
+                .field("own_script", own_script)
                 .finish(),
         }
     }
@@ -720,6 +918,10 @@ impl Node {
                     owner_content: state.owner_content,
                     export: state.export.clone(),
                     props: state.props.clone(),
+                    pause: state.pause,
+                    groups: state.groups.clone(),
+                    script: state.script.clone(),
+                    runtime: state.runtime,
                 },
             },
         }
@@ -1004,17 +1206,127 @@ impl RootScene {
         export: Option<String>,
         props: Option<serde_json::Value>,
     ) -> bool {
+        self.update_element(
+            id,
+            ElementUpdate {
+                export,
+                props,
+                ..ElementUpdate::default()
+            },
+        )
+    }
+
+    /// Atomically validate and apply an Element state update (payload, bounds, pause config,
+    /// groups). Returns whether anything changed; unchanged values do not bump the state
+    /// version or scene revision. Export/props changes bump the internal state version;
+    /// pause/groups/bounds changes never do.
+    pub fn update_element(&mut self, id: NodeId, update: ElementUpdate) -> bool {
+        if let Some(Some(bounds)) = update.bounds
+            && !bounds.is_valid()
+        {
+            return false;
+        }
+        if let Some(timeout_ms) = update.pause_timeout_ms
+            && (!timeout_ms.is_finite() || timeout_ms < 0.0)
+        {
+            return false;
+        }
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return false;
+        };
+        if !matches!(node.state, NodeState::Element(_)) {
+            return false;
+        }
+        let mut changed = false;
+        if let Some(new_bounds) = update.bounds
+            && node.bounds != new_bounds
+        {
+            node.bounds = new_bounds;
+            changed = true;
+        }
+        let NodeState::Element(state) = &mut node.state else {
+            return false;
+        };
+        let mut payload_changed = false;
+        if update.export.is_some() || update.props.is_some() {
+            let export = update.export.unwrap_or_else(|| state.export.clone());
+            let props = update.props.unwrap_or_else(|| state.props.clone());
+            if export != state.export || props != state.props {
+                state.export = export;
+                state.props = props;
+                state.state_version = state.state_version.saturating_add(1);
+                payload_changed = true;
+            }
+        }
+        if let Some(mode) = update.pause_mode
+            && state.pause.mode != mode
+        {
+            state.pause.mode = mode;
+            changed = true;
+        }
+        if let Some(timeout_ms) = update.pause_timeout_ms
+            && state.pause.timeout_ms != timeout_ms
+        {
+            state.pause.timeout_ms = timeout_ms;
+            changed = true;
+        }
+        if let Some(manual) = update.manual_pause
+            && state.pause.manual != manual
+        {
+            state.pause.manual = manual;
+            changed = true;
+        }
+        if let Some(groups) = update.groups
+            && state.groups != groups
+        {
+            state.groups = groups;
+            changed = true;
+        }
+        if payload_changed || changed {
+            self.bump_revision();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Set or clear an Element's explicit manual pause. Returns whether it changed (bumping
+    /// the scene revision); unchanged manual values return false without mutation.
+    pub fn set_element_manual_pause(&mut self, id: NodeId, manual: ManualPause) -> bool {
         let Some(node) = self.nodes.get_mut(&id) else {
             return false;
         };
         let NodeState::Element(state) = &mut node.state else {
             return false;
         };
-        if !state.update_payload(export, props) {
+        if state.pause.manual == manual {
             return false;
         }
+        state.pause.manual = manual;
         self.bump_revision();
         true
+    }
+
+    /// Publish host-derived Element runtime status updates, bumping the scene revision once
+    /// only when any runtime field changed.
+    pub fn apply_element_runtimes(&mut self, updates: &[(NodeId, ElementRuntimeState)]) -> bool {
+        let mut changed = false;
+        for (id, runtime) in updates {
+            let Some(node) = self.nodes.get_mut(id) else {
+                continue;
+            };
+            let NodeState::Element(state) = &mut node.state else {
+                continue;
+            };
+            if state.runtime != *runtime {
+                state.runtime = *runtime;
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump_revision();
+        }
+        changed
     }
 
     /// Record a bounded Element render diagnostic once per distinct node/state/message.
@@ -1121,13 +1433,16 @@ impl RootScene {
         }
     }
 
-    /// Renderable nodes in tree (pre-order) order, skipping non-rendering kinds.
+    /// Renderable nodes in tree (pre-order) order, skipping non-rendering kinds and omitting
+    /// render-culled Elements together with their entire subtrees.
     pub fn render_nodes(&self) -> Vec<RenderNode> {
         let mut out = Vec::new();
-        for id in self.preorder_all() {
+        let mut stack: Vec<(NodeId, Option<NodeId>)> = vec![(self.root_id, None)];
+        while let Some((id, script_ancestor)) = stack.pop() {
             let Some(node) = self.nodes.get(&id) else {
                 continue;
             };
+            let mut child_script = script_ancestor;
             match &node.state {
                 NodeState::Background(state) => out.push(RenderNode::Background {
                     id,
@@ -1147,6 +1462,14 @@ impl RootScene {
                     unit: Rc::clone(&state.unit),
                 }),
                 NodeState::Element(state) => {
+                    if state.runtime.render_culled {
+                        continue;
+                    }
+                    let own_script = state.script.is_some();
+                    let node_vm = if own_script { Some(id) } else { script_ancestor };
+                    if own_script {
+                        child_script = Some(id);
+                    }
                     let unit = self
                         .nodes
                         .get(&state.owner_content)
@@ -1161,9 +1484,14 @@ impl RootScene {
                         export: state.export.clone(),
                         props: state.props.clone(),
                         state_version: state.state_version(),
+                        node_vm,
+                        own_script,
                     });
                 }
                 NodeState::RootScene | NodeState::Camera(_) | NodeState::Controller(_) => {}
+            }
+            for child in node.children.iter().rev() {
+                stack.push((*child, child_script));
             }
         }
         out
@@ -1230,13 +1558,31 @@ impl RootScene {
         Ok(preorder)
     }
 
-    fn remove_subtree_nodes(&mut self, preorder: &[NodeId]) -> Option<Rc<ContentUnit>> {
-        let target = *preorder.first()?;
+    fn remove_subtree_nodes(
+        &mut self,
+        preorder: &[NodeId],
+    ) -> (
+        Option<Rc<ContentUnit>>,
+        Vec<(NodeId, Rc<NodeRuntime>)>,
+    ) {
+        let Some(target) = preorder.first().copied() else {
+            return (None, Vec::new());
+        };
         if let Some(node) = self.nodes.get(&target)
             && let Some(parent_id) = node.parent
             && let Some(parent) = self.nodes.get_mut(&parent_id)
         {
             parent.children.retain(|child| *child != target);
+        }
+        let mut removed_element_runtimes = Vec::new();
+        for &id in preorder {
+            if let Some(node) = self.nodes.get(&id)
+                && let NodeState::Element(state) = &node.state
+                && let Some(owner) = self.nodes.get(&state.owner_content)
+                && let NodeState::Content(content) = &owner.state
+            {
+                removed_element_runtimes.push((id, content.unit.node_runtime()));
+            }
         }
         let mut content_unit = None;
         for &id in preorder {
@@ -1259,7 +1605,7 @@ impl RootScene {
             self.content_id = None;
         }
         self.bump_revision();
-        content_unit
+        (content_unit, removed_element_runtimes)
     }
 }
 
@@ -1478,6 +1824,46 @@ impl SceneHandle {
         props: Option<serde_json::Value>,
     ) -> bool {
         self.0.borrow_mut().set_element_payload(id, export, props)
+    }
+
+    /// Atomically validate/apply an Element state update (returns whether anything changed).
+    pub fn update_element(&self, id: NodeId, update: ElementUpdate) -> bool {
+        self.0.borrow_mut().update_element(id, update)
+    }
+
+    /// Set or clear an Element's manual pause (returns whether manual pause changed).
+    pub fn set_element_manual_pause(&self, id: NodeId, manual: ManualPause) -> bool {
+        self.0.borrow_mut().set_element_manual_pause(id, manual)
+    }
+
+    /// Publish host-derived Element runtime status updates.
+    pub fn apply_element_runtimes(
+        &self,
+        updates: &[(NodeId, ElementRuntimeState)],
+    ) -> bool {
+        self.0.borrow_mut().apply_element_runtimes(updates)
+    }
+
+    /// Pre-order node ids of the subtree rooted at `start` (empty when missing).
+    pub(crate) fn subtree_order(&self, start: NodeId) -> Vec<NodeId> {
+        let guard = self.0.borrow();
+        if !guard.nodes.contains_key(&start) {
+            return Vec::new();
+        }
+        guard.preorder_from(start)
+    }
+
+    /// Whether `id` is `root` itself or a descendant of `root`.
+    pub(crate) fn is_in_subtree(&self, root: NodeId, id: NodeId) -> bool {
+        let guard = self.0.borrow();
+        let mut cursor = Some(id);
+        while let Some(candidate) = cursor {
+            if candidate == root {
+                return true;
+            }
+            cursor = guard.nodes.get(&candidate).and_then(|node| node.parent);
+        }
+        false
     }
 
     /// Record a bounded Element render diagnostic once per distinct node/state/message.
@@ -1733,8 +2119,10 @@ impl SceneHandle {
         let Some(node) = scene.nodes.get_mut(&id) else {
             return Err(SceneError::MissingNode(id));
         };
-        node.bounds = bounds;
-        scene.bump_revision();
+        if node.bounds != bounds {
+            node.bounds = bounds;
+            scene.bump_revision();
+        }
         Ok(())
     }
 
@@ -2059,11 +2447,14 @@ impl SceneHandle {
             scene.preorder_from(id)
         };
         self.exit_subtree(&preorder);
-        let removed = {
+        let (removed, removed_element_runtimes) = {
             let mut guard = self.0.borrow_mut();
             let scene = &mut *guard;
             scene.remove_subtree_nodes(&preorder)
         };
+        for (element, runtime) in removed_element_runtimes {
+            runtime.on_element_removed(element);
+        }
         Ok(removed)
     }
 
@@ -2099,14 +2490,16 @@ impl SceneHandle {
                         None
                     }
                     NodeState::Element(element) => {
-                        let owner_content = Some(element.owner_content);
-                        let snapshot = node.snapshot();
-                        scene.controller_events.push(ControllerEvent {
-                            phase: LifecyclePhase::Poll,
-                            owner_content,
-                            controller: id,
-                            snapshot,
-                        });
+                        if !element.runtime.logic_paused {
+                            let owner_content = Some(element.owner_content);
+                            let snapshot = node.snapshot();
+                            scene.controller_events.push(ControllerEvent {
+                                phase: LifecyclePhase::Poll,
+                                owner_content,
+                                controller: id,
+                                snapshot,
+                            });
+                        }
                         None
                     }
                     _ => None,
@@ -2178,6 +2571,7 @@ impl SceneHandle {
         if let Some(unit) = content {
             unit.enter_node();
         }
+        self.element_lifecycle_hook(id, 0);
     }
 
     fn ready_phase(&self, id: NodeId) {
@@ -2218,6 +2612,7 @@ impl SceneHandle {
         if let Some(unit) = content {
             unit.ready_node();
         }
+        self.element_lifecycle_hook(id, 1);
     }
 
     fn exit_phase(&self, id: NodeId) {
@@ -2258,6 +2653,34 @@ impl SceneHandle {
         }
         if let Some(unit) = content {
             unit.exit_node();
+        }
+        self.element_lifecycle_hook(id, 2);
+    }
+
+    fn element_owner_unit(&self, id: NodeId) -> Option<Rc<ContentUnit>> {
+        let guard = self.0.borrow();
+        let scene = &*guard;
+        let node = scene.nodes.get(&id)?;
+        let NodeState::Element(state) = &node.state else {
+            return None;
+        };
+        let owner = scene.nodes.get(&state.owner_content)?;
+        let NodeState::Content(content) = &owner.state else {
+            return None;
+        };
+        Some(Rc::clone(&content.unit))
+    }
+
+    fn element_lifecycle_hook(&self, id: NodeId, phase: u8) {
+        let Some(unit) = self.element_owner_unit(id) else {
+            return;
+        };
+        let runtime = unit.node_runtime();
+        let content_runtime = unit.content_runtime();
+        match phase {
+            0 => runtime.on_element_enter(id, &content_runtime),
+            1 => runtime.on_element_ready(id, &content_runtime),
+            _ => runtime.on_element_exit(id, &content_runtime),
         }
     }
 }
