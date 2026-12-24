@@ -7,8 +7,8 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "7ef18eff12cd8e255715015061509fa46f07d5f1", features = ["tooling"] }
-rune-psychoscript = { git = "https://github.com/anomalyco/rune", rev = "7ef18eff12cd8e255715015061509fa46f07d5f1", features = ["serde"] }
+rune = { git = "https://github.com/aotomzda/rune", rev = "e245bf978c86a4fd49fdd334ac92cc0a690d16c1", features = ["tooling"] }
+rune-psychoscript = { git = "https://github.com/aotomzda/rune", rev = "e245bf978c86a4fd49fdd334ac92cc0a690d16c1", features = ["serde"] }
 serde_json = "1"
 
 [profile.dev]

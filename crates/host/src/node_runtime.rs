@@ -119,9 +119,8 @@ struct NodeVm {
     node: NodeId,
     script_path: String,
     script: Script,
-    /// Host time at VM creation; the origin that keeps `virtual_now` aligned with Rune's
-    /// per-VM scheduler clock (0 at VM creation).
-    clock_origin: f64,
+    /// Host time offset keeping virtual frame time continuous across pauses (VM creation
+    /// host time plus accumulated paused duration).
     clock_offset: Cell<f64>,
     paused_at: Cell<Option<f64>>,
     vm_entered: Cell<bool>,
@@ -138,34 +137,34 @@ struct NodeVm {
 impl NodeVm {
     fn update_clock(&self, paused: bool, now: f64) {
         if paused {
-            if self.paused_at.get().is_none() {
-                self.paused_at.set(Some(now));
+            let previous = self.paused_at.replace(Some(now));
+            if let Some(previous) = previous {
+                self.add_paused_time(now - previous);
             }
         } else if let Some(paused_at) = self.paused_at.take() {
-            let elapsed = (now - paused_at).max(0.0);
-            let offset = self.clock_offset.get();
-            self.clock_offset.set(if offset + elapsed > offset {
-                offset + elapsed
-            } else {
-                offset
-            });
+            self.add_paused_time(now - paused_at);
         }
+    }
+
+    fn add_paused_time(&self, elapsed: f64) {
+        let elapsed = elapsed.max(0.0);
+        let offset = self.clock_offset.get();
+        self.clock_offset.set(if offset + elapsed > offset {
+            offset + elapsed
+        } else {
+            offset
+        });
     }
 
     fn virtual_now(&self, now: f64) -> f64 {
         now - self.clock_offset.get()
     }
 
-    /// Re-anchor an awake, healthy VM with no pending timers/tasks to its creation-time host
-    /// origin so Rune's wall-time-derived scheduler clock cannot retain a paused wall duration
-    /// when later entries schedule new timers, while `virtual_now` stays on the VM-relative
-    /// timeline Rune's scheduler started at 0. Paused VMs and VMs with pending work keep their
-    /// frozen virtual-clock offset.
-    fn reanchor_idle_clock(&self, paused: bool) {
-        if !paused && self.healthy() && self.script.next_deadline().is_none() {
-            self.clock_offset.set(self.clock_origin);
-            self.paused_at.set(None);
-        }
+    /// Make the node VM's virtual frame time authoritative in Rune's scheduler without
+    /// entering script callbacks. Paused VMs sync their frozen virtual time; lifecycle,
+    /// poll, signal, config, and render entries sync the current virtual time first.
+    fn sync_frame_clock(&self, now: f64) {
+        self.script.set_frame_clock(self.virtual_now(now));
     }
 
     fn healthy(&self) -> bool {
@@ -970,6 +969,7 @@ impl NodeRuntime {
             );
             return changed;
         }
+        vm.sync_frame_clock(self.now.get());
         match vm.call_signal_handler(&delivery.handler, &delivery.payload) {
             Ok(()) => true,
             Err(summary) => {
@@ -1283,7 +1283,7 @@ impl NodeRuntime {
         };
         let paused = runtime.logic_paused;
         vm.update_clock(paused, now);
-        vm.reanchor_idle_clock(paused);
+        vm.sync_frame_clock(now);
         let healthy = vm.healthy();
         let host_entered = snapshot.lifecycle.entered;
         let host_ready = snapshot.lifecycle.ready;
@@ -1395,13 +1395,12 @@ impl NodeRuntime {
             ));
             self.logs.borrow_mut().push(message);
         }
-        let clock_origin = self.now.get();
+        let clock_offset = self.now.get();
         let vm = Rc::new(NodeVm {
             node: id,
             script_path: script_path.to_owned(),
             script,
-            clock_origin,
-            clock_offset: Cell::new(clock_origin),
+            clock_offset: Cell::new(clock_offset),
             paused_at: Cell::new(None),
             vm_entered: Cell::new(false),
             vm_ready: Cell::new(false),
@@ -1493,7 +1492,7 @@ impl NodeRuntime {
             };
             let paused = runtime.logic_paused;
             vm.update_clock(paused, now);
-            vm.reanchor_idle_clock(paused);
+            vm.sync_frame_clock(now);
             if paused || !vm.healthy() {
                 continue;
             }
@@ -1910,6 +1909,7 @@ impl NodeRuntime {
             if !vm.healthy() {
                 continue;
             }
+            vm.sync_frame_clock(self.now.get());
             if vm
                 .script
                 .fire(CONFIG_CHANGED_SIGNAL, [Data::from_json(value)])
@@ -2025,6 +2025,7 @@ impl NodeRuntime {
         let memo_id = format!("element-{}", target_id.0);
         let version = node_memo_version(vm_id_value, script_version, state_version);
         let args = [Data::from_json(props)];
+        vm.sync_frame_clock(self.now.get());
         let outer_capture = vm.log_capture.borrow_mut().take();
         *vm.log_capture.borrow_mut() = Some(Vec::new());
         let result = vm
