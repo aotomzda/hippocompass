@@ -16,6 +16,10 @@
     "godot": {
       "repository": "https://github.com/godotengine/godot-docs",
       "description": "Godot Engine documentation source: tutorials, class reference, and engine details."
+    },
+    "excalidraw": {
+      "repository": "https://github.com/excalidraw/excalidraw",
+      "description": "Excalidraw: open-source virtual whiteboard — hand-drawn style diagrams, drawing, and collaboration app (source repo)."
     }
   }
 }
