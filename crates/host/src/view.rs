@@ -236,8 +236,6 @@ fn stroke_world_bounds(stroke: &Stroke) -> Option<InkBounds> {
 #[derive(Clone)]
 struct CachedCenterline {
     curve: SmoothedCenterline,
-    filtered: u64,
-    segments: u64,
 }
 
 enum CenterlineState {
@@ -362,6 +360,18 @@ fn centerline_counts(segments: &[CenterlineSegment]) -> (u64, u64) {
     (quad_count.saturating_add(2), segments.len() as u64)
 }
 
+fn cached_centerline_counts(segments: &[CenterlineSegment]) -> (u64, u64) {
+    #[cfg(test)]
+    tests::record_stats_pass();
+    centerline_counts(segments)
+}
+
+fn cached_flattened_point_count(path: &Path) -> u64 {
+    #[cfg(test)]
+    tests::record_stats_pass();
+    flattened_point_count(path)
+}
+
 fn centerline_path(curve: &SmoothedCenterline, transform: &ViewTransform) -> Path {
     let mut path = Path::new().move_to(transform.world_to_viewport(curve.start));
     for segment in &curve.segments {
@@ -423,7 +433,9 @@ fn build_completed_layer(
         if !bounds.intersects(visible) {
             continue;
         }
-        meta.raw_points = meta.raw_points.saturating_add(cached.raw_points);
+        if diag.is_some() {
+            meta.raw_points = meta.raw_points.saturating_add(cached.raw_points);
+        }
         if !cached.renderable {
             continue;
         }
@@ -442,14 +454,8 @@ fn build_completed_layer(
             } else {
                 smoothed_centerline(&stroke.points, stroke.style.width)
             };
-            cached.centerline = CenterlineState::Computed(curve.map(|curve| {
-                let (filtered, segments) = centerline_counts(&curve.segments);
-                CachedCenterline {
-                    curve,
-                    filtered,
-                    segments,
-                }
-            }));
+            cached.centerline =
+                CenterlineState::Computed(curve.map(|curve| CachedCenterline { curve }));
         }
         let CenterlineState::Computed(computed) = &cached.centerline else {
             unreachable!("centerline initialized above");
@@ -457,24 +463,29 @@ fn build_completed_layer(
         let Some(centerline) = computed else {
             continue;
         };
-        meta.filtered_points = meta.filtered_points.saturating_add(centerline.filtered);
         let flatten_start_ns = diag.map(|diag| diag.now_ns());
         let path = centerline_path(&centerline.curve, transform);
-        let flattened = flattened_point_count(&path);
         shape = shape.stroke_path(&path, width, LineCap::Round, stroke_render_color(stroke));
-        if let (Some(diag), Some(start_ns)) = (diag, flatten_start_ns) {
-            timing.flatten_ns = timing
-                .flatten_ns
-                .saturating_add(diag.now_ns().saturating_sub(start_ns));
-        }
-        meta.flattened_points = meta.flattened_points.saturating_add(flattened);
-        if diag.is_some() && pending_ids.contains(&stroke.id) {
-            meta.geometry.push(StrokeGeometry {
-                id: stroke.id,
-                filtered: centerline.filtered,
-                segments: centerline.segments,
-                flattened,
-            });
+        if let Some(diag) = diag {
+            if let Some(start_ns) = flatten_start_ns {
+                timing.flatten_ns = timing
+                    .flatten_ns
+                    .saturating_add(diag.now_ns().saturating_sub(start_ns));
+            }
+            // Monitor counts/stats run only on the enabled path; disabled rendering performs
+            // no count passes or geometry metadata collection.
+            let flattened = cached_flattened_point_count(&path);
+            meta.flattened_points = meta.flattened_points.saturating_add(flattened);
+            let (filtered, segments) = cached_centerline_counts(&centerline.curve.segments);
+            meta.filtered_points = meta.filtered_points.saturating_add(filtered);
+            if pending_ids.contains(&stroke.id) {
+                meta.geometry.push(StrokeGeometry {
+                    id: stroke.id,
+                    filtered,
+                    segments,
+                    flattened,
+                });
+            }
         }
     }
     let layer = if shape.ops.is_empty() {
@@ -491,10 +502,10 @@ fn build_active_layer(
     diag: Option<&DrawDiag>,
     timing: &mut LayerTiming,
 ) -> (Option<El>, LayerMeta) {
-    let mut meta = LayerMeta {
-        raw_points: stroke.points.len() as u64,
-        ..LayerMeta::default()
-    };
+    let mut meta = LayerMeta::default();
+    if diag.is_some() {
+        meta.raw_points = stroke.points.len() as u64;
+    }
     if stroke.points.len() < 2 {
         return (None, meta);
     }
@@ -516,19 +527,20 @@ fn build_active_layer(
     let Some(curve) = curve else {
         return (None, meta);
     };
-    let (filtered, _segments) = centerline_counts(&curve.segments);
     let flatten_start_ns = diag.map(|diag| diag.now_ns());
     let path = centerline_path(&curve, transform);
-    let flattened = flattened_point_count(&path);
     let mut shape = Shape::new();
     shape = shape.stroke_path(&path, width, LineCap::Round, stroke_render_color(stroke));
-    if let (Some(diag), Some(start_ns)) = (diag, flatten_start_ns) {
-        timing.flatten_ns = timing
-            .flatten_ns
-            .saturating_add(diag.now_ns().saturating_sub(start_ns));
+    if let Some(diag) = diag {
+        if let Some(start_ns) = flatten_start_ns {
+            timing.flatten_ns = timing
+                .flatten_ns
+                .saturating_add(diag.now_ns().saturating_sub(start_ns));
+        }
+        // Monitor count passes run only on the enabled path.
+        meta.flattened_points = cached_flattened_point_count(&path);
+        meta.filtered_points = cached_centerline_counts(&curve.segments).0;
     }
-    meta.filtered_points = filtered;
-    meta.flattened_points = flattened;
     let layer = if shape.ops.is_empty() {
         None
     } else {
@@ -1470,6 +1482,140 @@ mod tests {
     }
 
     #[test]
+    fn cached_ink_path_skips_monitor_count_passes_when_disabled_and_reports_counts_when_enabled() {
+        let mut doc = DrawingDocument::new();
+        let style = StrokeStyle::default();
+        add_stroke(&mut doc, &dense_stroke_points(20, 0.0), style);
+        add_stroke(&mut doc, &[[-20.0, -10.0], [0.0, 20.0], [25.0, 5.0]], style);
+        let transform = ViewTransform::new([960.0, 640.0], [0.0, 0.0], 1.0);
+        let before = stats_passes();
+
+        // Disabled completed cache miss and hit perform no monitor count passes and leave
+        // diagnostic metadata empty; output geometry still renders normally.
+        let disabled_cache = InkRenderCache::default();
+        let disabled_miss = disabled_cache.render_layers(&doc, &transform, None, &[]);
+        assert!(!disabled_miss.completed_hit);
+        assert_eq!(
+            stats_passes(),
+            before,
+            "disabled completed miss performs no monitor count passes"
+        );
+        assert_eq!(disabled_miss.completed_meta.raw_points, 0);
+        assert_eq!(disabled_miss.completed_meta.filtered_points, 0);
+        assert_eq!(disabled_miss.completed_meta.flattened_points, 0);
+        assert!(disabled_miss.completed_meta.geometry.is_empty());
+        assert!(disabled_miss.completed.is_some());
+        let disabled_hit = disabled_cache.render_layers(&doc, &transform, None, &[]);
+        assert!(disabled_hit.completed_hit);
+        assert_eq!(
+            stats_passes(),
+            before,
+            "disabled completed hit performs no monitor count passes"
+        );
+        assert_eq!(disabled_hit.completed_meta.raw_points, 0);
+
+        // A disabled completed cache miss that is given pending commit ids still collects no
+        // geometry metadata or count passes, and its shape matches the uncached reference.
+        let moved = ViewTransform::new([960.0, 640.0], [12.0, 0.0], 1.0);
+        let pending_cache = InkRenderCache::default();
+        let disabled_pending_miss =
+            pending_cache.render_layers(&doc, &moved, None, &[doc.strokes()[0].id]);
+        assert!(!disabled_pending_miss.completed_hit);
+        assert_eq!(
+            stats_passes(),
+            before,
+            "disabled pending-id miss performs no monitor count passes"
+        );
+        assert!(disabled_pending_miss.completed_meta.geometry.is_empty());
+        assert_eq!(disabled_pending_miss.completed_meta.raw_points, 0);
+        assert_eq!(
+            cached_ops(&disabled_pending_miss),
+            ink_shape(&doc, &moved).unwrap().ops
+        );
+
+        // Disabled active miss and hit likewise perform no monitor count passes.
+        assert!(doc.begin([10.0, 10.0], style));
+        assert!(doc.extend([30.0, 10.0]));
+        assert!(doc.extend([40.0, 30.0]));
+        let disabled_active_miss = disabled_cache.render_layers(&doc, &transform, None, &[]);
+        assert!(disabled_active_miss.completed_hit);
+        assert!(!disabled_active_miss.active_hit);
+        assert_eq!(
+            stats_passes(),
+            before,
+            "disabled active rebuild performs no monitor count passes"
+        );
+        assert_eq!(disabled_active_miss.active_meta.raw_points, 0);
+        assert_eq!(disabled_active_miss.active_meta.filtered_points, 0);
+        assert_eq!(disabled_active_miss.active_meta.flattened_points, 0);
+        let disabled_active_hit = disabled_cache.render_layers(&doc, &transform, None, &[]);
+        assert!(disabled_active_hit.active_hit);
+        assert_eq!(
+            stats_passes(),
+            before,
+            "disabled active hit performs no monitor count passes"
+        );
+        assert_eq!(
+            cached_ops(&disabled_active_hit),
+            ink_shape(&doc, &transform).unwrap().ops,
+            "disabled cached output still renders active+completed geometry"
+        );
+
+        // Fresh enabled cache: enabled misses compute counts and output parity; enabled hits
+        // reuse stored metadata with no further count passes.
+        let clock = ManualDrawClock::new();
+        let (diag, _sink) = memory_monitor(&clock);
+        let enabled_cache = InkRenderCache::default();
+        let enabled_miss = enabled_cache.render_layers(&doc, &transform, Some(&diag), &[]);
+        assert!(!enabled_miss.completed_hit);
+        assert!(!enabled_miss.active_hit);
+        assert!(
+            stats_passes() > before,
+            "enabled rebuild performs monitor count passes"
+        );
+        assert!(enabled_miss.completed_meta.raw_points > 0);
+        assert!(enabled_miss.completed_meta.filtered_points > 0);
+        assert!(enabled_miss.completed_meta.flattened_points > 0);
+        assert_eq!(enabled_miss.active_meta.raw_points, 3);
+        assert!(enabled_miss.active_meta.filtered_points > 0);
+        assert!(enabled_miss.active_meta.flattened_points > 0);
+        assert_eq!(cached_ops(&enabled_miss), cached_ops(&disabled_active_hit));
+        let passes_after_enabled_miss = stats_passes();
+        let enabled_hit = enabled_cache.render_layers(&doc, &transform, Some(&diag), &[]);
+        assert!(enabled_hit.completed_hit);
+        assert!(enabled_hit.active_hit);
+        assert_eq!(
+            stats_passes(),
+            passes_after_enabled_miss,
+            "enabled cache hits perform no monitor count passes"
+        );
+        assert_eq!(
+            enabled_hit.completed_meta.raw_points,
+            enabled_miss.completed_meta.raw_points
+        );
+        assert_eq!(
+            enabled_hit.completed_meta.filtered_points,
+            enabled_miss.completed_meta.filtered_points
+        );
+        assert_eq!(
+            enabled_hit.completed_meta.flattened_points,
+            enabled_miss.completed_meta.flattened_points
+        );
+        assert_eq!(
+            enabled_hit.active_meta.raw_points,
+            enabled_miss.active_meta.raw_points
+        );
+        assert_eq!(
+            enabled_hit.active_meta.filtered_points,
+            enabled_miss.active_meta.filtered_points
+        );
+        assert_eq!(
+            enabled_hit.active_meta.flattened_points,
+            enabled_miss.active_meta.flattened_points
+        );
+    }
+
+    #[test]
     fn ink_render_cache_matches_uncached_ink_shape_across_strokes_transforms_and_active_composition()
      {
         let mut doc = DrawingDocument::new();
@@ -1663,7 +1809,9 @@ mod tests {
         let _ = (onscreen, near_edge);
         let transform = ViewTransform::new([200.0, 200.0], [0.0, 0.0], 1.0);
         let cache = InkRenderCache::default();
-        let result = cache.render_layers(&doc, &transform, None, &[]);
+        let clock = ManualDrawClock::new();
+        let (diag, _sink) = memory_monitor(&clock);
+        let result = cache.render_layers(&doc, &transform, Some(&diag), &[]);
         assert_eq!(
             result.completed_meta.raw_points, 4,
             "only visible strokes counted"
@@ -1694,7 +1842,7 @@ mod tests {
 
         // Pan so only the previously offscreen stroke is visible.
         let panned = ViewTransform::new([200.0, 200.0], [300.0, 0.0], 1.0);
-        let panned_result = cache.render_layers(&doc, &panned, None, &[]);
+        let panned_result = cache.render_layers(&doc, &panned, Some(&diag), &[]);
         assert!(!panned_result.completed_hit);
         assert_eq!(panned_result.completed_meta.raw_points, 2);
         let mut far_doc = DrawingDocument::new();
@@ -1712,7 +1860,7 @@ mod tests {
         }
 
         // Pan back: the earlier strokes reappear with parity.
-        let back = cache.render_layers(&doc, &transform, None, &[]);
+        let back = cache.render_layers(&doc, &transform, Some(&diag), &[]);
         assert_eq!(
             cached_ops(&back),
             ink_shape(&expected_doc, &transform).unwrap().ops
@@ -1749,8 +1897,6 @@ mod tests {
                     start: [100.0, 100.0],
                     segments: vec![CenterlineSegment::Line { to: [110.0, 110.0] }],
                 },
-                filtered: 2,
-                segments: 1,
             }));
         }
         let second_points = [[-30.0, -20.0], [0.0, -10.0], [30.0, -20.0]];
