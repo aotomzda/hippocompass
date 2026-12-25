@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: implemented
 category: architecture
 topic: use official Rune dev and drop authoritative frame-clock sync
 scope:

@@ -1,5 +1,5 @@
 ---
-status: implemented
+status: archived
 category: bug-fix
 topic: Rune fork authoritative frame clock
 scope:
@@ -16,7 +16,8 @@ decided: 2026-12-25
 supersedes:
   - ".agents/notes/archived/architecture/2026-12-22-rune-lockstep-pin.md"
   - ".agents/notes/archived/bug-fix/2026-12-25-node-vm-virtual-clock-scheduler-drift.md"
-superseded_by: []
+superseded_by:
+  - ".agents/notes/implemented/architecture/2026-12-25-rune-official-dependency.md"
 ---
 
 # Replace node-VM clock mitigation with fork-pinned Rune authoritative frame clock
