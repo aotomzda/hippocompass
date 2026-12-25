@@ -119,12 +119,6 @@ struct NodeVm {
     node: NodeId,
     script_path: String,
     script: Script,
-    /// Host time offset keeping virtual frame time continuous across pauses (VM creation
-    /// host time plus accumulated paused duration).
-    clock_offset: Cell<f64>,
-    paused_at: Cell<Option<f64>>,
-    /// Last virtual frame time synced authoritatively to Rune (skips redundant syncs).
-    synced_clock: Cell<Option<f64>>,
     vm_entered: Cell<bool>,
     vm_ready: Cell<bool>,
     boot_failed: Cell<bool>,
@@ -137,47 +131,6 @@ struct NodeVm {
 }
 
 impl NodeVm {
-    fn update_clock(&self, paused: bool, now: f64) {
-        if paused {
-            let previous = self.paused_at.replace(Some(now));
-            if let Some(previous) = previous {
-                self.add_paused_time(now - previous);
-            }
-        } else if let Some(paused_at) = self.paused_at.take() {
-            self.add_paused_time(now - paused_at);
-        }
-    }
-
-    fn add_paused_time(&self, elapsed: f64) {
-        let elapsed = elapsed.max(0.0);
-        let offset = self.clock_offset.get();
-        self.clock_offset.set(if offset + elapsed > offset {
-            offset + elapsed
-        } else {
-            offset
-        });
-    }
-
-    fn virtual_now(&self, now: f64) -> f64 {
-        now - self.clock_offset.get()
-    }
-
-    /// Make the node VM's virtual frame time authoritative in Rune's scheduler without
-    /// entering script callbacks. Paused VMs sync their frozen virtual time; lifecycle,
-    /// poll, signal, config, and render entries sync the current virtual time first. Repeated
-    /// syncs at the same virtual time are no-ops because the scheduler clock only changes
-    /// through this sync (or `poll` at the same virtual time).
-    fn sync_frame_clock(&self, now: f64) {
-        let virtual_now = self.virtual_now(now);
-        if virtual_now.is_finite() && self.synced_clock.get() == Some(virtual_now) {
-            return;
-        }
-        self.script.set_frame_clock(virtual_now);
-        if virtual_now.is_finite() {
-            self.synced_clock.set(Some(virtual_now));
-        }
-    }
-
     fn healthy(&self) -> bool {
         !self.boot_failed.get() && self.script.error().is_none() && self.script.vm_id().is_some()
     }
@@ -960,7 +913,6 @@ impl NodeRuntime {
             );
             return changed;
         }
-        vm.sync_frame_clock(self.now.get());
         match vm.call_signal_handler(&delivery.handler, &delivery.payload) {
             Ok(()) => true,
             Err(summary) => {
@@ -1222,10 +1174,8 @@ impl NodeRuntime {
         ran_lifecycle
     }
 
-    fn sync_single_vm(&self, probe: ElementProbe, vm: &Rc<NodeVm>, now: f64) -> bool {
+    fn sync_single_vm(&self, probe: ElementProbe, vm: &Rc<NodeVm>, _now: f64) -> bool {
         let paused = probe.runtime.logic_paused;
-        vm.update_clock(paused, now);
-        vm.sync_frame_clock(now);
         let healthy = vm.healthy();
         let host_entered = probe.lifecycle.entered;
         let host_ready = probe.lifecycle.ready;
@@ -1337,14 +1287,10 @@ impl NodeRuntime {
             ));
             self.logs.borrow_mut().push(message);
         }
-        let clock_offset = self.now.get();
         let vm = Rc::new(NodeVm {
             node: id,
             script_path: script_path.to_owned(),
             script,
-            clock_offset: Cell::new(clock_offset),
-            paused_at: Cell::new(None),
-            synced_clock: Cell::new(None),
             vm_entered: Cell::new(false),
             vm_ready: Cell::new(false),
             boot_failed: Cell::new(boot_failed),
@@ -1429,13 +1375,10 @@ impl NodeRuntime {
                 continue;
             };
             let paused = probe.runtime.logic_paused;
-            vm.update_clock(paused, now);
-            vm.sync_frame_clock(now);
             if paused || !vm.healthy() {
                 continue;
             }
-            let vnow = vm.virtual_now(now);
-            if vm.script.poll(vnow, tx) {
+            if vm.script.poll(now, tx) {
                 changed = true;
             }
         }
@@ -1820,7 +1763,6 @@ impl NodeRuntime {
             if !vm.healthy() {
                 continue;
             }
-            vm.sync_frame_clock(self.now.get());
             if vm.script.fire(
                 CONFIG_CHANGED_SIGNAL,
                 std::iter::once_with(|| Data::from_json(value)),
@@ -1935,7 +1877,6 @@ impl NodeRuntime {
         let script_version = vm.script.version();
         let memo_id = format!("element-{}", target_id.0);
         let version = node_memo_version(vm_id_value, script_version, state_version);
-        vm.sync_frame_clock(self.now.get());
         let outer_capture = vm.log_capture.borrow_mut().take();
         *vm.log_capture.borrow_mut() = Some(Vec::new());
         let result = vm
