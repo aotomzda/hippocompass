@@ -86,6 +86,7 @@ use rune::{
 use crate::State;
 use crate::bindings::{BindingButton, ClickAction, DragAction};
 use crate::content::bounded_element_diagnostic;
+use crate::draw_diag::{DrawDiag, InkBuildSample, StrokeGeometry};
 use crate::drawing::{CenterlineSegment, DrawingDocument, smoothed_centerline};
 use crate::grid::grid_shape;
 use crate::scene::{GridState, NodeId, RenderNode};
@@ -125,7 +126,20 @@ pub fn grid_colors(state: &GridState, theme: &tok::Theme) -> (Color, Color) {
 }
 
 /// Build the native view from host state and the current window size.
+///
+/// The drawing performance monitor is observational: when disabled this is exactly the
+/// existing view build with only an inline bool check; when enabled it records total host
+/// view-build time around the build and ink-build timings/counts without changing output order,
+/// geometry, or behavior.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
+    if !state.draw_diag.is_enabled() {
+        return view_build(state, cx, None);
+    }
+    let view_start_ns = state.draw_diag.now_ns();
+    view_build(state, cx, Some(view_start_ns))
+}
+
+fn view_build(state: &State, cx: &mut Cx<State>, draw_view_start_ns: Option<u64>) -> El {
     let (width, height) = cx.window_size();
     state.viewport.set_size(width, height);
     let transform = state.camera.view_transform();
@@ -316,7 +330,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
 
     // Host-drawn ink overlay sits above every scene-node child and below the selection outline
     // and host menu UI. It has no handlers and is omitted when there are no strokes.
-    if let Some(ink) = ink_overlay(state, &transform) {
+    let mut ink_sample: Option<InkBuildSample> = None;
+    if let Some(ink) = ink_overlay(state, &transform, draw_view_start_ns, &mut ink_sample) {
         viewport = viewport.child(ink);
     }
 
@@ -334,6 +349,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     // view build. Active middle-button pan drags are skipped here and flushed on drag Up in
     // the middle-pan tool / `CameraHandle`.
     state.camera.flush_frame();
+    if let Some(view_start_ns) = draw_view_start_ns {
+        state.draw_diag.finish_view(view_start_ns, ink_sample);
+    }
     viewport
 }
 
@@ -345,6 +363,38 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
 /// `rune::Path` (`quad_to` flattening within Rune's point tolerance), then stroked with round
 /// caps/joins, stored color/opacity applied, and world-unit width scaled by the current zoom.
 pub fn ink_shape(drawing: &DrawingDocument, transform: &ViewTransform) -> Option<Shape> {
+    ink_shape_inner(drawing, transform, None)
+}
+
+struct InkMeasure<'a> {
+    diag: &'a DrawDiag,
+    smoothing_ns: u64,
+    flatten_ns: u64,
+    raw_points: u64,
+    filtered_points: u64,
+    flattened_points: u64,
+    geometry: Vec<StrokeGeometry>,
+}
+
+impl<'a> InkMeasure<'a> {
+    fn new(diag: &'a DrawDiag) -> Self {
+        Self {
+            diag,
+            smoothing_ns: 0,
+            flatten_ns: 0,
+            raw_points: 0,
+            filtered_points: 0,
+            flattened_points: 0,
+            geometry: Vec::new(),
+        }
+    }
+}
+
+fn ink_shape_inner(
+    drawing: &DrawingDocument,
+    transform: &ViewTransform,
+    mut measure: Option<&mut InkMeasure<'_>>,
+) -> Option<Shape> {
     if !drawing.has_ink() {
         return None;
     }
@@ -355,6 +405,11 @@ pub fn ink_shape(drawing: &DrawingDocument, transform: &ViewTransform) -> Option
         .iter()
         .chain(drawing.active_stroke().into_iter())
     {
+        if let Some(measure) = measure.as_deref_mut() {
+            measure.raw_points = measure
+                .raw_points
+                .saturating_add(stroke.points.len() as u64);
+        }
         if stroke.points.len() < 2 {
             continue;
         }
@@ -362,12 +417,31 @@ pub fn ink_shape(drawing: &DrawingDocument, transform: &ViewTransform) -> Option
         if !(width.is_finite() && width > 0.0) {
             continue;
         }
-        let Some(curve) = smoothed_centerline(&stroke.points, stroke.style.width) else {
+        let curve = if let Some(measure) = measure.as_deref_mut() {
+            let start_ns = measure.diag.now_ns();
+            let curve = smoothed_centerline(&stroke.points, stroke.style.width);
+            let end_ns = measure.diag.now_ns();
+            measure.smoothing_ns = measure
+                .smoothing_ns
+                .saturating_add(end_ns.saturating_sub(start_ns));
+            curve
+        } else {
+            smoothed_centerline(&stroke.points, stroke.style.width)
+        };
+        let Some(curve) = curve else {
             continue;
         };
+        let quad_count = curve
+            .segments
+            .iter()
+            .filter(|segment| matches!(segment, CenterlineSegment::Quad { .. }))
+            .count() as u64;
+        let segment_count = curve.segments.len() as u64;
+        let filtered_count = quad_count.saturating_add(2);
+        let build_start_ns = measure.as_deref_mut().map(|measure| measure.diag.now_ns());
         let mut path = Path::new().move_to(transform.world_to_viewport(curve.start));
-        for segment in curve.segments {
-            path = match segment {
+        for segment in &curve.segments {
+            path = match *segment {
                 CenterlineSegment::Line { to } => path.line_to(transform.world_to_viewport(to)),
                 CenterlineSegment::Quad { control, to } => path.quad_to(
                     transform.world_to_viewport(control),
@@ -382,23 +456,68 @@ pub fn ink_shape(drawing: &DrawingDocument, transform: &ViewTransform) -> Option
             a: stroke.style.color.a * stroke.style.opacity,
         };
         shape = shape.stroke_path(&path, width, LineCap::Round, color);
+        if let Some(measure) = measure.as_deref_mut() {
+            let end_ns = measure.diag.now_ns();
+            if let Some(start_ns) = build_start_ns {
+                measure.flatten_ns = measure
+                    .flatten_ns
+                    .saturating_add(end_ns.saturating_sub(start_ns));
+            }
+            let flattened = path.subpaths.iter().fold(0u64, |acc, subpath| {
+                acc.saturating_add(subpath.points.len() as u64)
+            });
+            measure.filtered_points = measure.filtered_points.saturating_add(filtered_count);
+            measure.flattened_points = measure.flattened_points.saturating_add(flattened);
+            if measure.diag.stroke_interesting(stroke.id) {
+                measure.geometry.push(StrokeGeometry {
+                    id: stroke.id,
+                    filtered: filtered_count,
+                    segments: segment_count,
+                    flattened,
+                });
+            }
+        }
     }
     Some(shape)
 }
 
-fn ink_overlay(state: &State, transform: &ViewTransform) -> Option<El> {
-    let shape = ink_shape(&state.drawing, transform)?;
+fn ink_overlay(
+    state: &State,
+    transform: &ViewTransform,
+    draw_view_start_ns: Option<u64>,
+    ink_sample: &mut Option<InkBuildSample>,
+) -> Option<El> {
+    let enabled = draw_view_start_ns.is_some();
+    if enabled && !state.drawing.has_ink() {
+        return None;
+    }
+    let ink_start_ns = enabled.then(|| state.draw_diag.now_ns());
+    let mut measure = enabled.then(|| InkMeasure::new(&state.draw_diag));
+    let shape = ink_shape_inner(&state.drawing, transform, measure.as_mut())?;
     let viewport_size = transform.viewport_size();
-    Some(
-        canvas(shape)
-            .key(INK_KEY)
-            .role("none")
-            .absolute(0.0, 0.0)
-            .size(viewport_size[0], viewport_size[1])
-            .transition(Transition::none())
-            .motion(Spring::NONE)
-            .focusable(false),
-    )
+    let ink = canvas(shape)
+        .key(INK_KEY)
+        .role("none")
+        .absolute(0.0, 0.0)
+        .size(viewport_size[0], viewport_size[1])
+        .transition(Transition::none())
+        .motion(Spring::NONE)
+        .focusable(false);
+    if let (Some(start_ns), Some(measure)) = (ink_start_ns, measure) {
+        let ink_ns = state.draw_diag.now_ns().saturating_sub(start_ns);
+        *ink_sample = Some(InkBuildSample {
+            active: state.drawing.active_stroke().is_some(),
+            completed_strokes: state.drawing.strokes().len() as u64,
+            raw_points: measure.raw_points,
+            filtered_points: measure.filtered_points,
+            flattened_points: measure.flattened_points,
+            smoothing_ns: measure.smoothing_ns,
+            flatten_ns: measure.flatten_ns,
+            ink_ns,
+            geometry: measure.geometry,
+        });
+    }
+    Some(ink)
 }
 
 fn selection_outline(state: &State, transform: &ViewTransform, theme: &tok::Theme) -> Option<El> {

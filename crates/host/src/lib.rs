@@ -37,6 +37,7 @@ pub mod capabilities;
 pub mod config;
 pub mod content;
 pub mod content_runtime;
+pub mod draw_diag;
 pub mod drawing;
 pub mod editor_api;
 pub mod grid;
@@ -64,6 +65,7 @@ use crate::bindings::{ClickBindings, DragBindings, InputBindings, InputBindingsS
 use crate::camera::{CameraHandle, ViewState, ViewStore};
 use crate::config::{ConfigChange, ConfigStore, LogBuffer, new_log_buffer};
 use crate::content::ContentUnit;
+use crate::draw_diag::DrawDiag;
 use crate::drawing::{DrawingDocument, StrokeStyle};
 use crate::input_hooks::InputPipeline;
 use crate::paths::Paths;
@@ -110,6 +112,8 @@ pub struct State {
     /// Session-only host-owned world-space freehand drawing document (independent of content
     /// reload/unmount; persists in memory until process/session exit).
     pub drawing: DrawingDocument,
+    /// Opt-in host-only drawing performance monitor (disabled by default; observational only).
+    pub(crate) draw_diag: DrawDiag,
     /// Mouse button that began the active host drawing gesture, if any. Kept as host gesture
     /// state (not `EditorSession.capture`) so the view can keep accepting that button's drag
     /// through release even when live binding changes drop it.
@@ -191,6 +195,23 @@ impl State {
         viewport_width: f32,
         viewport_height: f32,
     ) -> Self {
+        Self::with_paths_and_viewport_and_draw_diag(
+            paths,
+            viewport_width,
+            viewport_height,
+            DrawDiag::from_env(),
+        )
+    }
+
+    /// Build state with explicit paths, viewport size, and drawing monitor handle. Production
+    /// state reads `HIPPOCOMPASS_DRAW_LOG` through [`DrawDiag::from_env`]; tests inject a
+    /// disabled or in-memory monitor here without mutating process environment.
+    pub fn with_paths_and_viewport_and_draw_diag(
+        paths: Paths,
+        viewport_width: f32,
+        viewport_height: f32,
+        draw_diag: DrawDiag,
+    ) -> Self {
         let logs = new_log_buffer();
         let config = ConfigStore::load(paths.config.clone(), Rc::clone(&logs));
         let mut bindings = InputBindingsState::new();
@@ -224,6 +245,7 @@ impl State {
             tools,
             input,
             drawing,
+            draw_diag,
             draw_gesture_button: None,
             config,
             bindings,
@@ -242,6 +264,16 @@ impl State {
     /// Build state with defaults under `root`.
     pub fn for_root(root: &Path) -> Self {
         Self::with_paths(Paths::for_root(root))
+    }
+
+    /// Build state with explicit paths and drawing monitor handle at the default viewport size.
+    pub fn with_paths_and_draw_diag(paths: Paths, draw_diag: DrawDiag) -> Self {
+        Self::with_paths_and_viewport_and_draw_diag(
+            paths,
+            DEFAULT_SIZE.0,
+            DEFAULT_SIZE.1,
+            draw_diag,
+        )
     }
 
     /// Host/script logs collected so far (oldest first): host warnings/errors, content
@@ -466,6 +498,7 @@ impl State {
         let drawing_revision = self.drawing.revision();
         if drawing_revision != self.last_drawing_revision.get() {
             self.last_drawing_revision.set(drawing_revision);
+            self.draw_diag.note_poll_drawing_revision();
             changed = true;
         }
 
@@ -530,29 +563,70 @@ impl State {
     /// streamline 0.5. Non-finite points and a second begin while a stroke is active are ignored.
     pub fn draw_begin(&mut self, world_point: [f32; 2]) -> bool {
         let style = StrokeStyle::theme_default(self.system_dark.get());
-        self.drawing.begin(world_point, style)
+        let started = self.drawing.begin(world_point, style);
+        if started
+            && self.draw_diag.is_enabled()
+            && let Some(stroke) = self.drawing.active_stroke()
+        {
+            self.draw_diag.stroke_begin(stroke.id);
+        }
+        started
     }
 
     /// Append a finite raw world sample to the in-progress stroke (ignoring non-finite points
     /// and points identical to the current last sample).
     pub fn draw_extend(&mut self, world_point: [f32; 2]) -> bool {
-        self.drawing.extend(world_point)
+        if !self.draw_diag.is_enabled() {
+            return self.drawing.extend(world_point);
+        }
+        let had_active = self.drawing.active_stroke().is_some();
+        let extended = self.drawing.extend(world_point);
+        if had_active {
+            if extended {
+                self.draw_diag.sample_accepted();
+            } else {
+                self.draw_diag.sample_ignored();
+            }
+        }
+        extended
     }
 
     /// Atomically commit the in-progress stroke as one completed record and return its id.
     pub fn draw_finish(&mut self) -> Option<u64> {
+        let before = if self.draw_diag.is_enabled() {
+            self.drawing
+                .active_stroke()
+                .map(|stroke| (stroke.id, stroke.points.len() as u64))
+        } else {
+            None
+        };
         let finished = self.drawing.finish();
         if self.drawing.active_stroke().is_none() {
             self.draw_gesture_button = None;
+        }
+        if let (Some(id), Some((active_id, raw))) = (finished, before)
+            && id == active_id
+        {
+            self.draw_diag.stroke_finish(id, raw);
         }
         finished
     }
 
     /// Discard the in-progress stroke without adding it.
     pub fn draw_cancel(&mut self) -> bool {
+        let before = if self.draw_diag.is_enabled() {
+            self.drawing
+                .active_stroke()
+                .map(|stroke| (stroke.id, stroke.points.len() as u64))
+        } else {
+            None
+        };
         let cancelled = self.drawing.cancel();
         if self.drawing.active_stroke().is_none() {
             self.draw_gesture_button = None;
+        }
+        if cancelled && let Some((id, raw)) = before {
+            self.draw_diag.stroke_cancel(id, raw);
         }
         cancelled
     }
@@ -755,19 +829,26 @@ impl State {
             match phase {
                 Phase::Down => return false,
                 Phase::Move => {
+                    self.draw_diag.pointer_event();
                     if x.is_finite() && y.is_finite() {
                         let world = self.camera.viewport_to_world([x, y]);
                         self.draw_extend(world);
+                    } else {
+                        self.draw_diag.sample_ignored();
                     }
+                    self.draw_diag.note_drag_input();
                     return true;
                 }
                 Phase::Up => {
+                    self.draw_diag.pointer_event();
                     if cancelled {
                         self.draw_cancel();
                     } else {
                         if x.is_finite() && y.is_finite() {
                             let world = self.camera.viewport_to_world([x, y]);
                             self.draw_extend(world);
+                        } else {
+                            self.draw_diag.sample_ignored();
                         }
                         let has_segment = self
                             .drawing
@@ -779,6 +860,7 @@ impl State {
                             self.draw_cancel();
                         }
                     }
+                    self.draw_diag.note_drag_input();
                     return true;
                 }
             }
@@ -873,6 +955,8 @@ impl State {
         {
             let world = self.camera.viewport_to_world([x, y]);
             if self.draw_begin(world) {
+                self.draw_diag.pointer_event();
+                self.draw_diag.note_drag_input();
                 self.draw_gesture_button = Some(button);
                 // A passing scripted handler may have issued deferred camera commands on Down;
                 // persist them when no drag capture will flush later.

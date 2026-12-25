@@ -88,6 +88,27 @@ A valid change updates both card root Elements and their seven child Elements th
 
 Default: `state/workspace-view.json` at the repo root (gitignored), schema version `1` with only `center` and `zoom`; viewport size is runtime-only and never persisted. Override with `HIPPOCOMPASS_STATE`. Discrete camera commands persist immediately; continuous input coalesces writes and flushes at frame/gesture end (wheel/magnify `Ended`, pan/tool-drag Up). Candidate VM boots defer and suppress persistence; failed candidates restore the baseline without writing, successful commits flush when the last scope ends. Writes use a sibling temp file and rename; missing state falls back silently to center `(0,0)`/zoom `1`, unreadable/invalid falls back with a stderr notice. Details: [Architecture: Persistence](docs/architecture.md#persistence).
 
+### Drawing performance diagnostics (opt-in)
+
+`HIPPOCOMPASS_DRAW_LOG` enables an observational host-side drawing monitor; it is off by default and changes no drawing, geometry, redraw, input, config, or persistence behavior. It never writes to `state/`, `State::logs()`, or a default log file:
+
+- unset, empty, or `0`: disabled (zero timing/allocation/I/O work in the host hooks);
+- `1` or `stderr`: print diagnostic lines to stderr (flushed per line);
+- any other non-empty value: append to that file path, creating it if absent (paths are used as given; parent directories are not created and there is no rotation). A file open/write failure prints one bounded warning to stderr and disables monitoring.
+
+```bash
+# Terminal: watch per-stroke and ~1 s rolling summaries on stderr
+HIPPOCOMPASS_DRAW_LOG=stderr cargo run -p hippocompass-host
+
+# Capture to a file, e.g. for a desktop launcher with no terminal
+HIPPOCOMPASS_DRAW_LOG=/tmp/hippocompass-draw.log cargo run -p hippocompass-host -- --tool scripts/proof
+HIPPOCOMPASS_DRAW_LOG=/tmp/hippocompass-draw.log ~/.local/bin/hippocompass-dev-launch
+```
+
+Each stroke emits one `hippocompass-host: draw-monitor: stroke ...` line: a `commit` line on the next ink build that renders the finished stroke (so final raw/filtered/segment/flattened counts are accurate), or a `cancel` line immediately at cancellation. Fields report the stroke id, outcome, duration, delivered pointer/drag events, accepted and ignored samples (duplicates/non-finite), final geometric point counts, pointer rate, and the build count plus smoothing/flatten+stroke/total-ink timings observed for that stroke. Roughly once per second, only on a later ink build after the window elapses (no extra timer or wake), a `rolling` line summarizes build cadence (interval avg/max, builds/sec), active vs idle builds, stage/view timing averages and maxima, peak/summed stroke and point counts, and redraw-cause counts (`drag-input`, `poll-drawing-revision`, both, and `other`) to expose one-vs-two redraws per pointer move. Output is diagnostic and not a stable API.
+
+The monitor measures host-side work only (smoothing, path mapping/flattening/stroking, ink/view build time); it cannot attribute Rune GPU/paint time. If host timings stay small while drawing still feels laggy, downstream paint/input is the remaining suspect. Full metrics, format examples, and hook points: [Architecture: Drawing performance diagnostics](docs/architecture.md#drawing-performance-diagnostics).
+
 ## Launch from the desktop (dev)
 
 Install a per-user desktop entry and launcher symlink (no sudo or system-wide changes):
