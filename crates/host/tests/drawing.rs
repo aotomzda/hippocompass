@@ -1262,6 +1262,185 @@ fn secondary_click_select_and_drag_draw_are_independent() {
 }
 
 #[test]
+fn live_binding_drop_does_not_cancel_active_secondary_drag_stroke() {
+    for (tag, replacement) in [
+        ("drop", json!({})),
+        (
+            "none",
+            json!({"input": {"bindings": {"secondary": {"drag": "none"}}}}),
+        ),
+    ] {
+        let (_temp, mut rt) = empty_rt(
+            &format!("drawing-secondary-live-{tag}"),
+            r#"{"input":{"bindings":{"secondary":{"drag":"draw"}}}}"#,
+        );
+        assert!(rt.state.camera.focus_point([10.0, 20.0], Some(2.0)));
+        rt.frame(1.0 / 60.0);
+        let before = rt.state.camera.view_transform();
+        let config_path = rt.state.paths.config.clone();
+        assert_eq!(rt.state.active_draw_gesture_button(), None);
+
+        rt.pointer_move(480.0, 320.0);
+        rt.secondary_down(480.0, 320.0);
+        rt.pointer_move(510.0, 350.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.active_draw_gesture_button(),
+            Some(PointerButton::Secondary)
+        );
+        assert_eq!(
+            rt.state
+                .drawing
+                .active_stroke()
+                .expect("active")
+                .points
+                .len(),
+            2
+        );
+
+        // Live config update drops secondary drag draw while the button is still held. The
+        // viewport must keep accepting secondary drag for the active gesture so Rune does not
+        // synthesize a cancelled Up that would discard the in-progress stroke.
+        write_config(&config_path, &replacement.to_string());
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.drag_bindings().action(BindingButton::Secondary),
+            DragAction::None,
+            "{tag}: new binding applied"
+        );
+        let active = rt
+            .state
+            .drawing
+            .active_stroke()
+            .expect("active secondary stroke survives live binding drop");
+        assert_eq!(active.points.len(), 2);
+        assert_eq!(
+            rt.state.active_draw_gesture_button(),
+            Some(PointerButton::Secondary)
+        );
+        assert!(has_key(&rt, INK_KEY));
+
+        // Move and distinct Up still extend and atomically commit one stroke.
+        rt.pointer_move(550.0, 390.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state
+                .drawing
+                .active_stroke()
+                .expect("active")
+                .points
+                .len(),
+            3
+        );
+        rt.secondary_up(560.0, 400.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.drawing.strokes().len(), 1);
+        assert_eq!(
+            rt.state.drawing.strokes()[0].points.len(),
+            4,
+            "{tag}: distinct Up point appended and committed"
+        );
+        assert!(rt.state.drawing.active_stroke().is_none());
+        assert_eq!(rt.state.active_draw_gesture_button(), None);
+        assert_eq!(rt.state.camera.view_transform(), before);
+        assert!(!rt.state.camera.has_pending_persist());
+
+        // The next secondary drag under the new binding does not draw.
+        rt.pointer_move(480.0, 320.0);
+        rt.secondary_down(480.0, 320.0);
+        rt.pointer_move(520.0, 360.0);
+        rt.frame(1.0 / 60.0);
+        rt.secondary_up(520.0, 360.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.drawing.strokes().len(), 1);
+        assert!(rt.state.drawing.active_stroke().is_none());
+        assert_eq!(rt.state.camera.view_transform(), before);
+
+        // With defaults restored, middle drag still pans without drawing.
+        if tag == "drop" {
+            rt.pointer_move(480.0, 320.0);
+            rt.button_down(480.0, 320.0, PointerButton::Middle);
+            rt.pointer_move(520.0, 350.0);
+            rt.frame(1.0 / 60.0);
+            rt.button_up(520.0, 350.0, PointerButton::Middle);
+            rt.frame(1.0 / 60.0);
+            assert_ne!(
+                rt.state.camera.view_transform(),
+                before,
+                "middle drag still pans after default bindings restore"
+            );
+            assert_eq!(rt.state.drawing.strokes().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn live_binding_drop_does_not_cancel_active_middle_draw_stroke_and_restores_pan() {
+    let (_temp, mut rt) = empty_rt(
+        "drawing-middle-live",
+        r#"{"input":{"bindings":{"middle":{"drag":"draw"}}}}"#,
+    );
+    assert!(rt.state.camera.focus_point([10.0, 20.0], Some(2.0)));
+    rt.frame(1.0 / 60.0);
+    let before = rt.state.camera.view_transform();
+    let config_path = rt.state.paths.config.clone();
+
+    rt.pointer_move(480.0, 320.0);
+    rt.button_down(480.0, 320.0, PointerButton::Middle);
+    rt.pointer_move(510.0, 350.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.active_draw_gesture_button(),
+        Some(PointerButton::Middle)
+    );
+    assert_eq!(
+        rt.state
+            .drawing
+            .active_stroke()
+            .expect("active")
+            .points
+            .len(),
+        2
+    );
+
+    write_config(&config_path, "{}\n");
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.drag_bindings().action(BindingButton::Middle),
+        DragAction::None
+    );
+    let active = rt
+        .state
+        .drawing
+        .active_stroke()
+        .expect("active middle stroke survives live binding drop");
+    assert_eq!(active.points.len(), 2);
+
+    rt.pointer_move(550.0, 390.0);
+    rt.frame(1.0 / 60.0);
+    rt.button_up(560.0, 400.0, PointerButton::Middle);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.drawing.strokes().len(), 1);
+    assert_eq!(rt.state.drawing.strokes()[0].points.len(), 4);
+    assert!(rt.state.drawing.active_stroke().is_none());
+    assert_eq!(rt.state.active_draw_gesture_button(), None);
+    assert_eq!(rt.state.camera.view_transform(), before);
+    assert!(!rt.state.camera.has_pending_persist());
+
+    // Default middle drag pans again and adds no stroke.
+    rt.pointer_move(480.0, 320.0);
+    rt.button_down(480.0, 320.0, PointerButton::Middle);
+    rt.pointer_move(520.0, 350.0);
+    rt.frame(1.0 / 60.0);
+    rt.button_up(520.0, 350.0, PointerButton::Middle);
+    rt.frame(1.0 / 60.0);
+    assert_ne!(rt.state.camera.view_transform(), before);
+    assert_eq!(rt.state.drawing.strokes().len(), 1);
+}
+
+#[test]
 fn touch_and_pen_drags_do_not_draw_or_pan() {
     let (_temp, mut rt) = empty_rt("drawing-touch-pen", "{}\n");
     let before = rt.state.camera.view_transform();

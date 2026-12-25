@@ -110,6 +110,10 @@ pub struct State {
     /// Session-only host-owned world-space freehand drawing document (independent of content
     /// reload/unmount; persists in memory until process/session exit).
     pub drawing: DrawingDocument,
+    /// Mouse button that began the active host drawing gesture, if any. Kept as host gesture
+    /// state (not `EditorSession.capture`) so the view can keep accepting that button's drag
+    /// through release even when live binding changes drop it.
+    draw_gesture_button: Option<PointerButton>,
     config: Rc<ConfigStore>,
     bindings: InputBindingsState,
     /// Cached environment dark-mode flag from the view for theme-derived stroke color capture.
@@ -220,6 +224,7 @@ impl State {
             tools,
             input,
             drawing,
+            draw_gesture_button: None,
             config,
             bindings,
             system_dark: Cell::new(false),
@@ -536,12 +541,32 @@ impl State {
 
     /// Atomically commit the in-progress stroke as one completed record and return its id.
     pub fn draw_finish(&mut self) -> Option<u64> {
-        self.drawing.finish()
+        let finished = self.drawing.finish();
+        if self.drawing.active_stroke().is_none() {
+            self.draw_gesture_button = None;
+        }
+        finished
     }
 
     /// Discard the in-progress stroke without adding it.
     pub fn draw_cancel(&mut self) -> bool {
-        self.drawing.cancel()
+        let cancelled = self.drawing.cancel();
+        if self.drawing.active_stroke().is_none() {
+            self.draw_gesture_button = None;
+        }
+        cancelled
+    }
+
+    /// Mouse button that began the active host drawing gesture, or `None` when no stroke is in
+    /// progress (direct `draw_begin` calls outside a drag gesture have no button). The view uses
+    /// this to keep accepting an active secondary drag through release even if a live binding
+    /// change drops `secondary.drag = draw`.
+    pub fn active_draw_gesture_button(&self) -> Option<PointerButton> {
+        if self.drawing.active_stroke().is_some() {
+            self.draw_gesture_button
+        } else {
+            None
+        }
     }
 
     /// Click-selection operation: hit-test `RootScene` Elements in paint/pre-order at the world
@@ -848,6 +873,7 @@ impl State {
         {
             let world = self.camera.viewport_to_world([x, y]);
             if self.draw_begin(world) {
+                self.draw_gesture_button = Some(button);
                 // A passing scripted handler may have issued deferred camera commands on Down;
                 // persist them when no drag capture will flush later.
                 self.camera.flush();

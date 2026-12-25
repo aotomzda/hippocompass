@@ -57,7 +57,8 @@
 //! secondary click handler requires a real pointer press (`press_clicks > 0`) so keyboard/a11y
 //! context-menu activation never selects, and the host menu claims secondary presses so menu UI
 //! blocks selection beneath it. The viewport always opts into middle drag and opts into
-//! secondary drag only when secondary drag is bound to `draw`; `on_drag` routes through
+//! secondary drag when secondary drag is bound to `draw` or while an active secondary drawing
+//! gesture is held (so a live binding change cannot cancel it); `on_drag` routes through
 //! `State::handle_drag_event`, where an active drawing gesture owns Move/Up/cancel, otherwise
 //! scripted tools and bound mouse drag drawing run before the native middle-pan fallback (so
 //! `middle.drag = draw` preempts pan and default `none` keeps pan). The viewport also routes
@@ -135,9 +136,13 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let click_bindings = bindings.click();
     let drag_bindings = bindings.drag();
     // The viewport opts into middle drag always (native pan/bound drawing) and secondary drag
-    // only when secondary drag is bound to draw so unbound secondary drags keep existing behavior.
+    // only when secondary drag is bound to draw or an active secondary drawing gesture must keep
+    // receiving Move/Up through release despite live binding changes; unbound secondary drags
+    // otherwise keep existing behavior.
     let mut pointer_buttons = vec![PointerButton::Middle];
-    if drag_bindings.action(BindingButton::Secondary) == DragAction::Draw {
+    if drag_bindings.action(BindingButton::Secondary) == DragAction::Draw
+        || state.active_draw_gesture_button() == Some(PointerButton::Secondary)
+    {
         pointer_buttons.push(PointerButton::Secondary);
     }
     let mut viewport = col()
