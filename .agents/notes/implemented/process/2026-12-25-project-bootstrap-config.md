@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: implemented
 category: process
 topic: project bootstrap OpenCode configuration
 scope:
@@ -42,6 +42,8 @@ No `.opencode/`, `AGENTS.md`, or `.agents/` directory exists in the template sou
 **Notes taxonomy.** The generic AGENTS skeleton and the `agent-notes` skill define the status/category taxonomy. The script ensures the target `.agents/notes/` root exists but does not create empty status/category placeholder directories or fabricate notes. Existing target notes are preserved.
 
 **Bootstrap script and overwrite rules.** Add `scripts/bootstrap-project.sh` (Bash), requiring an explicit target directory argument; it does not default to the current directory. It maps and copies the dormant templates into the target, overwriting target `AGENTS.md` and matching `.opencode` files, without git operations or writes outside the target. Before overwriting, it backs up every existing target item it will replace to the sibling directory `<target>.backup-<timestamp>/` preserving relative paths. Unrelated target files and existing target notes are preserved. It is deterministic full setup, not an interactive inspect/migrate/approve flow.
+
+After copying mapped files, the script ensures `<target>/.gitignore` ignores `/.opencode/` and `/AGENTS.md` by appending only missing patterns under a marked block (creating the file if absent, preserving existing entries/comments and a missing trailing newline; `.agents/notes/` is not ignored); an existing `.gitignore` that is modified is backed up in the sibling backup first. Pass `--no-gitignore` to skip modifying `.gitignore` so generated live files stay trackable; the completion output reports the skip. Existing symlinks anywhere under the mapped `.opencode/agents/` or `.opencode/skills/` destination trees are rejected before writing so installation never follows links outside the target.
 
 **Repository facts and guardrails.** `README.md` documents how contributors run the script and that generated live files stay local/untracked unless the contributor commits them. Root `AGENTS.md` records that bootstrap templates remain dormant under `templates/project/` and are not placed in live `.opencode/`, `AGENTS.md`, or `.agents/` paths in this repository. `docs/changelog.md` records the tooling addition.
 
