@@ -23,13 +23,18 @@
 //!   the same canonical layer transform as healthy content) containing the owning content's
 //!   memoized export surface or an empty element when the export is unavailable/failing.
 //!
-//! After all scene-node children, the host editor menu is rendered topmost when open (UI/menus
-//! first precedence): `editor.menu` (role `menu`) with `editor.menu.item1`/`editor.menu.item2`
-//! (role `menuitem`), laid out in screen space from the tool layer's world-space menu rect and
-//! the current camera so it stays world-anchored across pan/zoom. The menu is host editor UI,
-//! not a scene node. With no menu open and no content node mounted, the view emits only the
-//! viewport plus the default background and grid elements (no content VM, placeholder, text,
-//! panels, toolbars, HUD, overlays, menus, or controls).
+//! After all scene-node children, the host-drawn selection outline `editor.selection` (role
+//! `none`, non-interactive, non-focusable, no handlers) surrounds the selected Element's current
+//! world `bounds` transformed through the canonical `ViewTransform` when the selected target is
+//! a currently selectable Element (exists, Element, visible, non-render-culled, finite bounds).
+//! It is omitted when nothing qualifies, so the untouched empty workspace stays exactly
+//! viewport/background/grid. Above it, the host editor menu is rendered topmost when open
+//! (UI/menus first precedence): `editor.menu` (role `menu`) with
+//! `editor.menu.item1`/`editor.menu.item2` (role `menuitem`), laid out in screen space from the
+//! tool layer's world-space menu rect and the current camera so it stays world-anchored across
+//! pan/zoom. The menu is host editor UI, not a scene node. With no menu open and no content node
+//! mounted, the view emits only the viewport plus the default background and grid elements (no
+//! content VM, placeholder, text, panels, toolbars, HUD, overlays, menus, or controls).
 //!
 //! The viewport surface geometry (`Rc<Viewport>`) is set from the window size on every view
 //! build; the camera service supplies a canonical `ViewTransform` over that viewport, which
@@ -37,14 +42,19 @@
 //!
 //! Input precedence: UI/menus first (Rune hit testing puts the host menu above the scene), then
 //! the host tool layer, then content/local node handlers if the event passes through. The
+//! viewport registers click handlers for the currently bound mouse buttons
+//! (`on_background_press` for primary/middle clicks and `on_secondary_press_local` for
+//! secondary clicks when `input.bindings` binds them to `select`); Rune resolves clickable content controls first, so
+//! only unclaimed viewport clicks reach `State::handle_click` and run click selection. The
 //! viewport routes wheel/magnify through the active navigation tool (optional direct input hook
 //! units first, native default only when no hook consumes), middle drag through the middle-pan
 //! tool/captured-tool dispatch, long mouse hold through the hold-menu tool, and a passive
 //! `on_any_press` observer closes the open menu on a primary mouse press outside it without
-//! consuming the press. Short clicks pass through to content controls; a stationary primary
-//! mouse hold (350 ms, 6 pt click slop) is captured by the viewport and drops the held press.
-//! Handlers invalidate the render with `tx.instant()` when camera/menu state changes and
-//! flush coalesced view state on gesture end or drag Up.
+//! consuming the press. A bound middle click selects only when Rune resolves a click without
+//! drag; native middle drag keeps panning. A stationary primary mouse hold (350 ms, 6 pt click
+//! slop) is captured by the viewport and drops the held press. Handlers invalidate the render
+//! with `tx.instant()` when camera/menu/selection state changes and flush coalesced view state on
+//! gesture end or drag Up.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -56,11 +66,14 @@ use rune::{
 };
 
 use crate::State;
+use crate::bindings::{BindingButton, ClickAction};
 use crate::content::bounded_element_diagnostic;
 use crate::grid::grid_shape;
 use crate::scene::{GridState, NodeId, RenderNode};
+use crate::selection;
 use crate::tools::{MENU_CONTAINER_LABEL, MENU_ITEM_LABELS, MenuScreenLayout, NativeTool};
 pub use crate::tools::{MENU_ITEM1_KEY, MENU_ITEM2_KEY, MENU_KEY};
+use crate::viewport::ViewTransform;
 
 /// Stable key of the clipped full-window viewport.
 pub const VIEWPORT_KEY: &str = "editor.viewport";
@@ -70,6 +83,11 @@ pub const BACKGROUND_KEY: &str = crate::scene::BACKGROUND_NODE_KEY;
 pub const GRID_KEY: &str = crate::scene::GRID_NODE_KEY;
 /// Stable key of the mounted camera-transformed content wrapper.
 pub const CONTENT_KEY: &str = crate::scene::CONTENT_NODE_KEY;
+/// Stable key of the host-drawn selection highlight outline (present only while the selected
+/// target is a currently selectable Element).
+pub const SELECTION_KEY: &str = "editor.selection";
+/// Outline border width in screen points.
+pub const SELECTION_OUTLINE_WIDTH: f32 = 2.0;
 
 /// Long-press hold delay for the viewport's hold-menu trigger.
 pub const LONG_PRESS_DELAY_MS: u64 = 350;
@@ -101,6 +119,19 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .on_drag(on_drag)
         .on_wheel(on_wheel)
         .on_magnify(on_magnify);
+    // Register click handlers only for the currently bound mouse buttons. Rune resolves
+    // clickable content controls first; unclaimed viewport clicks reach the host selection path.
+    let click_bindings = state.click_bindings();
+    let press_binds_select = click_bindings.action(BindingButton::Primary) == ClickAction::Select
+        || click_bindings.action(BindingButton::Middle) == ClickAction::Select;
+    if press_binds_select {
+        // A pane-like background press keeps the viewport's non-button role and never takes
+        // keyboard focus while still resolving clicks like a primary/middle press handler.
+        viewport = viewport.on_background_press(on_click_press);
+    }
+    if click_bindings.action(BindingButton::Secondary) == ClickAction::Select {
+        viewport = viewport.on_secondary_press_local(on_secondary_click);
+    }
     // Only arm the viewport hold-menu gesture while the hold-menu tool is active; an inactive
     // tool must not swallow or cancel ordinary content presses/drags.
     if state.tools.native_active(NativeTool::HoldMenu) {
@@ -245,6 +276,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         }
     }
 
+    // Host-drawn selection outline sits above every scene-node child and below host menu UI.
+    if let Some(outline) = selection_outline(state, &transform, &theme) {
+        viewport = viewport.child(outline);
+    }
+
     // Host editor UI is topmost, above every scene-node child (UI/menus first precedence).
     if let Some(menu) = menu_view(state, &theme) {
         viewport = viewport.child(menu);
@@ -255,6 +291,25 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     // the middle-pan tool / `CameraHandle`.
     state.camera.flush_frame();
     viewport
+}
+
+fn selection_outline(state: &State, transform: &ViewTransform, theme: &tok::Theme) -> Option<El> {
+    let bounds = selection::selection_outline_bounds(
+        &state.root_scene,
+        state.tools.session().selected_node,
+    )?;
+    let origin = transform.world_to_viewport([bounds.x, bounds.y]);
+    let zoom = transform.zoom();
+    Some(
+        el().key(SELECTION_KEY)
+            .role("none")
+            .absolute(origin[0], origin[1])
+            .size(bounds.width * zoom, bounds.height * zoom)
+            .border(SELECTION_OUTLINE_WIDTH, theme.knob)
+            .transition(Transition::none())
+            .motion(Spring::NONE)
+            .focusable(false),
+    )
 }
 
 fn menu_view(state: &State, theme: &tok::Theme) -> Option<El> {
@@ -383,6 +438,29 @@ fn on_magnify(state: &mut State, event: MagnifyEvent, tx: &mut Tx) -> bool {
 
 fn on_long_press(state: &mut State, event: PointerEvent, tx: &mut Tx) {
     if state.handle_long_press([event.x, event.y], event.pointer_kind()) {
+        tx.instant();
+    }
+}
+
+fn on_click_press(state: &mut State, tx: &mut Tx) {
+    let Some(point) = tx.press_point() else {
+        return;
+    };
+    if state.handle_click(
+        tx.button(),
+        point.pointer_kind(),
+        [point.window_x, point.window_y],
+    ) {
+        tx.instant();
+    }
+}
+
+fn on_secondary_click(state: &mut State, event: PointerEvent, tx: &mut Tx) {
+    if state.handle_click(
+        PointerButton::Secondary,
+        event.pointer_kind(),
+        [event.window_x, event.window_y],
+    ) {
         tx.instant();
     }
 }

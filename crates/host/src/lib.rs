@@ -6,7 +6,9 @@
 //! record referenced by the always-present `RootScene` (`world`, `scene`), path resolution
 //! (`paths`), native default wheel policy and zoom-factor math plus drag facades (`input`),
 //! adaptive world-aligned grid geometry (`grid`), a generic JSON config store with live file
-//! watching (`config`), narrow host capabilities (`capabilities`), an optional mounted
+//! watching (`config`), reserved click bindings parsed from `input.bindings` (`bindings`),
+//! bounds-based Element click selection and highlight bounds (`selection`), narrow host
+//! capabilities (`capabilities`), an optional mounted
 //! PsychoScript content unit with hot reload and the M1 lifecycle subset (`content`), an
 //! optional direct input hook pipeline (`input_hooks`) with invisible hook VMs that run before
 //! the native wheel default, a host-owned input/tool layer with editor session state and the
@@ -27,6 +29,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bindings;
 pub mod camera;
 pub mod capabilities;
 pub mod config;
@@ -39,6 +42,7 @@ pub mod input_hooks;
 pub mod node_runtime;
 pub mod paths;
 pub mod scene;
+pub mod selection;
 pub mod tools;
 pub mod view;
 pub mod viewport;
@@ -53,6 +57,7 @@ use rune::{
     WheelEvent,
 };
 
+use crate::bindings::{ClickBindings, ClickBindingsState};
 use crate::camera::{CameraHandle, ViewState, ViewStore};
 use crate::config::{ConfigChange, ConfigStore, LogBuffer, new_log_buffer};
 use crate::content::ContentUnit;
@@ -99,6 +104,7 @@ pub struct State {
     /// Direct input hook pipeline (invisible hook VMs before the native default policy).
     pub input: InputPipeline,
     config: Rc<ConfigStore>,
+    bindings: ClickBindingsState,
     logs: LogBuffer,
     waker: Option<Waker>,
     last_camera: Cell<[f32; 3]>,
@@ -173,6 +179,8 @@ impl State {
     ) -> Self {
         let logs = new_log_buffer();
         let config = ConfigStore::load(paths.config.clone(), Rc::clone(&logs));
+        let mut bindings = ClickBindingsState::new();
+        bindings.apply_config(&config.get(), &logs);
         let store = ViewStore::new(paths.state.clone());
         let viewport = Rc::new(Viewport::new(viewport_width, viewport_height));
         let camera = CameraHandle::from_store(Some(store), Rc::clone(&viewport));
@@ -200,6 +208,7 @@ impl State {
             tools,
             input,
             config,
+            bindings,
             logs,
             waker: None,
             last_camera,
@@ -361,6 +370,7 @@ impl State {
         // mounted content and hook scripts with a `config.changed` listener (no listener = no VM
         // entry).
         if let ConfigChange::Valid(value) = self.config.scan() {
+            self.bindings.apply_config(&value, &self.logs);
             if let Some(content) = self.content() {
                 content.fire_config_changed(&value);
                 content.fire_node_config_changed(&value);
@@ -467,6 +477,48 @@ impl State {
     /// Select a node id (validated against the `RootScene`), or clear with `None`.
     pub fn select_node(&mut self, id: Option<NodeId>) -> Result<(), ToolError> {
         self.tools.select_node(&self.root_scene, id)
+    }
+
+    /// Last accepted click bindings from the reserved `input.bindings` config section
+    /// (built-in defaults until an accepted config arrives).
+    pub fn click_bindings(&self) -> ClickBindings {
+        self.bindings.current()
+    }
+
+    /// Click-selection operation: hit-test `RootScene` Elements in paint/pre-order at the world
+    /// point and select the last (topmost/deepest) visible, non-render-culled `Element` whose
+    /// finite bounds contain it via the existing tool session API. Misses (background, grid,
+    /// empty, missing bounds, non-Element nodes) leave selection unchanged; focus is untouched.
+    /// Returns whether the selected node changed.
+    pub fn select_at(&mut self, world_point: [f32; 2]) -> bool {
+        self.settle_content_boundary();
+        let Some(id) = selection::hit_test_element(&self.root_scene, world_point) else {
+            return false;
+        };
+        let before = self.tools.session().selected_node;
+        let _ = self.tools.select_node(&self.root_scene, Some(id));
+        self.tools.session().selected_node != before
+    }
+
+    /// Mouse-button click dispatch from the viewport click handlers: only mouse-pointer clicks
+    /// run the currently bound `select` operation (non-mouse pointer kinds and unbound buttons
+    /// are ignored). `pointer` is viewport/window-local screen points. Returns whether
+    /// selection changed.
+    pub fn handle_click(
+        &mut self,
+        button: PointerButton,
+        pointer_kind: PointerKind,
+        pointer: [f32; 2],
+    ) -> bool {
+        if pointer_kind != PointerKind::Mouse
+            || !self.bindings.current().selects_on_click(button)
+            || !pointer[0].is_finite()
+            || !pointer[1].is_finite()
+        {
+            return false;
+        }
+        let world = self.camera.viewport_to_world(pointer);
+        self.select_at(world)
     }
 
     /// Focus a node id (validated against the `RootScene`), or clear with `None`.
