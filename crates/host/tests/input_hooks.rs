@@ -534,7 +534,12 @@ module.exports = {
     let hook = rt.state.input.hook("pass").expect("hook still mounted");
     let calls_before = hook.vm_calls();
     write_config(&rt.state.paths.config, "{\"probe\":1}\n");
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
+    assert_eq!(
+        rt.state.config()["probe"],
+        json!(1),
+        "watch-cadence config scan must apply the new snapshot"
+    );
     assert_eq!(
         rt.state.input.hook("pass").unwrap().vm_calls(),
         calls_before,
@@ -1301,12 +1306,12 @@ module.exports = {
     );
     let log_len_after_bad_reload = rt.state.logs().len();
     for _ in 0..4 {
-        rt.frame(1.0 / 60.0);
+        rt.frame(0.25);
     }
     assert_eq!(
         rt.state.logs().len(),
         log_len_after_bad_reload,
-        "unchanged bad snapshot must not retry or log repeatedly"
+        "unchanged bad snapshot must not retry or log repeatedly across watch scans"
     );
     // Old VM still has its module state (count was 1 after reloaded event -> next is 2) and works.
     let before_fourth = rt.state.camera.view_transform();
@@ -1473,9 +1478,13 @@ module.exports = {
     }
     let log_len = rt.state.logs().len();
     for _ in 0..3 {
-        rt.frame(1.0 / 60.0);
+        rt.frame(0.25);
     }
-    assert_eq!(rt.state.logs().len(), log_len, "invalid manifest logs once");
+    assert_eq!(
+        rt.state.logs().len(),
+        log_len,
+        "invalid manifest logs once across watch scans"
+    );
     assert_eq!(log_count(&rt.state, "input hook manifest error"), 1);
     let before_third = rt.state.camera.view_transform();
     rt.wheel_event(
@@ -1601,9 +1610,13 @@ fn invalid_and_missing_manifests_are_logged_once_skipped_and_can_recover() {
     rt.frame(0.0);
     let log_len = rt.state.logs().len();
     for _ in 0..3 {
-        rt.frame(1.0 / 60.0);
+        rt.frame(0.25);
     }
-    assert_eq!(rt.state.logs().len(), log_len, "invalid manifests log once");
+    assert_eq!(
+        rt.state.logs().len(),
+        log_len,
+        "invalid manifests log once across watch scans"
+    );
     assert_eq!(rt.state.input.hook_count(), 1);
     assert_native_layers(&rt, "invalid manifests skipped");
     rt.wheel_event(WheelEvent::new(0.0, 20.0).at(480.0, 320.0).time(Some(1.0)));
@@ -1704,12 +1717,12 @@ fn missing_handler_and_initial_compile_failure_disable_dispatch_until_fixed() {
     assert_native_layers(&rt, "disabled hooks mounted");
     let log_len = rt.state.logs().len();
     for _ in 0..4 {
-        rt.frame(1.0 / 60.0);
+        rt.frame(0.25);
     }
     assert_eq!(
         rt.state.logs().len(),
         log_len,
-        "disabled hooks log once, not per poll/frame"
+        "disabled hooks log once across watch scans"
     );
     assert_eq!(
         rt.state.input.hook("nohandler").unwrap().vm_calls(),
@@ -1885,12 +1898,12 @@ module.exports = {
     );
     assert_eq!(rt.state.input.hook_count(), 1, "old units stay live");
     let log_len = rt.state.logs().len();
-    rt.frame(1.0 / 60.0);
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
+    rt.frame(0.25);
     assert_eq!(
         rt.state.logs().len(),
         log_len,
-        "unreadable root logs once per error"
+        "unreadable root logs once per error across watch scans"
     );
     assert!(rt.state.camera.focus_point([0.0, 0.0], Some(1.0)));
     rt.frame(1.0 / 60.0);
@@ -1972,9 +1985,13 @@ module.exports = {
     rt.frame(0.0);
     let log_len = rt.state.logs().len();
     for _ in 0..3 {
-        rt.frame(1.0 / 60.0);
+        rt.frame(0.25);
     }
-    assert_eq!(rt.state.logs().len(), log_len, "duplicate id logs once");
+    assert_eq!(
+        rt.state.logs().len(),
+        log_len,
+        "duplicate id logs once across watch scans"
+    );
     rt.wheel_event(WheelEvent::new(0.0, 20.0).at(480.0, 320.0).time(Some(1.0)));
     rt.frame(1.0 / 60.0);
     assert_eq!(log_count(&rt.state, "dup:a"), 1);
@@ -2509,12 +2526,12 @@ module.exports = {
     // Idle polls do not retry or duplicate the diagnostic; the old VM handles dispatch.
     let log_len = rt.state.logs().len();
     for _ in 0..3 {
-        rt.frame(1.0 / 60.0);
+        rt.frame(0.25);
     }
     assert_eq!(
         rt.state.logs().len(),
         log_len,
-        "failure diagnostics log once"
+        "failure diagnostics log once across watch scans"
     );
     rt.wheel_event(
         WheelEvent::new(0.0, 20.0)
@@ -2665,9 +2682,13 @@ module.exports = {
     assert_eq!(log_count(&rt.state, "duplicate input hook id"), 1);
     let log_len = rt.state.logs().len();
     for _ in 0..2 {
-        rt.frame(1.0 / 60.0);
+        rt.frame(0.25);
     }
-    assert_eq!(rt.state.logs().len(), log_len, "collision logs once");
+    assert_eq!(
+        rt.state.logs().len(),
+        log_len,
+        "collision logs once across watch scans"
+    );
     rt.wheel_event(
         WheelEvent::new(0.0, 20.0)
             .at(cursor[0], cursor[1])

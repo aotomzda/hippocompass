@@ -1094,8 +1094,8 @@ module.exports = {
     );
     assert_eq!(log_count(&rt, "invalid config"), 1);
     let calls_before = rt.state.content().unwrap().vm_calls();
-    rt.frame(1.0 / 60.0);
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
+    rt.frame(0.25);
     assert_eq!(log_count(&rt, "invalid config"), 1, "bad text logged once");
     assert_eq!(rt.state.content().unwrap().vm_calls(), calls_before);
     assert_eq!(rt.state.content().unwrap().reload_count(), 0);
@@ -1105,7 +1105,7 @@ module.exports = {
     rt.frame(0.25);
     assert_eq!(element_text(&rt, "probe.cfg"), "Beta");
     assert_eq!(log_count(&rt, "config unreadable"), 1);
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(log_count(&rt, "config unreadable"), 1);
 
     write_config(&paths.config, "{\"probe\":{\"label\":\"Gamma\"}}\n");
@@ -1328,12 +1328,12 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
     );
     let log_len = rt.state.logs().len();
     for _ in 0..4 {
-        rt.frame(1.0 / 60.0);
+        rt.frame(0.25);
     }
     assert_eq!(
         rt.state.logs().len(),
         log_len,
-        "bad snapshot must not retry/log repeatedly"
+        "bad snapshot must not retry/log repeatedly across watch scans"
     );
     assert_eq!(rt.state.content().unwrap().reload_count(), 1);
     // The old VM and its Element stay live and clickable during the failed state.

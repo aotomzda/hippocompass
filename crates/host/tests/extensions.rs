@@ -3094,7 +3094,12 @@ fn scripted_node_vm_render_child_dispatch_lifecycle_config_and_boot_failure() {
     let config_before_pause = log_count(&rt.state, "node-card-config:");
     assert_eq!(query_json(&rt.state, "pauseCard"), json!(true));
     fs::write(&config_path, "{\"value\":2}\n").unwrap();
-    rt.frame(6.0 / 60.0);
+    rt.frame(0.25);
+    assert_eq!(
+        rt.state.config()["value"],
+        json!(2),
+        "paused-card config change must still be scanned"
+    );
     assert_eq!(
         log_count(&rt.state, "node-card-config:"),
         config_before_pause,
@@ -3198,9 +3203,19 @@ module.exports = {
             .as_u64()
             .unwrap(),
     );
+    assert_eq!(
+        rt.state.root_scene.node(outside).map(|node| node.kind),
+        Some(NodeKind::Element),
+        "outside Element must exist in the scene before scoped ops test it"
+    );
     fs::write(&paths.config, format!("{{\"outsideId\":{}}}\n", outside.0)).unwrap();
     let mut tx = rune::Tx::default();
-    let _ = poll(&mut rt.state, 0.01, &mut tx);
+    let _ = poll(&mut rt.state, 0.25, &mut tx);
+    assert_eq!(
+        rt.state.config()["outsideId"],
+        json!(outside.0),
+        "config scan must apply the real foreign Element id before attachScoped"
+    );
     let scoped = NodeId(
         query_json(&rt.state, "attachScoped")["scoped"]
             .as_u64()
