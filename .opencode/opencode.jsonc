@@ -20,6 +20,10 @@
     "excalidraw": {
       "repository": "https://github.com/excalidraw/excalidraw",
       "description": "Excalidraw: open-source virtual whiteboard — hand-drawn style diagrams, drawing, and collaboration app (source repo)."
+    },
+    "hex": {
+      "repository": "https://github.com/anomalyco/hex",
+      "description": "Hex: local voice dictation for Mac, Windows, and Linux — on-device speech-to-text, meeting transcription, and screen annotation captures."
     }
   }
 }
