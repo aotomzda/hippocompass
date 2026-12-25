@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: implemented
 category: architecture
 topic: host draw operations
 scope:
@@ -20,11 +20,11 @@ superseded_by: []
 
 # Host draw operations
 
-**Proposed direction after Excalidraw research; not approved for implementation.** Click selection and click bindings are implemented separately in [host click selection and bindings](../../implemented/architecture/2026-12-25-host-click-selection.md). This note proposes the deferred freehand drawing increment only; do not implement it before explicit approval.
+**Landed drawing increment after Excalidraw research.** Click selection and click bindings are implemented separately in [host click selection and bindings](../../implemented/architecture/2026-12-25-host-click-selection.md); this decision covers the approved freehand drawing increment.
 
 ## Problem
 
-The user wants hold-and-move freehand drawing before coding-agent wiring. The first increment is session-only in memory, but the stroke data, ownership, and operations must support later persisted freehand drawing and future Excalidraw-inspired behavior. Drawing is split from the approved click scope, which currently accepts only click bindings and has no drag bindings or ink.
+The user wants hold-and-move freehand drawing before coding-agent wiring. The first increment is session-only in memory, with stroke data, ownership, and operations supporting later persisted freehand drawing and future Excalidraw-inspired behavior. Drawing landed separately from the approved click scope, which initially accepted only click bindings and had no drag bindings or ink.
 
 Excalidraw reference findings (read-only checkout; files under `packages/element/src`, `packages/excalidraw/`, `packages/history/src/`):
 
@@ -36,13 +36,13 @@ Excalidraw reference findings (read-only checkout; files under `packages/element
 
 ## Decision
 
-Proposed scope for the first drawing increment, awaiting explicit approval:
+The first drawing increment is implemented with this scope:
 
-**Host-owned document and stroke model.** A host-owned `DrawingDocument` in editor state holds session-only world-space freehand strokes, independent of the `Content` node and its reload generations; it works in the empty workspace, survives content reloads in-process, and clears on process exit. No drawing file is written now. Keep the records plain and serializable so a later persistence layer can save/load the document without changing input routing or rendering:
+**Host-owned document and stroke model.** A host-owned `DrawingDocument` in editor state holds session-only world-space freehand strokes, independent of the `Content` node and its reload generations; it works in the empty workspace, survives content reloads in-process, and clears on process exit. No drawing file is written now. The records are plain and serializable so a later persistence layer can save/load the document without changing input routing or rendering:
 
 - each stroke has a stable host stroke id, raw world-coordinate centerline samples in draw order, optional aligned pressure samples and a pressure-simulated/unavailable flag, and the stroke's concrete style: color, width in world units, opacity, `variability` (`constant`|`variable`), and `streamline`. Do not store derived outlines or smoothed points; derive them at render time.
-- Do not copy Excalidraw's collaboration/order/tool metadata (`versionNonce`, `seed`, fractional `index`, `isDeleted`, groups, bindings, timestamps) now; those serve multi-user reconciliation and other element types. Add a document-level schema version when persistence is introduced.
-- First-increment style is fixed: a concrete theme-derived color captured at stroke start, a small constant world-unit width (default 2.0), full opacity, constant variability, and mouse streamline default; no style picker. Stroke records retain style fields so later style controls and variable-width rendering need no format rewrite.
+- Excalidraw's collaboration/order/tool metadata (`versionNonce`, `seed`, fractional `index`, `isDeleted`, groups, bindings, timestamps) is not copied; those serve multi-user reconciliation and other element types. A document-level schema version is added when persistence is introduced.
+- First-increment style is fixed: a concrete theme-derived color captured at stroke start, a small constant world-unit width (default 2.0), full opacity, constant variability, and mouse streamline default; no style picker exists. Stroke records retain style fields so later style controls and variable-width rendering need no format rewrite.
 
 **Operations and rendering.** `draw_begin(world_point)`, `draw_extend(world_point)`, `draw_finish()`, and `draw_cancel()`. A bound drag begins one stroke, moves append raw world samples (ignore an identical last point), finish commits one stroke atomically, and cancel discards the in-progress stroke. In-progress gesture state is host gesture state separate from tool captures and is not exposed as a new `session.capture` kind. First-increment rendering draws constant-width polylines with round caps/joins in the non-interactive host overlay above scene elements, below the click-selection outline and host menu, transformed by the canonical camera transform so ink follows pan/zoom. Pressure-sensitive/variable-width outlines, perfect-freehand-style smoothing, and per-stroke style UI are deferred; the stored raw samples and style fields keep those additions renderer-only. Overlay output is omitted when there are no strokes and no displayable selection, preserving untouched empty-workspace output. No new NodeKinds or content capabilities are added.
 
@@ -51,7 +51,7 @@ Proposed scope for the first drawing increment, awaiting explicit approval:
 - Default middle drag remains `none`, so native mouse middle-button pan is unchanged. Binding `middle.drag` to `draw` deliberately claims that drag for drawing before the native middle-pan fallback, disabling middle-drag pan while bound; setting it back to `none` (or removing `input.bindings`) restores pan. This resolves the middle-drag conflict by explicit configuration rather than silently ignoring the binding; middle click selection from the click scope remains independent.
 - Precedence for unclaimed viewport drags: Rune controls that own drags keep them; host tool captures and active scripted tools keep their existing priority; otherwise a bound drag operation runs before the native middle-pan fallback (so only a bound middle-drag draw preempts pan); if no binding applies, existing behavior follows. A stationary primary hold remains hold-menu long-press, and mouse pointer kind only. Bindings are mouse-button drags; touch/pen input is not added.
 
-**Explicitly future, not part of this proposal's implementation:** writing/loading stroke files; Excalidraw file-format import/export or compatibility; undo/redo stacks, clear/erase commands, redo; selecting/editing/moving/restyling/deleting existing strokes; variable-width/pressure/perfect-freehand rendering and smoothing tuning; tool modes, toolbar, style controls, laser, collaboration, PDF/image export. Finished strokes commit atomically so a later drawing-only undo/redo can treat one stroke as one entry and a canceled stroke as none, without changing input operations. Persistence should reuse the plain document records rather than the Excalidraw JSON schema.
+**Explicitly deferred, not part of this implementation:** writing/loading stroke files; Excalidraw file-format import/export or compatibility; undo/redo stacks, clear/erase commands, redo; selecting/editing/moving/restyling/deleting existing strokes; variable-width/pressure/perfect-freehand rendering and smoothing tuning; tool modes, toolbar, style controls, laser, collaboration, PDF/image export. Finished strokes commit atomically so a later drawing-only undo/redo can treat one stroke as one entry and a canceled stroke as none, without changing input operations. Persistence should reuse the plain document records rather than the Excalidraw JSON schema.
 
 ## Alternatives considered
 
@@ -68,4 +68,4 @@ Proposed scope for the first drawing increment, awaiting explicit approval:
 
 - **Benefit:** basic freehand drawing works without mounted content, remains independent of content reloads, and uses a plain host-owned record designed for later persistence and rendering upgrades without changing input routing. Excalidraw research confirms the key split between raw samples and derived rendering, plus gesture-level atomic commits.
 - **Cost / trade-off:** first-increment strokes are constant-width polylines with a fixed style, not Excalidraw-quality variable-width ink; no pressure smoothing, erasing, selection/editing, undo/redo, clear, persistence, or export yet. The document grows with strokes and raw samples in memory (no hard cap decided; limits/serialization belong with persistence). Config remapping that replaces `input.bindings` must list `drag` explicitly to retain drawing, and assigning middle drag to draw disables middle-drag pan while bound. Ink is a fixed host overlay rather than tree-ordered scene content.
-- **Validation for a later approved implementation:** test raw-sample append/dedup, finish vs cancel atomicity, style/field preservation, overlay draw order/non-interactivity/camera transform/empty-workspace omission, drag-binding defaults/replacement/middle-overrides-pan and pan restoration, tool/scripted-tool/hold-menu precedence, mouse-only filtering, and unchanged click selection/wheel/magnify. No implementation or proof-content change is authorized by this proposed note.
+- **Validation:** authoritative target `cargo fmt --all -- --check`, `cargo build -p hippocompass-host`, and `cargo test -p hippocompass-host` pass 186 tests (drawing tests included) with `git diff --check` clean; tests cover raw-sample append/dedup, finish vs cancel atomicity, style/field preservation, overlay draw order/non-interactivity/camera transform/empty-workspace omission, drag-binding defaults/replacement/middle-overrides-pan and pan restoration, active strokes across live binding changes, tool/scripted-tool/hold-menu precedence, mouse-only filtering, and unchanged click selection/wheel/magnify. Proof content and root `config.json` are unchanged; no files/persistence/editing/undo are implemented.
