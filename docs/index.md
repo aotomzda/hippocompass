@@ -1,6 +1,6 @@
 # Documentation
 
-Documentation map for the thin Rune host experiment on `exp/thin-host` (Milestones 1–2 implemented). Current behavior is described in present tense; completed milestone history and forward changes are kept separate.
+Documentation map for Hippocompass (native Blood host on the `blood` branch; see [Blood host rewrite](../.agents/notes/implemented/architecture/2026-12-25-blood-host-rewrite.md)). Current behavior is described in present tense; completed milestone history and forward changes are kept separate.
 
 ## Current facts and guides
 

@@ -1,0 +1,51 @@
+/// Filesystem paths for host-local configuration and persisted view state.
+namespace hippocompass
+
+pub const ENV_CONFIG: str = "HIPPOCOMPASS_CONFIG"
+pub const ENV_STATE: str = "HIPPOCOMPASS_STATE"
+
+pub const CONFIG_FILE: str = "config.json"
+pub const STATE_DIR: str = "state"
+pub const VIEW_STATE_FILE: str = "workspace-view.json"
+
+/// Resolved host paths.
+@derive(Eq, Show)
+pub struct Paths {
+    pub config: str
+    pub state: str
+}
+
+/// Default paths under `root`.
+pub fn Paths.for_root(root: str) -> Paths {
+    let state_dir = std.path.join(root, STATE_DIR)
+    Paths {
+        config: std.path.join(root, CONFIG_FILE)
+        state: std.path.join(state_dir, VIEW_STATE_FILE)
+    }
+}
+
+/// Resolve paths under `root`, overriding from `HIPPOCOMPASS_CONFIG` / `HIPPOCOMPASS_STATE`
+/// when set and non-empty.
+pub fn Paths.from_env_at(root: str) -> Paths needs { std.sys.Env } {
+    let base = Paths.for_root(root)
+    let config = match std.sys.Env.var(ENV_CONFIG) {
+        .Some(v) if !v.is_empty() => v
+        _ => base.config
+    }
+    let state = match std.sys.Env.var(ENV_STATE) {
+        .Some(v) if !v.is_empty() => v
+        _ => base.state
+    }
+    Paths { config, state }
+}
+
+/// Resolve paths relative to the current working directory.
+pub fn Paths.from_env() -> Paths needs { std.sys.Env } {
+    Paths.from_env_at(".")
+}
+
+test "paths defaults and env resolution" {
+    let p = Paths.for_root("/work/hippo")
+    assert p.config == "/work/hippo/config.json"
+    assert p.state == "/work/hippo/state/workspace-view.json"
+}

@@ -1,0 +1,69 @@
+/// Host click hit-testing and selection highlight bounds for `RootScene` Elements.
+///
+/// Generic and bounds-based: hit-tests `RootScene` in paint/pre-order and picks the last
+/// (topmost; nested child beats ancestor) visible, non-render-culled `Element` with positive-area
+/// finite world `bounds` containing the point.
+namespace hippocompass
+
+priv fn has_selectable_area(bounds: Rect) -> bool {
+    bounds.is_valid() && bounds.width > 0.0 && bounds.height > 0.0
+}
+
+/// Whether `point` lies inside closed positive-area rectangle `bounds`.
+pub fn bounds_contain_point(bounds: Rect, point: Vec2) -> bool {
+    has_selectable_area(bounds)
+        && point.is_finite()
+        && point.x >= bounds.x
+        && point.x <= bounds.x + bounds.width
+        && point.y >= bounds.y
+        && point.y <= bounds.y + bounds.height
+}
+
+/// World-space bounds of `id` when currently selectable.
+pub fn selectable_element_bounds(scene: RootScene, id: NodeId) -> Option<Rect> {
+    let .Some(probe) = scene.selection_probe(id) else { return .None }
+    if !probe.visible || probe.render_culled { return .None }
+    let .Some(bounds) = probe.bounds else { return .None }
+    if has_selectable_area(bounds) { .Some(bounds) } else { .None }
+}
+
+/// World-space bounds of the currently selected target when displayable as an outline.
+pub fn selection_outline_bounds(scene: RootScene, selected: Option<NodeId>) -> Option<Rect> {
+    let .Some(id) = selected else { return .None }
+    selectable_element_bounds(scene, id)
+}
+
+/// Hit-test `scene` at `world_point` in paint/pre-order; last matching topmost `Element` wins.
+pub fn hit_test_element(scene: RootScene, world_point: Vec2) -> Option<NodeId> {
+    let hit: Option<NodeId> = .None
+    for probe in scene.selection_probes() {
+        if !probe.visible || probe.render_culled { continue }
+        let .Some(bounds) = probe.bounds else { continue }
+        if bounds_contain_point(bounds, world_point) {
+            hit = .Some(probe.id)
+        }
+    }
+    hit
+}
+
+test "selection hit test picks topmost visible non-culled element" {
+    let scene = RootScene.new(FIRST_WORLD_ID)
+    let parent = scene_attach(mut scene, scene.root, NodeSpec {
+        key: .Some("el.parent")
+        bounds: .Some(Rect.new(0.0, 0.0, 200.0, 200.0))
+        state: .Element { state: ElementState { label: "parent" } }
+    })?
+    let child = scene_attach(mut scene, parent, NodeSpec {
+        key: .Some("el.child")
+        bounds: .Some(Rect.new(20.0, 20.0, 50.0, 50.0))
+        state: .Element { state: ElementState { label: "child" } }
+    })?
+    assert hit_test_element(scene, Vec2.new(30.0, 30.0)) == .Some(child)
+    assert hit_test_element(scene, Vec2.new(150.0, 150.0)) == .Some(parent)
+    assert hit_test_element(scene, Vec2.new(300.0, 300.0)) == .None
+
+    // Render-culled child is skipped
+    assert scene_set_element_runtime(mut scene, child, ElementRuntime { visible: true, render_culled: true })?
+    assert hit_test_element(scene, Vec2.new(30.0, 30.0)) == .Some(parent)
+    assert selection_outline_bounds(scene, .Some(child)) == .None
+}

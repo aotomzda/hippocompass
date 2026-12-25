@@ -1,0 +1,186 @@
+/// Runtime viewport surface geometry and the canonical world<->viewport transform.
+///
+/// `Viewport` owns only runtime surface geometry (size in logical points). It never owns
+/// content, layers, camera pose, or persisted state.
+/// `ViewTransform` is the single implementation of world<->viewport mapping and its exact inverse.
+namespace hippocompass
+
+/// Axis-aligned rectangle in world or viewport coordinates.
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+}
+
+pub fn Rect.new(x: f32, y: f32, width: f32, height: f32) -> Rect {
+    Rect { x, y, width, height }
+}
+
+/// Whether all coordinates are finite and extents are non-negative.
+pub fn Rect.is_valid(r: Rect) -> bool {
+    is_finite_f32(r.x)
+        && is_finite_f32(r.y)
+        && is_finite_f32(r.width)
+        && is_finite_f32(r.height)
+        && r.width >= 0.0
+        && r.height >= 0.0
+}
+
+/// Center point of the rectangle.
+pub fn Rect.center(r: Rect) -> Vec2 {
+    Vec2 {
+        x: r.x + r.width * 0.5
+        y: r.y + r.height * 0.5
+    }
+}
+
+/// Whether two finite rects intersect inclusively.
+pub fn Rect.intersects(a: Rect, b: Rect) -> bool {
+    if !a.is_valid() || !b.is_valid() { return false }
+    a.x <= b.x + b.width
+        && a.x + a.width >= b.x
+        && a.y <= b.y + b.height
+        && a.y + a.height >= b.y
+}
+
+priv fn sanitize_length(value: f32) -> f32 {
+    if is_finite_f32(value) && value > 0.0 { value } else { 0.0 }
+}
+
+/// Runtime viewport surface size in logical points (never persisted).
+@derive(Copy, Eq, Show)
+pub struct Viewport {
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+}
+
+pub fn Viewport.new(width: f32, height: f32) -> Viewport {
+    Viewport {
+        width: sanitize_length(width)
+        height: sanitize_length(height)
+    }
+}
+
+/// Update viewport size; non-finite or non-positive sizes sanitize to `0.0`.
+/// Returns whether the sanitized size changed.
+pub fn Viewport.set_size(mut vp: Viewport, width: f32, height: f32) -> bool {
+    let w = sanitize_length(width)
+    let h = sanitize_length(height)
+    if w == vp.width && h == vp.height {
+        return false
+    }
+    vp.width = w
+    vp.height = h
+    true
+}
+
+/// Affine placement of world content in viewport coordinates: `world * scale + offset`.
+@derive(Copy, Eq, Show)
+pub struct LayerTransform {
+    pub scale: f32
+    pub offset: Vec2
+}
+
+pub fn LayerTransform.apply(lt: LayerTransform, world: Vec2) -> Vec2 {
+    Vec2 {
+        x: world.x * lt.scale + lt.offset.x
+        y: world.y * lt.scale + lt.offset.y
+    }
+}
+
+/// Immutable, sanitized canonical world<->viewport transform and its exact inverse.
+@derive(Copy, Eq, Show)
+pub struct ViewTransform {
+    pub viewport_width: f32
+    pub viewport_height: f32
+    pub center: Vec2
+    pub zoom: f32
+}
+
+pub fn ViewTransform.new(viewport: Viewport, center: Vec2, zoom: f32) -> ViewTransform {
+    ViewTransform {
+        viewport_width: sanitize_length(viewport.width)
+        viewport_height: sanitize_length(viewport.height)
+        center: Vec2 {
+            x: finite_or_f32(center.x, DEFAULT_CENTER.x)
+            y: finite_or_f32(center.y, DEFAULT_CENTER.y)
+        }
+        zoom: sanitize_zoom(zoom)
+    }
+}
+
+priv fn world_to_viewport_f64(vt: ViewTransform, wx: f64, wy: f64) -> (f64, f64) {
+    let zoom = vt.zoom.to_f64()
+    let cx = vt.center.x.to_f64()
+    let cy = vt.center.y.to_f64()
+    let sx = (wx - cx) * zoom + vt.viewport_width.to_f64() * 0.5
+    let sy = (wy - cy) * zoom + vt.viewport_height.to_f64() * 0.5
+    (sx, sy)
+}
+
+priv fn viewport_to_world_f64(vt: ViewTransform, sx: f64, sy: f64) -> (f64, f64) {
+    let zoom = vt.zoom.to_f64()
+    let cx = vt.center.x.to_f64()
+    let cy = vt.center.y.to_f64()
+    let wx = (sx - vt.viewport_width.to_f64() * 0.5) / zoom + cx
+    let wy = (sy - vt.viewport_height.to_f64() * 0.5) / zoom + cy
+    (wx, wy)
+}
+
+/// World point -> viewport-local point.
+pub fn ViewTransform.world_to_viewport(vt: ViewTransform, world: Vec2) -> Vec2 {
+    let wx = finite_or_f32(world.x, vt.center.x).to_f64()
+    let wy = finite_or_f32(world.y, vt.center.y).to_f64()
+    let (sx, sy) = world_to_viewport_f64(vt, wx, wy)
+    Vec2 { x: sx.to_f32(), y: sy.to_f32() }
+}
+
+/// Viewport-local point -> world point (exact inverse of `world_to_viewport`).
+pub fn ViewTransform.viewport_to_world(vt: ViewTransform, screen: Vec2) -> Vec2 {
+    let half_w = vt.viewport_width.to_f64() * 0.5
+    let half_h = vt.viewport_height.to_f64() * 0.5
+    let sx = if is_finite_f32(screen.x) { screen.x.to_f64() } else { half_w }
+    let sy = if is_finite_f32(screen.y) { screen.y.to_f64() } else { half_h }
+    let (wx, wy) = viewport_to_world_f64(vt, sx, sy)
+    Vec2 { x: wx.to_f32(), y: wy.to_f32() }
+}
+
+/// Convert a viewport-space delta to a world-space delta by inverse zoom.
+pub fn ViewTransform.viewport_delta_to_world_delta(vt: ViewTransform, delta: Vec2) -> Vec2 {
+    if !delta.is_finite() { return Vec2.zero() }
+    let zoom = vt.zoom.to_f64()
+    Vec2 {
+        x: (delta.x.to_f64() / zoom).to_f32()
+        y: (delta.y.to_f64() / zoom).to_f32()
+    }
+}
+
+/// Visible world rectangle expanded by `padding` viewport points on every side.
+pub fn ViewTransform.visible_world_rect(vt: ViewTransform, padding: f32) -> Rect {
+    let pad = if is_finite_f32(padding) && padding > 0.0 { padding.to_f64() } else { 0.0 }
+    let (left, top) = viewport_to_world_f64(vt, -pad, -pad)
+    let (right, bottom) = viewport_to_world_f64(
+        vt,
+        vt.viewport_width.to_f64() + pad,
+        vt.viewport_height.to_f64() + pad,
+    )
+    Rect {
+        x: left.to_f32()
+        y: top.to_f32()
+        width: (right - left).to_f32()
+        height: (bottom - top).to_f32()
+    }
+}
+
+/// Affine placement matching `world_to_viewport`.
+pub fn ViewTransform.layer_transform(vt: ViewTransform) -> LayerTransform {
+    let zoom = vt.zoom.to_f64()
+    let ox = vt.viewport_width.to_f64() * 0.5 - vt.center.x.to_f64() * zoom
+    let oy = vt.viewport_height.to_f64() * 0.5 - vt.center.y.to_f64() * zoom
+    LayerTransform {
+        scale: vt.zoom
+        offset: Vec2 { x: ox.to_f32(), y: oy.to_f32() }
+    }
+}

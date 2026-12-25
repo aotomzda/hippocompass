@@ -1,0 +1,468 @@
+/// Native `pkg/ui` view builder and input routing for the Hippocompass 2D workspace.
+///
+/// Renders `RootScene` nodes in pre-order (`Background`, `Grid`, `Element`), then the
+/// non-interactive ink overlay (`editor.ink`, chunked into `<= 256`-stroke `canvas_static`
+/// boxes per `ui.canvas.CTX_STROKES`), then the non-interactive selection outline
+/// (`editor.selection`), then the topmost hold-left menu overlay (`editor.menu`) only while open.
+namespace hippocompass
+
+pub const VIEWPORT_KEY: str = "editor.viewport"
+pub const INK_KEY: str = "editor.ink"
+pub const INK_COMPLETED_KEY: str = "editor.ink.completed"
+pub const INK_ACTIVE_KEY: str = "editor.ink.active"
+pub const SELECTION_KEY: str = "editor.selection"
+
+/// Messages emitted by the `pkg/ui` view into the host update loop.
+@derive(Copy, Eq, Show)
+pub enum HostMsg {
+    PointerDown { button: ui.Button, x: f32, y: f32, vw: f32, vh: f32 }
+    PointerMove { x: f32, y: f32, vw: f32, vh: f32 }
+    PointerUp { button: ui.Button, x: f32, y: f32, vw: f32, vh: f32 }
+    PointerCancel
+    Wheel { x: f32, y: f32, dx: f32, dy: f32, precise: bool, shift: bool, alt: bool, vw: f32, vh: f32 }
+    HoldTimer { token: u64 }
+    MenuItem { index: u8 }
+    MenuPadding
+    PollTick
+}
+
+priv fn theme_bg(dark: bool) -> ui.Color {
+    if dark { ui.Color.srgb(24u8, 26u8, 30u8, 1.0) } else { ui.Color.srgb(246u8, 247u8, 249u8, 1.0) }
+}
+
+priv fn theme_grid_minor(dark: bool) -> ui.Color {
+    if dark { ui.Color.srgb(38u8, 41u8, 48u8, 1.0) } else { ui.Color.srgb(228u8, 231u8, 236u8, 1.0) }
+}
+
+priv fn theme_grid_major(dark: bool) -> ui.Color {
+    if dark { ui.Color.srgb(56u8, 60u8, 70u8, 1.0) } else { ui.Color.srgb(198u8, 203u8, 212u8, 1.0) }
+}
+
+priv fn theme_selection(dark: bool) -> ui.Color {
+    if dark { ui.Color.srgb(96u8, 165u8, 250u8, 1.0) } else { ui.Color.srgb(37u8, 99u8, 235u8, 1.0) }
+}
+
+priv fn theme_menu_bg(dark: bool) -> ui.Color {
+    if dark { ui.Color.srgb(34u8, 37u8, 44u8, 1.0) } else { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) }
+}
+
+priv fn theme_menu_border(dark: bool) -> ui.Color {
+    if dark { ui.Color.srgb(68u8, 73u8, 86u8, 1.0) } else { ui.Color.srgb(208u8, 213u8, 222u8, 1.0) }
+}
+
+priv fn theme_menu_item_bg(dark: bool) -> ui.Color {
+    if dark { ui.Color.srgb(46u8, 50u8, 60u8, 1.0) } else { ui.Color.srgb(240u8, 242u8, 246u8, 1.0) }
+}
+
+priv fn theme_menu_item_hover(dark: bool) -> ui.Color {
+    if dark { ui.Color.srgb(62u8, 68u8, 82u8, 1.0) } else { ui.Color.srgb(226u8, 230u8, 238u8, 1.0) }
+}
+
+priv fn theme_text(dark: bool) -> ui.Color {
+    if dark { ui.Color.srgb(235u8, 238u8, 244u8, 1.0) } else { ui.Color.srgb(24u8, 28u8, 34u8, 1.0) }
+}
+
+/// One flat viewport-space ink stroke primitive ready to batch into `ui.canvas.Ctx`.
+@derive(Copy)
+priv enum CanvasPrim {
+    Line { a: ui.canvas.Pt, b: ui.canvas.Pt, style: ui.canvas.StrokeStyle }
+    Quad { p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.canvas.Pt, style: ui.canvas.StrokeStyle }
+}
+
+priv fn append_centerline_prims(
+    cl: SmoothedCenterline,
+    style: StrokeStyle,
+    vt: ViewTransform,
+    mut out: Vec<CanvasPrim>,
+) {
+    let width = style.width * vt.zoom
+    if !is_finite_f32(width) || width <= 0.0 { return }
+    let ink = style.effective_color()
+    let st = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+    let cur_vp = vt.world_to_viewport(cl.start)
+    let cur = ui.canvas.Pt.new(cur_vp.x, cur_vp.y)
+    for seg in cl.segments {
+        match seg {
+            .Line { to } => {
+                let next_vp = vt.world_to_viewport(to)
+                let next = ui.canvas.Pt.new(next_vp.x, next_vp.y)
+                out.push(.Line { a: cur, b: next, style: st })
+                cur = next
+            }
+            .Quad { control, to } => {
+                let ctrl_vp = vt.world_to_viewport(control)
+                let next_vp = vt.world_to_viewport(to)
+                let ctrl = ui.canvas.Pt.new(ctrl_vp.x, ctrl_vp.y)
+                let next = ui.canvas.Pt.new(next_vp.x, next_vp.y)
+                out.push(.Quad { p0: cur, ctrl, p1: next, style: st })
+                cur = next
+            }
+        }
+    }
+}
+
+/// Emit `prims` across stacked `canvas_static` boxes of at most `ui.canvas.CTX_STROKES` (256) each
+/// so zero grid lines or ink segments are ever dropped.
+priv fn emit_chunked_canvas(
+    mut v: ui.View<HostMsg>,
+    key_prefix: str,
+    size: ui.Size,
+    prims: [CanvasPrim],
+) {
+    let total = prims.len()
+    if total == 0u64 { return }
+    let chunk = ui.canvas.CTX_STROKES
+    let batch_idx: u64 = 0u64
+    let offset: u64 = 0u64
+    while offset < total {
+        let end = offset + chunk
+        if end > total { end = total }
+        let start = offset
+        let stop = end
+        if batch_idx == 0u64 {
+            v.canvas_static(key_prefix, size) { mut c =>
+                for i in start..stop {
+                    match prims[i] {
+                        .Line { a, b, style } => c.line(a, b, style)
+                        .Quad { p0, ctrl, p1, style } => c.quad_bezier(p0, ctrl, p1, style)
+                    }
+                }
+            }
+        } else {
+            v.canvas_static("$key_prefix.$batch_idx", size) { mut c =>
+                for i in start..stop {
+                    match prims[i] {
+                        .Line { a, b, style } => c.line(a, b, style)
+                        .Quad { p0, ctrl, p1, style } => c.quad_bezier(p0, ctrl, p1, style)
+                    }
+                }
+            }
+        }
+        offset = end
+        batch_idx += 1u64
+    }
+}
+
+priv fn draw_grid_geom(
+    mut v: ui.View<HostMsg>,
+    key: str,
+    geom: GridGeometry,
+    minor: ui.Color,
+    major: ui.Color,
+    vt: ViewTransform,
+    size: ui.Size,
+) {
+    let prims: Vec<CanvasPrim> = Vec.with_capacity(geom.line_count())
+    for line in geom.vertical {
+        let ink = if line.major { major } else { minor }
+        let st = ui.canvas.StrokeStyle { width: geom.line_width, ink }
+        prims.push(.Line {
+            a: ui.canvas.Pt.new(line.screen, 0.0)
+            b: ui.canvas.Pt.new(line.screen, vt.viewport_height)
+            style: st
+        })
+    }
+    for line in geom.horizontal {
+        let ink = if line.major { major } else { minor }
+        let st = ui.canvas.StrokeStyle { width: geom.line_width, ink }
+        prims.push(.Line {
+            a: ui.canvas.Pt.new(0.0, line.screen)
+            b: ui.canvas.Pt.new(vt.viewport_width, line.screen)
+            style: st
+        })
+    }
+    v.stack(key, ui.Box.fill()) { mut v =>
+        emit_chunked_canvas(mut v, "chunk", size, prims)
+    }
+}
+
+priv fn draw_grid_node(
+    mut v: ui.View<HostMsg>,
+    key: str,
+    grid_state: GridState,
+    s: HostState,
+    vt: ViewTransform,
+    size: ui.Size,
+) {
+    let minor = grid_state.minor_color ?? theme_grid_minor(s.system_dark)
+    let major = grid_state.major_color ?? theme_grid_major(s.system_dark)
+    match s.grid_cache.geometry_view() {
+        .Some(g) => draw_grid_geom(mut v, key, g, minor, major, vt, size)
+        .None => draw_grid_geom(mut v, key, grid_geometry(vt), minor, major, vt, size)
+    }
+}
+
+priv fn draw_element_node(
+    mut v: ui.View<HostMsg>,
+    key: str,
+    fill: Option<ui.Color>,
+    bounds: Option<Rect>,
+    lt: LayerTransform,
+) {
+    let .Some(b) = bounds else { return }
+    if !b.is_valid() || b.width <= 0.0 || b.height <= 0.0 { return }
+    let tl = lt.apply(Vec2.new(b.x, b.y))
+    let w = b.width * lt.scale
+    let h = b.height * lt.scale
+    let bg = fill ?? ui.Color.srgb(60u8, 66u8, 78u8, 0.35)
+    let st = v.style(ui.Style { bg: .Some(bg), radius: 4.0 })
+    let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+        v.rect("box", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
+    }
+}
+
+priv fn draw_ink_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransform, size: ui.Size) {
+    if !s.drawing.has_ink() { return }
+    let vis = vt.visible_world_rect(0.0)
+    let completed_prims: Vec<CanvasPrim> = []
+    for i in 0..s.ink_cache.entries.len() {
+        let entry = s.ink_cache.entries[i]
+        let .Some(b) = entry.bounds else { continue }
+        if !b.intersects(vis) { continue }
+        if entry.centerline is .Some(cl) {
+            append_centerline_prims(cl, entry.style, vt, mut completed_prims)
+        }
+    }
+    let active_prims: Vec<CanvasPrim> = []
+    if s.drawing.active is .Some(active_stroke) {
+        if smoothed_centerline(active_stroke.points, active_stroke.style.width) is .Some(cl) {
+            append_centerline_prims(cl, active_stroke.style, vt, mut active_prims)
+        }
+    }
+    v.stack(INK_KEY, ui.Box.fill()) { mut v =>
+        if !completed_prims.is_empty() {
+            v.stack(INK_COMPLETED_KEY, ui.Box.fill()) { mut v =>
+                emit_chunked_canvas(mut v, "chunk", size, completed_prims)
+            }
+        }
+        if !active_prims.is_empty() {
+            v.stack(INK_ACTIVE_KEY, ui.Box.fill()) { mut v =>
+                emit_chunked_canvas(mut v, "chunk", size, active_prims)
+            }
+        }
+    }
+}
+
+priv fn draw_selection_outline(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransform, size: ui.Size) {
+    let .Some(world_b) = selection_outline_bounds(s.root_scene, s.tools.session.selected_node) else {
+        return
+    }
+    let tl = vt.world_to_viewport(Vec2.new(world_b.x, world_b.y))
+    let w = world_b.width * vt.zoom
+    let h = world_b.height * vt.zoom
+    let accent = theme_selection(s.system_dark)
+    let st = ui.canvas.StrokeStyle { width: 2.0, ink: accent, caps: ui.CAP_ROUND }
+    let x0 = tl.x
+    let y0 = tl.y
+    let x1 = tl.x + w
+    let y1 = tl.y + h
+    v.canvas_static(SELECTION_KEY, size) { mut c =>
+        c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), st)
+        c.line(ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), st)
+        c.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), st)
+        c.line(ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0, y0), st)
+    }
+}
+
+priv fn draw_host_menu(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransform) {
+    let .Some(menu) = s.tools.menu else { return }
+    let lay = menu.screen_layout(vt)
+    let panel_st = v.style(ui.Style {
+        bg: .Some(theme_menu_bg(s.system_dark))
+        border: .Some(theme_menu_border(s.system_dark))
+        border_w: lay.border_width
+        radius: lay.radius
+        overlay: true
+        blocks_input: true
+    })
+    let item_st = v.style(ui.Style {
+        bg: .Some(theme_menu_item_bg(s.system_dark))
+        hover_bg: .Some(theme_menu_item_hover(s.system_dark))
+        color: .Some(theme_text(s.system_dark))
+        radius: lay.item_radius
+    })
+    let pos_pad = ui.Insets {
+        left: lay.rect.x
+        top: lay.rect.y
+        right: 0.0
+        bottom: 0.0
+        specified: true
+    }
+    let inner_pad = ui.Insets.all(lay.padding)
+    v.stack(MENU_KEY, ui.Box { w: .Fill, h: .Fill, pad: pos_pad }) { mut v =>
+        v.col(
+            "panel",
+            ui.Box {
+                w: .Fixed(lay.rect.width)
+                h: .Fixed(lay.rect.height)
+                gap: lay.gap
+                pad: inner_pad
+                style: panel_st
+            },
+        ) { mut v =>
+            v.button_box(
+                MENU_ITEM1_KEY,
+                MENU_ITEM1_LABEL,
+                .Fill,
+                .Fixed(lay.item1.height),
+                item_st,
+                .MenuItem { index: 1u8 },
+            )
+            v.button_box(
+                MENU_ITEM2_KEY,
+                MENU_ITEM2_LABEL,
+                .Fill,
+                .Fixed(lay.item2.height),
+                item_st,
+                .MenuItem { index: 2u8 },
+            )
+        }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Down { .. } => .Send(.MenuPadding)
+                .Up { .. } => .Take
+                _ => .Pass
+            }
+        }
+    }
+}
+
+/// Top-level `pkg/ui` view builder for Hippocompass.
+pub fn host_draw(s: HostState, mut v: ui.View<HostMsg>) {
+    let vt = s.view_transform()
+    let lt = vt.layer_transform()
+    let size = ui.Size { w: vt.viewport_width, h: vt.viewport_height }
+
+    v.stack(VIEWPORT_KEY, ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let rnodes = s.root_scene.render_nodes()
+        for rn in rnodes {
+            match rn.kind {
+                .Background { state } => {
+                    let bg_col = state.color ?? theme_bg(s.system_dark)
+                    let bg_st = v.style(ui.Style { bg: .Some(bg_col) })
+                    v.rect(rn.key, ui.Box { w: .Fill, h: .Fill, style: bg_st })
+                }
+                .Grid { state } => {
+                    draw_grid_node(mut v, rn.key, state, s, vt, size)
+                }
+                .Element { fill, bounds, .. } => {
+                    draw_element_node(mut v, rn.key, fill, bounds, lt)
+                }
+            }
+        }
+        draw_ink_overlay(mut v, s, vt, size)
+        draw_selection_outline(mut v, s, vt, size)
+        draw_host_menu(mut v, s, vt)
+    }
+    v.on_input { move ev =>
+        let vw = ev.rect.w
+        let vh = ev.rect.h
+        match ev.kind {
+            .Down { button, .. } => .Send(.PointerDown { button, x: ev.x, y: ev.y, vw, vh })
+            .Move => .Send(.PointerMove { x: ev.x, y: ev.y, vw, vh })
+            .Up { button } => .Send(.PointerUp { button, x: ev.x, y: ev.y, vw, vh })
+            .Cancel => .Send(.PointerCancel)
+            .Wheel { dx, dy, precise } => .Send(.Wheel {
+                x: ev.x
+                y: ev.y
+                dx
+                dy
+                precise
+                shift: ev.mods.shift
+                alt: ev.mods.opt
+                vw
+                vh
+            })
+            _ => .Pass
+        }
+    }
+}
+
+/// Core pure message handler (works both in headless `ui.Scene` tests and desktop `ui.app.run`).
+pub fn host_on(mut s: HostState, move msg: HostMsg, mut cmds: ui.Cmds<HostMsg>) {
+    match msg {
+        .PointerDown { button, x, y, vw, vh } => {
+            if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
+            let btn = BindingButton.from_ui(button)
+            if s.handle_pointer_down(btn, Vec2.new(x, y)) is .Some(token) {
+                cmds.after(std.time.millis(LONG_PRESS_DELAY_MS.to_i64()), .HoldTimer { token })
+            }
+        }
+        .PointerMove { x, y, vw, vh } => {
+            if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
+            let _ = s.handle_pointer_move(Vec2.new(x, y))
+        }
+        .PointerUp { button, x, y, vw, vh } => {
+            if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
+            let btn = BindingButton.from_ui(button)
+            let _ = s.handle_pointer_up(btn, Vec2.new(x, y), false)
+        }
+        .PointerCancel => {
+            if s.gesture is .Some(g) {
+                let _ = s.handle_pointer_up(g.button, g.last_screen, true)
+            }
+        }
+        .Wheel { x, y, dx, dy, precise, shift, alt, vw, vh } => {
+            if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
+            let _ = s.handle_wheel(WheelInput { x, y, dx, dy, precise, shift, alt })
+        }
+        .HoldTimer { token } => {
+            let _ = s.handle_hold_timer(token)
+        }
+        .MenuItem { index } => {
+            let _ = s.handle_menu_item(index)
+        }
+        .MenuPadding => {}
+        .PollTick => {}
+    }
+}
+
+/// Adapter matching `ui.Scene.input_with`'s `move cmds -> cmds` signature for headless tests.
+priv fn host_on_scene(mut s: HostState, move msg: HostMsg, move cmds: ui.Cmds<HostMsg>) -> ui.Cmds<HostMsg> {
+    host_on(mut s, move msg, mut cmds)
+    cmds
+}
+
+test "headless ui empty workspace invariant, wheel zoom, drag ink, selection, and menu" {
+    let state = HostState.new_in_memory(Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+    let sc = ui.Scene.open<HostMsg>(256, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+    let sh = ui.FakeShell {}
+    sc.prefer(.Instant)
+
+    // Initial render: empty workspace emits viewport + background + grid only (no ink/selection/menu).
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let vp_id = ui.Id.root().child(VIEWPORT_KEY)
+    assert sc.slab.shown.find(vp_id) is .Some(_)
+    assert sc.slab.shown.find(vp_id.child(BACKGROUND_NODE_KEY)) is .Some(_)
+    assert sc.slab.shown.find(vp_id.child(GRID_NODE_KEY)) is .Some(_)
+    assert sc.slab.shown.find(vp_id.child(INK_KEY)) is .None
+    assert sc.slab.shown.find(vp_id.child(SELECTION_KEY)) is .None
+    assert sc.slab.shown.find(vp_id.child(MENU_KEY)) is .None
+
+    // Wheel zooms camera through ui.Scene input routing.
+    sc.input_with(mut state, .Wheel { x: 480.0, y: 320.0, dy: 120.0 }, host_draw, host_on_scene)
+    assert state.camera.camera.zoom > 1.0
+
+    // Primary drag draws a stroke and mounts editor.ink + editor.ink.completed.
+    sc.input_with(mut state, .Down { x: 200.0, y: 200.0 }, host_draw, host_on_scene)
+    sc.input_with(mut state, .Move { x: 260.0, y: 230.0 }, host_draw, host_on_scene)
+    sc.input_with(mut state, .Up { x: 260.0, y: 230.0 }, host_draw, host_on_scene)
+    assert state.drawing.strokes.len() == 1u64
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    assert sc.slab.shown.find(vp_id.child(INK_KEY)) is .Some(_)
+    assert sc.slab.shown.find(vp_id.child(INK_KEY).child(INK_COMPLETED_KEY)) is .Some(_)
+
+    // Attach an Element and click it -> selection outline mounts.
+    let el = scene_attach(mut state.root_scene, state.root_scene.root, NodeSpec {
+        key: .Some("el.card")
+        bounds: .Some(Rect.new(-40.0, -40.0, 80.0, 80.0))
+        state: .Element { state: ElementState { label: "card" } }
+    })?
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    sc.input_with(mut state, .Down { x: 480.0, y: 320.0 }, host_draw, host_on_scene)
+    sc.input_with(mut state, .Up { x: 480.0, y: 320.0 }, host_draw, host_on_scene)
+    assert state.tools.session.selected_node == .Some(el)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    assert sc.slab.shown.find(vp_id.child(SELECTION_KEY)) is .Some(_)
+}

@@ -1,0 +1,91 @@
+/// Logical world record and the 2D world-space coordinate convention.
+///
+/// `WorldSpace` is only the coordinate convention: y-down, one world unit equals one logical
+/// point at zoom 1, fixed origin `(0.0, 0.0)`.
+/// `World` is an id-only runtime record referenced by `RootScene`; it owns no content or nodes.
+namespace hippocompass
+
+/// 2D point in world or viewport coordinates.
+@derive(Copy, Eq, Show)
+pub struct Vec2 {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+pub fn Vec2.new(x: f32, y: f32) -> Vec2 { Vec2 { x, y } }
+
+pub fn Vec2.zero() -> Vec2 { Vec2 { x: 0.0, y: 0.0 } }
+
+pub fn Vec2.is_finite(p: Vec2) -> bool {
+    is_finite_f32(p.x) && is_finite_f32(p.y)
+}
+
+/// Helper: whether an f32 is finite (neither NaN nor +/-Inf).
+pub fn is_finite_f32(v: f32) -> bool {
+    v == v && v - v == 0.0
+}
+
+/// Helper: whether an f64 is finite (neither NaN nor +/-Inf).
+pub fn is_finite_f64(v: f64) -> bool {
+    v == v && v - v == 0.0
+}
+
+pub fn finite_or_f32(v: f32, fallback: f32) -> f32 {
+    if is_finite_f32(v) { v } else { fallback }
+}
+
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn abs_f32(v: f32) -> f32 {
+    if v < 0.0 { -v } else { v }
+}
+
+/// World y increases downward, matching viewport-local screen y.
+pub const WORLD_Y_DOWN: bool = true
+/// One world unit is one logical point at zoom 1.
+pub const WORLD_POINTS_PER_UNIT: f32 = 1.0
+/// World origin `(0.0, 0.0)`.
+pub const WORLD_ORIGIN: Vec2 = Vec2 { x: 0.0, y: 0.0 }
+
+/// Stable identity of a host `World` record.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct WorldId {
+    pub raw: u64
+}
+
+pub const FIRST_WORLD_ID: WorldId = WorldId { raw: 1u64 }
+
+/// Host-owned id-only runtime record for the world referenced by `RootScene`.
+@derive(Copy, Eq, Show)
+pub struct World {
+    pub id: WorldId = FIRST_WORLD_ID
+}
+
+pub fn World.empty() -> World {
+    World { id: FIRST_WORLD_ID }
+}
+
+pub fn World.with_id(id: WorldId) -> World {
+    World { id }
+}
+
+test "world defaults and finite helpers" {
+    let w = World.empty()
+    assert w.id.raw == 1u64
+    assert WORLD_Y_DOWN
+    assert WORLD_POINTS_PER_UNIT == 1.0
+    assert Vec2.zero().is_finite()
+    let nan = 0.0f32 / 0.0f32
+    let inf = 1.0f32 / 0.0f32
+    assert !is_finite_f32(nan)
+    assert !is_finite_f32(inf)
+    assert !is_finite_f32(-inf)
+    assert finite_or_f32(nan, 3.0) == 3.0
+    assert finite_or_f32(2.5, 3.0) == 2.5
+}

@@ -1,0 +1,363 @@
+/// Unified host state coordinating viewport, camera, scene, tools, config/bindings,
+/// session-only freehand drawing, render caches, and input precedence.
+namespace hippocompass
+
+pub const DEFAULT_WINDOW_WIDTH: f32 = 960.0
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 640.0
+pub const WATCH_INTERVAL_MS: u64 = 200u64
+
+/// Active pointer gesture tracked across Down -> Move -> Up/Cancel.
+@derive(Copy, Eq, Show)
+pub struct PointerGesture {
+    pub button: BindingButton
+    pub start_screen: Vec2
+    pub last_screen: Vec2
+    pub moved_past_slop: bool = false
+    pub drew_distinct_sample: bool = false
+    pub draw_active: bool = false
+    pub pan_active: bool = false
+    pub hold_token: u64 = 0u64
+}
+
+/// Complete native host state for the 2D workspace.
+pub struct HostState {
+    pub paths: Paths
+    pub viewport: Viewport
+    pub camera: CameraController
+    pub world: World
+    pub root_scene: RootScene
+    pub tools: ToolLayer
+    pub config: ConfigStore
+    pub bindings: InputBindingsState
+    pub drawing: DrawingDocument
+    pub grid_cache: GridCache
+    pub ink_cache: InkWorldCache
+    pub system_dark: bool = true
+    pub logs: Vec<str> = []
+    pub gesture: Option<PointerGesture> = .None
+    priv next_hold_token: u64 = 1u64
+}
+
+/// Pure in-memory host state (no filesystem access; ideal for unit and headless UI tests).
+pub fn HostState.new_in_memory(viewport: Viewport) -> HostState {
+    let world = World.empty()
+    let root_scene = RootScene.new(world.id)
+    let state = HostState {
+        paths: Paths.for_root(".")
+        viewport
+        camera: CameraController.new(Camera.new(), .None)
+        world
+        root_scene
+        tools: ToolLayer.new()
+        config: ConfigStore {
+            path: "config.json"
+            value: std.json.Value.parse("{}") catch { std.json.Bad { .. } => std.json.Value.Null }
+        }
+        bindings: InputBindingsState.new()
+        drawing: DrawingDocument.new()
+        grid_cache: GridCache.new()
+        ink_cache: InkWorldCache.new()
+    }
+    state.sync_caches()
+    state
+}
+
+/// Load host state from `paths`, reading generic config + `input.bindings` and persisted camera pose.
+pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs { std.sys.Fs } {
+    let state = HostState.new_in_memory(viewport)
+    let logs: Vec<str> = []
+    let config = ConfigStore.load(paths.config, mut logs)
+    let bindings = InputBindingsState.new()
+    let _ = bindings.apply_config(config.value, mut logs)
+    let store = ViewStore.new(paths.state)
+    let camera = CameraController.from_store(.Some(move store), mut logs)
+    state.paths = move paths
+    state.camera = move camera
+    state.config = move config
+    state.bindings = move bindings
+    state.logs = move logs
+    state.sync_caches()
+    state
+}
+
+/// Current canonical `ViewTransform` over the runtime viewport and camera pose.
+pub fn HostState.view_transform(state: HostState) -> ViewTransform {
+    state.camera.view_transform(state.viewport)
+}
+
+/// Update the runtime viewport size (never persisted) and refresh caches when changed.
+pub fn HostState.set_viewport_size(mut state: HostState, width: f32, height: f32) -> bool {
+    if state.viewport.set_size(width, height) {
+        state.sync_caches()
+        true
+    } else {
+        false
+    }
+}
+
+/// Synchronize host-owned grid and ink caches with the current transform and drawing document.
+pub fn HostState.sync_caches(mut state: HostState) {
+    let vt = state.view_transform()
+    state.grid_cache.sync(vt)
+    let vis = vt.visible_world_rect(0.0)
+    state.ink_cache.sync_visible(state.drawing, vis)
+}
+
+/// Hit-test `RootScene` Elements at `world_point`; misses leave selection unchanged.
+pub fn HostState.select_at(mut state: HostState, world_point: Vec2) -> bool {
+    let .Some(hit) = hit_test_element(state.root_scene, world_point) else {
+        return false
+    }
+    state.tools.select_node(state.root_scene, .Some(hit))
+}
+
+/// Handle a mouse click at viewport-local `screen_point` using accepted `input.bindings`.
+pub fn HostState.handle_click(mut state: HostState, button: BindingButton, screen_point: Vec2) -> bool {
+    if !state.bindings.current.selects_on_click(button) { return false }
+    let world_point = state.view_transform().viewport_to_world(screen_point)
+    state.select_at(world_point)
+}
+
+/// Handle wheel input through the native default policy when `navigation` is active.
+pub fn HostState.handle_wheel(mut state: HostState, event: WheelInput) -> bool {
+    if !state.tools.is_active(NAVIGATION_TOOL) { return false }
+    state.camera.begin_continuous_input()
+    let changed = apply_wheel_default(mut state.camera, state.viewport, event)
+    state.camera.end_continuous_input()
+    if changed { state.sync_caches() }
+    changed
+}
+
+/// Handle magnify gesture when `navigation` is active.
+pub fn HostState.handle_magnify(mut state: HostState, anchor_screen: Vec2, delta: f32) -> bool {
+    if !state.tools.is_active(NAVIGATION_TOOL) { return false }
+    let .Some(factor) = magnify_zoom_factor(delta) else { return false }
+    state.camera.begin_continuous_input()
+    let changed = state.camera.zoom_at_screen(state.viewport, anchor_screen, factor)
+    state.camera.end_continuous_input()
+    if changed { state.sync_caches() }
+    changed
+}
+
+priv fn point_in_rect(p: Vec2, r: Rect) -> bool {
+    p.x >= r.x && p.x <= r.x + r.width && p.y >= r.y && p.y <= r.y + r.height
+}
+
+/// Handle pointer button down at viewport-local `screen_point`.
+/// Returns an optional hold-menu timer token when the caller should arm a `LONG_PRESS_DELAY_MS` timer.
+pub fn HostState.handle_pointer_down(mut state: HostState, button: BindingButton, screen_point: Vec2) -> Option<u64> {
+    // Passive outside primary press closes open menu without consuming the press.
+    if button is .Primary {
+        if state.tools.menu is .Some(menu) {
+            let lay = menu.screen_layout(state.view_transform())
+            if !point_in_rect(screen_point, lay.rect) {
+                let _ = state.tools.close_menu()
+            }
+        }
+    }
+
+    let vt = state.view_transform()
+    let world_point = vt.viewport_to_world(screen_point)
+    let draw_active = false
+    let pan_active = false
+
+    // Bound mouse drag drawing takes precedence over native middle-button pan fallback.
+    if state.bindings.current.draws_on_drag(button) {
+        let style = StrokeStyle.theme_default(state.system_dark)
+        if state.drawing.begin(world_point, style) {
+            draw_active = true
+            state.sync_caches()
+        }
+    } else if button is .Middle && state.tools.is_active(MIDDLE_PAN_TOOL) {
+        let start_center = state.camera.begin_drag()
+        state.tools.begin_pan_capture(start_center)
+        pan_active = true
+    }
+
+    let hold_token: u64 = 0u64
+    let arm_hold: Option<u64> = .None
+    if button is .Primary && state.tools.is_active(HOLD_MENU_TOOL) {
+        hold_token = state.next_hold_token
+        state.next_hold_token += 1u64
+        arm_hold = .Some(hold_token)
+    }
+
+    state.gesture = .Some(PointerGesture {
+        button
+        start_screen: screen_point
+        last_screen: screen_point
+        moved_past_slop: false
+        drew_distinct_sample: false
+        draw_active
+        pan_active
+        hold_token
+    })
+    arm_hold
+}
+
+/// Handle pointer move at viewport-local `screen_point`.
+pub fn HostState.handle_pointer_move(mut state: HostState, screen_point: Vec2) -> bool {
+    let .Some(g) = state.gesture else { return false }
+    let dx = screen_point.x - g.start_screen.x
+    let dy = screen_point.y - g.start_screen.y
+    let dist = std.f32.hypot(dx, dy)
+    let moved_past_slop = g.moved_past_slop || dist > LONG_PRESS_CLICK_SLOP
+    let drew_distinct = g.drew_distinct_sample
+    let changed = false
+
+    if g.draw_active {
+        let world_point = state.view_transform().viewport_to_world(screen_point)
+        if state.drawing.extend(world_point) {
+            drew_distinct = true
+            changed = true
+            state.sync_caches()
+        }
+    } else if g.pan_active {
+        if state.camera.drag_to(state.viewport, dx, dy) {
+            changed = true
+            state.sync_caches()
+        }
+    }
+
+    state.gesture = .Some(PointerGesture {
+        last_screen: screen_point
+        moved_past_slop
+        drew_distinct_sample: drew_distinct
+        ..g
+    })
+    changed
+}
+
+/// Handle pointer release or cancellation.
+pub fn HostState.handle_pointer_up(mut state: HostState, button: BindingButton, screen_point: Vec2, cancelled: bool) -> bool {
+    let .Some(g) = state.gesture else { return false }
+    if !cancelled && g.button != button { return false }
+    state.gesture = .None
+
+    let dx = screen_point.x - g.start_screen.x
+    let dy = screen_point.y - g.start_screen.y
+    let moved_past_slop = g.moved_past_slop || std.f32.hypot(dx, dy) > LONG_PRESS_CLICK_SLOP
+    let changed = false
+
+    if g.draw_active {
+        if cancelled {
+            if state.drawing.cancel() { changed = true }
+        } else {
+            let world_point = state.view_transform().viewport_to_world(screen_point)
+            let extended = state.drawing.extend(world_point)
+            if g.drew_distinct_sample || extended {
+                if state.drawing.finish() is .Some(_) { changed = true }
+            } else {
+                // Stationary press cancels active stroke so clicks stay click-only.
+                if state.drawing.cancel() { changed = true }
+            }
+        }
+        state.sync_caches()
+    } else if g.pan_active {
+        if state.tools.clear_capture() is .Some(cap) {
+            if state.camera.end_drag(state.viewport, cap.start_center, dx, dy, cancelled) {
+                changed = true
+                state.sync_caches()
+            }
+        }
+    }
+
+    // Unclaimed stationary click runs bound click selection.
+    if !cancelled && !moved_past_slop && !g.drew_distinct_sample {
+        if state.handle_click(g.button, screen_point) {
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Handle firing of a scheduled hold-left timer token.
+pub fn HostState.handle_hold_timer(mut state: HostState, token: u64) -> bool {
+    let .Some(g) = state.gesture else { return false }
+    if g.hold_token != token || g.hold_token == 0u64 { return false }
+    if g.moved_past_slop || g.drew_distinct_sample { return false }
+    if !state.tools.is_active(HOLD_MENU_TOOL) { return false }
+
+    // Cancel any stationary 1-point active stroke so holding does not leave ink behind.
+    if g.draw_active {
+        let _ = state.drawing.cancel()
+        state.sync_caches()
+    }
+    state.gesture = .None
+    let vt = state.view_transform()
+    let anchor_world = vt.viewport_to_world(g.last_screen)
+    state.tools.open_menu(anchor_world, vt)
+}
+
+/// Handle pressing one of the host placeholder menu items (`1` or `2`).
+pub fn HostState.handle_menu_item(mut state: HostState, index: u8) -> bool {
+    if state.tools.menu is .None { return false }
+    if index == 1u8 {
+        state.logs.push(MENU_ITEM1_ACTION.clone())
+    } else if index == 2u8 {
+        state.logs.push(MENU_ITEM2_ACTION.clone())
+    } else {
+        return false
+    }
+    state.tools.close_menu()
+}
+
+/// Scan `config.json` and re-apply `input.bindings` when valid JSON changes.
+pub fn HostState.poll_config(mut state: HostState) -> bool needs { std.sys.Fs } {
+    match state.config.scan(mut state.logs) {
+        .Valid { value } => state.bindings.apply_config(value, mut state.logs)
+        _ => false
+    }
+}
+
+/// Flush pending camera view state to disk.
+pub fn HostState.flush_camera(mut state: HostState, force: bool) needs { std.sys.Fs } {
+    state.camera.flush(force, mut state.logs)
+}
+
+test "host state click selection, draw precedence, middle pan, and hold menu" {
+    let state = HostState.new_in_memory(Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+    let el = scene_attach(mut state.root_scene, state.root_scene.root, NodeSpec {
+        key: .Some("el.box")
+        bounds: .Some(Rect.new(-50.0, -50.0, 100.0, 100.0))
+        state: .Element { state: ElementState { label: "box" } }
+    })?
+
+    // Stationary primary click selects element without leaving an ink stroke
+    let _ = state.handle_pointer_down(.Primary, Vec2.new(480.0, 320.0))
+    assert state.handle_pointer_up(.Primary, Vec2.new(480.0, 320.0), false)
+    assert state.tools.session.selected_node == .Some(el)
+    assert state.drawing.is_empty()
+
+    // Click on empty background leaves selection unchanged
+    let _ = state.handle_pointer_down(.Primary, Vec2.new(10.0, 10.0))
+    let _ = state.handle_pointer_up(.Primary, Vec2.new(10.0, 10.0), false)
+    assert state.tools.session.selected_node == .Some(el)
+
+    // Primary drag draws and commits one stroke
+    let _ = state.handle_pointer_down(.Primary, Vec2.new(100.0, 100.0))
+    assert state.handle_pointer_move(Vec2.new(130.0, 110.0))
+    assert state.handle_pointer_move(Vec2.new(160.0, 140.0))
+    assert state.handle_pointer_up(.Primary, Vec2.new(160.0, 140.0), false)
+    assert state.drawing.strokes.len() == 1u64
+    assert state.drawing.active is .None
+
+    // Middle drag pans camera natively (default middle.drag = none)
+    let _ = state.handle_pointer_down(.Middle, Vec2.new(200.0, 200.0))
+    assert state.handle_pointer_move(Vec2.new(240.0, 230.0))
+    assert state.camera.camera.center == Vec2.new(-40.0, -30.0)
+    let _ = state.handle_pointer_up(.Middle, Vec2.new(240.0, 230.0), false)
+    assert state.tools.session.capture is .None
+
+    // Hold-left timer opens host menu and cancels stationary 1-point stroke
+    let .Some(tok) = state.handle_pointer_down(.Primary, Vec2.new(300.0, 220.0)) else {
+        assert false
+        return
+    }
+    assert state.handle_hold_timer(tok)
+    assert state.tools.menu is .Some(_)
+    assert state.drawing.active is .None
+    assert state.handle_menu_item(1u8)
+    assert state.tools.menu is .None
+    assert state.logs.len() == 1u64 && state.logs[0u64] == MENU_ITEM1_ACTION
+}

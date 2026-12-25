@@ -1,0 +1,262 @@
+/// Host-owned input/tool layer above the scene/viewport (not a scene node).
+///
+/// Built-in native tools: `navigation`, `middle-pan`, `hold-menu` (all active by default).
+/// Owns `EditorSession` (`active_tool`, `selected_node`, `focused_node`, `capture`) and
+/// the world-anchored hold-left placeholder menu geometry (`190x84` pt at open zoom).
+namespace hippocompass
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ToolId {
+    pub raw: u64
+}
+
+pub const NAVIGATION_TOOL: ToolId = ToolId { raw: 1u64 }
+pub const MIDDLE_PAN_TOOL: ToolId = ToolId { raw: 2u64 }
+pub const HOLD_MENU_TOOL: ToolId = ToolId { raw: 3u64 }
+
+pub const NAVIGATION_TOOL_NAME: str = "navigation"
+pub const MIDDLE_PAN_TOOL_NAME: str = "middle-pan"
+pub const HOLD_MENU_TOOL_NAME: str = "hold-menu"
+
+pub const MENU_KEY: str = "editor.menu"
+pub const MENU_ITEM1_KEY: str = "editor.menu.item1"
+pub const MENU_ITEM2_KEY: str = "editor.menu.item2"
+
+pub const MENU_ITEM1_ACTION: str = "tool:menu:item1"
+pub const MENU_ITEM2_ACTION: str = "tool:menu:item2"
+pub const MENU_ITEM1_LABEL: str = "Placeholder item 1"
+pub const MENU_ITEM2_LABEL: str = "Placeholder item 2"
+pub const MENU_CONTAINER_LABEL: str = "Tool menu"
+
+pub const LONG_PRESS_DELAY_MS: u64 = 350u64
+pub const LONG_PRESS_CLICK_SLOP: f32 = 6.0
+
+pub const MENU_WIDTH_PT: f32 = 190.0
+pub const MENU_HEIGHT_PT: f32 = 84.0
+pub const MENU_PADDING_PT: f32 = 8.0
+pub const MENU_ITEM_GAP_PT: f32 = 6.0
+pub const MENU_ITEM_HEIGHT_PT: f32 = 31.0
+pub const MENU_MARGIN_PT: f32 = 8.0
+pub const MENU_OFFSET_PT: f32 = 12.0
+pub const MENU_RADIUS_PT: f32 = 8.0
+pub const MENU_ITEM_RADIUS_PT: f32 = 6.0
+pub const MENU_BORDER_PT: f32 = 1.0
+pub const MENU_TEXT_PT: f32 = 13.0
+
+@derive(Copy, Eq, Show)
+pub enum CaptureKind {
+    Pan
+}
+
+@derive(Copy, Eq, Show)
+pub struct InputCapture {
+    pub tool: ToolId
+    pub kind: CaptureKind
+    pub start_center: Vec2
+}
+
+/// Editor session state.
+@derive(Eq, Show)
+pub struct EditorSession {
+    pub active_tool: Option<ToolId> = .Some(NAVIGATION_TOOL)
+    pub selected_node: Option<NodeId> = .None
+    pub focused_node: Option<NodeId> = .None
+    pub capture: Option<InputCapture> = .None
+}
+
+/// Open placeholder menu state anchored in world space.
+@derive(Copy, Eq, Show)
+pub struct MenuState {
+    pub anchor_world: Vec2
+    pub rect: Rect
+    pub open_zoom: f32
+}
+
+/// Menu geometry mapped into viewport logical points for the current transform.
+@derive(Eq, Show)
+pub struct MenuScreenLayout {
+    pub rect: Rect
+    pub item1: Rect
+    pub item2: Rect
+    pub padding: f32
+    pub gap: f32
+    pub radius: f32
+    pub item_radius: f32
+    pub border_width: f32
+    pub text_size: f32
+}
+
+/// Compute the world-space menu rect at `anchor_world`: `190x84` pt at open zoom,
+/// `+12` pt offset, `8` pt margin clamp inside visible world (centered if larger).
+pub fn menu_world_rect(anchor_world: Vec2, vt: ViewTransform) -> Rect {
+    let zoom = vt.zoom
+    let w = MENU_WIDTH_PT / zoom
+    let h = MENU_HEIGHT_PT / zoom
+    let margin = MENU_MARGIN_PT / zoom
+    let offset = MENU_OFFSET_PT / zoom
+    let visible = vt.visible_world_rect(0.0)
+
+    let left = anchor_world.x + offset
+    let min_left = visible.x + margin
+    let max_left = visible.x + visible.width - margin - w
+    if min_left > max_left {
+        left = visible.x + (visible.width - w) * 0.5
+    } else {
+        left = clamp_f32(left, min_left, max_left)
+    }
+
+    let top = anchor_world.y + offset
+    let min_top = visible.y + margin
+    let max_top = visible.y + visible.height - margin - h
+    if min_top > max_top {
+        top = visible.y + (visible.height - h) * 0.5
+    } else {
+        top = clamp_f32(top, min_top, max_top)
+    }
+
+    Rect.new(left, top, w, h)
+}
+
+/// Project `MenuState` into screen points through the current `ViewTransform`.
+pub fn MenuState.screen_layout(menu: MenuState, vt: ViewTransform) -> MenuScreenLayout {
+    let scale = vt.zoom / menu.open_zoom
+    let tl = vt.world_to_viewport(Vec2.new(menu.rect.x, menu.rect.y))
+    let w = menu.rect.width * vt.zoom
+    let h = menu.rect.height * vt.zoom
+    let padding = MENU_PADDING_PT * scale
+    let gap = MENU_ITEM_GAP_PT * scale
+    let item_h = MENU_ITEM_HEIGHT_PT * scale
+    let inner_w = if w > 2.0 * padding { w - 2.0 * padding } else { 0.0 }
+    let item1 = Rect.new(tl.x + padding, tl.y + padding, inner_w, item_h)
+    let item2 = Rect.new(tl.x + padding, tl.y + padding + item_h + gap, inner_w, item_h)
+    MenuScreenLayout {
+        rect: Rect.new(tl.x, tl.y, w, h)
+        item1
+        item2
+        padding
+        gap
+        radius: MENU_RADIUS_PT * scale
+        item_radius: MENU_ITEM_RADIUS_PT * scale
+        border_width: MENU_BORDER_PT * scale
+        text_size: MENU_TEXT_PT * scale
+    }
+}
+
+/// Host tool controller above the scene.
+pub struct ToolLayer {
+    pub navigation_active: bool = true
+    pub middle_pan_active: bool = true
+    pub hold_menu_active: bool = true
+    pub session: EditorSession = EditorSession {}
+    pub menu: Option<MenuState> = .None
+    pub revision: u64 = 0u64
+}
+
+pub fn ToolLayer.new() -> ToolLayer { ToolLayer {} }
+
+pub fn ToolLayer.is_active(tools: ToolLayer, id: ToolId) -> bool {
+    if id == NAVIGATION_TOOL {
+        tools.navigation_active
+    } else if id == MIDDLE_PAN_TOOL {
+        tools.middle_pan_active
+    } else if id == HOLD_MENU_TOOL {
+        tools.hold_menu_active
+    } else {
+        false
+    }
+}
+
+pub fn ToolLayer.set_active(mut tools: ToolLayer, id: ToolId, active: bool) -> bool {
+    let changed = if id == NAVIGATION_TOOL {
+        let diff = tools.navigation_active != active
+        tools.navigation_active = active
+        diff
+    } else if id == MIDDLE_PAN_TOOL {
+        let diff = tools.middle_pan_active != active
+        tools.middle_pan_active = active
+        diff
+    } else if id == HOLD_MENU_TOOL {
+        let diff = tools.hold_menu_active != active
+        tools.hold_menu_active = active
+        diff
+    } else {
+        false
+    }
+    if changed { tools.revision += 1u64 }
+    changed
+}
+
+/// Update `session.selected_node`, validating `id` exists in `scene` when `.Some`.
+pub fn ToolLayer.select_node(mut tools: ToolLayer, scene: RootScene, id: Option<NodeId>) -> bool {
+    if id is .Some(nid) && !scene.contains(nid) { return false }
+    if tools.session.selected_node == id { return false }
+    tools.session.selected_node = id
+    tools.revision += 1u64
+    true
+}
+
+/// Update `session.focused_node`, validating `id` exists in `scene` when `.Some`.
+pub fn ToolLayer.focus_node(mut tools: ToolLayer, scene: RootScene, id: Option<NodeId>) -> bool {
+    if id is .Some(nid) && !scene.contains(nid) { return false }
+    if tools.session.focused_node == id { return false }
+    tools.session.focused_node = id
+    tools.revision += 1u64
+    true
+}
+
+pub fn ToolLayer.begin_pan_capture(mut tools: ToolLayer, start_center: Vec2) {
+    tools.session.capture = .Some(InputCapture {
+        tool: MIDDLE_PAN_TOOL
+        kind: .Pan
+        start_center
+    })
+    tools.revision += 1u64
+}
+
+pub fn ToolLayer.clear_capture(mut tools: ToolLayer) -> Option<InputCapture> {
+    let prev = tools.session.capture
+    if prev is .Some(_) {
+        tools.session.capture = .None
+        tools.revision += 1u64
+    }
+    prev
+}
+
+/// Open or reposition the host hold-left menu at `anchor_world`.
+pub fn ToolLayer.open_menu(mut tools: ToolLayer, anchor_world: Vec2, vt: ViewTransform) -> bool {
+    if !tools.hold_menu_active || !anchor_world.is_finite() { return false }
+    let rect = menu_world_rect(anchor_world, vt)
+    tools.menu = .Some(MenuState { anchor_world, rect, open_zoom: vt.zoom })
+    tools.revision += 1u64
+    true
+}
+
+pub fn ToolLayer.close_menu(mut tools: ToolLayer) -> bool {
+    if tools.menu is .Some(_) {
+        tools.menu = .None
+        tools.revision += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+test "tool layer menu world placement, clamping, and screen scaling" {
+    let vp = Viewport.new(960.0, 640.0)
+    let vt = ViewTransform.new(vp, Vec2.zero(), 1.0)
+    let tools = ToolLayer.new()
+    assert tools.open_menu(Vec2.new(0.0, 0.0), vt)
+    let .Some(menu) = tools.menu else { assert false; return }
+    assert menu.rect.width == MENU_WIDTH_PT
+    assert menu.rect.height == MENU_HEIGHT_PT
+    assert menu.rect.x == MENU_OFFSET_PT
+    assert menu.rect.y == MENU_OFFSET_PT
+
+    // Zooming to 2x scales menu screen layout by 2x
+    let vt2 = ViewTransform.new(vp, Vec2.zero(), 2.0)
+    let lay = menu.screen_layout(vt2)
+    assert abs_f32(lay.rect.width - MENU_WIDTH_PT * 2.0) < 0.01
+    assert abs_f32(lay.rect.height - MENU_HEIGHT_PT * 2.0) < 0.01
+    assert tools.close_menu()
+    assert tools.menu is .None
+}

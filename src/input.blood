@@ -1,0 +1,86 @@
+/// Native default wheel policy, symmetric exponential zoom factor, and magnify math.
+namespace hippocompass
+
+/// Wheel points per unit in the exponent of the default wheel zoom factor.
+pub const WHEEL_ZOOM_POINTS_PER_UNIT: f32 = 200.0
+/// Smallest multiplier accepted from a wheel delta.
+pub const WHEEL_ZOOM_FACTOR_MIN: f32 = 0.05
+/// Largest multiplier accepted from a wheel delta.
+pub const WHEEL_ZOOM_FACTOR_MAX: f32 = 20.0
+
+/// Normalized wheel event passed into the host input pipeline.
+@derive(Copy, Eq, Show)
+pub struct WheelInput {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+    pub precise: bool = false
+    pub touch: bool = false
+    pub shift: bool = false
+    pub alt: bool = false
+    pub cancelled: bool = false
+    pub ended: bool = false
+}
+
+/// Convert a vertical wheel delta into a symmetric reciprocal zoom multiplier:
+/// `exp(dy / 200).clamp(0.05, 20)`.
+pub fn wheel_zoom_factor(dy: f32) -> f32 {
+    if !is_finite_f32(dy) { return 1.0 }
+    let exponent = dy.to_f64() / WHEEL_ZOOM_POINTS_PER_UNIT.to_f64()
+    clamp_f64(
+        std.f64.exp(exponent),
+        WHEEL_ZOOM_FACTOR_MIN.to_f64(),
+        WHEEL_ZOOM_FACTOR_MAX.to_f64(),
+    ).to_f32()
+}
+
+/// Apply the authoritative native default workspace wheel policy to `event`.
+/// Touch/precise input, Shift/Alt modifiers, and horizontal-dominant deltas pan;
+/// other wheel input zooms at the cursor.
+pub fn apply_wheel_default(mut ctrl: CameraController, viewport: Viewport, event: WheelInput) -> bool {
+    if event.cancelled { return false }
+    let dx = finite_or_f32(event.dx, 0.0)
+    let dy = finite_or_f32(event.dy, 0.0)
+    if dx == 0.0 && dy == 0.0 { return false }
+    let pan = event.touch || event.precise || event.shift || event.alt || abs_f32(dx) > abs_f32(dy)
+    if pan {
+        ctrl.pan_by_screen_delta(viewport, dx, dy)
+    } else {
+        let factor = wheel_zoom_factor(dy)
+        if factor == 1.0 { return false }
+        let anchor = Vec2 {
+            x: finite_or_f32(event.x, viewport.width * 0.5)
+            y: finite_or_f32(event.y, viewport.height * 0.5)
+        }
+        ctrl.zoom_at_screen(viewport, anchor, factor)
+    }
+}
+
+/// Convert a magnify gesture delta into a positive zoom multiplier `1 + delta`.
+pub fn magnify_zoom_factor(delta: f32) -> Option<f32> {
+    if !is_finite_f32(delta) { return .None }
+    let factor = 1.0 + delta
+    if is_finite_f32(factor) && factor > 0.0 { .Some(factor) } else { .None }
+}
+
+test "wheel zoom factor is symmetric and reciprocal" {
+    let up = wheel_zoom_factor(120.0)
+    let down = wheel_zoom_factor(-120.0)
+    assert up > 1.0
+    assert down < 1.0
+    assert abs_f32(up * down - 1.0) < 0.0001
+    assert wheel_zoom_factor(0.0) == 1.0
+}
+
+test "apply wheel default pans on shift/precise and zooms on discrete vertical" {
+    let vp = Viewport.new(960.0, 640.0)
+    let ctrl = CameraController.new(Camera.new(), .None)
+    assert apply_wheel_default(mut ctrl, vp, WheelInput { x: 480.0, y: 320.0, dy: 120.0 })
+    assert ctrl.camera.zoom > 1.0
+    let z = ctrl.camera.zoom
+    assert apply_wheel_default(mut ctrl, vp, WheelInput { x: 480.0, y: 320.0, dx: 20.0, dy: 10.0, shift: true })
+    assert ctrl.camera.zoom == z
+    assert ctrl.camera.center.x < 0.0
+    assert !apply_wheel_default(mut ctrl, vp, WheelInput { dy: 120.0, cancelled: true })
+}

@@ -1,0 +1,105 @@
+/// Host-local generic JSON configuration store and live file scanner.
+///
+/// The host does not interpret config keys except the reserved `input.bindings` namespace
+/// (`bindings.blood`). Missing or invalid files fall back to `{}` (and keep the last good
+/// snapshot on later bad edits), logging each distinct bad file text once.
+namespace hippocompass
+
+/// Result of one config file scan.
+@derive(Eq)
+pub enum ConfigChange {
+    Unchanged
+    Valid { value: std.json.Value }
+    Invalid
+}
+
+/// Generic JSON config store with last-attempted text tracking.
+pub struct ConfigStore {
+    pub path: str
+    pub value: std.json.Value
+    priv last_text: Option<str> = .None
+}
+
+priv fn empty_json_object() -> std.json.Value {
+    std.json.Value.parse("{}") catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+/// Load `path` tolerantly at startup. Missing or invalid content logs a warning and
+/// falls back to `{}`.
+pub fn ConfigStore.load(path: str, mut logs: Vec<str>) -> ConfigStore needs { std.sys.Fs } {
+    let store = ConfigStore {
+        path: path.clone()
+        value: empty_json_object()
+        last_text: .None
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => {
+            logs.push("hippocompass: config missing or unreadable at $path; using empty config")
+            return store
+        }
+        std.Malformed { .. } => {
+            logs.push("hippocompass: invalid UTF-8 config at $path; using empty config")
+            return store
+        }
+    }
+    store.last_text = .Some(text.clone())
+    let parsed = std.json.Value.parse(text) catch {
+        err => {
+            logs.push("hippocompass: invalid config at $path: ${err.format()}; using empty config")
+            return store
+        }
+    }
+    store.value = move parsed
+    store
+}
+
+/// Scan the config file on disk. Returns `.Valid` only when a new valid JSON document loaded.
+/// Invalid/unreadable snapshots log once per distinct text and keep the previous good snapshot.
+pub fn ConfigStore.scan(mut store: ConfigStore, mut logs: Vec<str>) -> ConfigChange needs { std.sys.Fs } {
+    let attempted: Option<str> = try { .Some(std.sys.Fs.read_text(store.path)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    if store.last_text == attempted {
+        return .Unchanged
+    }
+    store.last_text = attempted.clone()
+    let .Some(text) = attempted else {
+        logs.push("hippocompass: config unreadable at ${store.path}; keeping previous config")
+        return .Invalid
+    }
+    let parsed = std.json.Value.parse(text) catch {
+        err => {
+            logs.push("hippocompass: invalid config at ${store.path}: ${err.format()}")
+            return .Invalid
+        }
+    }
+    store.value = parsed.clone()
+    .Valid { value: move parsed }
+}
+
+test "config store tolerant load and live reload" {
+    provide { std.sys.MemFs } {
+        let logs: Vec<str> = []
+        let store = ConfigStore.load("config.json", mut logs)
+        assert store.value.is_object()
+        assert logs.len() == 1u64
+
+        std.sys.write_text("config.json", "{\"a\":1}")?
+        let c1 = store.scan(mut logs)
+        assert c1 is .Valid { .. }
+        assert store.value.get_view("a") is .Some(_)
+
+        // Unchanged scan does nothing
+        assert store.scan(mut logs) is .Unchanged
+
+        // Invalid edit keeps previous value and logs once
+        std.sys.write_text("config.json", "{bad json")?
+        let before_logs = logs.len()
+        assert store.scan(mut logs) is .Invalid
+        assert logs.len() == before_logs + 1u64
+        assert store.value.get_view("a") is .Some(_)
+        assert store.scan(mut logs) is .Unchanged
+        assert logs.len() == before_logs + 1u64
+    }
+}

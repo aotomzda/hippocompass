@@ -1,0 +1,191 @@
+/// Host-native adaptive world-aligned grid geometry for the infinite 2D canvas.
+///
+/// Grid lines sit at multiples of `BASE_WORLD_STEP * 2^k` so on-screen spacing stays within
+/// `[MIN_SCREEN_SPACING, MAX_SCREEN_SPACING]`. Every `MAJOR_LINE_EVERY`th line (including the
+/// world axes) is major. Line coordinates derive exclusively from `ViewTransform`.
+namespace hippocompass
+
+pub const BASE_WORLD_STEP: f32 = 16.0
+pub const MIN_SCREEN_SPACING: f32 = 24.0
+pub const MAX_SCREEN_SPACING: f32 = 96.0
+pub const MAJOR_LINE_EVERY: i64 = 4i64
+pub const GRID_LINE_WIDTH: f32 = 1.0
+pub const MAX_LINES_PER_AXIS: u64 = 512u64
+
+/// One world-aligned grid line projected into viewport-local screen space.
+@derive(Copy, Eq, Show)
+pub struct GridLine {
+    pub world: f32
+    pub screen: f32
+    pub major: bool
+}
+
+/// Complete grid geometry for one canonical `ViewTransform`.
+@derive(Eq)
+pub struct GridGeometry {
+    pub world_step: f32
+    pub screen_spacing: f32
+    pub line_width: f32
+    pub vertical: Vec<GridLine>
+    pub horizontal: Vec<GridLine>
+}
+
+pub fn GridGeometry.line_count(g: GridGeometry) -> u64 {
+    g.vertical.len() + g.horizontal.len()
+}
+
+/// Adaptive world step for `zoom`, choosing `BASE_WORLD_STEP * 2^k` so `step * zoom`
+/// stays in `[MIN_SCREEN_SPACING, MAX_SCREEN_SPACING]`.
+pub fn grid_world_step(zoom: f32) -> f32 {
+    let z = sanitize_zoom(zoom)
+    let step = BASE_WORLD_STEP
+    let guard: u32 = 0u32
+    while step * z < MIN_SCREEN_SPACING && guard < 64u32 {
+        step *= 2.0
+        guard += 1u32
+    }
+    while step * 0.5 * z >= MIN_SCREEN_SPACING && guard < 128u32 {
+        step *= 0.5
+        guard += 1u32
+    }
+    while step * z > MAX_SCREEN_SPACING && guard < 256u32 {
+        step *= 0.5
+        guard += 1u32
+    }
+    step
+}
+
+priv fn collect_grid_axis(
+    vt: ViewTransform,
+    world_min: f64,
+    world_max: f64,
+    step: f64,
+    vertical: bool,
+    mut out: Vec<GridLine>,
+) {
+    let first = std.f64.ceil(world_min / step)
+    let last = std.f64.floor(world_max / step)
+    if !is_finite_f64(first) || !is_finite_f64(last) || last < first { return }
+    let raw_count = clamp_f64(last - first + 1.0, 0.0, MAX_LINES_PER_AXIS.to_f64())
+    let count = raw_count.to_u64()
+    for i in 0..count {
+        let k = first + i.to_f64()
+        let world_f32 = (k * step).to_f32()
+        if !is_finite_f32(world_f32) { continue }
+        let screen = if vertical {
+            vt.world_to_viewport(Vec2.new(world_f32, 0.0)).x
+        } else {
+            vt.world_to_viewport(Vec2.new(0.0, world_f32)).y
+        }
+        if !is_finite_f32(screen) { continue }
+        let major = std.f64.rem_euclid(k, MAJOR_LINE_EVERY.to_f64()) == 0.0
+        out.push(GridLine { world: world_f32, screen, major })
+    }
+}
+
+/// Compute world-aligned grid lines for `vt`, clipped to the visible world rect.
+pub fn grid_geometry(vt: ViewTransform) -> GridGeometry {
+    let step = grid_world_step(vt.zoom)
+    let vertical: Vec<GridLine> = []
+    let horizontal: Vec<GridLine> = []
+    if vt.viewport_width > 0.0 && vt.viewport_height > 0.0 {
+        let visible = vt.visible_world_rect(0.0)
+        let step_f64 = step.to_f64()
+        collect_grid_axis(
+            vt,
+            visible.x.to_f64(),
+            visible.x.to_f64() + visible.width.to_f64(),
+            step_f64,
+            true,
+            mut vertical,
+        )
+        collect_grid_axis(
+            vt,
+            visible.y.to_f64(),
+            visible.y.to_f64() + visible.height.to_f64(),
+            step_f64,
+            false,
+            mut horizontal,
+        )
+    }
+    GridGeometry {
+        world_step: step
+        screen_spacing: step * vt.zoom
+        line_width: GRID_LINE_WIDTH
+        vertical: move vertical
+        horizontal: move horizontal
+    }
+}
+
+@derive(Copy, Eq)
+priv struct GridCacheKey {
+    viewport_width: f32
+    viewport_height: f32
+    center: Vec2
+    zoom: f32
+}
+
+/// Single-entry cache of computed `GridGeometry` keyed by exact `ViewTransform`.
+pub struct GridCache {
+    priv key: Option<GridCacheKey> = .None
+    priv cached: Option<GridGeometry> = .None
+    pub rebuilds: u64 = 0u64
+}
+
+pub fn GridCache.new() -> GridCache { GridCache {} }
+
+/// Ensure cached geometry matches `vt`, rebuilding only when the transform changed.
+pub fn GridCache.sync(mut cache: GridCache, vt: ViewTransform) {
+    let next_key = GridCacheKey {
+        viewport_width: vt.viewport_width
+        viewport_height: vt.viewport_height
+        center: vt.center
+        zoom: vt.zoom
+    }
+    if cache.key == .Some(next_key) && cache.cached is .Some(_) {
+        return
+    }
+    let geom = grid_geometry(vt)
+    cache.key = .Some(next_key)
+    cache.cached = .Some(move geom)
+    cache.rebuilds += 1u64
+}
+
+/// Borrow the currently cached grid geometry (if `sync` has been called).
+pub fn GridCache.geometry_view(cache: GridCache) -> Option<view GridGeometry> {
+    match cache.cached {
+        .Some(g) => .Some(g)
+        .None => .None
+    }
+}
+
+test "grid adaptive step, axes, and cache reuse" {
+    let vp = Viewport.new(960.0, 640.0)
+    let vt = ViewTransform.new(vp, Vec2.zero(), 1.0)
+    let step = grid_world_step(1.0)
+    assert step == 32.0
+    assert step * 1.0 >= MIN_SCREEN_SPACING && step * 1.0 <= MAX_SCREEN_SPACING
+
+    let cache = GridCache.new()
+    cache.sync(vt)
+    assert cache.rebuilds == 1u64
+    cache.sync(vt)
+    assert cache.rebuilds == 1u64
+
+    let .Some(g) = cache.geometry_view() else { assert false; return }
+    assert g.vertical.len() > 0u64
+    assert g.horizontal.len() > 0u64
+    assert g.vertical.len() <= MAX_LINES_PER_AXIS
+    assert g.horizontal.len() <= MAX_LINES_PER_AXIS
+
+    // Origin (0, 0) must be a major line
+    let saw_origin_x = false
+    for line in g.vertical {
+        if line.world == 0.0 && line.major { saw_origin_x = true }
+    }
+    assert saw_origin_x
+
+    // Changing zoom invalidates cache
+    cache.sync(ViewTransform.new(vp, Vec2.zero(), 2.0))
+    assert cache.rebuilds == 2u64
+}

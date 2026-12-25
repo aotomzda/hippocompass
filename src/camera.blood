@@ -1,0 +1,421 @@
+/// Native, host-owned camera service/controller for the infinite 2D canvas.
+///
+/// `Camera` is low-level pose only: world center and zoom (clamped to `0.1..=8.0`).
+/// `CameraController` implements editor policy commands (pan, zoom-at-cursor, fit, focus, reset),
+/// incremental middle-button drag panning, and atomic JSON persistence (`ViewState` / `ViewStore`).
+namespace hippocompass
+
+pub const MIN_ZOOM: f32 = 0.1
+pub const MAX_ZOOM: f32 = 8.0
+pub const DEFAULT_ZOOM: f32 = 1.0
+pub const DEFAULT_CENTER: Vec2 = Vec2 { x: 0.0, y: 0.0 }
+pub const VIEW_STATE_SCHEMA_VERSION: u64 = 1u64
+
+/// Clamp zoom to `[MIN_ZOOM, MAX_ZOOM]`; non-finite values fall back to `DEFAULT_ZOOM`.
+pub fn sanitize_zoom(zoom: f32) -> f32 {
+    if is_finite_f32(zoom) {
+        clamp_f32(zoom, MIN_ZOOM, MAX_ZOOM)
+    } else {
+        DEFAULT_ZOOM
+    }
+}
+
+/// Persisted camera view state (center + zoom + schema version; never viewport size).
+@derive(Copy, Eq, Show)
+pub struct ViewState {
+    pub schema_version: u64 = VIEW_STATE_SCHEMA_VERSION
+    pub center: Vec2 = DEFAULT_CENTER
+    pub zoom: f32 = DEFAULT_ZOOM
+}
+
+/// Error decoding a `ViewState` JSON document.
+@derive(Eq, Show)
+pub struct ViewStateDecodeError {
+    pub message: str
+}
+
+/// Encode `ViewState` as pretty JSON `{"schema_version":1,"center":[x,y],"zoom":z}\n`.
+pub fn ViewState.encode(state: ViewState) -> str {
+    let cx = finite_or_f32(state.center.x, DEFAULT_CENTER.x)
+    let cy = finite_or_f32(state.center.y, DEFAULT_CENTER.y)
+    let z = sanitize_zoom(state.zoom)
+    let raw = "{\"schema_version\":${state.schema_version},\"center\":[$cx,$cy],\"zoom\":$z}"
+    let pretty = std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+    let out = pretty
+    out.push("\n")
+    out
+}
+
+/// Decode `ViewState` from JSON text, rejecting wrong schema versions, wrong types,
+/// non-finite values, or non-positive zoom. Finite out-of-range zoom is clamped.
+pub fn ViewState.decode(text: str) -> ViewState fails { ViewStateDecodeError } {
+    let root = std.json.Value.parse(text) catch {
+        e => fail ViewStateDecodeError { message: "invalid JSON: ${e.format()}" }
+    }
+    if !root.is_object() {
+        fail ViewStateDecodeError { message: "view state must be a JSON object" }
+    }
+    let version = match root.get_view("schema_version") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n
+            .None => fail ViewStateDecodeError { message: "missing numeric schema_version" }
+        }
+        .None => fail ViewStateDecodeError { message: "missing numeric schema_version" }
+    }
+    if version != VIEW_STATE_SCHEMA_VERSION {
+        fail ViewStateDecodeError { message: "unsupported view state schema version $version" }
+    }
+    let .Some(center_val) = root.get_view("center") else {
+        fail ViewStateDecodeError { message: "missing center [x, y]" }
+    }
+    if !center_val.is_array() || center_val.len() != 2u64 {
+        fail ViewStateDecodeError { message: "center must contain exactly two numbers" }
+    }
+    let cx = match center_val.at_view(0u64) {
+        .Some(v) => match v.as_f64() {
+            .Some(n) => n.to_f32()
+            .None => fail ViewStateDecodeError { message: "center[0] must be a number" }
+        }
+        .None => fail ViewStateDecodeError { message: "center[0] must be a number" }
+    }
+    let cy = match center_val.at_view(1u64) {
+        .Some(v) => match v.as_f64() {
+            .Some(n) => n.to_f32()
+            .None => fail ViewStateDecodeError { message: "center[1] must be a number" }
+        }
+        .None => fail ViewStateDecodeError { message: "center[1] must be a number" }
+    }
+    let zoom = match root.get_view("zoom") {
+        .Some(v) => match v.as_f64() {
+            .Some(n) => n.to_f32()
+            .None => fail ViewStateDecodeError { message: "missing numeric zoom" }
+        }
+        .None => fail ViewStateDecodeError { message: "missing numeric zoom" }
+    }
+    if !is_finite_f32(cx) || !is_finite_f32(cy) || !is_finite_f32(zoom) || zoom <= 0.0 {
+        fail ViewStateDecodeError {
+            message: "view state values must be finite with a positive zoom"
+        }
+    }
+    ViewState {
+        schema_version: VIEW_STATE_SCHEMA_VERSION
+        center: Vec2 { x: cx, y: cy }
+        zoom: sanitize_zoom(zoom)
+    }
+}
+
+/// Plain-file persistence for `ViewState` using atomic writes.
+@derive(Eq, Show)
+pub struct ViewStore {
+    pub path: str
+}
+
+pub fn ViewStore.new(path: str) -> ViewStore {
+    ViewStore { path: path.clone() }
+}
+
+/// Load saved `ViewState`, falling back to defaults on missing, unreadable, or invalid files.
+pub fn ViewStore.load(store: ViewStore, mut logs: Vec<str>) -> ViewState needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(store.path) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is std.sys.IoKind.NotFound) {
+                logs.push("hippocompass: could not read view state at ${store.path}")
+            }
+            return ViewState {}
+        }
+        std.Malformed { .. } => {
+            logs.push("hippocompass: invalid UTF-8 view state at ${store.path}")
+            return ViewState {}
+        }
+    }
+    ViewState.decode(raw) catch {
+        err => {
+            logs.push("hippocompass: ignoring invalid view state at ${store.path}: ${err.message}")
+            ViewState {}
+        }
+    }
+}
+
+/// Save `state` atomically, creating parent directories if needed.
+pub fn ViewStore.save(store: ViewStore, state: ViewState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(store.path)).ok() is .Some(parent) {
+        if !parent.is_empty() && parent != "." {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    let encoded = state.encode()
+    std.sys.Fs.write_atomic(store.path, encoded)?
+}
+
+/// Low-level camera pose: world center and clamped zoom.
+@derive(Copy, Eq, Show)
+pub struct Camera {
+    pub center: Vec2 = DEFAULT_CENTER
+    pub zoom: f32 = DEFAULT_ZOOM
+}
+
+pub fn Camera.new() -> Camera { Camera {} }
+
+pub fn Camera.from_view_state(state: ViewState) -> Camera {
+    Camera {
+        center: Vec2 {
+            x: finite_or_f32(state.center.x, DEFAULT_CENTER.x)
+            y: finite_or_f32(state.center.y, DEFAULT_CENTER.y)
+        }
+        zoom: sanitize_zoom(state.zoom)
+    }
+}
+
+pub fn Camera.to_view_state(cam: Camera) -> ViewState {
+    ViewState {
+        schema_version: VIEW_STATE_SCHEMA_VERSION
+        center: cam.center
+        zoom: cam.zoom
+    }
+}
+
+/// Host camera service/controller: owns `Camera` pose, optional persistence store,
+/// deferred continuous-input dirty state, and incremental pan drag state.
+pub struct CameraController {
+    pub camera: Camera = Camera {}
+    pub store: Option<ViewStore> = .None
+    pub dirty: bool = false
+    pub drag_active: bool = false
+    priv last_drag_delta: Vec2 = Vec2.zero()
+    priv continuous_depth: u32 = 0u32
+}
+
+pub fn CameraController.new(camera: Camera, store: Option<ViewStore>) -> CameraController {
+    CameraController { camera, store: store.clone() }
+}
+
+pub fn CameraController.from_store(store: Option<ViewStore>, mut logs: Vec<str>) -> CameraController needs { std.sys.Fs } {
+    let cam = match store {
+        .Some(s) => Camera.from_view_state(s.load(mut logs))
+        .None => Camera.new()
+    }
+    CameraController.new(cam, store)
+}
+
+/// Canonical `ViewTransform` combining this camera pose with the current runtime viewport.
+pub fn CameraController.view_transform(ctrl: CameraController, viewport: Viewport) -> ViewTransform {
+    ViewTransform.new(viewport, ctrl.camera.center, ctrl.camera.zoom)
+}
+
+pub fn CameraController.begin_continuous_input(mut ctrl: CameraController) {
+    ctrl.continuous_depth += 1u32
+}
+
+pub fn CameraController.end_continuous_input(mut ctrl: CameraController) {
+    if ctrl.continuous_depth > 0u32 {
+        ctrl.continuous_depth -= 1u32
+    }
+}
+
+priv fn CameraController.mark_changed(mut ctrl: CameraController, defer_persist: bool) {
+    ctrl.dirty = true
+    if !defer_persist && ctrl.continuous_depth == 0u32 && !ctrl.drag_active {
+        // Immediate persistence is driven by `persist_if_immediate` when Fs is available.
+    }
+}
+
+/// Flush pending view state to disk when dirty (skipped while a pan drag is active unless forced).
+pub fn CameraController.flush(mut ctrl: CameraController, force: bool, mut logs: Vec<str>) needs { std.sys.Fs } {
+    if !ctrl.dirty { return }
+    if ctrl.drag_active && !force { return }
+    let .Some(s) = ctrl.store else {
+        ctrl.dirty = false
+        return
+    }
+    let res = try s.save(ctrl.camera.to_view_state())
+    match res {
+        .Ok(_) => ctrl.dirty = false
+        .Err(_) => logs.push("hippocompass: failed to save view state at ${s.path}")
+    }
+}
+
+/// Pan content by a viewport-space delta `(dx, dy)`.
+pub fn CameraController.pan_by_screen_delta(mut ctrl: CameraController, viewport: Viewport, dx: f32, dy: f32) -> bool {
+    if !is_finite_f32(dx) || !is_finite_f32(dy) { return false }
+    let vt = ctrl.view_transform(viewport)
+    let wd = vt.viewport_delta_to_world_delta(Vec2 { x: dx, y: dy })
+    let next_x = ctrl.camera.center.x - wd.x
+    let next_y = ctrl.camera.center.y - wd.y
+    if !is_finite_f32(next_x) || !is_finite_f32(next_y) { return false }
+    if next_x == ctrl.camera.center.x && next_y == ctrl.camera.center.y { return false }
+    ctrl.camera.center = Vec2 { x: next_x, y: next_y }
+    ctrl.mark_changed(false)
+    true
+}
+
+/// Zoom by `factor` while keeping the world point under `anchor` (viewport-local) fixed.
+pub fn CameraController.zoom_at_screen(mut ctrl: CameraController, viewport: Viewport, anchor: Vec2, factor: f32) -> bool {
+    if !is_finite_f32(factor) || factor <= 0.0 { return false }
+    let vt = ctrl.view_transform(viewport)
+    let clamped_zoom = sanitize_zoom((ctrl.camera.zoom.to_f64() * factor.to_f64()).to_f32())
+    if clamped_zoom == ctrl.camera.zoom { return false }
+    let safe_anchor = Vec2 {
+        x: finite_or_f32(anchor.x, vt.viewport_width * 0.5)
+        y: finite_or_f32(anchor.y, vt.viewport_height * 0.5)
+    }
+    let world_anchor = vt.viewport_to_world(safe_anchor)
+    let next_zoom = clamped_zoom.to_f64()
+    let next_cx = world_anchor.x.to_f64() - (safe_anchor.x.to_f64() - vt.viewport_width.to_f64() * 0.5) / next_zoom
+    let next_cy = world_anchor.y.to_f64() - (safe_anchor.y.to_f64() - vt.viewport_height.to_f64() * 0.5) / next_zoom
+    let cx = next_cx.to_f32()
+    let cy = next_cy.to_f32()
+    if !is_finite_f32(cx) || !is_finite_f32(cy) { return false }
+    ctrl.camera.center = Vec2 { x: cx, y: cy }
+    ctrl.camera.zoom = clamped_zoom
+    ctrl.mark_changed(false)
+    true
+}
+
+/// Center on `bounds` and fit them within `viewport` leaving `padding` screen points per side.
+pub fn CameraController.fit_bounds(mut ctrl: CameraController, viewport: Viewport, bounds: Rect, padding: f32) -> bool {
+    if !bounds.is_valid() { return false }
+    let center = bounds.center()
+    if !center.is_finite() { return false }
+    let pad = if is_finite_f32(padding) && padding > 0.0 { padding } else { 0.0 }
+    let avail_w = viewport.width - 2.0 * pad
+    let avail_h = viewport.height - 2.0 * pad
+    let next_zoom = if avail_w > 0.0 && avail_h > 0.0 && (bounds.width > 0.0 || bounds.height > 0.0) {
+        let zx = if bounds.width > 0.0 { avail_w / bounds.width } else { MAX_ZOOM }
+        let zy = if bounds.height > 0.0 { avail_h / bounds.height } else { MAX_ZOOM }
+        let chosen = if zx < zy { zx } else { zy }
+        sanitize_zoom(chosen)
+    } else {
+        ctrl.camera.zoom
+    }
+    if center == ctrl.camera.center && next_zoom == ctrl.camera.zoom { return false }
+    ctrl.camera.center = center
+    ctrl.camera.zoom = next_zoom
+    ctrl.mark_changed(false)
+    true
+}
+
+/// Center on `point` with an optional clamped `zoom`.
+priv fn camera_focus_point(mut ctrl: CameraController, point: Vec2, zoom: Option<f32>) -> bool {
+    if !point.is_finite() { return false }
+    let next_zoom = match zoom {
+        .Some(z) if is_finite_f32(z) && z > 0.0 => sanitize_zoom(z)
+        _ => ctrl.camera.zoom
+    }
+    if point == ctrl.camera.center && next_zoom == ctrl.camera.zoom { return false }
+    ctrl.camera.center = point
+    ctrl.camera.zoom = next_zoom
+    ctrl.mark_changed(false)
+    true
+}
+
+/// Reset camera to world origin and zoom `1.0`.
+pub fn CameraController.reset(mut ctrl: CameraController) -> bool {
+    if ctrl.camera.center == DEFAULT_CENTER && ctrl.camera.zoom == DEFAULT_ZOOM {
+        return false
+    }
+    ctrl.camera = Camera.new()
+    ctrl.mark_changed(false)
+    true
+}
+
+/// Begin an incremental pan drag, returning the captured start center.
+pub fn CameraController.begin_drag(mut ctrl: CameraController) -> Vec2 {
+    ctrl.drag_active = true
+    ctrl.last_drag_delta = Vec2.zero()
+    ctrl.camera.center
+}
+
+/// Apply incremental cumulative pointer delta `(dx, dy)` during an active pan drag.
+pub fn CameraController.drag_to(mut ctrl: CameraController, viewport: Viewport, dx: f32, dy: f32) -> bool {
+    if !is_finite_f32(dx) || !is_finite_f32(dy) { return false }
+    let step_x = dx - ctrl.last_drag_delta.x
+    let step_y = dy - ctrl.last_drag_delta.y
+    ctrl.last_drag_delta = Vec2 { x: dx, y: dy }
+    if step_x == 0.0 && step_y == 0.0 { return false }
+    let vt = ctrl.view_transform(viewport)
+    let wd = vt.viewport_delta_to_world_delta(Vec2 { x: step_x, y: step_y })
+    let next_x = ctrl.camera.center.x - wd.x
+    let next_y = ctrl.camera.center.y - wd.y
+    if !is_finite_f32(next_x) || !is_finite_f32(next_y) { return false }
+    if next_x == ctrl.camera.center.x && next_y == ctrl.camera.center.y { return false }
+    ctrl.camera.center = Vec2 { x: next_x, y: next_y }
+    ctrl.mark_changed(true)
+    true
+}
+
+/// End an incremental pan drag. Cancelled drags restore `start_center`.
+pub fn CameraController.end_drag(mut ctrl: CameraController, viewport: Viewport, start_center: Vec2, dx: f32, dy: f32, cancelled: bool) -> bool {
+    let changed = if cancelled {
+        let was = ctrl.camera.center
+        ctrl.camera.center = start_center
+        if was != start_center {
+            ctrl.dirty = true
+            true
+        } else {
+            false
+        }
+    } else {
+        ctrl.drag_to(viewport, dx, dy)
+    }
+    ctrl.drag_active = false
+    ctrl.last_drag_delta = Vec2.zero()
+    changed
+}
+
+test "view transform roundtrip and layer transform parity" {
+    let vp = Viewport.new(960.0, 640.0)
+    let vt = ViewTransform.new(vp, Vec2.new(42.5, -18.25), 2.5)
+    let world = Vec2.new(100.0, -50.0)
+    let screen = vt.world_to_viewport(world)
+    let back = vt.viewport_to_world(screen)
+    assert abs_f32(back.x - world.x) < 0.001
+    assert abs_f32(back.y - world.y) < 0.001
+    let lt = vt.layer_transform()
+    let placed = lt.apply(world)
+    assert abs_f32(placed.x - screen.x) < 0.001
+    assert abs_f32(placed.y - screen.y) < 0.001
+}
+
+test "camera zoom at cursor keeps world anchor fixed" {
+    let vp = Viewport.new(960.0, 640.0)
+    let ctrl = CameraController.new(Camera.new(), .None)
+    let anchor = Vec2.new(300.0, 200.0)
+    let before = ctrl.view_transform(vp).viewport_to_world(anchor)
+    assert ctrl.zoom_at_screen(vp, anchor, 2.0)
+    let after = ctrl.view_transform(vp).viewport_to_world(anchor)
+    assert abs_f32(after.x - before.x) < 0.001
+    assert abs_f32(after.y - before.y) < 0.001
+    assert ctrl.camera.zoom == 2.0
+}
+
+test "camera pan drag composes with wheel zoom and restores on cancel" {
+    let vp = Viewport.new(960.0, 640.0)
+    let ctrl = CameraController.new(Camera.new(), .None)
+    let start = ctrl.begin_drag()
+    assert ctrl.drag_to(vp, 40.0, 20.0)
+    assert ctrl.camera.center == Vec2.new(-40.0, -20.0)
+    // Zoom to 2x mid-drag, then move another +20 screen px (+10 world px -> -10 center)
+    assert ctrl.zoom_at_screen(vp, Vec2.new(480.0, 320.0), 2.0)
+    let mid_x = ctrl.camera.center.x
+    assert ctrl.drag_to(vp, 60.0, 20.0)
+    assert abs_f32(ctrl.camera.center.x - (mid_x - 10.0)) < 0.001
+    assert ctrl.end_drag(vp, start, 60.0, 20.0, true)
+    assert ctrl.camera.center == start
+    assert !ctrl.drag_active
+}
+
+test "view state json encode decode and memfs persistence" {
+    provide { std.sys.MemFs } {
+        let store = ViewStore.new("state/workspace-view.json")
+        let logs: Vec<str> = []
+        let ctrl = CameraController.from_store(.Some(store.clone()), mut logs)
+        assert ctrl.camera == Camera.new()
+        assert camera_focus_point(mut ctrl, Vec2.new(12.5, -7.25), .Some(3.0))
+        ctrl.flush(false, mut logs)
+        assert !ctrl.dirty
+        let reloaded = CameraController.from_store(.Some(move store), mut logs)
+        assert reloaded.camera.center == Vec2.new(12.5, -7.25)
+        assert reloaded.camera.zoom == 3.0
+        assert logs.is_empty()
+    }
+}

@@ -1,0 +1,752 @@
+/// Host-owned `RootScene` and generic 2D node tree.
+///
+/// Always present with default native children in order: `Camera`, `Background`, `Grid`.
+/// Supports monotonic never-reused `NodeId`s, stable keys, host-driven tree mutations
+/// (`attach`, `detach`, `reparent`, `reorder`, `set_bounds`), Godot-style lifecycle
+/// (`enter` pre-order, `ready` bottom-up, `poll` pre-order, `exit` bottom-up),
+/// validated `Background`/`Grid` controller commands, generic pure-data `Element` nodes,
+/// pre-order render plan, and direct borrowed selection probes.
+namespace hippocompass
+
+pub const ROOT_NODE_KEY: str = "editor.root"
+pub const CAMERA_NODE_KEY: str = "editor.camera"
+pub const BACKGROUND_NODE_KEY: str = "editor.background"
+pub const GRID_NODE_KEY: str = "editor.grid"
+pub const GENERATED_NODE_KEY_PREFIX: str = "editor.node."
+
+/// Monotonic, never-reused node identifier.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct NodeId {
+    pub raw: u64
+}
+
+pub fn NodeId.new(raw: u64) -> NodeId { NodeId { raw } }
+
+/// Closed set of 2D workspace node kinds (no node catalog).
+@derive(Copy, Eq, Hash, Show)
+pub enum NodeKind {
+    RootScene
+    Camera
+    Background
+    Grid
+    Controller
+    Element
+}
+
+/// Lifecycle phase recorded in the host lifecycle trace.
+@derive(Copy, Eq, Show)
+pub enum LifecyclePhase {
+    Enter
+    Ready
+    Exit
+}
+
+/// One recorded lifecycle transition.
+@derive(Copy, Eq, Show)
+pub struct LifecycleEntry {
+    pub node: NodeId
+    pub phase: LifecyclePhase
+}
+
+/// Background node state: optional fill color override (theme background when `.None`).
+@derive(Copy, Eq)
+pub struct BackgroundState {
+    pub color: Option<ui.Color> = .None
+}
+
+/// Grid node state: visibility (default true) and optional minor/major color overrides.
+@derive(Copy, Eq)
+pub struct GridState {
+    pub visible: bool = true
+    pub minor_color: Option<ui.Color> = .None
+    pub major_color: Option<ui.Color> = .None
+}
+
+/// Runtime visibility/culling status for an `Element` node.
+@derive(Copy, Eq, Show)
+pub struct ElementRuntime {
+    pub visible: bool = true
+    pub render_culled: bool = false
+}
+
+/// Generic pure-data `Element` node state (world-space envelope bounds live on the node).
+@derive(Eq)
+pub struct ElementState {
+    pub label: str = ""
+    pub fill: Option<ui.Color> = .None
+    pub visible: bool = true
+    pub render_culled: bool = false
+}
+
+/// Typed per-kind node state payload.
+@derive(Eq)
+pub enum NodeState {
+    RootScene
+    Camera
+    Background { state: BackgroundState }
+    Grid { state: GridState }
+    Controller { label: str }
+    Element { state: ElementState }
+}
+
+/// Validated narrow commands a `Controller` child may issue to its `Background` or `Grid` parent.
+@derive(Copy, Eq)
+pub enum ControllerCommand {
+    BackgroundSetColor { color: ui.Color }
+    BackgroundClearColor
+    GridSetVisible { visible: bool }
+    GridSetColors { minor: Option<ui.Color>, major: Option<ui.Color> }
+    GridClearColors
+}
+
+/// Tree operation errors; rejected operations never mutate the scene.
+@derive(Eq, Show)
+pub enum SceneError {
+    MissingNode { id: NodeId }
+    RootImmutable
+    InvalidParent { id: NodeId }
+    CycleDetected
+    DuplicateKey { key: str }
+    EmptyKey
+    NotChild { parent: NodeId, child: NodeId }
+    InvalidBounds
+    InvalidControllerCommand
+}
+
+/// Specification for attaching a new node to `RootScene`.
+pub struct NodeSpec {
+    pub key: Option<str> = .None
+    pub bounds: Option<Rect> = .None
+    pub state: NodeState
+}
+
+/// One node stored in `RootScene`.
+pub struct SceneNode {
+    pub id: NodeId
+    pub kind: NodeKind
+    pub key: str
+    pub parent: Option<NodeId>
+    pub children: Vec<NodeId> = []
+    pub bounds: Option<Rect> = .None
+    pub entered: bool = false
+    pub ready: bool = false
+    pub state: NodeState
+}
+
+/// Pre-order entry emitted by `RootScene.render_nodes`.
+@derive(Eq)
+pub enum RenderNodeKind {
+    Background { state: BackgroundState }
+    Grid { state: GridState }
+    Element { label: str, fill: Option<ui.Color>, bounds: Option<Rect> }
+}
+
+@derive(Eq)
+pub struct RenderNode {
+    pub id: NodeId
+    pub key: str
+    pub kind: RenderNodeKind
+}
+
+/// Compact selection probe for direct Element hit-testing without cloning full snapshots.
+@derive(Copy, Eq)
+pub struct SelectionProbe {
+    pub id: NodeId
+    pub bounds: Option<Rect>
+    pub visible: bool
+    pub render_culled: bool
+}
+
+/// Always-present host scene tree referencing an id-only `World`.
+pub struct RootScene {
+    pub world: WorldId
+    pub root: NodeId
+    pub camera_node: NodeId
+    pub background_node: NodeId
+    pub grid_node: NodeId
+    pub revision: u64 = 0u64
+    priv next_id: u64 = 1u64
+    priv nodes: Map<u64, SceneNode> = Map.new()
+    priv keys: Set<str> = Set.new()
+    pub trace: Vec<LifecycleEntry> = []
+}
+
+priv fn kind_of_state(state: NodeState) -> NodeKind {
+    match state {
+        .RootScene => .RootScene
+        .Camera => .Camera
+        .Background { .. } => .Background
+        .Grid { .. } => .Grid
+        .Controller { .. } => .Controller
+        .Element { .. } => .Element
+    }
+}
+
+priv fn is_finite_color(c: ui.Color) -> bool {
+    is_finite_f32(c.r) && is_finite_f32(c.g) && is_finite_f32(c.b) && is_finite_f32(c.a)
+}
+
+/// Construct the always-present default `RootScene` with `Camera`, `Background`, `Grid`
+/// and run its initial enter/ready lifecycle.
+pub fn RootScene.new(world: WorldId) -> RootScene {
+    let scene = RootScene {
+        world
+        root: NodeId.new(1u64)
+        camera_node: NodeId.new(2u64)
+        background_node: NodeId.new(3u64)
+        grid_node: NodeId.new(4u64)
+        revision: 0u64
+        next_id: 5u64
+    }
+    let root_node = SceneNode {
+        id: NodeId.new(1u64)
+        kind: .RootScene
+        key: ROOT_NODE_KEY
+        parent: .None
+        children: [NodeId.new(2u64), NodeId.new(3u64), NodeId.new(4u64)]
+        state: .RootScene
+    }
+    let cam_node = SceneNode {
+        id: NodeId.new(2u64)
+        kind: .Camera
+        key: CAMERA_NODE_KEY
+        parent: .Some(NodeId.new(1u64))
+        state: .Camera
+    }
+    let bg_node = SceneNode {
+        id: NodeId.new(3u64)
+        kind: .Background
+        key: BACKGROUND_NODE_KEY
+        parent: .Some(NodeId.new(1u64))
+        state: .Background { state: BackgroundState {} }
+    }
+    let grid_node = SceneNode {
+        id: NodeId.new(4u64)
+        kind: .Grid
+        key: GRID_NODE_KEY
+        parent: .Some(NodeId.new(1u64))
+        state: .Grid { state: GridState {} }
+    }
+    scene.keys.insert(ROOT_NODE_KEY.clone())
+    scene.keys.insert(CAMERA_NODE_KEY.clone())
+    scene.keys.insert(BACKGROUND_NODE_KEY.clone())
+    scene.keys.insert(GRID_NODE_KEY.clone())
+    scene.nodes.insert(1u64, move root_node)
+    scene.nodes.insert(2u64, move cam_node)
+    scene.nodes.insert(3u64, move bg_node)
+    scene.nodes.insert(4u64, move grid_node)
+    scene.run_enter_ready(NodeId.new(1u64))
+    scene
+}
+
+pub fn RootScene.contains(scene: RootScene, id: NodeId) -> bool {
+    scene.nodes.contains(id.raw)
+}
+
+priv fn scene_node_count(scene: RootScene) -> u64 {
+    scene.nodes.len()
+}
+
+priv fn scene_clear_trace(mut scene: RootScene) {
+    scene.trace.clear()
+}
+
+/// Collect pre-order node ids of the subtree rooted at `start`.
+priv fn RootScene.collect_preorder(scene: RootScene, start: NodeId, mut out: Vec<NodeId>) {
+    let .Some(node) = scene.nodes.get_view(start.raw) else { return }
+    out.push(start)
+    let child_ids = node.children.clone()
+    for cid in child_ids {
+        scene.collect_preorder(cid, mut out)
+    }
+}
+
+priv fn RootScene.run_enter_ready(mut scene: RootScene, subtree_root: NodeId) {
+    let order: Vec<NodeId> = []
+    scene.collect_preorder(subtree_root, mut order)
+    for id in order {
+        if scene.nodes.remove(id.raw) is .Some(node) {
+            let updated = node
+            if !updated.entered {
+                updated.entered = true
+                scene.trace.push(LifecycleEntry { node: id, phase: .Enter })
+            }
+            scene.nodes.insert(id.raw, move updated)
+        }
+    }
+    let n = order.len()
+    loop (i: u64 = n) {
+        if i == 0u64 { break }
+        let idx = i - 1u64
+        let id = order[idx]
+        if scene.nodes.remove(id.raw) is .Some(node) {
+            let updated = node
+            if !updated.ready {
+                updated.ready = true
+                scene.trace.push(LifecycleEntry { node: id, phase: .Ready })
+            }
+            scene.nodes.insert(id.raw, move updated)
+        }
+        continue(idx)
+    }
+}
+
+priv fn RootScene.run_exit(mut scene: RootScene, subtree_root: NodeId) {
+    let order: Vec<NodeId> = []
+    scene.collect_preorder(subtree_root, mut order)
+    let n = order.len()
+    loop (i: u64 = n) {
+        if i == 0u64 { break }
+        let idx = i - 1u64
+        let id = order[idx]
+        if scene.nodes.remove(id.raw) is .Some(node) {
+            let updated = node
+            if updated.entered {
+                updated.entered = false
+                updated.ready = false
+                scene.trace.push(LifecycleEntry { node: id, phase: .Exit })
+            }
+            scene.nodes.insert(id.raw, move updated)
+        }
+        continue(idx)
+    }
+}
+
+priv fn RootScene.is_ancestor(scene: RootScene, candidate_ancestor: NodeId, target: NodeId) -> bool {
+    loop (cur: Option<NodeId> = .Some(target)) {
+        let .Some(id) = cur else { break false }
+        if id == candidate_ancestor { break true }
+        let next: Option<NodeId> = match scene.nodes.get_view(id.raw) {
+            .Some(n) => n.parent
+            .None => .None
+        }
+        continue(next)
+    }
+}
+
+/// Attach a new node under `parent`.
+priv fn scene_attach(mut scene: RootScene, parent: NodeId, move spec: NodeSpec) -> NodeId fails { SceneError } {
+    let .Some(pnode) = scene.nodes.get_view(parent.raw) else {
+        fail .MissingNode { id: parent }
+    }
+    let pkind = pnode.kind
+    let pready = pnode.ready
+    let kind = kind_of_state(spec.state)
+    if kind is .RootScene {
+        fail .RootImmutable
+    }
+    if kind is .Controller {
+        if !(pkind is .Background || pkind is .Grid) {
+            fail .InvalidParent { id: parent }
+        }
+    } else if kind is .Element {
+        if pkind is .Controller {
+            fail .InvalidParent { id: parent }
+        }
+    }
+    if spec.bounds is .Some(b) {
+        if !b.is_valid() { fail .InvalidBounds }
+    }
+    let id = NodeId.new(scene.next_id)
+    let key = match spec.key {
+        .Some(k) => {
+            if k.is_empty() { fail .EmptyKey }
+            if scene.keys.contains(k) { fail .DuplicateKey { key: k.clone() } }
+            k.clone()
+        }
+        .None => "${GENERATED_NODE_KEY_PREFIX}${id.raw}"
+    }
+    scene.next_id += 1u64
+    scene.keys.insert(key.clone())
+    let new_node = SceneNode {
+        id
+        kind
+        key
+        parent: .Some(parent)
+        bounds: spec.bounds
+        state: move spec.state
+    }
+    scene.nodes.insert(id.raw, move new_node)
+    if scene.nodes.remove(parent.raw) is .Some(p) {
+        let updated_p = p
+        updated_p.children.push(id)
+        scene.nodes.insert(parent.raw, move updated_p)
+    }
+    if pready {
+        scene.run_enter_ready(id)
+    }
+    scene.revision += 1u64
+    id
+}
+
+/// Detach `id` and its entire subtree, running bottom-up exit.
+priv fn scene_detach(mut scene: RootScene, id: NodeId) fails { SceneError } {
+    if id == scene.root { fail .RootImmutable }
+    let .Some(node) = scene.nodes.get_view(id.raw) else {
+        fail .MissingNode { id }
+    }
+    let parent_opt = node.parent
+    let subtree: Vec<NodeId> = []
+    scene.collect_preorder(id, mut subtree)
+    scene.run_exit(id)
+    if parent_opt is .Some(pid) {
+        if scene.nodes.remove(pid.raw) is .Some(p) {
+            let updated_p = p
+            let kept: Vec<NodeId> = []
+            for c in updated_p.children {
+                if c != id { kept.push(c) }
+            }
+            updated_p.children = move kept
+            scene.nodes.insert(pid.raw, move updated_p)
+        }
+    }
+    for rem_id in subtree {
+        if scene.nodes.remove(rem_id.raw) is .Some(removed) {
+            scene.keys.remove(removed.key)
+        }
+    }
+    scene.revision += 1u64
+}
+
+/// Reparent `id` under `new_parent`. Same-parent reparent is a no-op returning `false`.
+pub fn RootScene.reparent(mut scene: RootScene, id: NodeId, new_parent: NodeId) -> bool fails { SceneError } {
+    if id == scene.root { fail .RootImmutable }
+    let .Some(node) = scene.nodes.get_view(id.raw) else { fail .MissingNode { id } }
+    let old_parent = node.parent
+    let kind = node.kind
+    let .Some(np) = scene.nodes.get_view(new_parent.raw) else { fail .MissingNode { id: new_parent } }
+    let np_kind = np.kind
+    let np_ready = np.ready
+    if old_parent is .Some(op) && op == new_parent {
+        return false
+    }
+    if scene.is_ancestor(id, new_parent) { fail .CycleDetected }
+    if kind is .Controller && !(np_kind is .Background || np_kind is .Grid) {
+        fail .InvalidParent { id: new_parent }
+    }
+    if kind is .Element && np_kind is .Controller {
+        fail .InvalidParent { id: new_parent }
+    }
+    scene.run_exit(id)
+    if old_parent is .Some(op) {
+        if scene.nodes.remove(op.raw) is .Some(p) {
+            let up = p
+            let kept: Vec<NodeId> = []
+            for c in up.children {
+                if c != id { kept.push(c) }
+            }
+            up.children = move kept
+            scene.nodes.insert(op.raw, move up)
+        }
+    }
+    if scene.nodes.remove(id.raw) is .Some(n) {
+        let un = n
+        un.parent = .Some(new_parent)
+        scene.nodes.insert(id.raw, move un)
+    }
+    if scene.nodes.remove(new_parent.raw) is .Some(p) {
+        let up = p
+        up.children.push(id)
+        scene.nodes.insert(new_parent.raw, move up)
+    }
+    if np_ready {
+        scene.run_enter_ready(id)
+    }
+    scene.revision += 1u64
+    true
+}
+
+/// Reorder `child` among `parent`'s children (lifecycle-free; index clamped to remaining count).
+priv fn scene_reorder(mut scene: RootScene, parent: NodeId, child: NodeId, new_index: u64) -> bool fails { SceneError } {
+    let .Some(p) = scene.nodes.get_view(parent.raw) else { fail .MissingNode { id: parent } }
+    let found = p.children.contains(child)
+    if !found { fail .NotChild { parent, child } }
+    let mut_p = scene.nodes.remove(parent.raw)
+    let .Some(node_p) = mut_p else { fail .MissingNode { id: parent } }
+    let old_idx: u64 = 0u64
+    let rest: Vec<NodeId> = []
+    for i in 0..node_p.children.len() {
+        let c = node_p.children[i]
+        if c == child {
+            old_idx = i
+        } else {
+            rest.push(c)
+        }
+    }
+    let clamped = if new_index > rest.len() { rest.len() } else { new_index }
+    let rebuilt: Vec<NodeId> = []
+    for i in 0..rest.len() {
+        if i == clamped { rebuilt.push(child) }
+        rebuilt.push(rest[i])
+    }
+    if clamped == rest.len() { rebuilt.push(child) }
+    let changed = old_idx != clamped
+    node_p.children = move rebuilt
+    scene.nodes.insert(parent.raw, move node_p)
+    if changed { scene.revision += 1u64 }
+    changed
+}
+
+/// Update optional world-space bounds on `id`.
+pub fn RootScene.set_bounds(mut scene: RootScene, id: NodeId, bounds: Option<Rect>) -> bool fails { SceneError } {
+    if bounds is .Some(b) && !b.is_valid() { fail .InvalidBounds }
+    if !scene.nodes.contains(id.raw) { fail .MissingNode { id } }
+    let .Some(node) = scene.nodes.remove(id.raw) else { fail .MissingNode { id } }
+    let changed = node.bounds != bounds
+    node.bounds = bounds
+    scene.nodes.insert(id.raw, move node)
+    if changed { scene.revision += 1u64 }
+    changed
+}
+
+/// Update visibility / render_culled flags on an `Element` node.
+priv fn scene_set_element_runtime(mut scene: RootScene, id: NodeId, runtime: ElementRuntime) -> bool fails { SceneError } {
+    if !scene.nodes.contains(id.raw) { fail .MissingNode { id } }
+    let .Some(node) = scene.nodes.remove(id.raw) else { fail .MissingNode { id } }
+    let changed = match node.state {
+        .Element { state } => {
+            let diff = state.visible != runtime.visible || state.render_culled != runtime.render_culled
+            node.state = .Element {
+                state: ElementState {
+                    label: state.label.clone()
+                    fill: state.fill
+                    visible: runtime.visible
+                    render_culled: runtime.render_culled
+                }
+            }
+            diff
+        }
+        _ => {
+            scene.nodes.insert(id.raw, move node)
+            fail .InvalidParent { id }
+        }
+    }
+    scene.nodes.insert(id.raw, move node)
+    if changed { scene.revision += 1u64 }
+    changed
+}
+
+/// Execute a validated controller command targeting `controller_id`'s parent (`Background` or `Grid`).
+priv fn scene_apply_controller_command(mut scene: RootScene, controller_id: NodeId, cmd: ControllerCommand) -> bool fails { SceneError } {
+    let .Some(cnode) = scene.nodes.get_view(controller_id.raw) else {
+        fail .MissingNode { id: controller_id }
+    }
+    if !(cnode.kind is .Controller) { fail .InvalidControllerCommand }
+    let .Some(parent_id) = cnode.parent else { fail .InvalidControllerCommand }
+    let .Some(pnode) = scene.nodes.remove(parent_id.raw) else {
+        fail .MissingNode { id: parent_id }
+    }
+    let changed: bool = match cmd {
+        .BackgroundSetColor { color } => {
+            if !is_finite_color(color) {
+                scene.nodes.insert(parent_id.raw, move pnode)
+                fail .InvalidControllerCommand
+            }
+            match pnode.state {
+                .Background { state } => {
+                    let next = BackgroundState { color: .Some(color) }
+                    let diff = next != state
+                    pnode.state = .Background { state: next }
+                    diff
+                }
+                _ => {
+                    scene.nodes.insert(parent_id.raw, move pnode)
+                    fail .InvalidControllerCommand
+                }
+            }
+        }
+        .BackgroundClearColor => {
+            match pnode.state {
+                .Background { state } => {
+                    let next = BackgroundState { color: .None }
+                    let diff = next != state
+                    pnode.state = .Background { state: next }
+                    diff
+                }
+                _ => {
+                    scene.nodes.insert(parent_id.raw, move pnode)
+                    fail .InvalidControllerCommand
+                }
+            }
+        }
+        .GridSetVisible { visible } => {
+            match pnode.state {
+                .Grid { state } => {
+                    let next = GridState { visible, ..state }
+                    let diff = next != state
+                    pnode.state = .Grid { state: next }
+                    diff
+                }
+                _ => {
+                    scene.nodes.insert(parent_id.raw, move pnode)
+                    fail .InvalidControllerCommand
+                }
+            }
+        }
+        .GridSetColors { minor, major } => {
+            if minor is .Some(c) && !is_finite_color(c) {
+                scene.nodes.insert(parent_id.raw, move pnode)
+                fail .InvalidControllerCommand
+            }
+            if major is .Some(c) && !is_finite_color(c) {
+                scene.nodes.insert(parent_id.raw, move pnode)
+                fail .InvalidControllerCommand
+            }
+            match pnode.state {
+                .Grid { state } => {
+                    let next = GridState { visible: state.visible, minor_color: minor, major_color: major }
+                    let diff = next != state
+                    pnode.state = .Grid { state: next }
+                    diff
+                }
+                _ => {
+                    scene.nodes.insert(parent_id.raw, move pnode)
+                    fail .InvalidControllerCommand
+                }
+            }
+        }
+        .GridClearColors => {
+            match pnode.state {
+                .Grid { state } => {
+                    let next = GridState { visible: state.visible, minor_color: .None, major_color: .None }
+                    let diff = next != state
+                    pnode.state = .Grid { state: next }
+                    diff
+                }
+                _ => {
+                    scene.nodes.insert(parent_id.raw, move pnode)
+                    fail .InvalidControllerCommand
+                }
+            }
+        }
+    }
+    scene.nodes.insert(parent_id.raw, move pnode)
+    if changed { scene.revision += 1u64 }
+    changed
+}
+
+/// Pre-order traversal of renderable nodes (skipping hidden Grid and render-culled Element subtrees).
+pub fn RootScene.render_nodes(scene: RootScene) -> Vec<RenderNode> {
+    let out: Vec<RenderNode> = []
+    scene.collect_render_nodes(scene.root, mut out)
+    out
+}
+
+priv fn RootScene.collect_render_nodes(scene: RootScene, id: NodeId, mut out: Vec<RenderNode>) {
+    let .Some(node) = scene.nodes.get_view(id.raw) else { return }
+    let recurse = match node.state {
+        .RootScene => true
+        .Camera => true
+        .Controller { .. } => false
+        .Background { state } => {
+            out.push(RenderNode { id, key: node.key.clone(), kind: .Background { state } })
+            true
+        }
+        .Grid { state } => {
+            if state.visible {
+                out.push(RenderNode { id, key: node.key.clone(), kind: .Grid { state } })
+            }
+            true
+        }
+        .Element { state } => {
+            if state.render_culled {
+                false
+            } else {
+                out.push(RenderNode {
+                    id
+                    key: node.key.clone()
+                    kind: .Element {
+                        label: state.label.clone()
+                        fill: state.fill
+                        bounds: node.bounds
+                    }
+                })
+                true
+            }
+        }
+    }
+    if recurse {
+        let kids = node.children.clone()
+        for cid in kids {
+            scene.collect_render_nodes(cid, mut out)
+        }
+    }
+}
+
+/// Single-id direct selection probe for an `Element` node.
+pub fn RootScene.selection_probe(scene: RootScene, id: NodeId) -> Option<SelectionProbe> {
+    let .Some(node) = scene.nodes.get_view(id.raw) else { return .None }
+    match node.state {
+        .Element { state } => .Some(SelectionProbe {
+            id
+            bounds: node.bounds
+            visible: state.visible
+            render_culled: state.render_culled
+        })
+        _ => .None
+    }
+}
+
+/// Pre-order Element selection probes skipping render-culled Element subtrees.
+pub fn RootScene.selection_probes(scene: RootScene) -> Vec<SelectionProbe> {
+    let out: Vec<SelectionProbe> = []
+    scene.collect_selection_probes(scene.root, mut out)
+    out
+}
+
+priv fn RootScene.collect_selection_probes(scene: RootScene, id: NodeId, mut out: Vec<SelectionProbe>) {
+    let .Some(node) = scene.nodes.get_view(id.raw) else { return }
+    let recurse = match node.state {
+        .Element { state } => {
+            if state.render_culled {
+                false
+            } else {
+                out.push(SelectionProbe {
+                    id
+                    bounds: node.bounds
+                    visible: state.visible
+                    render_culled: state.render_culled
+                })
+                true
+            }
+        }
+        .Controller { .. } => false
+        _ => true
+    }
+    if recurse {
+        let kids = node.children.clone()
+        for cid in kids {
+            scene.collect_selection_probes(cid, mut out)
+        }
+    }
+}
+
+test "root scene default tree, lifecycle, reorder, and controller commands" {
+    let scene = RootScene.new(FIRST_WORLD_ID)
+    assert scene_node_count(scene) == 4u64
+    let rnodes = scene.render_nodes()
+    assert rnodes.len() == 2u64
+    assert rnodes[0].key == BACKGROUND_NODE_KEY
+    assert rnodes[1].key == GRID_NODE_KEY
+
+    // Controller under Grid can hide grid
+    let ctrl = scene_attach(mut scene, scene.grid_node, NodeSpec { state: .Controller { label: "grid-ctrl" } })?
+    assert scene_apply_controller_command(mut scene, ctrl, .GridSetVisible { visible: false })?
+    assert scene.render_nodes().len() == 1u64
+    assert !scene_apply_controller_command(mut scene, ctrl, .GridSetVisible { visible: false })?
+    assert scene_apply_controller_command(mut scene, ctrl, .GridSetVisible { visible: true })?
+    assert scene.render_nodes().len() == 2u64
+
+    // Reorder Grid before Background changes render order immediately without lifecycle entries
+    scene_clear_trace(mut scene)
+    assert scene_reorder(mut scene, scene.root, scene.grid_node, 1u64)?
+    assert scene.trace.is_empty()
+    let reordered = scene.render_nodes()
+    assert reordered[0].key == GRID_NODE_KEY
+    assert reordered[1].key == BACKGROUND_NODE_KEY
+
+    // Detach runs exit
+    scene_detach(mut scene, ctrl)?
+    assert !scene.contains(ctrl)
+    assert scene.trace.len() == 1u64
+}

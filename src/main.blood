@@ -1,0 +1,29 @@
+/// Hippocompass desktop entry point on Blood's `pkg/ui/app`.
+namespace hippocompass
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let paths = Paths.from_env()
+        let state = HostState.load(move paths, Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+        ui.app.run(
+            "Hippocompass",
+            DEFAULT_WINDOW_WIDTH,
+            DEFAULT_WINDOW_HEIGHT,
+            move state,
+            host_draw,
+            { mut s, move msg, mut cmds =>
+                let is_wheel = msg is .Wheel { .. }
+                let is_up = msg is .PointerUp { .. } || msg is .PointerCancel
+                let is_tick = msg is .PollTick
+                host_on(mut s, move msg, mut cmds)
+                if is_tick {
+                    let _ = s.poll_config()
+                    cmds.after(std.time.millis(WATCH_INTERVAL_MS.to_i64()), .PollTick)
+                }
+                if is_wheel || is_up {
+                    s.flush_camera(false)
+                }
+            },
+        )
+    }
+}

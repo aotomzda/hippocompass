@@ -1,14 +1,26 @@
 # Hippocompass
 
-Hippocompass is a **thin, generic native Rune host** for a 2D world-space workspace with optional mounted **PsychoScript content** and optional **direct input hooks** (Milestones 1–2 implemented). The host owns the default `RootScene` with native `Camera`, `Background`, and `Grid` nodes, the camera/grid/background services, the native default wheel policy, the host input/tool layer and hold-left menu, narrow script capabilities, and content reload safety.
+On the `blood` branch, Hippocompass is a **thin, generic native Blood host** (`package.blood`, `src/*.blood`) for a 2D world-space workspace built on Blood's `pkg/ui` and `pkg/ui/app`. The host owns `Viewport`/`CameraController`/`ViewTransform`, the always-present `RootScene` with default native `Camera`, `Background`, and `Grid` nodes (plus generic `Element` nodes and `Background`/`Grid` controller commands), the adaptive grid, the session-only freehand `DrawingDocument` with two-stage smoothing and lazy culling cache, bounds-based click selection, the native default wheel policy, the host `ToolLayer`/hold-left menu, tolerant `config.json` + reserved `input.bindings`, and atomic `state/workspace-view.json` persistence. Embedded scripting is deferred to a follow-up decision; see [Blood host rewrite](.agents/notes/implemented/architecture/2026-12-25-blood-host-rewrite.md).
 
-With no tool or hooks root selected, the workspace is native-only: the default `RootScene` has no `Content`, `Controller`, or `Element` nodes, no scripted tools, no content VM, and no hook VM or hook directory scan. The rendered view tree is exactly `editor.viewport` containing `editor.background` and `editor.grid`. Mounting is explicit via `--tool`/`HIPPOCOMPASS_TOOL` and `--hooks`/`HIPPOCOMPASS_HOOKS`.
+## Blood build, test, and run
 
-Only `scripts/proof` provides proof content. The host and CLI never load a tool implicitly. (The opt-in dev desktop launcher `packaging/hippocompass-dev-launch` defaults to `--tool scripts/proof` when that entry exists; see [Launch from the desktop (dev)](#launch-from-the-desktop-dev).) Run commands from the repository root so relative paths such as `scripts/proof` resolve; default config/state paths are rooted at the repository root.
+Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.23+`) and Clang 16+.
 
-Current facts and contracts live in [Architecture](docs/architecture.md) and [Scripting](docs/scripting.md); decisions, rationale, and alternatives live in `.agents/notes/implemented/`. See [Documentation](#documentation).
+```bash
+blood test
+blood check
+blood lint
+blood build --dev
+blood run
+```
 
-## Quick start
+Environment overrides: `HIPPOCOMPASS_CONFIG` (default `config.json`), `HIPPOCOMPASS_STATE` (default `state/workspace-view.json`).
+
+---
+
+*(Sections below describe the prior Rust/Rune host behavior on `exp/thin-host` kept for historical context until scripting is designed for Blood.)*
+
+## Quick start (prior Rust/Rune host)
 
 ### Empty workspace
 

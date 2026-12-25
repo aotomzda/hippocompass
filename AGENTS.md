@@ -1,6 +1,6 @@
 # Hippocompass agent guide
 
-Hippocompass is a thin, generic native Rune host for a 2D world-space workspace (`exp/thin-host`, Milestones 1–2 implemented). Rust owns the shell, `Viewport`/`CameraHandle`/`ViewTransform`, always-present `RootScene` node tree/lifecycle, host `ToolLayer`/session/hold-left menu, native default wheel policy, grid/background, config/state, narrow capabilities, VM runtimes, and reload generation transactions. `World` is an id-only runtime record referenced by `RootScene`; `EditorScene` is removed. Scripts own content and optional direct input hooks. `scripts/proof/init.js` is proof content, not default content; the retired controller under `scripts/archive/workspace-controller/` is archived, non-live, and never loaded.
+On the `blood` branch, Hippocompass is a thin, generic native Blood host (`package.blood`, `src/*.blood`) for a 2D world-space workspace built on Blood's `pkg/ui` and `pkg/ui/app` (see [Blood host rewrite](.agents/notes/implemented/architecture/2026-12-25-blood-host-rewrite.md)). Blood owns the shell, `Viewport`/`CameraController`/`ViewTransform`, always-present `RootScene` node tree/lifecycle, host `ToolLayer`/session/hold-left menu, native default wheel policy, adaptive grid/background, session-only freehand `DrawingDocument` + two-stage smoothing + lazy culling cache, bounds-based click selection, `config.json` + reserved `input.bindings`, and atomic `state/workspace-view.json` persistence. `World` is an id-only runtime record referenced by `RootScene`; embedded scripting is deferred to a follow-up decision. The retired controller under `scripts/archive/workspace-controller/` remains archived, non-live, and never loaded.
 
 ## Scope and knowledge
 
@@ -28,14 +28,14 @@ Hippocompass is a thin, generic native Rune host for a 2D world-space workspace 
 ## Build, run, test (repo root)
 
 ```bash
-cargo build -p hippocompass-host
-cargo run -p hippocompass-host                              # empty workspace, no script VM
-cargo run -p hippocompass-host -- --tool scripts/proof     # mount proof content
-cargo test -p hippocompass-host
-python3 scripts/dev/fast-content-check.py                  # prebuilt host, 15 scenarios, never Cargo
+blood test
+blood check
+blood lint
+blood build --dev
+blood run
 ```
 
-Headless Rune flags: `--tree OUT.json`, `--snap OUT.png`, `--script FILE.json` (combine with `--tool`/`--hooks`). Run from repo root; config/state/CLI env keys: `HIPPOCOMPASS_CONFIG`, `HIPPOCOMPASS_STATE`, `HIPPOCOMPASS_TOOL`, `HIPPOCOMPASS_HOOKS` (CLI wins; empty ignored). See [README](README.md), [architecture](docs/architecture.md), and [scripting](docs/scripting.md).
+Run from repo root; config/state env keys: `HIPPOCOMPASS_CONFIG`, `HIPPOCOMPASS_STATE` (empty ignored). See [README](README.md) and [architecture](docs/architecture.md).
 
 ## Documentation
 

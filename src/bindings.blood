@@ -1,0 +1,263 @@
+/// Config-reserved click and drag bindings under `input.bindings`.
+///
+/// Bindable mouse buttons: `primary`, `secondary`, `middle`.
+/// `click` accepts `select` or `none`; `drag` accepts `draw` or `none`.
+/// Absent `input.bindings` uses defaults (primary click selects, primary drag draws).
+/// Present `input.bindings` replaces defaults in full (omitted buttons/gestures are `none`).
+/// Invalid sections are rejected wholesale, keeping last accepted bindings and logging once
+/// per distinct invalid config snapshot (bounded at `MAX_LOGGED_INVALID_BINDINGS`).
+namespace hippocompass
+
+pub const INPUT_CONFIG_KEY: str = "input"
+pub const BINDINGS_CONFIG_KEY: str = "bindings"
+pub const CLICK_CONFIG_KEY: str = "click"
+pub const DRAG_CONFIG_KEY: str = "drag"
+pub const SELECT_OPERATION: str = "select"
+pub const DRAW_OPERATION: str = "draw"
+pub const NONE_OPERATION: str = "none"
+pub const MAX_LOGGED_INVALID_BINDINGS: u64 = 64u64
+
+/// Bindable mouse buttons.
+@derive(Copy, Eq, Hash, Show)
+pub enum BindingButton {
+    Primary
+    Secondary
+    Middle
+}
+
+pub fn BindingButton.parse(name: str) -> Option<BindingButton> {
+    if name == "primary" {
+        .Some(.Primary)
+    } else if name == "secondary" {
+        .Some(.Secondary)
+    } else if name == "middle" {
+        .Some(.Middle)
+    } else {
+        .None
+    }
+}
+
+pub fn BindingButton.from_ui(button: ui.Button) -> BindingButton {
+    match button {
+        .Left => .Primary
+        .Right => .Secondary
+        .Middle => .Middle
+    }
+}
+
+/// Accepted `click` operation.
+@derive(Copy, Eq, Show)
+pub enum ClickAction {
+    Select
+    None
+}
+
+pub fn ClickAction.parse(name: str) -> Option<ClickAction> {
+    if name == SELECT_OPERATION {
+        .Some(.Select)
+    } else if name == NONE_OPERATION {
+        .Some(.None)
+    } else {
+        .None
+    }
+}
+
+/// Accepted `drag` operation.
+@derive(Copy, Eq, Show)
+pub enum DragAction {
+    Draw
+    None
+}
+
+pub fn DragAction.parse(name: str) -> Option<DragAction> {
+    if name == DRAW_OPERATION {
+        .Some(.Draw)
+    } else if name == NONE_OPERATION {
+        .Some(.None)
+    } else {
+        .None
+    }
+}
+
+/// Resolved click and drag bindings for the three bindable mouse buttons.
+@derive(Copy, Eq, Show)
+pub struct InputBindings {
+    pub primary_click: ClickAction = .Select
+    pub secondary_click: ClickAction = .None
+    pub middle_click: ClickAction = .None
+    pub primary_drag: DragAction = .Draw
+    pub secondary_drag: DragAction = .None
+    pub middle_drag: DragAction = .None
+}
+
+pub fn InputBindings.defaults() -> InputBindings { InputBindings {} }
+
+pub fn InputBindings.all_none() -> InputBindings {
+    InputBindings {
+        primary_click: .None
+        secondary_click: .None
+        middle_click: .None
+        primary_drag: .None
+        secondary_drag: .None
+        middle_drag: .None
+    }
+}
+
+pub fn InputBindings.click_action(b: InputBindings, button: BindingButton) -> ClickAction {
+    match button {
+        .Primary => b.primary_click
+        .Secondary => b.secondary_click
+        .Middle => b.middle_click
+    }
+}
+
+pub fn InputBindings.drag_action(b: InputBindings, button: BindingButton) -> DragAction {
+    match button {
+        .Primary => b.primary_drag
+        .Secondary => b.secondary_drag
+        .Middle => b.middle_drag
+    }
+}
+
+pub fn InputBindings.selects_on_click(b: InputBindings, button: BindingButton) -> bool {
+    b.click_action(button) is .Select
+}
+
+pub fn InputBindings.draws_on_drag(b: InputBindings, button: BindingButton) -> bool {
+    b.drag_action(button) is .Draw
+}
+
+priv fn InputBindings.set_click(mut b: InputBindings, button: BindingButton, action: ClickAction) {
+    match button {
+        .Primary => b.primary_click = action
+        .Secondary => b.secondary_click = action
+        .Middle => b.middle_click = action
+    }
+}
+
+priv fn InputBindings.set_drag(mut b: InputBindings, button: BindingButton, action: DragAction) {
+    match button {
+        .Primary => b.primary_drag = action
+        .Secondary => b.secondary_drag = action
+        .Middle => b.middle_drag = action
+    }
+}
+
+@derive(Eq, Show)
+pub struct BindingParseError {
+    pub message: str
+}
+
+/// Parse the reserved `input.bindings` section from a valid JSON config snapshot.
+pub fn parse_input_bindings(config: std.json.Value) -> InputBindings fails { BindingParseError } {
+    let .Some(input) = config.get_view(INPUT_CONFIG_KEY) else {
+        return InputBindings.defaults()
+    }
+    if !input.is_object() {
+        fail BindingParseError { message: "input must be an object" }
+    }
+    let .Some(bindings) = input.get_view(BINDINGS_CONFIG_KEY) else {
+        return InputBindings.defaults()
+    }
+    match bindings {
+        std.json.Value.Object { keys, values } => {
+            let parsed = InputBindings.all_none()
+            for i in 0..keys.len() {
+                let btn_key = keys[i]
+                let .Some(button) = BindingButton.parse(btn_key) else {
+                    fail BindingParseError { message: "unknown button `$btn_key` in input.bindings" }
+                }
+                let entry = values[i]
+                match entry {
+                    std.json.Value.Object { keys: ek, values: ev } => {
+                        for j in 0..ek.len() {
+                            let field = ek[j]
+                            let val = ev[j]
+                            let .Some(op) = val.as_str() else {
+                                fail BindingParseError {
+                                    message: "input.bindings.$btn_key.$field must be a string operation"
+                                }
+                            }
+                            if field == CLICK_CONFIG_KEY {
+                                let .Some(action) = ClickAction.parse(op) else {
+                                    fail BindingParseError { message: "unknown click operation `$op`" }
+                                }
+                                parsed.set_click(button, action)
+                            } else if field == DRAG_CONFIG_KEY {
+                                let .Some(action) = DragAction.parse(op) else {
+                                    fail BindingParseError { message: "unknown drag operation `$op`" }
+                                }
+                                parsed.set_drag(button, action)
+                            } else {
+                                fail BindingParseError {
+                                    message: "unsupported binding key `$field` in input.bindings.$btn_key"
+                                }
+                            }
+                        }
+                    }
+                    _ => fail BindingParseError {
+                        message: "input.bindings.$btn_key must be an object with `click` or `drag` operations"
+                    }
+                }
+            }
+            parsed
+        }
+        _ => fail BindingParseError { message: "input.bindings must be an object" }
+    }
+}
+
+/// Live binding state with bounded per-distinct-invalid-snapshot diagnostics.
+pub struct InputBindingsState {
+    pub current: InputBindings = InputBindings.defaults()
+    priv logged_invalid: Set<str> = Set.new()
+}
+
+pub fn InputBindingsState.new() -> InputBindingsState { InputBindingsState {} }
+
+/// Apply a valid config snapshot. Invalid sections keep `current` and log once per distinct snapshot.
+pub fn InputBindingsState.apply_config(mut state: InputBindingsState, config: std.json.Value, mut logs: Vec<str>) -> bool {
+    let next = parse_input_bindings(config) catch {
+        err => {
+            let snap = config.encode()
+            if state.logged_invalid.len() < MAX_LOGGED_INVALID_BINDINGS && state.logged_invalid.insert(move snap) {
+                logs.push("hippocompass: invalid input.bindings: ${err.message}; keeping previous bindings")
+            }
+            return false
+        }
+    }
+    let changed = next != state.current
+    state.current = next
+    changed
+}
+
+test "input bindings defaults, full override, and invalid rejection" {
+    let state = InputBindingsState.new()
+    let logs: Vec<str> = []
+    assert state.current == InputBindings.defaults()
+    assert state.current.selects_on_click(.Primary)
+    assert state.current.draws_on_drag(.Primary)
+    assert !state.current.draws_on_drag(.Middle)
+
+    let empty_override = std.json.Value.parse("{\"input\":{\"bindings\":{}}}")?
+    assert state.apply_config(empty_override, mut logs)
+    assert state.current == InputBindings.all_none()
+
+    let middle_draw = std.json.Value.parse("{\"input\":{\"bindings\":{\"middle\":{\"drag\":\"draw\",\"click\":\"select\"}}}}")?
+    assert state.apply_config(middle_draw, mut logs)
+    assert state.current.draws_on_drag(.Middle)
+    assert state.current.selects_on_click(.Middle)
+    assert !state.current.draws_on_drag(.Primary)
+
+    let bad = std.json.Value.parse("{\"input\":{\"bindings\":{\"primary\":{\"drag\":\"pan\"}}}}")?
+    assert !state.apply_config(bad, mut logs)
+    assert logs.len() == 1u64
+    assert state.current.draws_on_drag(.Middle)
+    // Duplicate invalid snapshot does not log again
+    assert !state.apply_config(bad, mut logs)
+    assert logs.len() == 1u64
+
+    // Removing input.bindings restores defaults
+    let back = std.json.Value.parse("{}")?
+    assert state.apply_config(back, mut logs)
+    assert state.current == InputBindings.defaults()
+}

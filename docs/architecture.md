@@ -1,4 +1,8 @@
-# Architecture (Milestones 1–2)
+# Architecture (Blood host)
+
+On the `blood` branch, the host lives in root `package.blood` and `src/*.blood` (`world`, `paths`, `viewport`, `camera`, `input`, `config`, `bindings`, `scene`, `selection`, `grid`, `drawing`, `tools`, `host`, `view`, `main`) built on Blood's `pkg/ui`, `pkg/ui/app`, and `ui.tokens` (see [Blood host rewrite](../.agents/notes/implemented/architecture/2026-12-25-blood-host-rewrite.md)). It implements the pure native 2D world-space workspace core without an embedded scripting VM; grid and ink layers chunk emitted strokes across `canvas_static` boxes of at most `ui.canvas.CTX_STROKES` (256) primitives each, and headless tests run through `ui.Scene`/`ui.FakeShell`/`ui.OutlineText` and `std.sys.MemFs`.
+
+*(Detailed subsystem contracts below originated on `exp/thin-host`; embedded scripting/hooks sections are deferred on `blood` until a Blood scripting design lands.)*
 
 This describes the implemented host in `crates/host`, on `exp/thin-host`. It is a thin, generic native Rune host for a 2D world-space workspace: native infrastructure, the always-present `RootScene` node tree, the native default wheel policy, and the host-owned input/tool layer are always present, while script VMs are opt-in—mounted content exists only when a tool directory is explicitly selected, and direct input hook units exist only when an explicit hooks root is selected. By default there is no script VM at all.
 

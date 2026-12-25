@@ -1,0 +1,12 @@
+/// Hippocompass: thin native Blood host for a 2D world-space workspace.
+Package {
+    name: "hippocompass"
+    entry: "hippocompass.main"
+    caps: [.Env, .Fs, .Stdio, .Clock]
+    test_caps: [.Env, .Fs, .Stdio, .Clock]
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}
