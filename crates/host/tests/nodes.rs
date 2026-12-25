@@ -2,14 +2,15 @@ mod common;
 
 use std::fs;
 use std::path::Path;
+use std::rc::Rc;
 
 use common::TempDir;
 use hippocompass_host::paths::Paths;
 use hippocompass_host::scene::{
     BACKGROUND_NODE_KEY, CAMERA_NODE_KEY, CONTENT_NODE_KEY, ControllerCommand, ControllerState,
-    ElementPause, ElementRuntimeState, ElementState, GRID_NODE_KEY, GridState, LifecyclePhase,
-    ManualPause, NodeId, NodeKind, NodeSpec, NodeState, NodeStateSnapshot, PauseMode,
-    ROOT_NODE_KEY, RenderNode, SceneError, SceneHandle, generated_node_key,
+    ElementPause, ElementRuntimeState, ElementState, ElementUpdate, GRID_NODE_KEY, GridState,
+    LifecyclePhase, ManualPause, NodeId, NodeKind, NodeSpec, NodeState, NodeStateSnapshot,
+    PauseMode, ROOT_NODE_KEY, RenderNode, SceneError, SceneHandle, generated_node_key,
 };
 use hippocompass_host::view::{BACKGROUND_KEY, CONTENT_KEY, GRID_KEY, VIEWPORT_KEY, grid_colors};
 use hippocompass_host::viewport::Rect;
@@ -1750,4 +1751,483 @@ fn host_scene_render_culling_omits_subtree_and_poll_skips_logic_paused_elements(
         .map(|event| event.controller)
         .collect();
     assert_eq!(polled, vec![visible]);
+}
+
+fn poll_snapshots_match(scene: &SceneHandle, ids: &[NodeId], label: &str) {
+    let mut tx = Tx::default();
+    let _ = scene.poll(0.0, &mut tx);
+    let events = scene.take_controller_events();
+    for id in ids {
+        let event = events
+            .iter()
+            .find(|event| event.phase == LifecyclePhase::Poll && event.controller == *id)
+            .unwrap_or_else(|| panic!("{label}: missing poll event for {id:?}"));
+        assert_eq!(
+            *event.snapshot,
+            scene.node(*id).expect("node snapshot"),
+            "{label}: poll snapshot must reflect current node state"
+        );
+    }
+}
+
+#[test]
+fn poll_and_lifecycle_events_share_cached_snapshots_and_refresh_after_mutations() {
+    let temp = TempDir::new("scene-snapshot-cache");
+    let paths = temp.paths();
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let scene = state.root_scene.clone();
+    let root = scene.root_id();
+    let background = scene.background_id();
+    let grid = scene.grid_id();
+    let owner = NodeId(77);
+
+    let controller = scene
+        .attach(
+            background,
+            controller_spec("test.cache.controller", Some(owner)),
+        )
+        .unwrap();
+    let element = scene
+        .attach(
+            root,
+            NodeSpec::new(NodeState::Element(ElementState::new(
+                owner,
+                "renderCard",
+                json!({"n": 1}),
+            )))
+            .with_key("test.cache.element"),
+        )
+        .unwrap();
+    assert!(scene.node_exists(controller));
+    assert!(scene.node_exists(element));
+    assert!(scene.node_exists(background));
+    assert!(!scene.node_exists(NodeId(999_999)));
+
+    // controller_events clones events (sharing snapshot handles) without clearing;
+    // take_controller_events empties the queue.
+    let peek = scene.controller_events();
+    let attach_events = scene.take_controller_events();
+    assert_eq!(peek, attach_events);
+    assert!(Rc::ptr_eq(&peek[0].snapshot, &attach_events[0].snapshot));
+    assert!(scene.controller_events().is_empty());
+    let phases: Vec<(NodeId, LifecyclePhase)> = attach_events
+        .iter()
+        .map(|event| (event.controller, event.phase))
+        .collect();
+    assert_eq!(
+        phases,
+        vec![
+            (controller, LifecyclePhase::Enter),
+            (controller, LifecyclePhase::Ready),
+            (element, LifecyclePhase::Enter),
+            (element, LifecyclePhase::Ready),
+        ]
+    );
+    // Lifecycle transitions change the cache key without a revision bump: enter snapshots
+    // carry entered/!ready while ready snapshots carry entered/ready.
+    let controller_current = scene.node(controller).unwrap();
+    let mut expected_enter = controller_current.clone();
+    expected_enter.lifecycle.ready = false;
+    assert!(attach_events[0].snapshot.lifecycle.entered);
+    assert!(!attach_events[0].snapshot.lifecycle.ready);
+    assert_eq!(*attach_events[0].snapshot, expected_enter);
+    assert_eq!(*attach_events[1].snapshot, controller_current);
+    assert!(!Rc::ptr_eq(
+        &attach_events[0].snapshot,
+        &attach_events[1].snapshot
+    ));
+    let element_current = scene.node(element).unwrap();
+    let mut expected_element_enter = element_current.clone();
+    expected_element_enter.lifecycle.ready = false;
+    assert_eq!(*attach_events[2].snapshot, expected_element_enter);
+    assert_eq!(*attach_events[3].snapshot, element_current);
+    assert!(!Rc::ptr_eq(
+        &attach_events[2].snapshot,
+        &attach_events[3].snapshot
+    ));
+
+    // Poll events in pre-order share cached snapshots across unchanged frames.
+    let mut tx = Tx::default();
+    let _ = scene.poll(0.0, &mut tx);
+    let first_poll = scene.take_controller_events();
+    let _ = scene.poll(1.0 / 60.0, &mut tx);
+    let second_poll = scene.take_controller_events();
+    assert_eq!(
+        first_poll
+            .iter()
+            .map(|event| (event.controller, event.phase))
+            .collect::<Vec<_>>(),
+        vec![
+            (controller, LifecyclePhase::Poll),
+            (element, LifecyclePhase::Poll),
+        ]
+    );
+    assert_eq!(
+        second_poll
+            .iter()
+            .map(|event| (event.controller, event.phase))
+            .collect::<Vec<_>>(),
+        vec![
+            (controller, LifecyclePhase::Poll),
+            (element, LifecyclePhase::Poll),
+        ]
+    );
+    for index in 0..2 {
+        assert!(Rc::ptr_eq(
+            &first_poll[index].snapshot,
+            &second_poll[index].snapshot
+        ));
+    }
+    assert_eq!(*first_poll[0].snapshot, controller_current);
+    assert_eq!(*first_poll[1].snapshot, element_current);
+
+    // A poll event captures snapshot-at-poll-time: mutations between queueing and drain do
+    // not alter the queued snapshot, and a later poll builds fresh cached snapshots.
+    let _ = scene.poll(2.0 / 60.0, &mut tx);
+    let before_mutation = scene.node(element).unwrap();
+    let revision = scene.revision();
+    assert!(scene.set_element_payload(element, None, Some(json!({"n": 2}))));
+    scene
+        .set_bounds(element, Some(Rect::new(5.0, 6.0, 7.0, 8.0)))
+        .unwrap();
+    assert!(scene.revision() > revision);
+    let after_mutation = scene.node(element).unwrap();
+    let stale = scene.take_controller_events();
+    assert_eq!(stale.len(), 2);
+    assert_eq!(stale[1].controller, element);
+    assert_eq!(*stale[1].snapshot, before_mutation);
+    assert_eq!(
+        stale[1].snapshot.bounds, before_mutation.bounds,
+        "queued snapshot keeps poll-time bounds"
+    );
+    assert_eq!(stale[1].snapshot.state, before_mutation.state);
+    assert_ne!(stale[1].snapshot.bounds, after_mutation.bounds);
+    let _ = scene.poll(3.0 / 60.0, &mut tx);
+    let refreshed = scene.take_controller_events();
+    assert_eq!(*refreshed[1].snapshot, after_mutation);
+    assert!(!Rc::ptr_eq(&stale[1].snapshot, &refreshed[1].snapshot));
+    assert!(!Rc::ptr_eq(
+        &second_poll[1].snapshot,
+        &refreshed[1].snapshot
+    ));
+    // Any revision change invalidates the whole per-revision cache, including nodes whose
+    // own state did not change.
+    assert!(!Rc::ptr_eq(
+        &second_poll[0].snapshot,
+        &refreshed[0].snapshot
+    ));
+    assert_eq!(*refreshed[0].snapshot, controller_current);
+
+    // Every non-lifecycle mutation bumps the revision and produces fresh matching snapshots.
+    let revision = scene.revision();
+    scene
+        .set_bounds(element, Some(Rect::new(1.0, 2.0, 3.0, 4.0)))
+        .unwrap();
+    assert!(scene.revision() > revision);
+    poll_snapshots_match(&scene, &[controller, element], "set_bounds");
+    assert_eq!(
+        scene.node(element).unwrap().bounds,
+        Some(Rect::new(1.0, 2.0, 3.0, 4.0))
+    );
+
+    let revision = scene.revision();
+    assert!(scene.update_element(
+        element,
+        ElementUpdate {
+            export: Some("renderAlt".to_owned()),
+            ..ElementUpdate::default()
+        }
+    ));
+    assert!(scene.revision() > revision);
+    poll_snapshots_match(&scene, &[controller, element], "update export");
+    let snapshot = scene.node(element).unwrap();
+    let NodeStateSnapshot::Element { export, .. } = &snapshot.state else {
+        panic!("element snapshot");
+    };
+    assert_eq!(export, "renderAlt");
+
+    let revision = scene.revision();
+    assert!(scene.update_element(
+        element,
+        ElementUpdate {
+            props: Some(json!({"n": 3, "tag": "new"})),
+            ..ElementUpdate::default()
+        }
+    ));
+    assert!(scene.revision() > revision);
+    poll_snapshots_match(&scene, &[controller, element], "update props");
+    let snapshot = scene.node(element).unwrap();
+    let NodeStateSnapshot::Element { props, .. } = &snapshot.state else {
+        panic!("element snapshot");
+    };
+    assert_eq!(props, &json!({"n": 3, "tag": "new"}));
+
+    let revision = scene.revision();
+    assert!(scene.update_element(
+        element,
+        ElementUpdate {
+            bounds: Some(Some(Rect::new(9.0, 8.0, 7.0, 6.0))),
+            ..ElementUpdate::default()
+        }
+    ));
+    assert!(scene.revision() > revision);
+    poll_snapshots_match(&scene, &[controller, element], "update bounds");
+    assert_eq!(
+        scene.node(element).unwrap().bounds,
+        Some(Rect::new(9.0, 8.0, 7.0, 6.0))
+    );
+
+    let revision = scene.revision();
+    assert!(scene.update_element(
+        element,
+        ElementUpdate {
+            pause_mode: Some(PauseMode::Full),
+            ..ElementUpdate::default()
+        }
+    ));
+    assert!(scene.revision() > revision);
+    poll_snapshots_match(&scene, &[controller, element], "update pause mode");
+    let snapshot = scene.node(element).unwrap();
+    let NodeStateSnapshot::Element { pause, .. } = &snapshot.state else {
+        panic!("element snapshot");
+    };
+    assert_eq!(pause.mode, PauseMode::Full);
+
+    let revision = scene.revision();
+    assert!(scene.update_element(
+        element,
+        ElementUpdate {
+            pause_timeout_ms: Some(250.0),
+            ..ElementUpdate::default()
+        }
+    ));
+    assert!(scene.revision() > revision);
+    poll_snapshots_match(&scene, &[controller, element], "update pause timeout");
+    let snapshot = scene.node(element).unwrap();
+    let NodeStateSnapshot::Element { pause, .. } = &snapshot.state else {
+        panic!("element snapshot");
+    };
+    assert_eq!(pause.timeout_ms, 250.0);
+
+    let revision = scene.revision();
+    assert!(scene.update_element(
+        element,
+        ElementUpdate {
+            manual_pause: Some(ManualPause::Render),
+            ..ElementUpdate::default()
+        }
+    ));
+    assert!(scene.revision() > revision);
+    poll_snapshots_match(&scene, &[controller, element], "update manual pause");
+    let snapshot = scene.node(element).unwrap();
+    let NodeStateSnapshot::Element { pause, .. } = &snapshot.state else {
+        panic!("element snapshot");
+    };
+    assert_eq!(pause.manual, ManualPause::Render);
+
+    let revision = scene.revision();
+    assert!(scene.update_element(
+        element,
+        ElementUpdate {
+            groups: Some(vec!["g1".to_owned(), "g2".to_owned()]),
+            ..ElementUpdate::default()
+        }
+    ));
+    assert!(scene.revision() > revision);
+    poll_snapshots_match(&scene, &[controller, element], "update groups");
+    let snapshot = scene.node(element).unwrap();
+    let NodeStateSnapshot::Element { groups, .. } = &snapshot.state else {
+        panic!("element snapshot");
+    };
+    assert_eq!(groups, &vec!["g1".to_owned(), "g2".to_owned()]);
+
+    let revision = scene.revision();
+    assert!(scene.set_element_payload(
+        element,
+        Some("renderCard".to_owned()),
+        Some(json!({"n": 9}))
+    ));
+    assert!(scene.revision() > revision);
+    poll_snapshots_match(&scene, &[controller, element], "set_element_payload");
+    let snapshot = scene.node(element).unwrap();
+    let NodeStateSnapshot::Element { export, props, .. } = &snapshot.state else {
+        panic!("element snapshot");
+    };
+    assert_eq!(export, "renderCard");
+    assert_eq!(props, &json!({"n": 9}));
+
+    let revision = scene.revision();
+    assert!(scene.set_element_manual_pause(element, ManualPause::Full));
+    assert!(scene.revision() > revision);
+    poll_snapshots_match(&scene, &[controller, element], "set_element_manual_pause");
+    let snapshot = scene.node(element).unwrap();
+    let NodeStateSnapshot::Element { pause, .. } = &snapshot.state else {
+        panic!("element snapshot");
+    };
+    assert_eq!(pause.manual, ManualPause::Full);
+
+    let runtime = ElementRuntimeState {
+        visible: false,
+        render_culled: true,
+        logic_paused: false,
+        background_wake: true,
+        effective_mode: PauseMode::Render,
+    };
+    let revision = scene.revision();
+    assert!(scene.apply_element_runtimes(&[(element, runtime)]));
+    assert!(scene.revision() > revision);
+    poll_snapshots_match(&scene, &[controller, element], "apply_element_runtimes");
+    let snapshot = scene.node(element).unwrap();
+    let NodeStateSnapshot::Element {
+        runtime: applied, ..
+    } = &snapshot.state
+    else {
+        panic!("element snapshot");
+    };
+    assert_eq!(applied, &runtime);
+
+    // Logic-paused Elements skip poll events, but the runtime mutation still bumps the
+    // revision and updates the node snapshot; restoring the awake runtime resumes poll events.
+    let paused_runtime = ElementRuntimeState {
+        logic_paused: true,
+        ..runtime
+    };
+    let revision = scene.revision();
+    assert!(scene.apply_element_runtimes(&[(element, paused_runtime)]));
+    assert!(scene.revision() > revision);
+    let snapshot = scene.node(element).unwrap();
+    let NodeStateSnapshot::Element {
+        runtime: applied, ..
+    } = &snapshot.state
+    else {
+        panic!("element snapshot");
+    };
+    assert_eq!(applied, &paused_runtime);
+    let _ = scene.poll(0.0, &mut tx);
+    let paused_events = scene.take_controller_events();
+    assert!(
+        paused_events
+            .iter()
+            .all(|event| event.controller != element),
+        "logic-paused Element must not queue poll events"
+    );
+    let revision = scene.revision();
+    assert!(scene.apply_element_runtimes(&[(element, runtime)]));
+    assert!(scene.revision() > revision);
+    poll_snapshots_match(&scene, &[controller, element], "restore runtime");
+
+    let revision = scene.revision();
+    assert!(
+        scene
+            .apply_controller_command(
+                controller,
+                ControllerCommand::SetColor([0.2, 0.3, 0.4, 1.0])
+            )
+            .unwrap()
+    );
+    assert!(scene.revision() > revision);
+    poll_snapshots_match(&scene, &[controller, element], "apply_controller_command");
+    let backgrounds = scene.node(background).unwrap();
+    assert_eq!(
+        backgrounds.state,
+        NodeStateSnapshot::Background {
+            color: Some(Color {
+                r: 0.2,
+                g: 0.3,
+                b: 0.4,
+                a: 1.0,
+            }),
+        }
+    );
+
+    // Unchanged updates return false, keep the revision, and reuse cached snapshots.
+    let _ = scene.take_controller_events();
+    let _ = scene.poll(0.0, &mut tx);
+    let before_noops = scene.take_controller_events();
+    let revision = scene.revision();
+    assert!(!scene.update_element(element, ElementUpdate::default()));
+    assert!(!scene.set_element_manual_pause(element, ManualPause::Full));
+    assert!(!scene.apply_element_runtimes(&[(element, runtime)]));
+    assert!(
+        !scene
+            .apply_controller_command(
+                controller,
+                ControllerCommand::SetColor([0.2, 0.3, 0.4, 1.0])
+            )
+            .unwrap()
+    );
+    assert_eq!(scene.revision(), revision);
+    let _ = scene.poll(1.0 / 60.0, &mut tx);
+    let after_noops = scene.take_controller_events();
+    assert!(Rc::ptr_eq(
+        &before_noops[0].snapshot,
+        &after_noops[0].snapshot
+    ));
+    assert!(Rc::ptr_eq(
+        &before_noops[1].snapshot,
+        &after_noops[1].snapshot
+    ));
+
+    // Reorder bumps the revision and changes poll pre-order immediately.
+    let revision = scene.revision();
+    scene.reorder(root, element, 0).unwrap();
+    assert!(scene.revision() > revision);
+    poll_snapshots_match(&scene, &[controller, element], "reorder");
+    let _ = scene.poll(0.0, &mut tx);
+    let reordered = scene.take_controller_events();
+    assert_eq!(
+        reordered
+            .iter()
+            .map(|event| event.controller)
+            .collect::<Vec<_>>(),
+        vec![element, controller]
+    );
+
+    // Reparent exits bottom-up and enters/readies under the new parent, with the cache
+    // reflecting old parent at exit and new parent at enter/ready.
+    let before_reparent = scene.node(controller).unwrap();
+    scene.reparent(controller, grid).unwrap();
+    let reparent_events = scene.take_controller_events();
+    assert_eq!(
+        reparent_events
+            .iter()
+            .map(|event| event.phase)
+            .collect::<Vec<_>>(),
+        vec![
+            LifecyclePhase::Exit,
+            LifecyclePhase::Enter,
+            LifecyclePhase::Ready,
+        ]
+    );
+    let mut expected_exit = before_reparent.clone();
+    expected_exit.lifecycle.entered = false;
+    expected_exit.lifecycle.ready = false;
+    assert_eq!(*reparent_events[0].snapshot, expected_exit);
+    let after_reparent = scene.node(controller).unwrap();
+    let mut expected_reparent_enter = after_reparent.clone();
+    expected_reparent_enter.lifecycle.ready = false;
+    assert_eq!(*reparent_events[1].snapshot, expected_reparent_enter);
+    assert_eq!(*reparent_events[2].snapshot, after_reparent);
+    assert!(!Rc::ptr_eq(
+        &reparent_events[0].snapshot,
+        &reparent_events[1].snapshot
+    ));
+    assert!(!Rc::ptr_eq(
+        &reparent_events[1].snapshot,
+        &reparent_events[2].snapshot
+    ));
+
+    // Detach exits with the exited snapshot and removes the node from existence checks.
+    let before_detach = scene.node(controller).unwrap();
+    scene.detach(controller).unwrap();
+    let detach_events = scene.take_controller_events();
+    assert_eq!(detach_events.len(), 1);
+    assert_eq!(detach_events[0].phase, LifecyclePhase::Exit);
+    let mut expected_detach_exit = before_detach.clone();
+    expected_detach_exit.lifecycle.entered = false;
+    expected_detach_exit.lifecycle.ready = false;
+    assert_eq!(*detach_events[0].snapshot, expected_detach_exit);
+    assert!(!scene.node_exists(controller));
+    assert!(scene.node_exists(element));
 }

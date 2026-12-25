@@ -495,12 +495,15 @@ pub struct LifecycleEvent {
 }
 
 /// Pending controller lifecycle/poll event for the later script dispatch layer.
+///
+/// `snapshot` is a shared handle to the node snapshot captured when the event was queued;
+/// events queued from the same scene revision and lifecycle state share one immutable value.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ControllerEvent {
     pub phase: LifecyclePhase,
     pub owner_content: Option<NodeId>,
     pub controller: NodeId,
-    pub snapshot: NodeSnapshot,
+    pub snapshot: Rc<NodeSnapshot>,
 }
 
 /// Narrow parent-node commands a controller child may issue to its direct parent.
@@ -753,6 +756,15 @@ pub(crate) struct ElementProbe {
     pub lifecycle: Lifecycle,
 }
 
+/// Borrowed Element selection probe: id, current bounds, and visibility/render-cull state.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SelectionProbe {
+    pub id: NodeId,
+    pub bounds: Option<Rect>,
+    pub visible: bool,
+    pub render_culled: bool,
+}
+
 /// Plain snapshot of one node envelope (id, kind, key, parent, ordered children, bounds,
 /// lifecycle, state).
 #[derive(Clone, Debug, PartialEq)]
@@ -903,6 +915,10 @@ struct Node {
     bounds: Option<Rect>,
     lifecycle: Lifecycle,
     state: NodeState,
+    /// Last built snapshot shared by lifecycle/poll events, keyed by the scene revision and
+    /// this node's lifecycle bits. Any non-lifecycle mutation bumps the revision and any
+    /// lifecycle transition changes the key, so a cached snapshot is never stale.
+    snapshot_cache: Option<(u64, Lifecycle, Rc<NodeSnapshot>)>,
 }
 
 impl Node {
@@ -935,7 +951,19 @@ impl Node {
         }
     }
 
-    fn snapshot(&self) -> NodeSnapshot {
+    fn cached_snapshot(&mut self, revision: u64) -> Rc<NodeSnapshot> {
+        if let Some((cached_revision, cached_lifecycle, snapshot)) = &self.snapshot_cache
+            && *cached_revision == revision
+            && *cached_lifecycle == self.lifecycle
+        {
+            return Rc::clone(snapshot);
+        }
+        let snapshot = Rc::new(self.build_snapshot());
+        self.snapshot_cache = Some((revision, self.lifecycle, Rc::clone(&snapshot)));
+        snapshot
+    }
+
+    fn build_snapshot(&self) -> NodeSnapshot {
         NodeSnapshot {
             id: self.id,
             kind: self.kind(),
@@ -1031,6 +1059,7 @@ impl RootScene {
                 bounds: None,
                 lifecycle: Lifecycle::default(),
                 state: NodeState::RootScene,
+                snapshot_cache: None,
             },
         );
         nodes.insert(
@@ -1043,6 +1072,7 @@ impl RootScene {
                 bounds: None,
                 lifecycle: Lifecycle::default(),
                 state: NodeState::Camera(CameraState),
+                snapshot_cache: None,
             },
         );
         nodes.insert(
@@ -1055,6 +1085,7 @@ impl RootScene {
                 bounds: None,
                 lifecycle: Lifecycle::default(),
                 state: NodeState::Background(BackgroundState::default()),
+                snapshot_cache: None,
             },
         );
         nodes.insert(
@@ -1067,6 +1098,7 @@ impl RootScene {
                 bounds: None,
                 lifecycle: Lifecycle::default(),
                 state: NodeState::Grid(GridState::default()),
+                snapshot_cache: None,
             },
         );
         Self {
@@ -1192,14 +1224,14 @@ impl RootScene {
     }
 
     pub fn node(&self, id: NodeId) -> Option<NodeSnapshot> {
-        self.nodes.get(&id).map(Node::snapshot)
+        self.nodes.get(&id).map(Node::build_snapshot)
     }
 
     /// Pre-order snapshots of every node in the tree.
     pub fn nodes(&self) -> Vec<NodeSnapshot> {
         self.preorder_all()
             .into_iter()
-            .filter_map(|id| self.nodes.get(&id).map(Node::snapshot))
+            .filter_map(|id| self.nodes.get(&id).map(Node::build_snapshot))
             .collect()
     }
 
@@ -1260,6 +1292,54 @@ impl RootScene {
             runtime: state.runtime,
             lifecycle: node.lifecycle,
         })
+    }
+
+    /// Whether `id` currently exists in the tree (direct map membership, no snapshot clone).
+    pub(crate) fn node_exists(&self, id: NodeId) -> bool {
+        self.nodes.contains_key(&id)
+    }
+
+    /// Borrowed selection probe for one Element node: current bounds and visibility/cull bits
+    /// without cloning a snapshot. Returns `None` for missing and non-Element nodes.
+    pub(crate) fn selection_probe(&self, id: NodeId) -> Option<SelectionProbe> {
+        let node = self.nodes.get(&id)?;
+        let NodeState::Element(state) = &node.state else {
+            return None;
+        };
+        Some(SelectionProbe {
+            id,
+            bounds: node.bounds,
+            visible: state.runtime.visible,
+            render_culled: state.runtime.render_culled,
+        })
+    }
+
+    /// Borrowed selection probes for visible/render-eligible Elements in pre-order, walking
+    /// actual nodes and skipping render-culled Elements with their subtrees exactly like
+    /// `render_nodes`.
+    pub(crate) fn selection_probes(&self) -> Vec<SelectionProbe> {
+        let mut out = Vec::new();
+        let mut stack = vec![self.root_id];
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.nodes.get(&id) else {
+                continue;
+            };
+            if let NodeState::Element(state) = &node.state {
+                if state.runtime.render_culled {
+                    continue;
+                }
+                out.push(SelectionProbe {
+                    id,
+                    bounds: node.bounds,
+                    visible: state.runtime.visible,
+                    render_culled: false,
+                });
+            }
+            for child in node.children.iter().rev() {
+                stack.push(*child);
+            }
+        }
+        out
     }
 
     pub fn children(&self, id: NodeId) -> Option<Vec<NodeId>> {
@@ -1649,6 +1729,7 @@ impl RootScene {
                     bounds: pending_node.bounds,
                     lifecycle: Lifecycle::default(),
                     state: pending_node.state,
+                    snapshot_cache: None,
                 },
             );
             if is_content {
@@ -1898,6 +1979,19 @@ impl SceneHandle {
 
     pub(crate) fn element_probe(&self, id: NodeId, owner: NodeId) -> Option<ElementProbe> {
         self.borrow().element_probe(id, owner)
+    }
+
+    /// Whether `id` currently exists in the tree (direct map lookup, no snapshot clone).
+    pub fn node_exists(&self, id: NodeId) -> bool {
+        self.borrow().node_exists(id)
+    }
+
+    pub(crate) fn selection_probe(&self, id: NodeId) -> Option<SelectionProbe> {
+        self.borrow().selection_probe(id)
+    }
+
+    pub(crate) fn selection_probes(&self) -> Vec<SelectionProbe> {
+        self.borrow().selection_probes()
     }
 
     pub fn children(&self, id: NodeId) -> Option<Vec<NodeId>> {
@@ -2586,37 +2680,35 @@ impl SceneHandle {
             let content = {
                 let mut guard = self.0.borrow_mut();
                 let scene = &mut *guard;
-                let Some(node) = scene.nodes.get(&id) else {
+                let revision = scene.revision;
+                let Some(node) = scene.nodes.get_mut(&id) else {
                     continue;
                 };
-                match &node.state {
+                let mut poll_event: Option<(Option<NodeId>, NodeId)> = None;
+                let content = match &node.state {
                     NodeState::Content(state) => Some(Rc::clone(&state.unit)),
                     NodeState::Controller(controller) => {
-                        let owner_content = controller.owner_content;
-                        let snapshot = node.snapshot();
-                        scene.controller_events.push(ControllerEvent {
-                            phase: LifecyclePhase::Poll,
-                            owner_content,
-                            controller: id,
-                            snapshot,
-                        });
+                        poll_event = Some((controller.owner_content, id));
                         None
                     }
                     NodeState::Element(element) => {
                         if !element.runtime.logic_paused {
-                            let owner_content = Some(element.owner_content);
-                            let snapshot = node.snapshot();
-                            scene.controller_events.push(ControllerEvent {
-                                phase: LifecyclePhase::Poll,
-                                owner_content,
-                                controller: id,
-                                snapshot,
-                            });
+                            poll_event = Some((Some(element.owner_content), id));
                         }
                         None
                     }
                     _ => None,
+                };
+                if let Some((owner_content, controller)) = poll_event {
+                    let snapshot = node.cached_snapshot(revision);
+                    scene.controller_events.push(ControllerEvent {
+                        phase: LifecyclePhase::Poll,
+                        owner_content,
+                        controller,
+                        snapshot,
+                    });
                 }
+                content
             };
             if let Some(unit) = content
                 && unit.poll_script(now, tx)
@@ -2650,6 +2742,7 @@ impl SceneHandle {
         {
             let mut guard = self.0.borrow_mut();
             let scene = &mut *guard;
+            let revision = scene.revision;
             let Some(node) = scene.nodes.get_mut(&id) else {
                 return;
             };
@@ -2659,11 +2752,13 @@ impl SceneHandle {
             node.lifecycle.entered = true;
             node.lifecycle.ready = false;
             let kind = node.state.kind();
-            let controller = match &node.state {
-                NodeState::Controller(state) => Some((state.owner_content, node.snapshot())),
-                NodeState::Element(state) => Some((Some(state.owner_content), node.snapshot())),
+            let controller_owner = match &node.state {
+                NodeState::Controller(state) => Some(state.owner_content),
+                NodeState::Element(state) => Some(Some(state.owner_content)),
                 _ => None,
             };
+            let controller = controller_owner
+                .map(|owner_content| (owner_content, node.cached_snapshot(revision)));
             if let NodeState::Content(state) = &node.state {
                 content = Some(Rc::clone(&state.unit));
             }
@@ -2692,6 +2787,7 @@ impl SceneHandle {
         {
             let mut guard = self.0.borrow_mut();
             let scene = &mut *guard;
+            let revision = scene.revision;
             let Some(node) = scene.nodes.get_mut(&id) else {
                 return;
             };
@@ -2700,11 +2796,13 @@ impl SceneHandle {
             }
             node.lifecycle.ready = true;
             let kind = node.state.kind();
-            let controller = match &node.state {
-                NodeState::Controller(state) => Some((state.owner_content, node.snapshot())),
-                NodeState::Element(state) => Some((Some(state.owner_content), node.snapshot())),
+            let controller_owner = match &node.state {
+                NodeState::Controller(state) => Some(state.owner_content),
+                NodeState::Element(state) => Some(Some(state.owner_content)),
                 _ => None,
             };
+            let controller = controller_owner
+                .map(|owner_content| (owner_content, node.cached_snapshot(revision)));
             if let NodeState::Content(state) = &node.state {
                 content = Some(Rc::clone(&state.unit));
             }
@@ -2733,6 +2831,7 @@ impl SceneHandle {
         {
             let mut guard = self.0.borrow_mut();
             let scene = &mut *guard;
+            let revision = scene.revision;
             let Some(node) = scene.nodes.get_mut(&id) else {
                 return;
             };
@@ -2742,11 +2841,13 @@ impl SceneHandle {
             node.lifecycle.entered = false;
             node.lifecycle.ready = false;
             let kind = node.state.kind();
-            let controller = match &node.state {
-                NodeState::Controller(state) => Some((state.owner_content, node.snapshot())),
-                NodeState::Element(state) => Some((Some(state.owner_content), node.snapshot())),
+            let controller_owner = match &node.state {
+                NodeState::Controller(state) => Some(state.owner_content),
+                NodeState::Element(state) => Some(Some(state.owner_content)),
                 _ => None,
             };
+            let controller = controller_owner
+                .map(|owner_content| (owner_content, node.cached_snapshot(revision)));
             if let NodeState::Content(state) = &node.state {
                 content = Some(Rc::clone(&state.unit));
             }
@@ -2795,5 +2896,157 @@ impl SceneHandle {
             1 => runtime.on_element_ready(id, &content_runtime),
             _ => runtime.on_element_exit(id, &content_runtime),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_control_states_bumps_revision_and_invalidates_cached_snapshots() {
+        let mut scene = RootScene::new(WorldId(1));
+        let background = scene.background_id();
+        let grid = scene.grid_id();
+        let revision = scene.revision();
+        let bg_before = scene
+            .nodes
+            .get_mut(&background)
+            .unwrap()
+            .cached_snapshot(revision);
+        let grid_before = scene
+            .nodes
+            .get_mut(&grid)
+            .unwrap()
+            .cached_snapshot(revision);
+
+        let (background_state, grid_state) = scene.control_states();
+        assert!(!scene.restore_control_states(background_state, grid_state));
+        assert_eq!(scene.revision(), revision);
+        let bg_same = scene
+            .nodes
+            .get_mut(&background)
+            .unwrap()
+            .cached_snapshot(revision);
+        assert!(Rc::ptr_eq(&bg_before, &bg_same));
+
+        let new_background = BackgroundState {
+            color: Some(Color {
+                r: 0.1,
+                g: 0.2,
+                b: 0.3,
+                a: 1.0,
+            }),
+        };
+        let new_grid = GridState {
+            visible: false,
+            minor_color: Some(Color {
+                r: 0.4,
+                g: 0.5,
+                b: 0.6,
+                a: 1.0,
+            }),
+            major_color: None,
+        };
+        assert!(scene.restore_control_states(new_background, new_grid));
+        assert!(scene.revision() > revision);
+        let next_revision = scene.revision();
+        let bg_after = scene
+            .nodes
+            .get_mut(&background)
+            .unwrap()
+            .cached_snapshot(next_revision);
+        let grid_after = scene
+            .nodes
+            .get_mut(&grid)
+            .unwrap()
+            .cached_snapshot(next_revision);
+        assert!(!Rc::ptr_eq(&bg_before, &bg_after));
+        assert!(!Rc::ptr_eq(&grid_before, &grid_after));
+        assert_eq!(
+            bg_after.state,
+            NodeStateSnapshot::Background {
+                color: Some(Color {
+                    r: 0.1,
+                    g: 0.2,
+                    b: 0.3,
+                    a: 1.0,
+                }),
+            }
+        );
+        assert_eq!(
+            grid_after.state,
+            NodeStateSnapshot::Grid {
+                visible: false,
+                minor_color: Some(Color {
+                    r: 0.4,
+                    g: 0.5,
+                    b: 0.6,
+                    a: 1.0,
+                }),
+                major_color: None,
+            }
+        );
+
+        // Restoring unchanged states returns false without bumping or invalidating the cache.
+        assert!(!scene.restore_control_states(new_background, new_grid));
+        assert_eq!(scene.revision(), next_revision);
+        let bg_again = scene
+            .nodes
+            .get_mut(&background)
+            .unwrap()
+            .cached_snapshot(next_revision);
+        assert!(Rc::ptr_eq(&bg_after, &bg_again));
+    }
+
+    #[test]
+    fn cached_snapshot_keys_on_revision_and_lifecycle_bits() {
+        let mut scene = RootScene::new(WorldId(1));
+        let background = scene.background_id();
+        let revision = scene.revision();
+        let initial = scene
+            .nodes
+            .get_mut(&background)
+            .unwrap()
+            .cached_snapshot(revision);
+        assert!(!initial.lifecycle.entered && !initial.lifecycle.ready);
+
+        // Lifecycle transitions change the key without bumping the scene revision.
+        {
+            let node = scene.nodes.get_mut(&background).unwrap();
+            node.lifecycle.entered = true;
+            node.lifecycle.ready = false;
+        }
+        let entered = scene
+            .nodes
+            .get_mut(&background)
+            .unwrap()
+            .cached_snapshot(revision);
+        assert_eq!(scene.revision(), revision);
+        assert!(!Rc::ptr_eq(&initial, &entered));
+        assert!(entered.lifecycle.entered && !entered.lifecycle.ready);
+
+        {
+            let node = scene.nodes.get_mut(&background).unwrap();
+            node.lifecycle.ready = true;
+        }
+        let ready = scene
+            .nodes
+            .get_mut(&background)
+            .unwrap()
+            .cached_snapshot(revision);
+        assert!(!Rc::ptr_eq(&entered, &ready));
+        assert!(ready.lifecycle.entered && ready.lifecycle.ready);
+
+        // A revision bump invalidates even when visible fields are unchanged.
+        scene.bump_revision();
+        let bumped_revision = scene.revision();
+        let after_bump = scene
+            .nodes
+            .get_mut(&background)
+            .unwrap()
+            .cached_snapshot(bumped_revision);
+        assert!(!Rc::ptr_eq(&ready, &after_bump));
+        assert_eq!(*after_bump, *ready);
     }
 }

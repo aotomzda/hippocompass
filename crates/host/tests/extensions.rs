@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use common::TempDir;
 use hippocompass_host::paths::Paths;
 use hippocompass_host::scene::{
-    ControllerState, ElementPause, ElementRuntimeState, ElementState, ManualPause, NodeId,
-    NodeKind, NodeSpec, NodeState, NodeStateSnapshot, PauseMode, generated_node_key,
+    ControllerState, ElementPause, ElementRuntimeState, ElementState, LifecyclePhase, ManualPause,
+    NodeId, NodeKind, NodeSpec, NodeState, NodeStateSnapshot, PauseMode, generated_node_key,
 };
 use hippocompass_host::tools::{CaptureKind, NAVIGATION_TOOL, ToolId};
 use hippocompass_host::view::{BACKGROUND_KEY, CONTENT_KEY, GRID_KEY};
@@ -6611,4 +6611,291 @@ fn signals_drain_at_enter_tool_and_config_host_boundaries() {
         1,
         "signals drain once per host boundary"
     );
+}
+
+const LAZY_NO_LISTENER_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+let ids = {};
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderBox(view, props) { return ui.box({ w: 4, h: 4 }); },
+  enter() {
+    const bg = nodes.list().nodes.find((node) => node.kind === "background");
+    ids.ctrl = nodes.attachController(bg.id, "lazy");
+    ids.el = nodes.attachElement(bg.id, "renderBox", { tag: "lazy" }, {
+      bounds: { x: 0, y: 0, width: 5, height: 5 },
+    });
+  },
+  ids() { return ids; },
+};
+"##;
+
+#[test]
+fn node_event_drain_without_listener_skips_payload_and_vm_entry() {
+    let temp = TempDir::new("ext-node-event-lazy-idle");
+    let tool = temp.path().join("tool");
+    write_content(&tool, LAZY_NO_LISTENER_SCRIPT);
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let mut state = State::with_paths(paths);
+    let content = state.content().expect("mounted content");
+    let ids = query_json(&state, "ids");
+    let controller = NodeId(ids["ctrl"].as_u64().expect("controller id"));
+    let element = NodeId(ids["el"].as_u64().expect("element id"));
+    assert!(state.root_scene.node_exists(controller));
+    assert!(state.root_scene.node_exists(element));
+    assert!(state.root_scene.controller_events().is_empty());
+
+    let calls_after_mount = content.vm_calls();
+    let mut tx = rune::Tx::default();
+    for frame in 0..4 {
+        assert!(!poll(&mut state, frame as f64 / 60.0, &mut tx));
+    }
+    assert_eq!(
+        content.vm_calls(),
+        calls_after_mount,
+        "element/controller poll drain with no listener never enters the VM"
+    );
+    assert!(state.root_scene.controller_events().is_empty());
+
+    let builds = std::cell::Cell::new(0usize);
+    assert!(!content.fire_node_event_lazy(|| {
+        builds.set(builds.get() + 1);
+        json!({"never": true})
+    }));
+    assert_eq!(builds.get(), 0, "no listener must not build the payload");
+    assert!(!content.fire_node_event(&json!({"never": true})));
+    assert_eq!(content.vm_calls(), calls_after_mount);
+}
+
+fn normalize_script_numbers(value: Value) -> Value {
+    match value {
+        Value::Number(number) => {
+            if let Some(float) = number.as_f64()
+                && float.is_finite()
+                && float.fract() == 0.0
+                && float >= i64::MIN as f64
+                && float <= i64::MAX as f64
+            {
+                json!(float as i64)
+            } else {
+                Value::Number(number)
+            }
+        }
+        Value::Array(items) => {
+            Value::Array(items.into_iter().map(normalize_script_numbers).collect())
+        }
+        Value::Object(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(key, item)| (key, normalize_script_numbers(item)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+const LAZY_LISTENER_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+let events = [];
+let ids = {};
+nodes.events.Connect((ev) => { events.push(ev); });
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  renderBox(view, props) { return ui.box({ w: 4, h: 4 }); },
+  enter() {
+    const bg = nodes.list().nodes.find((node) => node.kind === "background");
+    ids.bg = bg.id;
+  },
+  attachController() {
+    ids.ctrl = nodes.attachController(ids.bg, "payload");
+    return ids.ctrl;
+  },
+  attachElement() {
+    ids.el = nodes.attachElement(ids.bg, "renderBox", { tag: "blue", n: 7 }, {
+      bounds: { x: 1, y: 2, width: 3, height: 4 },
+    });
+    return ids.el;
+  },
+  clear() { events = []; return true; },
+  events() { return events; },
+};
+"##;
+
+#[test]
+fn node_event_listener_receives_exact_payload_order_and_lazy_build() {
+    let temp = TempDir::new("ext-node-event-listener");
+    let tool = temp.path().join("tool");
+    write_content(&tool, LAZY_LISTENER_SCRIPT);
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let scene = state.root_scene.clone();
+    let content_id = scene.content_id().expect("content node");
+    let content = state.content().expect("mounted content");
+
+    let controller = NodeId(
+        query_json(&state, "attachController")
+            .as_u64()
+            .expect("controller id"),
+    );
+    let controller_snapshot = scene.node(controller).expect("controller snapshot");
+    let mut controller_enter = controller_snapshot.clone();
+    controller_enter.lifecycle.ready = false;
+    let events = query_json(&state, "events");
+    assert_eq!(
+        normalize_script_numbers(events),
+        normalize_script_numbers(json!([
+            {
+                "phase": "enter",
+                "controller": controller.0,
+                "ownerContent": content_id.0,
+                "snapshot": controller_enter.to_json(),
+            },
+            {
+                "phase": "ready",
+                "controller": controller.0,
+                "ownerContent": content_id.0,
+                "snapshot": controller_snapshot.to_json(),
+            },
+        ]))
+    );
+
+    assert_eq!(query_json(&state, "clear"), json!(true));
+    let element = NodeId(
+        query_json(&state, "attachElement")
+            .as_u64()
+            .expect("element id"),
+    );
+    let element_snapshot = scene.node(element).expect("element snapshot");
+    let mut element_enter = element_snapshot.clone();
+    element_enter.lifecycle.ready = false;
+    let events = query_json(&state, "events");
+    assert_eq!(
+        normalize_script_numbers(events),
+        normalize_script_numbers(json!([
+            {
+                "phase": "enter",
+                "controller": element.0,
+                "ownerContent": content_id.0,
+                "snapshot": element_enter.to_json(),
+            },
+            {
+                "phase": "ready",
+                "controller": element.0,
+                "ownerContent": content_id.0,
+                "snapshot": element_snapshot.to_json(),
+            },
+        ]))
+    );
+
+    // Poll events drain in pre-order with the full snapshot payload unchanged.
+    assert_eq!(query_json(&state, "clear"), json!(true));
+    let mut tx = rune::Tx::default();
+    let _ = scene.poll(0.0, &mut tx);
+    assert!(query_json(&state, "events").as_array().unwrap().is_empty());
+    let events = query_json(&state, "events");
+    assert_eq!(
+        normalize_script_numbers(events),
+        normalize_script_numbers(json!([
+            {
+                "phase": "poll",
+                "controller": controller.0,
+                "ownerContent": content_id.0,
+                "snapshot": scene.node(controller).unwrap().to_json(),
+            },
+            {
+                "phase": "poll",
+                "controller": element.0,
+                "ownerContent": content_id.0,
+                "snapshot": scene.node(element).unwrap().to_json(),
+            },
+        ]))
+    );
+
+    // Lazy producer runs exactly once when a listener consumes it, and the compatibility
+    // helper delegates to the same path.
+    assert_eq!(query_json(&state, "clear"), json!(true));
+    let builds = std::cell::Cell::new(0usize);
+    assert!(content.fire_node_event_lazy(|| {
+        builds.set(builds.get() + 1);
+        json!({"probe": "lazy", "n": 1})
+    }));
+    assert_eq!(builds.get(), 1);
+    assert_eq!(
+        query_json(&state, "events"),
+        json!([{"probe": "lazy", "n": 1}])
+    );
+    assert_eq!(query_json(&state, "clear"), json!(true));
+    assert!(content.fire_node_event(&json!({"compat": true, "n": 2})));
+    assert_eq!(
+        query_json(&state, "events"),
+        json!([{"compat": true, "n": 2}])
+    );
+}
+
+const STALE_EVENT_SCRIPT: &str = r##"
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+let events = [];
+let ctrl = null;
+nodes.events.Connect((ev) => {
+  events.push({ phase: ev.phase, controller: ev.controller, ownerContent: ev.ownerContent });
+});
+module.exports = {
+  render() { return ui.box({ key: "probe.world", w: 1, h: 1 }, []); },
+  enter() {
+    const bg = nodes.list().nodes.find((node) => node.kind === "background");
+    ctrl = nodes.attachController(bg.id, "stale");
+  },
+  controller() { return ctrl; },
+  clear() { events = []; return true; },
+  events() { return events; },
+};
+"##;
+
+#[test]
+fn stale_poll_event_is_dropped_while_exit_event_delivers() {
+    let temp = TempDir::new("ext-node-event-stale");
+    let tool = temp.path().join("tool");
+    write_content(&tool, STALE_EVENT_SCRIPT);
+    let paths = paths_with_tool(&temp, &tool);
+    fs::write(&paths.config, "{}\n").unwrap();
+    let state = State::with_paths(paths);
+    let scene = state.root_scene.clone();
+    let content_id = scene.content_id().expect("content node");
+    let controller = NodeId(
+        query_json(&state, "controller")
+            .as_u64()
+            .expect("controller id"),
+    );
+    assert_eq!(query_json(&state, "clear"), json!(true));
+    assert_eq!(query_json(&state, "events"), json!([]));
+    assert!(scene.node_exists(controller));
+
+    let mut tx = rune::Tx::default();
+    let _ = scene.poll(0.0, &mut tx);
+    assert!(
+        scene
+            .controller_events()
+            .iter()
+            .any(|event| event.controller == controller && event.phase == LifecyclePhase::Poll)
+    );
+    scene.detach(controller).unwrap();
+    assert!(!scene.node_exists(controller));
+
+    // The next query drains queued events after its export: the now-missing controller's poll
+    // event is dropped, while the exit event still delivers to the live owner.
+    assert_eq!(query_json(&state, "events"), json!([]));
+    assert_eq!(
+        query_json(&state, "events"),
+        json!([{
+            "phase": "exit",
+            "controller": controller.0,
+            "ownerContent": content_id.0,
+        }])
+    );
+    assert!(scene.controller_events().is_empty());
 }

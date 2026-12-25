@@ -7,8 +7,12 @@ use hippocompass_host::bindings::{
     BindingButton, ClickAction, ClickBindings, DragAction, InputBindings, parse_input_bindings,
 };
 use hippocompass_host::paths::Paths;
-use hippocompass_host::scene::{NodeId, NodeKind, NodeSpec, NodeState, NodeStateSnapshot};
-use hippocompass_host::selection::{bounds_contain_point, selectable_element_bounds};
+use hippocompass_host::scene::{
+    ElementRuntimeState, NodeId, NodeKind, NodeSpec, NodeState, NodeStateSnapshot, RenderNode,
+};
+use hippocompass_host::selection::{
+    bounds_contain_point, hit_test_element, selectable_element_bounds, selection_outline_bounds,
+};
 use hippocompass_host::view::{
     BACKGROUND_KEY, GRID_KEY, MENU_ITEM1_KEY, MENU_KEY, SELECTION_KEY, VIEWPORT_KEY,
 };
@@ -1281,4 +1285,181 @@ fn zero_extent_elements_with_visible_children_are_not_selectable_or_outlined() {
     rt.frame(1.0 / 60.0);
     click_world_primary(&mut rt, [320.0, 0.0]);
     assert_eq!(selected(&rt), Some(child));
+}
+
+#[test]
+fn direct_selection_probes_preserve_hit_order_eligibility_and_outline() {
+    let (_temp, mut rt) = setup("selection-direct-probes", "{}\n");
+    let scene = rt.state.root_scene.clone();
+    let content = content_id(&rt);
+    let parent_bounds = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let nested_bounds = Rect::new(10.0, 20.0, 20.0, 20.0);
+    let sibling_bounds = Rect::new(15.0, 15.0, 40.0, 40.0);
+    let culled_parent_bounds = Rect::new(200.0, 200.0, 30.0, 30.0);
+    let culled_child_bounds = Rect::new(205.0, 205.0, 30.0, 30.0);
+    let parent = attach(
+        &rt,
+        content,
+        "renderBox",
+        json!({"tag": "parent"}),
+        Some(parent_bounds),
+    );
+    let nested = attach(
+        &rt,
+        parent,
+        "renderBox",
+        json!({"tag": "nested"}),
+        Some(nested_bounds),
+    );
+    let sibling = attach(
+        &rt,
+        content,
+        "renderBox",
+        json!({"tag": "sibling"}),
+        Some(sibling_bounds),
+    );
+    let culled_parent = attach(
+        &rt,
+        content,
+        "renderBox",
+        json!({"tag": "culled-parent"}),
+        Some(culled_parent_bounds),
+    );
+    let culled_child = attach(
+        &rt,
+        culled_parent,
+        "renderBox",
+        json!({"tag": "culled-child"}),
+        Some(culled_child_bounds),
+    );
+    let hidden = attach(
+        &rt,
+        content,
+        "renderBox",
+        json!({"tag": "hidden"}),
+        Some(Rect::new(-50.0, -50.0, 20.0, 20.0)),
+    );
+    let no_bounds = attach(&rt, content, "renderBox", json!({"tag": "no-bounds"}), None);
+    let zero = attach(
+        &rt,
+        content,
+        "renderBox",
+        json!({"tag": "zero"}),
+        Some(Rect::new(300.0, 300.0, 0.0, 10.0)),
+    );
+
+    let visible = ElementRuntimeState::default();
+    assert!(scene.apply_element_runtimes(&[
+        (parent, visible),
+        (nested, visible),
+        (sibling, visible),
+        (
+            culled_parent,
+            ElementRuntimeState {
+                render_culled: true,
+                ..visible
+            }
+        ),
+        // Deliberately mark only the culled parent; the walker must still suppress the whole
+        // render-culled subtree like render_nodes.
+        (culled_child, visible),
+        (
+            hidden,
+            ElementRuntimeState {
+                visible: false,
+                ..visible
+            }
+        ),
+        (no_bounds, visible),
+        (zero, visible),
+    ]));
+
+    // Probe order mirrors render_nodes pre-order with render-culled subtrees omitted.
+    let rendered_ids: Vec<NodeId> = scene
+        .render_nodes()
+        .into_iter()
+        .filter_map(|node| match node {
+            RenderNode::Element { id, .. } => Some(id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        rendered_ids,
+        vec![parent, nested, sibling, hidden, no_bounds, zero]
+    );
+
+    // Last matching pre-order Element wins: overlapping sibling beats nested/parent, and a
+    // nested child beats its ancestor.
+    assert_eq!(hit_test_element(&scene, [20.0, 20.0]), Some(sibling));
+    assert_eq!(hit_test_element(&scene, [12.0, 22.0]), Some(nested));
+    assert_eq!(hit_test_element(&scene, [5.0, 5.0]), Some(parent));
+    // Render-culled parent and its child subtree are suppressed even though the child's own
+    // runtime bits say visible/not-culled; hidden, zero-extent, missing, and empty points miss.
+    assert_eq!(hit_test_element(&scene, [210.0, 210.0]), None);
+    assert_eq!(hit_test_element(&scene, [-45.0, -45.0]), None);
+    assert_eq!(hit_test_element(&scene, [300.0, 305.0]), None);
+    assert_eq!(hit_test_element(&scene, [500.0, 500.0]), None);
+
+    // Direct bounds/outline probes use the same eligibility predicate and non-Element misses.
+    assert_eq!(
+        selectable_element_bounds(&scene, parent),
+        Some(parent_bounds)
+    );
+    assert_eq!(
+        selectable_element_bounds(&scene, nested),
+        Some(nested_bounds)
+    );
+    assert_eq!(
+        selectable_element_bounds(&scene, sibling),
+        Some(sibling_bounds)
+    );
+    assert_eq!(selectable_element_bounds(&scene, hidden), None);
+    assert_eq!(selectable_element_bounds(&scene, culled_parent), None);
+    assert_eq!(selectable_element_bounds(&scene, no_bounds), None);
+    assert_eq!(selectable_element_bounds(&scene, zero), None);
+    for non_element in [
+        scene.root_id(),
+        scene.camera_id(),
+        scene.background_id(),
+        scene.grid_id(),
+        content,
+    ] {
+        assert_eq!(selectable_element_bounds(&scene, non_element), None);
+        assert_eq!(selection_outline_bounds(&scene, Some(non_element)), None);
+    }
+    assert_eq!(selection_outline_bounds(&scene, None), None);
+    assert_eq!(
+        selection_outline_bounds(&scene, Some(sibling)),
+        Some(sibling_bounds)
+    );
+    assert_eq!(selection_outline_bounds(&scene, Some(hidden)), None);
+    assert_eq!(selection_outline_bounds(&scene, Some(culled_parent)), None);
+    assert_eq!(selection_outline_bounds(&scene, Some(no_bounds)), None);
+    assert_eq!(selection_outline_bounds(&scene, Some(zero)), None);
+    assert_eq!(
+        selection_outline_bounds(&scene, Some(NodeId(999_999))),
+        None
+    );
+
+    // Hidden/culled/absent outlines do not clear or mutate the selected node id.
+    rt.state.select_node(Some(culled_parent)).unwrap();
+    assert_eq!(selected(&rt), Some(culled_parent));
+    assert_eq!(
+        selection_outline_bounds(&scene, selected(&rt)),
+        None,
+        "culled selection has no outline"
+    );
+    assert_eq!(selected(&rt), Some(culled_parent));
+    let absent = attach(
+        &rt,
+        content,
+        "renderBox",
+        json!({"tag": "absent"}),
+        Some(Rect::new(400.0, 400.0, 20.0, 20.0)),
+    );
+    rt.state.select_node(Some(absent)).unwrap();
+    scene.detach(absent).unwrap();
+    assert_eq!(selected(&rt), Some(absent));
+    assert_eq!(selection_outline_bounds(&scene, selected(&rt)), None);
+    assert_eq!(selected(&rt), Some(absent));
 }

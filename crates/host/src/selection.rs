@@ -9,7 +9,7 @@
 //! uses the same eligibility predicate, so hidden/culled/absent selections have no outline
 //! while their selected node id is left untouched.
 
-use crate::scene::{NodeId, NodeKind, NodeStateSnapshot, RenderNode, SceneHandle};
+use crate::scene::{NodeId, SceneHandle};
 use crate::viewport::Rect;
 
 fn has_selectable_area(bounds: Rect) -> bool {
@@ -29,19 +29,14 @@ pub fn bounds_contain_point(bounds: Rect, point: [f32; 2]) -> bool {
 }
 
 /// World-space bounds of `id` when it is a currently selectable `Element`: exists, is an
-/// `Element`, is visible, is not render-culled, and has positive-area finite bounds.
+/// `Element`, is visible, is not render-culled, and has positive-area finite bounds. Reads
+/// the scene node directly without cloning a snapshot.
 pub fn selectable_element_bounds(scene: &SceneHandle, id: NodeId) -> Option<Rect> {
-    let node = scene.node(id)?;
-    if node.kind != NodeKind::Element {
+    let probe = scene.selection_probe(id)?;
+    if !probe.visible || probe.render_culled {
         return None;
     }
-    let NodeStateSnapshot::Element { runtime, .. } = &node.state else {
-        return None;
-    };
-    if !runtime.visible || runtime.render_culled {
-        return None;
-    }
-    let bounds = node.bounds?;
+    let bounds = probe.bounds?;
     has_selectable_area(bounds).then_some(bounds)
 }
 
@@ -52,17 +47,19 @@ pub fn selection_outline_bounds(scene: &SceneHandle, selected: Option<NodeId>) -
 }
 
 /// Hit-test `scene` at `world_point` in paint/pre-order; last matching topmost `Element` wins.
+/// Walks nested scene nodes directly with render-culled Element subtrees skipped, matching
+/// `render_nodes` order without building render nodes or cloning snapshots.
 pub fn hit_test_element(scene: &SceneHandle, world_point: [f32; 2]) -> Option<NodeId> {
     let mut hit = None;
-    for render in scene.render_nodes() {
-        let RenderNode::Element { id, .. } = render else {
+    for probe in scene.selection_probes() {
+        if !probe.visible || probe.render_culled {
             continue;
-        };
-        let Some(bounds) = selectable_element_bounds(scene, id) else {
+        }
+        let Some(bounds) = probe.bounds else {
             continue;
         };
         if bounds_contain_point(bounds, world_point) {
-            hit = Some(id);
+            hit = Some(probe.id);
         }
     }
     hit

@@ -1825,11 +1825,12 @@ pub(crate) fn node_event_json(event: &crate::scene::ControllerEvent) -> Value {
 ///
 /// Events with no owner, an unknown owner, or an owner that is not the currently mounted
 /// content node are dropped safely. Non-exit phases are dropped if their controller node no
-/// longer exists in the tree (poll events never accumulate for removed nodes); exit events are
-/// delivered while the owning content VM is still alive. Listener callbacks may attach/remove
-/// controllers; new events are picked up in bounded follow-up batches. `Script::fire` returns
-/// false without entering the VM when no listener is connected (so idle drain never enters a
-/// VM without listeners).
+/// longer exists in the tree (direct existence check with no snapshot clone; poll events
+/// never accumulate for removed nodes); exit events are delivered while the owning content VM
+/// is still alive. Listener callbacks may attach/remove controllers; new events are picked up
+/// in bounded follow-up batches. The event JSON payload is built lazily only when a listener
+/// consumes it; `Script::fire` returns false without entering the VM or building the payload
+/// when no listener is connected (so idle drain never enters a VM without listeners).
 pub(crate) fn drain_controller_events(scene: &SceneHandle) -> bool {
     let mut fired_any = false;
     let mut processed = 0usize;
@@ -1847,7 +1848,7 @@ pub(crate) fn drain_controller_events(scene: &SceneHandle) -> bool {
             let Some(owner) = event.owner_content else {
                 continue;
             };
-            if event.phase != LifecyclePhase::Exit && scene.node(event.controller).is_none() {
+            if event.phase != LifecyclePhase::Exit && !scene.node_exists(event.controller) {
                 continue;
             }
             let Some(content_id) = scene.content_id() else {
@@ -1862,8 +1863,7 @@ pub(crate) fn drain_controller_events(scene: &SceneHandle) -> bool {
             if unit.owner_node_id() != owner {
                 continue;
             }
-            let payload = node_event_json(&event);
-            if unit.fire_node_event(&payload) {
+            if unit.fire_node_event_lazy(|| node_event_json(&event)) {
                 fired_any = true;
                 fired_batch = true;
             }

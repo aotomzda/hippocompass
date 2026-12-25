@@ -405,14 +405,22 @@ impl ContentUnit {
         self.script.sources()
     }
 
-    /// Deliver one controller event JSON payload to the content VM's `@app/nodes` `events`
-    /// signal. `Script::fire` returns false without entering the VM when no listener is
-    /// connected, so the JSON-to-Data conversion is deferred until a listener consumes it.
-    pub fn fire_node_event(&self, event: &serde_json::Value) -> bool {
+    /// Deliver one controller event payload to the content VM's `@app/nodes` `events`
+    /// signal, building the JSON payload only when a listener actually consumes it.
+    /// `Script::fire` returns false without entering the VM or consuming arguments when no
+    /// listener is connected.
+    pub fn fire_node_event_lazy(&self, build: impl FnOnce() -> serde_json::Value) -> bool {
         self.script.fire(
             NODE_EVENT_SIGNAL,
-            std::iter::once_with(|| Data::from_json(event)),
+            std::iter::once_with(move || Data::from_json(&build())),
         )
+    }
+
+    /// Deliver one controller event JSON payload to the content VM's `@app/nodes` `events`
+    /// signal. Delegates to the lazy path: `Script::fire` returns false without entering the
+    /// VM when no listener is connected.
+    pub fn fire_node_event(&self, event: &serde_json::Value) -> bool {
+        self.fire_node_event_lazy(|| event.clone())
     }
 
     /// Invoke a script export synchronously (test/helper access). Any controller events queued
