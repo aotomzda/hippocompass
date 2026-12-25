@@ -7,8 +7,9 @@ use hippocompass_host::bindings::{
     BindingButton, ClickAction, DragAction, InputBindings, parse_input_bindings,
 };
 use hippocompass_host::drawing::{
-    DEFAULT_STREAMLINE, DEFAULT_STROKE_OPACITY, DEFAULT_STROKE_WIDTH, DrawingDocument, Stroke,
-    StrokeColor, StrokeStyle, StrokeVariability,
+    CenterlineSegment, DEFAULT_STREAMLINE, DEFAULT_STROKE_OPACITY, DEFAULT_STROKE_WIDTH,
+    DrawingDocument, STREAMLINE_ALPHA, SmoothedCenterline, Stroke, StrokeColor, StrokeStyle,
+    StrokeVariability, filter_centerline, smoothed_centerline,
 };
 use hippocompass_host::paths::Paths;
 use hippocompass_host::scene::NodeId;
@@ -18,7 +19,9 @@ use hippocompass_host::view::{
 use hippocompass_host::viewport::{Rect, ViewTransform};
 use hippocompass_host::{State, poll, view};
 use rune::shape::Op;
-use rune::{Color, Env, LineCap, PointerButton, PointerKind, PointerMetrics, Runtime, TouchPhase};
+use rune::{
+    Color, Env, LineCap, PointerButton, PointerKind, PointerMetrics, Runtime, Shape, TouchPhase,
+};
 use rune_psychoscript::Data;
 use serde_json::{Value, json};
 
@@ -150,6 +153,65 @@ fn world_points(stroke: &Stroke) -> Vec<[f32; 2]> {
 fn assert_point_close(actual: [f32; 2], expected: [f32; 2], label: &str) {
     assert_close(actual[0], expected[0], 1e-3, &format!("{label} x"));
     assert_close(actual[1], expected[1], 1e-3, &format!("{label} y"));
+}
+
+fn draw_stroke(doc: &mut DrawingDocument, points: &[[f32; 2]], style: StrokeStyle) -> u64 {
+    assert!(!points.is_empty());
+    assert!(doc.begin(points[0], style));
+    for &point in &points[1..] {
+        assert!(doc.extend(point));
+    }
+    doc.finish().expect("finished stroke")
+}
+
+fn stroke_points(shape: &Shape, index: usize) -> &[[f32; 2]] {
+    let Op::Stroke { points, .. } = &shape.ops[index] else {
+        panic!("expected stroke op at index {index}");
+    };
+    points
+}
+
+fn point_segment_distance(point: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let ab = [b[0] - a[0], b[1] - a[1]];
+    let ap = [point[0] - a[0], point[1] - a[1]];
+    let len2 = ab[0] * ab[0] + ab[1] * ab[1];
+    let t = if len2 > 0.0 {
+        ((ap[0] * ab[0] + ap[1] * ab[1]) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let closest = [a[0] + ab[0] * t, a[1] + ab[1] * t];
+    (point[0] - closest[0]).hypot(point[1] - closest[1])
+}
+
+/// Distance from `point` to a dense world-space polyline approximation of `curve`.
+fn distance_to_smoothed_curve(point: [f32; 2], curve: &SmoothedCenterline) -> f32 {
+    const SAMPLES: usize = 256;
+    let mut min = f32::INFINITY;
+    let mut current = curve.start;
+    for segment in &curve.segments {
+        match *segment {
+            CenterlineSegment::Line { to } => {
+                min = min.min(point_segment_distance(point, current, to));
+                current = to;
+            }
+            CenterlineSegment::Quad { control, to } => {
+                let mut prev = current;
+                for step in 1..=SAMPLES {
+                    let t = step as f32 / SAMPLES as f32;
+                    let u = 1.0 - t;
+                    let sample = [
+                        u * u * current[0] + 2.0 * u * t * control[0] + t * t * to[0],
+                        u * u * current[1] + 2.0 * u * t * control[1] + t * t * to[1],
+                    ];
+                    min = min.min(point_segment_distance(point, prev, sample));
+                    prev = sample;
+                }
+                current = to;
+            }
+        }
+    }
+    min
 }
 
 #[test]
@@ -516,6 +578,201 @@ fn ink_overlay_order_noninteractive_and_does_not_block_selection_or_controls() {
 }
 
 #[test]
+fn streamline_filter_anchors_endpoints_damps_jitter_and_drops_micro_moves() {
+    // Empty, single-point, two-point, and duplicate-only behavior.
+    assert_eq!(filter_centerline(&[], 2.0), Vec::<[f32; 2]>::new());
+    assert_eq!(filter_centerline(&[[5.0, 6.0]], 2.0), vec![[5.0, 6.0]]);
+    assert_eq!(
+        filter_centerline(&[[0.0, 0.0], [10.0, 0.0]], 2.0),
+        vec![[0.0, 0.0], [10.0, 0.0]],
+        "two-sample strokes keep their exact endpoints as a straight segment"
+    );
+    assert_eq!(
+        filter_centerline(&[[7.0, 7.0], [7.0, 7.0], [7.0, 7.0]], 2.0),
+        vec![[7.0, 7.0]]
+    );
+    assert_eq!(
+        filter_centerline(&[[f32::NAN, 0.0], [0.0, f32::INFINITY]], 2.0),
+        Vec::<[f32; 2]>::new()
+    );
+    assert!(smoothed_centerline(&[], 2.0).is_none());
+    assert!(smoothed_centerline(&[[5.0, 6.0]], 2.0).is_none());
+    assert!(smoothed_centerline(&[[7.0, 7.0], [7.0, 7.0]], 2.0).is_none());
+    assert_eq!(
+        smoothed_centerline(&[[0.0, 0.0], [10.0, 0.0]], 2.0).expect("two-point straight"),
+        SmoothedCenterline {
+            start: [0.0, 0.0],
+            segments: vec![CenterlineSegment::Line { to: [10.0, 0.0] }],
+        }
+    );
+
+    // Fixed alpha 0.45 moves the first interior filtered point 45% toward the raw sample
+    // from the anchored first point; the exact last raw sample remains the final anchor.
+    let raw = [[0.0, 0.0], [10.0, 0.0], [20.0, 0.0]];
+    let filtered = filter_centerline(&raw, 2.0);
+    assert_eq!(filtered.len(), 3);
+    assert_eq!(filtered[0], [0.0, 0.0]);
+    assert_point_close(
+        filtered[1],
+        [10.0 * STREAMLINE_ALPHA, 0.0],
+        "filtered alpha point",
+    );
+    assert_eq!(filtered[2], [20.0, 0.0], "exact last raw anchor");
+
+    // Micro-moves below width * 0.5 / 4.5 are dropped without advancing the filter point.
+    // At width 2.0 the threshold is ~0.222: the 0.4 step filters to 0.18 (dropped), so the
+    // next 1.0 sample filters from the anchored origin to 0.45 rather than from 0.18.
+    let micro = [[0.0, 0.0], [0.4, 0.0], [1.0, 0.0], [10.0, 0.0]];
+    let narrow = filter_centerline(&micro, 2.0);
+    assert_eq!(narrow.len(), 3);
+    assert_point_close(narrow[0], [0.0, 0.0], "micro origin");
+    assert_point_close(
+        narrow[1],
+        [0.45, 0.0],
+        "skipped micro-move does not advance filter",
+    );
+    assert_eq!(narrow[2], [10.0, 0.0], "micro endpoint anchor");
+    // At width 9.0 the threshold is 1.0, so both short interior steps drop and the stroke
+    // collapses to its exact endpoint straight segment.
+    assert_eq!(
+        filter_centerline(&micro, 9.0),
+        vec![[0.0, 0.0], [10.0, 0.0]]
+    );
+
+    // Exponential damping reduces transverse jitter relative to the raw samples while
+    // leaving the raw document points untouched and anchoring both endpoints.
+    let raw_jitter = (0..=20)
+        .map(|i| [i as f32 * 8.0, if i % 2 == 0 { -8.0 } else { 8.0 }])
+        .collect::<Vec<_>>();
+    let raw_before = raw_jitter.clone();
+    let damped = filter_centerline(&raw_jitter, 2.0);
+    assert_eq!(
+        raw_jitter, raw_before,
+        "filter leaves raw samples unchanged"
+    );
+    assert_eq!(damped[0], raw_jitter[0]);
+    assert_eq!(
+        *damped.last().expect("damped last"),
+        *raw_jitter.last().expect("raw last")
+    );
+    let raw_amp = raw_jitter
+        .iter()
+        .map(|p| p[1].abs())
+        .fold(0.0_f32, f32::max);
+    let interior_amp = damped[1..damped.len() - 1]
+        .iter()
+        .map(|p| p[1].abs())
+        .fold(0.0_f32, f32::max);
+    assert_eq!(raw_amp, 8.0);
+    assert!(
+        interior_amp < raw_amp * 0.75,
+        "streamline filter damps transverse jitter: raw {raw_amp}, filtered {interior_amp}"
+    );
+    assert!(damped.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
+
+    // Non-finite and duplicate samples are ignored safely and results stay finite.
+    let mixed = [
+        [0.0, 0.0],
+        [f32::NAN, 5.0],
+        [10.0, 0.0],
+        [10.0, 0.0],
+        [f32::INFINITY, 3.0],
+        [20.0, 0.0],
+    ];
+    let mixed_filtered = filter_centerline(&mixed, 2.0);
+    assert!(mixed_filtered.len() >= 2);
+    assert_eq!(mixed_filtered[0], [0.0, 0.0]);
+    assert_eq!(*mixed_filtered.last().expect("mixed last"), [20.0, 0.0]);
+    assert!(
+        mixed_filtered
+            .iter()
+            .all(|p| p[0].is_finite() && p[1].is_finite())
+    );
+    let mixed_curve = smoothed_centerline(&mixed, 2.0).expect("finite mixed curve");
+    assert!(mixed_curve.start.iter().all(|v| v.is_finite()));
+    for segment in &mixed_curve.segments {
+        match *segment {
+            CenterlineSegment::Line { to } => assert!(to.iter().all(|v| v.is_finite())),
+            CenterlineSegment::Quad { control, to } => {
+                assert!(control.iter().all(|v| v.is_finite()));
+                assert!(to.iter().all(|v| v.is_finite()));
+            }
+        }
+    }
+
+    // Width <= 0, NaN, and infinity stay finite and still anchor both endpoints.
+    for width in [
+        0.0_f32,
+        -2.0,
+        -0.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ] {
+        let filtered = filter_centerline(&[[0.0, 0.0], [10.0, 0.0], [20.0, 0.0]], width);
+        assert!(
+            filtered
+                .iter()
+                .all(|p| p[0].is_finite() && p[1].is_finite())
+        );
+        assert_eq!(filtered[0], [0.0, 0.0]);
+        assert_eq!(*filtered.last().expect("width safety last"), [20.0, 0.0]);
+        let curve = smoothed_centerline(&[[0.0, 0.0], [10.0, 0.0], [20.0, 0.0]], width)
+            .expect("width safety curve");
+        assert!(curve.start.iter().all(|v| v.is_finite()));
+        assert!(curve.segments.iter().all(|segment| match segment {
+            CenterlineSegment::Line { to } => to.iter().all(|v| v.is_finite()),
+            CenterlineSegment::Quad { control, to } => {
+                control.iter().all(|v| v.is_finite()) && to.iter().all(|v| v.is_finite())
+            }
+        }));
+    }
+}
+
+#[test]
+fn smoothed_centerline_uses_midpoint_quadratic_segments_with_exact_endpoints() {
+    let raw = [[0.0, 0.0], [10.0, 10.0], [20.0, 0.0], [30.0, 10.0]];
+    let raw_before = raw;
+    let filtered = filter_centerline(&raw, 2.0);
+    assert_eq!(raw, raw_before, "smoothing leaves raw samples unchanged");
+    assert_eq!(filtered.len(), 4);
+    assert_eq!(filtered[0], [0.0, 0.0]);
+    assert_point_close(filtered[1], [4.5, 4.5], "second filtered point");
+    assert_point_close(filtered[2], [11.475, 2.475], "third filtered point");
+    assert_eq!(filtered[3], [30.0, 10.0], "exact last anchor");
+
+    let curve = smoothed_centerline(&raw, 2.0).expect("smoothed curve");
+    assert_eq!(curve.start, [0.0, 0.0]);
+    assert_eq!(curve.segments.len(), 4);
+    match curve.segments[0] {
+        CenterlineSegment::Line { to } => {
+            assert_point_close(to, [2.25, 2.25], "first midpoint line")
+        }
+        other => panic!("expected first midpoint line, got {other:?}"),
+    }
+    match curve.segments[1] {
+        CenterlineSegment::Quad { control, to } => {
+            assert_point_close(control, [4.5, 4.5], "first quadratic control");
+            assert_point_close(to, [7.9875, 3.4875], "first midpoint end");
+        }
+        other => panic!("expected first quadratic, got {other:?}"),
+    }
+    match curve.segments[2] {
+        CenterlineSegment::Quad { control, to } => {
+            assert_point_close(control, [11.475, 2.475], "second quadratic control");
+            assert_point_close(to, [20.7375, 6.2375], "second midpoint end");
+        }
+        other => panic!("expected second quadratic, got {other:?}"),
+    }
+    match curve.segments[3] {
+        CenterlineSegment::Line { to } => {
+            assert_point_close(to, [30.0, 10.0], "exact last endpoint")
+        }
+        other => panic!("expected final line to exact last endpoint, got {other:?}"),
+    }
+}
+
+#[test]
 fn ink_shape_transforms_world_to_viewport_scales_width_and_applies_opacity() {
     let style = StrokeStyle {
         color: StrokeColor {
@@ -530,10 +787,7 @@ fn ink_shape_transforms_world_to_viewport_scales_width_and_applies_opacity() {
         streamline: 0.5,
     };
     let mut doc = DrawingDocument::new();
-    assert!(doc.begin([0.0, 0.0], style));
-    assert!(doc.extend([10.0, 0.0]));
-    assert!(doc.extend([10.0, 5.0]));
-    assert!(doc.finish().is_some());
+    draw_stroke(&mut doc, &[[0.0, 0.0], [10.0, 0.0], [10.0, 5.0]], style);
     // Active stroke is rendered alongside completed strokes.
     let active_style = StrokeStyle {
         width: 4.0,
@@ -544,13 +798,15 @@ fn ink_shape_transforms_world_to_viewport_scales_width_and_applies_opacity() {
     assert!(doc.extend([30.0, 30.0]));
 
     let transform = ViewTransform::new([960.0, 640.0], [10.0, 20.0], 2.0);
+    let doc_before = doc.clone();
     let shape = ink_shape(&doc, &transform).expect("ink shape");
+    assert_eq!(
+        doc, doc_before,
+        "rendering leaves stored raw stroke records unchanged"
+    );
     assert_eq!(shape.ops.len(), 2);
-    let expected_completed = vec![
-        transform.world_to_viewport([0.0, 0.0]),
-        transform.world_to_viewport([10.0, 0.0]),
-        transform.world_to_viewport([10.0, 5.0]),
-    ];
+    let expected_completed_start = transform.world_to_viewport([0.0, 0.0]);
+    let expected_completed_end = transform.world_to_viewport([10.0, 5.0]);
     let expected_active = vec![
         transform.world_to_viewport([20.0, 20.0]),
         transform.world_to_viewport([30.0, 30.0]),
@@ -568,10 +824,16 @@ fn ink_shape_transforms_world_to_viewport_scales_width_and_applies_opacity() {
     assert_eq!(*closed, false);
     assert_eq!(*cap, LineCap::Round);
     assert_eq!(*width, 4.0, "stroke width scales with zoom (world units)");
-    assert_eq!(points.len(), 3);
-    for (actual, expected) in points.iter().zip(expected_completed.iter()) {
-        assert_point_close(*actual, *expected, "transformed polyline point");
-    }
+    assert!(
+        points.len() > 3,
+        "smoothed 3+ point stroke flattens beyond the raw 3-point polyline"
+    );
+    assert_point_close(points[0], expected_completed_start, "smoothed curve start");
+    assert_point_close(
+        *points.last().expect("smoothed points"),
+        expected_completed_end,
+        "smoothed curve end",
+    );
     assert_eq!(
         *color,
         Color {
@@ -593,7 +855,11 @@ fn ink_shape_transforms_world_to_viewport_scales_width_and_applies_opacity() {
         panic!("expected active stroke op");
     };
     assert_eq!(*active_width, 8.0);
-    assert_eq!(active_points.len(), 2);
+    assert_eq!(
+        active_points.len(),
+        2,
+        "two-sample active stroke stays a straight endpoint segment"
+    );
     for (actual, expected) in active_points.iter().zip(expected_active.iter()) {
         assert_point_close(*actual, *expected, "transformed active point");
     }
@@ -609,8 +875,8 @@ fn ink_shape_transforms_world_to_viewport_scales_width_and_applies_opacity() {
 
     // Pan shifts transformed points and zoom changes width; stored style is not mutated.
     let panned = ViewTransform::new([960.0, 640.0], [30.0, 20.0], 1.0);
-    let shape = ink_shape(&doc, &panned).expect("panned shape");
-    let Op::Stroke { points, width, .. } = &shape.ops[0] else {
+    let panned_shape = ink_shape(&doc, &panned).expect("panned shape");
+    let Op::Stroke { points, width, .. } = &panned_shape.ops[0] else {
         panic!("expected stroke op");
     };
     assert_eq!(*width, 2.0);
@@ -624,6 +890,10 @@ fn ink_shape_transforms_world_to_viewport_scales_width_and_applies_opacity() {
         style.color,
         "stored stroke record keeps its concrete start color"
     );
+    assert_eq!(
+        doc, doc_before,
+        "stored raw stroke records survive repeated renders unchanged"
+    );
 
     // A single-point active stroke still yields an overlay shape (empty op list); an empty
     // document has no overlay shape.
@@ -632,6 +902,303 @@ fn ink_shape_transforms_world_to_viewport_scales_width_and_applies_opacity() {
     let shape = ink_shape(&single, &transform).expect("single point ink shape");
     assert!(shape.ops.is_empty());
     assert!(ink_shape(&DrawingDocument::new(), &transform).is_none());
+}
+
+#[test]
+fn ink_shape_two_point_stroke_stays_straight_and_invalid_widths_are_skipped() {
+    let style = StrokeStyle {
+        color: StrokeColor {
+            r: 0.9,
+            g: 0.1,
+            b: 0.3,
+            a: 1.0,
+        },
+        width: 2.0,
+        opacity: 0.8,
+        variability: StrokeVariability::Constant,
+        streamline: 0.5,
+    };
+    let mut doc = DrawingDocument::new();
+    draw_stroke(&mut doc, &[[-30.0, -10.0], [50.0, 20.0]], style);
+    let transform = ViewTransform::new([960.0, 640.0], [0.0, 0.0], 1.5);
+    let doc_before = doc.clone();
+    let shape = ink_shape(&doc, &transform).expect("two-point ink shape");
+    assert_eq!(doc, doc_before);
+    let Op::Stroke {
+        points,
+        closed,
+        width,
+        cap,
+        color,
+    } = &shape.ops[0]
+    else {
+        panic!("expected stroke op");
+    };
+    assert_eq!(*closed, false);
+    assert_eq!(*cap, LineCap::Round);
+    assert_eq!(*width, 3.0);
+    assert_eq!(points.len(), 2, "two raw samples stay one straight segment");
+    assert_point_close(
+        points[0],
+        transform.world_to_viewport([-30.0, -10.0]),
+        "two-point start",
+    );
+    assert_point_close(
+        points[1],
+        transform.world_to_viewport([50.0, 20.0]),
+        "two-point end",
+    );
+    assert_eq!(
+        *color,
+        Color {
+            r: 0.9,
+            g: 0.1,
+            b: 0.3,
+            a: 0.8,
+        }
+    );
+
+    for bad_width in [0.0_f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut invalid = DrawingDocument::new();
+        draw_stroke(
+            &mut invalid,
+            &[[0.0, 0.0], [20.0, 10.0]],
+            StrokeStyle {
+                width: bad_width,
+                ..style
+            },
+        );
+        let shape = ink_shape(&invalid, &transform).expect("ink shape for stroke record");
+        assert!(
+            shape.ops.is_empty(),
+            "width {bad_width} renders no stroke operation"
+        );
+    }
+}
+
+#[test]
+fn ink_shape_flattens_corner_adaptively_with_round_style_and_zoom_growth() {
+    let style = StrokeStyle {
+        color: StrokeColor {
+            r: 0.15,
+            g: 0.25,
+            b: 0.35,
+            a: 0.5,
+        },
+        width: 2.0,
+        opacity: 0.8,
+        variability: StrokeVariability::Constant,
+        streamline: 0.5,
+    };
+    let raw = [
+        [0.0, 0.0],
+        [40.0, 0.0],
+        [40.0, 40.0],
+        [0.0, 40.0],
+        [-20.0, 20.0],
+    ];
+    let mut doc = DrawingDocument::new();
+    draw_stroke(&mut doc, &raw, style);
+    let doc_before = doc.clone();
+
+    let zoom_one = ViewTransform::new([960.0, 640.0], [20.0, 20.0], 1.0);
+    let shape_one = ink_shape(&doc, &zoom_one).expect("zoom 1 shape");
+    assert_eq!(doc, doc_before, "render does not mutate raw records");
+    assert_eq!(shape_one.ops.len(), 1);
+    let Op::Stroke {
+        points: points_one,
+        closed,
+        width,
+        cap,
+        color,
+    } = &shape_one.ops[0]
+    else {
+        panic!("expected stroke op");
+    };
+    assert_eq!(*closed, false);
+    assert_eq!(*cap, LineCap::Round);
+    assert_eq!(*width, 2.0);
+    assert_eq!(
+        *color,
+        Color {
+            r: 0.15,
+            g: 0.25,
+            b: 0.35,
+            a: 0.4,
+        }
+    );
+    assert!(
+        points_one.len() > 12,
+        "smoothed corner expands adaptively to many flattened points, got {}",
+        points_one.len()
+    );
+    assert_point_close(
+        points_one[0],
+        zoom_one.world_to_viewport(raw[0]),
+        "flattened exact first anchor",
+    );
+    assert_point_close(
+        *points_one.last().expect("flattened end"),
+        zoom_one.world_to_viewport(*raw.last().expect("raw last")),
+        "flattened exact last anchor",
+    );
+    // The smoothed curve rounds the raw corner instead of tying raw corner points with a
+    // straight polygon segment: the raw [40, 0] corner is well off the curve and the curve
+    // stays inside it.
+    let corner = zoom_one.world_to_viewport([40.0, 0.0]);
+    let min_corner_distance = points_one
+        .windows(2)
+        .map(|pair| point_segment_distance(corner, pair[0], pair[1]))
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        min_corner_distance > 1.0,
+        "smoothed curve stays away from raw corner (distance {min_corner_distance})"
+    );
+    let max_x = points_one
+        .iter()
+        .map(|p| p[0])
+        .fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        max_x < corner[0] - 1.0,
+        "smoothed curve rounds inside the raw corner x={}, max x={max_x}",
+        corner[0]
+    );
+    assert!(
+        !points_one.iter().any(|p| *p == corner),
+        "no flattened vertex sits on the raw corner"
+    );
+
+    // Zooming in lengthens viewport quads and Rune's adaptive flattening adds samples;
+    // world-unit width scales with zoom and anchors stay exact.
+    let zoom_four = ViewTransform::new([960.0, 640.0], [20.0, 20.0], 4.0);
+    let shape_four = ink_shape(&doc, &zoom_four).expect("zoom 4 shape");
+    let Op::Stroke {
+        points: points_four,
+        width: width_four,
+        ..
+    } = &shape_four.ops[0]
+    else {
+        panic!("expected stroke op at zoom 4");
+    };
+    assert_eq!(*width_four, 8.0);
+    assert!(
+        points_four.len() > points_one.len(),
+        "viewport-space flattening sample count grows with zoom: zoom1={}, zoom4={}",
+        points_one.len(),
+        points_four.len()
+    );
+    assert_point_close(
+        points_four[0],
+        zoom_four.world_to_viewport(raw[0]),
+        "zoom 4 first anchor",
+    );
+    assert_point_close(
+        *points_four.last().expect("zoom 4 end"),
+        zoom_four.world_to_viewport(*raw.last().expect("raw last")),
+        "zoom 4 last anchor",
+    );
+
+    // A longer world-space stroke produces more adaptive flattening samples at the same zoom.
+    let scaled_raw = raw.map(|point| [point[0] * 2.0, point[1] * 2.0]);
+    let mut longer = DrawingDocument::new();
+    draw_stroke(&mut longer, &scaled_raw, style);
+    let longer_shape = ink_shape(&longer, &zoom_one).expect("longer shape");
+    let longer_points = stroke_points(&longer_shape, 0);
+    assert!(
+        longer_points.len() > points_one.len(),
+        "flattening sample count grows with stroke length: short={}, long={}",
+        points_one.len(),
+        longer_points.len()
+    );
+    assert_eq!(
+        doc, doc_before,
+        "multiple renders leave raw records unchanged"
+    );
+}
+
+#[test]
+fn ink_shape_flattened_curve_stays_within_rune_tolerance_of_world_curve_across_zoom() {
+    let style = StrokeStyle {
+        color: StrokeColor {
+            r: 0.5,
+            g: 0.5,
+            b: 0.5,
+            a: 1.0,
+        },
+        width: 2.0,
+        opacity: 1.0,
+        variability: StrokeVariability::Constant,
+        streamline: 0.5,
+    };
+    let raw = [
+        [0.0, 0.0],
+        [40.0, 0.0],
+        [40.0, 40.0],
+        [0.0, 40.0],
+        [-20.0, 20.0],
+    ];
+    let mut doc = DrawingDocument::new();
+    draw_stroke(&mut doc, &raw, style);
+    let curve = smoothed_centerline(&raw, style.width).expect("world smoothed curve");
+    assert_eq!(curve.start, raw[0]);
+    assert_eq!(
+        curve.segments.last().copied(),
+        Some(CenterlineSegment::Line {
+            to: *raw.last().expect("raw last")
+        })
+    );
+
+    let mut counts = Vec::new();
+    for zoom in [1.0_f32, 4.0] {
+        let transform = ViewTransform::new([960.0, 640.0], [20.0, 20.0], zoom);
+        let shape = ink_shape(&doc, &transform).expect("zoomed shape");
+        let points = stroke_points(&shape, 0);
+        counts.push(points.len());
+        assert_point_close(
+            points[0],
+            transform.world_to_viewport(raw[0]),
+            "zoomed start anchor",
+        );
+        assert_point_close(
+            *points.last().expect("zoomed last"),
+            transform.world_to_viewport(*raw.last().expect("raw last")),
+            "zoomed end anchor",
+        );
+        let world_points = points
+            .iter()
+            .map(|point| transform.viewport_to_world(*point))
+            .collect::<Vec<_>>();
+        // Flattened vertices lie on the world smoothed curve.
+        for point in &world_points {
+            let distance = distance_to_smoothed_curve(*point, &curve);
+            assert!(
+                distance <= 0.05 / zoom + 0.01,
+                "zoom {zoom}: flattened vertex off world curve by {distance}"
+            );
+        }
+        // Chord midpoints stay within Rune's 0.1-point flattening tolerance of the world
+        // quadratic/line curve when measured in viewport points, so the inverse-transformed
+        // curve is zoom-invariant up to that tolerance.
+        let max_deviation_viewport = world_points
+            .windows(2)
+            .map(|pair| {
+                let mid = [
+                    (pair[0][0] + pair[1][0]) * 0.5,
+                    (pair[0][1] + pair[1][1]) * 0.5,
+                ];
+                distance_to_smoothed_curve(mid, &curve) * zoom
+            })
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_deviation_viewport <= 0.12,
+            "zoom {zoom}: flattened chord deviation {max_deviation_viewport} exceeds Rune tolerance"
+        );
+    }
+    assert!(
+        counts[1] > counts[0],
+        "adaptive flattening samples grow with zoom: {counts:?}"
+    );
+    assert_eq!(doc.strokes()[0].points, raw);
 }
 
 #[test]

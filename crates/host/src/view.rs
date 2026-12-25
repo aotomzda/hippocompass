@@ -25,9 +25,12 @@
 //!
 //! Above all scene-node children, the host-drawn ink overlay `editor.ink` (role `none`,
 //! non-interactive, non-focusable, no handlers) renders completed and active strokes as
-//! constant-width viewport polyline geometry derived at render time from the stored raw world
-//! samples via the canonical `ViewTransform` (width scales with zoom; stored color/opacity
-//! applied; round caps/joins). It is omitted when there are no completed or active strokes.
+//! constant-width smoothed curves derived at render time from the stored raw world samples via
+//! the canonical `ViewTransform`: a world-space Hex-style exponential streamline filter anchors
+//! the exact endpoints, drops width-relative micro-moves, and midpoint quadratic Bézier
+//! smoothing removes polygonal facets, then viewport-space adaptive quadratic flattening
+//! produces the stroked viewport polyline (width scales with zoom; stored color/opacity applied;
+//! round caps/joins). It is omitted when there are no completed or active strokes.
 //! Above the ink overlay, the host-drawn selection outline `editor.selection` (role `none`,
 //! non-interactive, non-focusable, no handlers) surrounds the selected Element's current world
 //! `bounds` transformed through the canonical `ViewTransform` when the selected target is a
@@ -76,14 +79,14 @@ use std::time::Duration;
 
 use rune::tok;
 use rune::{
-    Anim, Color, Cx, Drag, El, MagnifyEvent, PointerButton, PointerEvent, PointerKind, Shape,
-    Spring, TextStyle, Transition, Tx, WheelEvent, canvas, col, el, text,
+    Anim, Color, Cx, Drag, El, LineCap, MagnifyEvent, Path, PointerButton, PointerEvent,
+    PointerKind, Shape, Spring, TextStyle, Transition, Tx, WheelEvent, canvas, col, el, text,
 };
 
 use crate::State;
 use crate::bindings::{BindingButton, ClickAction, DragAction};
 use crate::content::bounded_element_diagnostic;
-use crate::drawing::DrawingDocument;
+use crate::drawing::{CenterlineSegment, DrawingDocument, smoothed_centerline};
 use crate::grid::grid_shape;
 use crate::scene::{GridState, NodeId, RenderNode};
 use crate::selection;
@@ -336,8 +339,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
 
 /// Build the constant-width world-space ink shape for all completed strokes plus the active
 /// in-progress stroke. Returns `None` when there is no completed or active stroke; each stroke
-/// is one open polyline in viewport points transformed by the canonical `ViewTransform`, with
-/// its stored concrete color/opacity and world-unit width scaled by the current zoom.
+/// is one open smoothed curve derived at render time from the raw world samples: the two-stage
+/// Hex-style world-space centerline (streamline filter plus midpoint quadratic Béziers) is
+/// mapped through the canonical `ViewTransform` and adaptively flattened in viewport space by
+/// `rune::Path` (`quad_to` flattening within Rune's point tolerance), then stroked with round
+/// caps/joins, stored color/opacity applied, and world-unit width scaled by the current zoom.
 pub fn ink_shape(drawing: &DrawingDocument, transform: &ViewTransform) -> Option<Shape> {
     if !drawing.has_ink() {
         return None;
@@ -352,18 +358,30 @@ pub fn ink_shape(drawing: &DrawingDocument, transform: &ViewTransform) -> Option
         if stroke.points.len() < 2 {
             continue;
         }
-        let points = stroke
-            .points
-            .iter()
-            .map(|point| transform.world_to_viewport(*point))
-            .collect::<Vec<_>>();
+        let width = stroke.style.width * zoom;
+        if !(width.is_finite() && width > 0.0) {
+            continue;
+        }
+        let Some(curve) = smoothed_centerline(&stroke.points, stroke.style.width) else {
+            continue;
+        };
+        let mut path = Path::new().move_to(transform.world_to_viewport(curve.start));
+        for segment in curve.segments {
+            path = match segment {
+                CenterlineSegment::Line { to } => path.line_to(transform.world_to_viewport(to)),
+                CenterlineSegment::Quad { control, to } => path.quad_to(
+                    transform.world_to_viewport(control),
+                    transform.world_to_viewport(to),
+                ),
+            };
+        }
         let color = Color {
             r: stroke.style.color.r,
             g: stroke.style.color.g,
             b: stroke.style.color.b,
             a: stroke.style.color.a * stroke.style.opacity,
         };
-        shape = shape.stroke(points, stroke.style.width * zoom, color);
+        shape = shape.stroke_path(&path, width, LineCap::Round, color);
     }
     Some(shape)
 }

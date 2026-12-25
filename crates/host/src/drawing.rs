@@ -13,6 +13,12 @@
 //! no hardware pressure, so strokes begin with an empty pressures vector and
 //! `simulate_pressure = true`.
 //!
+//! Constant-width rendering derives smoothed world-space centerline geometry from the raw
+//! samples at render time in two stages (Hex/tldraw style): a fixed-alpha exponential streamline
+//! low-pass filter with exact endpoint anchors and width-relative micro-move dropping, followed
+//! by midpoint quadratic Bézier segments. The stored `style.streamline` field is untouched for
+//! future variable-width rendering; constant-width smoothing uses the fixed Hex-equivalent alpha.
+//!
 //! A drag begins one in-progress stroke (`begin`), moves append raw samples (`extend`, ignoring
 //! an identical last sample and non-finite points), `finish` commits the stroke atomically, and
 //! `cancel` discards the in-progress stroke without adding it.
@@ -26,6 +32,14 @@ pub const DEFAULT_STROKE_OPACITY: f32 = 1.0;
 /// Default streamline value retained on stroke records for later smoothing/variable-width
 /// rendering.
 pub const DEFAULT_STREAMLINE: f32 = 0.5;
+/// Fixed streamline exponential low-pass alpha for constant-width ink rendering (Hex/tldraw
+/// equivalent; the stored `style.streamline` is retained for future variable-width rendering).
+pub const STREAMLINE_ALPHA: f32 = 0.45;
+/// Hex's micro-move drop distance (0.5 px) at its base stroke width (4.5 px); the render-time
+/// threshold scales proportionally with the stored world-unit stroke width.
+const MICRO_MOVE_MIN_PX: f32 = 0.5;
+/// Reference stroke width for [`MICRO_MOVE_MIN_PX`].
+const MICRO_MOVE_BASE_WIDTH_PX: f32 = 4.5;
 
 /// Concrete RGBA stroke color in linear sRGB (matching Rune's opaque color values).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -150,6 +164,139 @@ impl Stroke {
 
 fn finite_point(point: [f32; 2]) -> bool {
     point[0].is_finite() && point[1].is_finite()
+}
+
+fn distance(a: [f32; 2], b: [f32; 2]) -> f64 {
+    (f64::from(a[0]) - f64::from(b[0])).hypot(f64::from(a[1]) - f64::from(b[1]))
+}
+
+fn lerp(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
+    let t = f64::from(t);
+    [
+        (f64::from(a[0]) + (f64::from(b[0]) - f64::from(a[0])) * t) as f32,
+        (f64::from(a[1]) + (f64::from(b[1]) - f64::from(a[1])) * t) as f32,
+    ]
+}
+
+fn midpoint(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [
+        ((f64::from(a[0]) + f64::from(b[0])) * 0.5) as f32,
+        ((f64::from(a[1]) + f64::from(b[1])) * 0.5) as f32,
+    ]
+}
+
+fn micro_move_threshold(width: f32) -> f64 {
+    if width.is_finite() && width > 0.0 {
+        f64::from(width) * (f64::from(MICRO_MOVE_MIN_PX) / f64::from(MICRO_MOVE_BASE_WIDTH_PX))
+    } else {
+        0.0
+    }
+}
+
+/// Stage 1 of constant-width ink smoothing: an exponential streamline low-pass filter in world
+/// coordinates using the fixed [`STREAMLINE_ALPHA`]. Non-finite samples are ignored, the exact
+/// first and last finite raw samples are anchored as endpoints, and intermediate steps shorter
+/// than the width-relative micro-move threshold (`width * 0.5 / 4.5`, Hex's 0.5 px at a 4.5 px
+/// base width) are skipped without advancing the filter point. A stroke with fewer than two
+/// distinct resulting points returns its single anchored point; a two-sample or very short stroke
+/// returns its two endpoints for a straight segment.
+pub fn filter_centerline(points: &[[f32; 2]], width: f32) -> Vec<[f32; 2]> {
+    let finite = points
+        .iter()
+        .copied()
+        .filter(|point| finite_point(*point))
+        .collect::<Vec<_>>();
+    let Some(&first) = finite.first() else {
+        return Vec::new();
+    };
+    if finite.len() == 1 {
+        return vec![first];
+    }
+    let last = *finite.last().expect("at least two finite points");
+    let threshold = micro_move_threshold(width);
+    let mut filtered = Vec::with_capacity(finite.len());
+    filtered.push(first);
+    for &point in &finite[1..finite.len() - 1] {
+        let prev = *filtered.last().expect("first point is always present");
+        let next = lerp(prev, point, STREAMLINE_ALPHA);
+        if next == prev || !finite_point(next) {
+            continue;
+        }
+        if distance(prev, next) >= threshold {
+            filtered.push(next);
+        }
+    }
+    let prev = *filtered.last().expect("first point is always present");
+    if filtered.len() == 1 {
+        if last != prev {
+            filtered.push(last);
+        }
+    } else if last == prev {
+        // The exact last raw sample already coincides with the last filtered point.
+    } else if distance(prev, last) >= threshold {
+        filtered.push(last);
+    } else {
+        // The last raw sample is a micro-move from the previous filtered point: replace that
+        // interior point so the exact last raw sample stays anchored without a near-duplicate.
+        *filtered.last_mut().expect("at least two filtered points") = last;
+        if filtered.len() >= 2 && filtered[filtered.len() - 2] == last {
+            filtered.pop();
+        }
+    }
+    filtered
+}
+
+/// One segment of a smoothed world-space centerline after [`smoothed_centerline`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CenterlineSegment {
+    /// Straight line from the current point to `to`.
+    Line { to: [f32; 2] },
+    /// Quadratic Bézier from the current point with `control` to `to`.
+    Quad { control: [f32; 2], to: [f32; 2] },
+}
+
+/// Two-stage smoothed world-space centerline derived at render time from raw stroke samples.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SmoothedCenterline {
+    /// Exact anchored start point (the first finite raw sample).
+    pub start: [f32; 2],
+    /// Ordered line/quadratic segments ending at the exact last raw sample.
+    pub segments: Vec<CenterlineSegment>,
+}
+
+/// Stages 1 and 2 of constant-width ink smoothing in world coordinates: [`filter_centerline`]
+/// followed by midpoint quadratic Bézier smoothing through the filtered points. For three or
+/// more filtered points, the path starts at the first point, lines to the midpoint of the first
+/// two, uses each interior filtered point as the quadratic control from the current midpoint to
+/// the next midpoint, then lines to the exact last endpoint; the result is C1 and never
+/// overshoots. Two filtered points produce one straight line segment. Returns `None` when fewer
+/// than two distinct points remain (single-point strokes render nothing).
+pub fn smoothed_centerline(points: &[[f32; 2]], width: f32) -> Option<SmoothedCenterline> {
+    let filtered = filter_centerline(points, width);
+    let last = filtered.len().checked_sub(1)?;
+    if last == 0 {
+        return None;
+    }
+    let start = filtered[0];
+    if last == 1 {
+        return Some(SmoothedCenterline {
+            start,
+            segments: vec![CenterlineSegment::Line { to: filtered[1] }],
+        });
+    }
+    let mut segments = Vec::with_capacity((last - 1) * 2 + 2);
+    let first_mid = midpoint(filtered[0], filtered[1]);
+    segments.push(CenterlineSegment::Line { to: first_mid });
+    for i in 1..last {
+        let control = filtered[i];
+        let next_mid = midpoint(filtered[i], filtered[i + 1]);
+        segments.push(CenterlineSegment::Quad {
+            control,
+            to: next_mid,
+        });
+    }
+    segments.push(CenterlineSegment::Line { to: filtered[last] });
+    Some(SmoothedCenterline { start, segments })
 }
 
 /// Session-only world-space drawing document held in host `State`.
