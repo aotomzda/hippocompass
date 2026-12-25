@@ -1,6 +1,6 @@
 # Hippocompass agent guide
 
-On the `blood` branch, Hippocompass is a thin, generic native Blood host (`package.blood`, `src/*.blood`) for a 2D world-space workspace built on Blood's `pkg/ui` and `pkg/ui/app` (see [Blood host rewrite](.agents/notes/implemented/architecture/2026-12-25-blood-host-rewrite.md)). Blood owns the shell, `Viewport`/`CameraController`/`ViewTransform`, always-present `RootScene` node tree/lifecycle, host `ToolLayer`/session/hold-left menu, native default wheel policy, adaptive grid/background, session-only freehand `DrawingDocument` + two-stage smoothing + lazy culling cache, bounds-based click selection, `config.json` + reserved `input.bindings`, and atomic `state/workspace-view.json` persistence. `World` is an id-only runtime record referenced by `RootScene`; embedded scripting is deferred to a follow-up decision. The retired controller under `scripts/archive/workspace-controller/` remains archived, non-live, and never loaded.
+On the `blood` branch, Hippocompass is a thin, generic native Blood host (`package.blood`, `workspace.blood`, `src/*.blood`) for a 2D world-space workspace built on Blood's `pkg/ui` and `pkg/ui/app`, embedding pure-Blood PsychoScript (`vendor/psychoscript/`) as the default live tier for script-owned content and optional direct input hooks (see [Blood host rewrite](.agents/notes/implemented/architecture/2026-12-25-blood-host-rewrite.md), [pure-Blood PsychoScript embedding](.agents/notes/implemented/architecture/2026-12-25-blood-psychoscript-embedding.md), and [Blood host performance](.agents/notes/implemented/architecture/2026-12-25-blood-host-performance.md)). Blood owns the shell, `Viewport`/`CameraController`/`ViewTransform`, always-present `RootScene` node tree/lifecycle (`ElementMeta`, `RenderPlanCache`), host `ToolLayer`/session/hold-left menu, native default wheel policy, adaptive grid/background (`GridCache`/`GridPrimCache`), session-only freehand `DrawingDocument` + incremental `ActiveStrokeFilter` + `InkWorldCache`/`InkPrimCache`, bounds-based click selection, `config.json` (cached `encoded`) + reserved `input.bindings`, atomic `state/workspace-view.json` persistence, reload generation transactions, host-managed per-scripted-Element node VMs with memoized dirty-only surfaces, `@app/*` capabilities, and opt-in wheel hooks. `World` is an id-only runtime record referenced by `RootScene`. The retired controller under `scripts/archive/workspace-controller/` remains archived, non-live, and never loaded.
 
 ## Scope and knowledge
 
@@ -28,14 +28,16 @@ On the `blood` branch, Hippocompass is a thin, generic native Blood host (`packa
 ## Build, run, test (repo root)
 
 ```bash
-blood test
-blood check
-blood lint
+blood test 'hippocompass.' --engine native
+blood check .
+blood lint .
 blood build --dev
+blood build --release
 blood run
+blood run -- --tool scripts/proof
 ```
 
-Run from repo root; config/state env keys: `HIPPOCOMPASS_CONFIG`, `HIPPOCOMPASS_STATE` (empty ignored). See [README](README.md) and [architecture](docs/architecture.md).
+Run from repo root; config/state/tool/hooks env keys: `HIPPOCOMPASS_CONFIG`, `HIPPOCOMPASS_STATE`, `HIPPOCOMPASS_TOOL`, `HIPPOCOMPASS_HOOKS` (CLI wins; empty ignored). See [README](README.md) and [architecture](docs/architecture.md).
 
 ## Documentation
 

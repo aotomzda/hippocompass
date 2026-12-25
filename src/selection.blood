@@ -48,12 +48,12 @@ pub fn hit_test_element(scene: RootScene, world_point: Vec2) -> Option<NodeId> {
 
 test "selection hit test picks topmost visible non-culled element" {
     let scene = RootScene.new(FIRST_WORLD_ID)
-    let parent = scene_attach(mut scene, scene.root, NodeSpec {
+    let parent = scene.attach_node(scene.root, NodeSpec {
         key: .Some("el.parent")
         bounds: .Some(Rect.new(0.0, 0.0, 200.0, 200.0))
         state: .Element { state: ElementState { label: "parent" } }
     })?
-    let child = scene_attach(mut scene, parent, NodeSpec {
+    let child = scene.attach_node(parent, NodeSpec {
         key: .Some("el.child")
         bounds: .Some(Rect.new(20.0, 20.0, 50.0, 50.0))
         state: .Element { state: ElementState { label: "child" } }
@@ -63,7 +63,7 @@ test "selection hit test picks topmost visible non-culled element" {
     assert hit_test_element(scene, Vec2.new(300.0, 300.0)) == .None
 
     // Render-culled child is skipped
-    assert scene_set_element_runtime(mut scene, child, ElementRuntime { visible: true, render_culled: true })?
+    assert scene.set_element_runtime(child, ElementRuntime { visible: true, render_culled: true })?
     assert hit_test_element(scene, Vec2.new(30.0, 30.0)) == .Some(parent)
     assert selection_outline_bounds(scene, .Some(child)) == .None
 }

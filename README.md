@@ -1,20 +1,22 @@
 # Hippocompass
 
-On the `blood` branch, Hippocompass is a **thin, generic native Blood host** (`package.blood`, `src/*.blood`) for a 2D world-space workspace built on Blood's `pkg/ui` and `pkg/ui/app`. The host owns `Viewport`/`CameraController`/`ViewTransform`, the always-present `RootScene` with default native `Camera`, `Background`, and `Grid` nodes (plus generic `Element` nodes and `Background`/`Grid` controller commands), the adaptive grid, the session-only freehand `DrawingDocument` with two-stage smoothing and lazy culling cache, bounds-based click selection, the native default wheel policy, the host `ToolLayer`/hold-left menu, tolerant `config.json` + reserved `input.bindings`, and atomic `state/workspace-view.json` persistence. Embedded scripting is deferred to a follow-up decision; see [Blood host rewrite](.agents/notes/implemented/architecture/2026-12-25-blood-host-rewrite.md).
+On the `blood` branch, Hippocompass is a **thin, generic native Blood host** (`package.blood`, `workspace.blood`, `src/*.blood`) for a 2D world-space workspace built on Blood's `pkg/ui` and `pkg/ui/app`, embedding pure-Blood PsychoScript (`vendor/psychoscript/`) as the default live tier for script-owned content and optional direct input hooks. The host owns `Viewport`/`CameraController`/`ViewTransform`, the always-present `RootScene` with default native `Camera`, `Background`, and `Grid` nodes (plus generic `Element` nodes and `Background`/`Grid` controller commands), the adaptive grid (`GridCache`/`GridPrimCache`), the session-only freehand `DrawingDocument` with incremental `ActiveStrokeFilter` and `InkWorldCache`/`InkPrimCache`, `RenderPlanCache`, bounds-based click selection, the native default wheel policy, the host `ToolLayer`/hold-left menu, tolerant `config.json` + reserved `input.bindings`, atomic `state/workspace-view.json` persistence, reload generation transactions, host-managed per-scripted-Element node VMs, `@app/*` capabilities, and opt-in wheel hooks. See [Blood host rewrite](.agents/notes/implemented/architecture/2026-12-25-blood-host-rewrite.md), [pure-Blood PsychoScript embedding](.agents/notes/implemented/architecture/2026-12-25-blood-psychoscript-embedding.md), and [Blood host performance](.agents/notes/implemented/architecture/2026-12-25-blood-host-performance.md).
 
 ## Blood build, test, and run
 
 Requires [Blood](https://github.com/anomalyco/blood) (`v0.0.23+`) and Clang 16+.
 
 ```bash
-blood test
-blood check
-blood lint
+blood test 'hippocompass.' --engine native
+blood check .
+blood lint .
 blood build --dev
+blood build --release
 blood run
+blood run -- --tool scripts/proof
 ```
 
-Environment overrides: `HIPPOCOMPASS_CONFIG` (default `config.json`), `HIPPOCOMPASS_STATE` (default `state/workspace-view.json`).
+Environment overrides: `HIPPOCOMPASS_CONFIG` (default `config.json`), `HIPPOCOMPASS_STATE` (default `state/workspace-view.json`), `HIPPOCOMPASS_TOOL`, `HIPPOCOMPASS_HOOKS`.
 
 ---
 

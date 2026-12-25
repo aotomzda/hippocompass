@@ -1,17 +1,18 @@
 /// Host-owned `RootScene` and generic 2D node tree.
 ///
 /// Always present with default native children in order: `Camera`, `Background`, `Grid`.
-/// Supports monotonic never-reused `NodeId`s, stable keys, host-driven tree mutations
-/// (`attach`, `detach`, `reparent`, `reorder`, `set_bounds`), Godot-style lifecycle
-/// (`enter` pre-order, `ready` bottom-up, `poll` pre-order, `exit` bottom-up),
-/// validated `Background`/`Grid` controller commands, generic pure-data `Element` nodes,
-/// pre-order render plan, and direct borrowed selection probes.
+/// Supports optional mounted `Content` node, `Controller` children under `Background`/`Grid`,
+/// and generic pure-data `Element` nodes anywhere except under a `Controller`.
+/// Enforces monotonic never-reused `NodeId`s, stable keys, Godot-style lifecycle
+/// (`enter` pre-order, `ready` bottom-up, `exit` bottom-up), pre-order render plan,
+/// and direct selection probes.
 namespace hippocompass
 
 pub const ROOT_NODE_KEY: str = "editor.root"
 pub const CAMERA_NODE_KEY: str = "editor.camera"
 pub const BACKGROUND_NODE_KEY: str = "editor.background"
 pub const GRID_NODE_KEY: str = "editor.grid"
+pub const CONTENT_NODE_KEY: str = "editor.content"
 pub const GENERATED_NODE_KEY_PREFIX: str = "editor.node."
 
 /// Monotonic, never-reused node identifier.
@@ -29,8 +30,21 @@ pub enum NodeKind {
     Camera
     Background
     Grid
+    Content
     Controller
     Element
+}
+
+pub fn NodeKind.as_str(k: NodeKind) -> str {
+    match k {
+        .RootScene => "root_scene"
+        .Camera => "camera"
+        .Background => "background"
+        .Grid => "grid"
+        .Content => "content"
+        .Controller => "controller"
+        .Element => "element"
+    }
 }
 
 /// Lifecycle phase recorded in the host lifecycle trace.
@@ -62,11 +76,82 @@ pub struct GridState {
     pub major_color: Option<ui.Color> = .None
 }
 
-/// Runtime visibility/culling status for an `Element` node.
+/// Auto-pause policy mode for an `Element` subtree.
+@derive(Copy, Eq, Show)
+pub enum PauseMode {
+    Off
+    Render
+    Full
+}
+
+pub fn PauseMode.as_str(m: PauseMode) -> str {
+    match m {
+        .Off => "off"
+        .Render => "render"
+        .Full => "full"
+    }
+}
+
+/// Manual pause hold for an `Element` subtree.
+@derive(Copy, Eq, Show)
+pub enum ManualPause {
+    None
+    Render
+    Full
+}
+
+pub fn ManualPause.as_str(m: ManualPause) -> str {
+    match m {
+        .None => "none"
+        .Render => "render"
+        .Full => "full"
+    }
+}
+
+/// Pure-data pause configuration stored on an `Element` node.
+@derive(Copy, Eq, Show)
+pub struct ElementPause {
+    pub mode: PauseMode = .Off
+    pub timeout_ms: f64 = 0.0
+    pub manual: ManualPause = .None
+}
+
+/// Read-only host-derived runtime status for an `Element` node.
 @derive(Copy, Eq, Show)
 pub struct ElementRuntime {
     pub visible: bool = true
     pub render_culled: bool = false
+    pub logic_paused: bool = false
+    pub background_wake: bool = false
+    pub effective_mode: PauseMode = .Off
+}
+
+/// Lifecycle phase for host-emitted `@app/nodes.events` (`node-event`).
+@derive(Copy, Eq, Show)
+pub enum NodeEventPhase {
+    Enter
+    Ready
+    Poll
+    Exit
+}
+
+pub fn NodeEventPhase.as_str(p: NodeEventPhase) -> str {
+    match p {
+        .Enter => "enter"
+        .Ready => "ready"
+        .Poll => "poll"
+        .Exit => "exit"
+    }
+}
+
+/// Queued host lifecycle event targeting a content VM's `@app/nodes.events` signal.
+@derive(Eq, Show)
+pub struct NodeEvent {
+    pub phase: NodeEventPhase
+    pub node_id: NodeId
+    pub owner_content: NodeId
+    pub generation: u64
+    pub snapshot_json: str
 }
 
 /// Generic pure-data `Element` node state (world-space envelope bounds live on the node).
@@ -74,8 +159,46 @@ pub struct ElementRuntime {
 pub struct ElementState {
     pub label: str = ""
     pub fill: Option<ui.Color> = .None
-    pub visible: bool = true
-    pub render_culled: bool = false
+    pub owner_content: Option<NodeId> = .None
+    pub export_name: str = ""
+    pub props_json: str = "{}"
+    pub pause: ElementPause = ElementPause {}
+    pub groups: Vec<str> = []
+    pub script: Option<str> = .None
+    pub runtime: ElementRuntime = ElementRuntime {}
+    pub render_version: u64 = 1u64
+    pub generation: u64 = 0u64
+}
+
+/// Compact pre-order metadata entry for single-pass node runtime and surface diffing
+/// (avoids cloning `props_json`, `groups`, `label`, or `script` strings).
+@derive(Eq)
+pub struct ElementMeta {
+    pub id: NodeId
+    pub parent_idx: Option<u64>
+    pub bounds: Option<Rect>
+    pub pause: ElementPause
+    pub runtime: ElementRuntime
+    pub render_version: u64
+    pub has_script: bool
+}
+
+/// Single-entry cache of pre-order `RenderNode` plan keyed by `RootScene.revision`.
+pub struct RenderPlanCache {
+    pub cached_revision: Option<u64> = .None
+    pub nodes: Vec<RenderNode> = []
+    pub rebuilds: u64 = 0u64
+}
+
+pub fn RenderPlanCache.new() -> RenderPlanCache { RenderPlanCache {} }
+
+pub fn RenderPlanCache.sync(mut cache: RenderPlanCache, scene: RootScene) {
+    if cache.cached_revision == .Some(scene.revision) {
+        return
+    }
+    cache.nodes = scene.render_nodes()
+    cache.cached_revision = .Some(scene.revision)
+    cache.rebuilds += 1u64
 }
 
 /// Typed per-kind node state payload.
@@ -85,7 +208,8 @@ pub enum NodeState {
     Camera
     Background { state: BackgroundState }
     Grid { state: GridState }
-    Controller { label: str }
+    Content { tool_dir: str, live: bool, error: Option<str> }
+    Controller { label: str, owner_content: Option<NodeId>, generation: u64 }
     Element { state: ElementState }
 }
 
@@ -138,6 +262,7 @@ pub struct SceneNode {
 pub enum RenderNodeKind {
     Background { state: BackgroundState }
     Grid { state: GridState }
+    Content { live: bool, error: Option<str> }
     Element { label: str, fill: Option<ui.Color>, bounds: Option<Rect> }
 }
 
@@ -157,6 +282,17 @@ pub struct SelectionProbe {
     pub render_culled: bool
 }
 
+/// Patch payload for updating a content-owned `Element` node.
+pub struct ElementPatch {
+    pub export_name: Option<str> = .None
+    pub props_json: Option<str> = .None
+    pub label: Option<str> = .None
+    pub fill: Option<Option<ui.Color>> = .None
+    pub bounds: Option<Option<Rect>> = .None
+    pub pause: Option<ElementPause> = .None
+    pub groups: Option<Vec<str>> = .None
+}
+
 /// Always-present host scene tree referencing an id-only `World`.
 pub struct RootScene {
     pub world: WorldId
@@ -169,6 +305,7 @@ pub struct RootScene {
     priv nodes: Map<u64, SceneNode> = Map.new()
     priv keys: Set<str> = Set.new()
     pub trace: Vec<LifecycleEntry> = []
+    pub pending_events: Vec<NodeEvent> = []
 }
 
 priv fn kind_of_state(state: NodeState) -> NodeKind {
@@ -177,6 +314,7 @@ priv fn kind_of_state(state: NodeState) -> NodeKind {
         .Camera => .Camera
         .Background { .. } => .Background
         .Grid { .. } => .Grid
+        .Content { .. } => .Content
         .Controller { .. } => .Controller
         .Element { .. } => .Element
     }
@@ -239,8 +377,248 @@ pub fn RootScene.new(world: WorldId) -> RootScene {
     scene
 }
 
+/// Lightweight zero-node placeholder scene used when temporarily moving the live scene
+/// into a `ScriptBridge` (O(1), zero allocations/lifecycle entries).
+pub fn RootScene.empty_placeholder(world: WorldId) -> RootScene {
+    RootScene {
+        world
+        root: NodeId.new(0u64)
+        camera_node: NodeId.new(0u64)
+        background_node: NodeId.new(0u64)
+        grid_node: NodeId.new(0u64)
+        revision: 0u64
+        next_id: 1u64
+    }
+}
+
+/// Clone `RootScene` for isolated candidate reload staging.
+pub fn RootScene.clone_scene(src: RootScene) -> RootScene {
+    let out = RootScene {
+        world: src.world
+        root: src.root
+        camera_node: src.camera_node
+        background_node: src.background_node
+        grid_node: src.grid_node
+        revision: src.revision
+        next_id: src.next_id
+        nodes: Map.new()
+        keys: Set.new()
+        trace: src.trace.clone()
+        pending_events: src.pending_events.clone()
+    }
+    src.nodes.for_each { _k, v =>
+        let raw_id = v.id.raw
+        let copied = SceneNode {
+            id: v.id
+            kind: v.kind
+            key: v.key.clone()
+            parent: v.parent
+            children: v.children.clone()
+            bounds: v.bounds
+            entered: v.entered
+            ready: v.ready
+            state: v.state.clone()
+        }
+        out.keys.insert(copied.key.clone())
+        out.nodes.insert(raw_id, move copied)
+        if raw_id >= out.next_id {
+            out.next_id = raw_id + 1u64
+        }
+    }
+    out
+}
+
+pub fn RootScene.node_parent(scene: RootScene, id: NodeId) -> Option<NodeId> {
+    match scene.nodes.get_view(id.raw) {
+        .Some(n) => n.parent
+        .None => .None
+    }
+}
+
+pub fn RootScene.node_children(scene: RootScene, id: NodeId) -> Vec<NodeId> {
+    match scene.nodes.get_view(id.raw) {
+        .Some(n) => n.children.clone()
+        .None => []
+    }
+}
+
+pub fn RootScene.node_bounds(scene: RootScene, id: NodeId) -> Option<Rect> {
+    match scene.nodes.get_view(id.raw) {
+        .Some(n) => n.bounds
+        .None => .None
+    }
+}
+
+pub fn RootScene.element_state_copy(scene: RootScene, id: NodeId) -> Option<ElementState> {
+    let .Some(n) = scene.nodes.get_view(id.raw) else { return .None }
+    match n.state {
+        .Element { state } => .Some(state.clone())
+        _ => .None
+    }
+}
+
+pub fn RootScene.is_descendant_or_self(scene: RootScene, ancestor: NodeId, id: NodeId) -> bool {
+    scene.is_ancestor(ancestor, id)
+}
+
+/// Walk `id` and its `.Element` ancestors to find the nearest `Element` carrying a `script`.
+pub fn RootScene.nearest_scripted_ancestor(scene: RootScene, id: NodeId) -> Option<NodeId> {
+    loop (cur: Option<NodeId> = .Some(id)) {
+        let .Some(cid) = cur else { break .None }
+        let .Some(n) = scene.nodes.get_view(cid.raw) else { break .None }
+        let (is_scripted, is_el, parent): (bool, bool, Option<NodeId>) = match n.state {
+            .Element { state } => (state.script is .Some(_), true, n.parent)
+            _ => (false, false, .None)
+        }
+        if !is_el { break .None }
+        if is_scripted { break .Some(cid) }
+        continue(parent)
+    }
+}
+
+/// Whether `id` is visible to caller scope `(owner_content, cand_gen, scope_root)`.
+/// When `cand_gen` is `.Some(g)`, hides content-owned Controllers/Elements of any other generation.
+/// When `scope_root` is `.Some(sr)`, requires `id` to be inside `sr`'s subtree.
+pub fn RootScene.is_node_visible_to(
+    scene: RootScene,
+    id: NodeId,
+    owner_content: NodeId,
+    cand_gen: Option<u64>,
+    scope_root: Option<NodeId>,
+) -> bool {
+    if !scene.contains(id) { return false }
+    if scope_root is .Some(sr) {
+        if !scene.is_ancestor(sr, id) { return false }
+    }
+    if cand_gen is .Some(cg) {
+        let .Some(n) = scene.nodes.get_view(id.raw) else { return false }
+        let hidden = match n.state {
+            .Controller { owner_content: oc, generation, .. } => {
+                oc == .Some(owner_content) && generation != cg
+            }
+            .Element { state } => {
+                state.owner_content == .Some(owner_content) && state.generation != cg
+            }
+            _ => false
+        }
+        if hidden { return false }
+    }
+    true
+}
+
+/// Collect compact pre-order `ElementMeta` entries for all `Element`s owned by `owner_content`
+/// with parent indices inside the flat vector (zero string clones, zero per-pass HashMaps).
+pub fn RootScene.collect_element_metas(scene: RootScene, owner_content: NodeId) -> Vec<ElementMeta> {
+    let out: Vec<ElementMeta> = []
+    scene.collect_element_metas_rec(scene.root, owner_content, .None, mut out)
+    out
+}
+
+priv fn RootScene.collect_element_metas_rec(
+    scene: RootScene,
+    id: NodeId,
+    owner_content: NodeId,
+    parent_el_idx: Option<u64>,
+    mut out: Vec<ElementMeta>,
+) {
+    let .Some(n) = scene.nodes.get_view(id.raw) else { return }
+    let next_parent = parent_el_idx
+    match n.state {
+        .Controller { .. } => return
+        .Element { state } => {
+            if state.owner_content == .Some(owner_content) {
+                let idx = out.len()
+                out.push(ElementMeta {
+                    id
+                    parent_idx: parent_el_idx
+                    bounds: n.bounds
+                    pause: state.pause
+                    runtime: state.runtime
+                    render_version: state.render_version
+                    has_script: state.script is .Some(_)
+                })
+                next_parent = .Some(idx)
+            }
+        }
+        _ => {}
+    }
+    let kids = n.children.clone()
+    for cid in kids {
+        scene.collect_element_metas_rec(cid, owner_content, next_parent, mut out)
+    }
+}
+
+/// Collect pre-order node ids of all `Element` nodes owned by `owner_content`.
+priv fn scene_element_ids_preorder(scene: RootScene, owner_content: NodeId) -> Vec<NodeId> {
+    let preorder: Vec<NodeId> = []
+    scene.collect_preorder(scene.root, mut preorder)
+    let out: Vec<NodeId> = []
+    for id in preorder {
+        if scene.nodes.get_view(id.raw) is .Some(n) {
+            if n.state is .Element { state } {
+                if state.owner_content == .Some(owner_content) {
+                    out.push(id)
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn RootScene.queue_node_event(mut scene: RootScene, id: NodeId, phase: NodeEventPhase) {
+    let .Some(owner) = scene.node_owner(id) else { return }
+    let gen = scene.node_generation(id) ?? 0u64
+    let snap = scene.node_snapshot_json(id) ?? "null"
+    if scene.pending_events.len() < 512u64 {
+        scene.pending_events.push(NodeEvent {
+            phase
+            node_id: id
+            owner_content: owner
+            generation: gen
+            snapshot_json: move snap
+        })
+    }
+}
+
+pub fn RootScene.purge_events_except(mut scene: RootScene, owner_content: NodeId, keep_gen: Option<u64>) {
+    let kept: Vec<NodeEvent> = []
+    for ev in scene.pending_events {
+        if ev.owner_content != owner_content {
+            kept.push(ev.clone())
+        } else if keep_gen is .Some(kg) && ev.generation == kg && scene.contains(ev.node_id) {
+            kept.push(ev.clone())
+        }
+    }
+    scene.pending_events = move kept
+}
+
 pub fn RootScene.contains(scene: RootScene, id: NodeId) -> bool {
     scene.nodes.contains(id.raw)
+}
+
+pub fn RootScene.node_kind(scene: RootScene, id: NodeId) -> Option<NodeKind> {
+    match scene.nodes.get_view(id.raw) {
+        .Some(n) => .Some(n.kind)
+        .None => .None
+    }
+}
+
+pub fn RootScene.node_owner(scene: RootScene, id: NodeId) -> Option<NodeId> {
+    let .Some(n) = scene.nodes.get_view(id.raw) else { return .None }
+    match n.state {
+        .Controller { owner_content, .. } => owner_content
+        .Element { state } => state.owner_content
+        _ => .None
+    }
+}
+
+pub fn RootScene.node_generation(scene: RootScene, id: NodeId) -> Option<u64> {
+    let .Some(n) = scene.nodes.get_view(id.raw) else { return .None }
+    match n.state {
+        .Controller { generation, .. } => .Some(generation)
+        .Element { state } => .Some(state.generation)
+        _ => .None
+    }
 }
 
 priv fn scene_node_count(scene: RootScene) -> u64 {
@@ -265,13 +643,18 @@ priv fn RootScene.run_enter_ready(mut scene: RootScene, subtree_root: NodeId) {
     let order: Vec<NodeId> = []
     scene.collect_preorder(subtree_root, mut order)
     for id in order {
+        let emit_enter = false
         if scene.nodes.remove(id.raw) is .Some(node) {
             let updated = node
             if !updated.entered {
                 updated.entered = true
                 scene.trace.push(LifecycleEntry { node: id, phase: .Enter })
+                emit_enter = true
             }
             scene.nodes.insert(id.raw, move updated)
+        }
+        if emit_enter {
+            scene.queue_node_event(id, .Enter)
         }
     }
     let n = order.len()
@@ -279,13 +662,18 @@ priv fn RootScene.run_enter_ready(mut scene: RootScene, subtree_root: NodeId) {
         if i == 0u64 { break }
         let idx = i - 1u64
         let id = order[idx]
+        let emit_ready = false
         if scene.nodes.remove(id.raw) is .Some(node) {
             let updated = node
             if !updated.ready {
                 updated.ready = true
                 scene.trace.push(LifecycleEntry { node: id, phase: .Ready })
+                emit_ready = true
             }
             scene.nodes.insert(id.raw, move updated)
+        }
+        if emit_ready {
+            scene.queue_node_event(id, .Ready)
         }
         continue(idx)
     }
@@ -299,14 +687,19 @@ priv fn RootScene.run_exit(mut scene: RootScene, subtree_root: NodeId) {
         if i == 0u64 { break }
         let idx = i - 1u64
         let id = order[idx]
+        let emit_exit = false
         if scene.nodes.remove(id.raw) is .Some(node) {
             let updated = node
             if updated.entered {
                 updated.entered = false
                 updated.ready = false
                 scene.trace.push(LifecycleEntry { node: id, phase: .Exit })
+                emit_exit = true
             }
             scene.nodes.insert(id.raw, move updated)
+        }
+        if emit_exit {
+            scene.queue_node_event(id, .Exit)
         }
         continue(idx)
     }
@@ -325,7 +718,7 @@ priv fn RootScene.is_ancestor(scene: RootScene, candidate_ancestor: NodeId, targ
 }
 
 /// Attach a new node under `parent`.
-priv fn scene_attach(mut scene: RootScene, parent: NodeId, move spec: NodeSpec) -> NodeId fails { SceneError } {
+pub fn RootScene.attach_node(mut scene: RootScene, parent: NodeId, move spec: NodeSpec) -> NodeId fails { SceneError } {
     let .Some(pnode) = scene.nodes.get_view(parent.raw) else {
         fail .MissingNode { id: parent }
     }
@@ -380,7 +773,7 @@ priv fn scene_attach(mut scene: RootScene, parent: NodeId, move spec: NodeSpec) 
 }
 
 /// Detach `id` and its entire subtree, running bottom-up exit.
-priv fn scene_detach(mut scene: RootScene, id: NodeId) fails { SceneError } {
+pub fn RootScene.detach_node(mut scene: RootScene, id: NodeId) fails { SceneError } {
     if id == scene.root { fail .RootImmutable }
     let .Some(node) = scene.nodes.get_view(id.raw) else {
         fail .MissingNode { id }
@@ -406,6 +799,144 @@ priv fn scene_detach(mut scene: RootScene, id: NodeId) fails { SceneError } {
         }
     }
     scene.revision += 1u64
+}
+
+/// Remove all `Controller` and `Element` nodes owned by `owner_content`.
+/// When `keep_generation` is `.Some(gen)`, keeps nodes matching `gen` and removes all others.
+/// When `keep_generation` is `.None`, removes every node owned by `owner_content`.
+pub fn RootScene.remove_owned_except(mut scene: RootScene, owner_content: NodeId, keep_generation: Option<u64>) -> Vec<NodeId> {
+    let preorder: Vec<NodeId> = []
+    scene.collect_preorder(scene.root, mut preorder)
+    let to_remove: Vec<NodeId> = []
+    // Bottom-up order (reverse pre-order)
+    let n = preorder.len()
+    loop (i: u64 = n) {
+        if i == 0u64 { break }
+        let idx = i - 1u64
+        let id = preorder[idx]
+        if scene.nodes.get_view(id.raw) is .Some(node) {
+            let owned_match = match node.state {
+                .Controller { owner_content: oc, generation, .. } => {
+                    if oc == .Some(owner_content) {
+                        match keep_generation {
+                            .Some(kg) => generation != kg
+                            .None => true
+                        }
+                    } else {
+                        false
+                    }
+                }
+                .Element { state } => {
+                    if state.owner_content == .Some(owner_content) {
+                        match keep_generation {
+                            .Some(kg) => state.generation != kg
+                            .None => true
+                        }
+                    } else {
+                        false
+                    }
+                }
+                _ => false
+            }
+            if owned_match {
+                to_remove.push(id)
+            }
+        }
+        continue(idx)
+    }
+    let removed: Vec<NodeId> = []
+    for id in to_remove {
+        if !scene.contains(id) { continue }
+        let res = try scene.detach_node(id)
+        if res.is_ok() {
+            removed.push(id)
+        }
+    }
+    removed
+}
+
+/// Update status fields on a `Content` node.
+pub fn RootScene.update_content_status(mut scene: RootScene, id: NodeId, live: bool, error: Option<str>) -> bool {
+    let .Some(node) = scene.nodes.remove(id.raw) else { return false }
+    let extracted: Option<(str, bool)> = match node.state {
+        .Content { tool_dir, live: old_live, error: old_err } => {
+            let diff = old_live != live || old_err != error
+            .Some((tool_dir.clone(), diff))
+        }
+        _ => .None
+    }
+    let changed = match extracted {
+        .Some((td, diff)) => {
+            node.state = .Content { tool_dir: move td, live, error: error.clone() }
+            diff
+        }
+        .None => false
+    }
+    scene.nodes.insert(id.raw, move node)
+    if changed { scene.revision += 1u64 }
+    changed
+}
+
+/// Apply a partial patch to an `Element` node. Returns whether any field changed.
+pub fn RootScene.patch_element(mut scene: RootScene, id: NodeId, move patch: ElementPatch) -> bool fails { SceneError } {
+    if patch.bounds is .Some(opt_b) {
+        if opt_b is .Some(b) && !b.is_valid() { fail .InvalidBounds }
+    }
+    let .Some(node) = scene.nodes.remove(id.raw) else { fail .MissingNode { id } }
+    let prev_opt: Option<ElementState> = match node.state {
+        .Element { state } => .Some(state.clone())
+        _ => .None
+    }
+    let .Some(state) = prev_opt else {
+        scene.nodes.insert(id.raw, move node)
+        fail .InvalidParent { id }
+    }
+    let next_export = patch.export_name ?? state.export_name.clone()
+    let next_props = patch.props_json ?? state.props_json.clone()
+    let next_label = patch.label ?? state.label.clone()
+    let next_fill = match patch.fill {
+        .Some(f) => f
+        .None => state.fill
+    }
+    let next_pause = match patch.pause {
+        .Some(p) => p
+        .None => state.pause
+    }
+    let next_groups = match patch.groups {
+        .Some(gs) => gs.clone()
+        .None => state.groups.clone()
+    }
+    let next_bounds = match patch.bounds {
+        .Some(b) => b
+        .None => node.bounds
+    }
+    let render_changed = next_export != state.export_name || next_props != state.props_json
+    let next_rv = if render_changed { state.render_version + 1u64 } else { state.render_version }
+    let changed = render_changed
+        || next_label != state.label
+        || next_fill != state.fill
+        || next_pause != state.pause
+        || next_groups != state.groups
+        || next_bounds != node.bounds
+    node.bounds = next_bounds
+    node.state = .Element {
+        state: ElementState {
+            label: move next_label
+            fill: next_fill
+            owner_content: state.owner_content
+            export_name: move next_export
+            props_json: move next_props
+            pause: next_pause
+            groups: move next_groups
+            script: state.script.clone()
+            runtime: state.runtime
+            render_version: next_rv
+            generation: state.generation
+        }
+    }
+    scene.nodes.insert(id.raw, move node)
+    if changed { scene.revision += 1u64 }
+    changed
 }
 
 /// Reparent `id` under `new_parent`. Same-parent reparent is a no-op returning `false`.
@@ -499,26 +1030,65 @@ pub fn RootScene.set_bounds(mut scene: RootScene, id: NodeId, bounds: Option<Rec
     changed
 }
 
-/// Update visibility / render_culled flags on an `Element` node.
-priv fn scene_set_element_runtime(mut scene: RootScene, id: NodeId, runtime: ElementRuntime) -> bool fails { SceneError } {
+/// Update derived `ElementRuntime` flags on an `Element` node.
+pub fn RootScene.set_element_runtime(mut scene: RootScene, id: NodeId, runtime: ElementRuntime) -> bool fails { SceneError } {
     if !scene.nodes.contains(id.raw) { fail .MissingNode { id } }
     let .Some(node) = scene.nodes.remove(id.raw) else { fail .MissingNode { id } }
-    let changed = match node.state {
-        .Element { state } => {
-            let diff = state.visible != runtime.visible || state.render_culled != runtime.render_culled
-            node.state = .Element {
-                state: ElementState {
-                    label: state.label.clone()
-                    fill: state.fill
-                    visible: runtime.visible
-                    render_culled: runtime.render_culled
-                }
-            }
-            diff
+    let prev_opt: Option<ElementState> = match node.state {
+        .Element { state } => .Some(state.clone())
+        _ => .None
+    }
+    let .Some(state) = prev_opt else {
+        scene.nodes.insert(id.raw, move node)
+        fail .InvalidParent { id }
+    }
+    let changed = state.runtime != runtime
+    node.state = .Element {
+        state: ElementState {
+            label: state.label.clone()
+            fill: state.fill
+            owner_content: state.owner_content
+            export_name: state.export_name.clone()
+            props_json: state.props_json.clone()
+            pause: state.pause
+            groups: state.groups.clone()
+            script: state.script.clone()
+            runtime
+            render_version: state.render_version
+            generation: state.generation
         }
-        _ => {
-            scene.nodes.insert(id.raw, move node)
-            fail .InvalidParent { id }
+    }
+    scene.nodes.insert(id.raw, move node)
+    if changed { scene.revision += 1u64 }
+    changed
+}
+
+/// Update `pause.manual` on an `Element` node. Returns whether it changed.
+pub fn RootScene.set_element_manual_pause(mut scene: RootScene, id: NodeId, manual: ManualPause) -> bool fails { SceneError } {
+    let .Some(node) = scene.nodes.remove(id.raw) else { fail .MissingNode { id } }
+    let prev_opt: Option<ElementState> = match node.state {
+        .Element { state } => .Some(state.clone())
+        _ => .None
+    }
+    let .Some(state) = prev_opt else {
+        scene.nodes.insert(id.raw, move node)
+        fail .InvalidParent { id }
+    }
+    let changed = state.pause.manual != manual
+    let next_pause = ElementPause { manual, ..state.pause }
+    node.state = .Element {
+        state: ElementState {
+            label: state.label.clone()
+            fill: state.fill
+            owner_content: state.owner_content
+            export_name: state.export_name.clone()
+            props_json: state.props_json.clone()
+            pause: next_pause
+            groups: state.groups.clone()
+            script: state.script.clone()
+            runtime: state.runtime
+            render_version: state.render_version
+            generation: state.generation
         }
     }
     scene.nodes.insert(id.raw, move node)
@@ -527,7 +1097,7 @@ priv fn scene_set_element_runtime(mut scene: RootScene, id: NodeId, runtime: Ele
 }
 
 /// Execute a validated controller command targeting `controller_id`'s parent (`Background` or `Grid`).
-priv fn scene_apply_controller_command(mut scene: RootScene, controller_id: NodeId, cmd: ControllerCommand) -> bool fails { SceneError } {
+pub fn RootScene.apply_controller_command(mut scene: RootScene, controller_id: NodeId, cmd: ControllerCommand) -> bool fails { SceneError } {
     let .Some(cnode) = scene.nodes.get_view(controller_id.raw) else {
         fail .MissingNode { id: controller_id }
     }
@@ -625,6 +1195,206 @@ priv fn scene_apply_controller_command(mut scene: RootScene, controller_id: Node
     changed
 }
 
+/// List ids of `Element` nodes owned by `owner_content` tagged with `group`, in pre-order.
+priv fn scene_nodes_in_group(scene: RootScene, owner_content: NodeId, group: str) -> Vec<NodeId> {
+    scene.nodes_in_group_scoped(owner_content, .None, group, .None)
+}
+
+/// List ids of visible `Element` nodes owned by `owner_content` within optional `scope_root`
+/// tagged with `group`, in deterministic pre-order.
+pub fn RootScene.nodes_in_group_scoped(
+    scene: RootScene,
+    owner_content: NodeId,
+    scope_root: Option<NodeId>,
+    group: str,
+    cand_gen: Option<u64>,
+) -> Vec<NodeId> {
+    let start = scope_root ?? scene.root
+    let preorder: Vec<NodeId> = []
+    scene.collect_preorder(start, mut preorder)
+    let out: Vec<NodeId> = []
+    for id in preorder {
+        if !scene.is_node_visible_to(id, owner_content, cand_gen, scope_root) { continue }
+        if scene.nodes.get_view(id.raw) is .Some(n) {
+            if n.state is .Element { state } {
+                if state.owner_content == .Some(owner_content) && state.groups.contains(group) {
+                    out.push(id)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn json_escape_str(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b >= 32u8 {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+/// Plain JSON snapshot of one node (for `@app/nodes`).
+pub fn RootScene.node_snapshot_json(scene: RootScene, id: NodeId) -> Option<str> {
+    scene.node_snapshot_json_filtered(id, .None, .None)
+}
+
+/// Plain JSON snapshot of one node, filtering old-generation children when `cand_gen` is `.Some`.
+pub fn RootScene.node_snapshot_json_filtered(
+    scene: RootScene,
+    id: NodeId,
+    owner_content_filter: Option<NodeId>,
+    cand_gen: Option<u64>,
+) -> Option<str> {
+    if owner_content_filter is .Some(oc) {
+        if !scene.is_node_visible_to(id, oc, cand_gen, .None) { return .None }
+    }
+    let .Some(n) = scene.nodes.get_view(id.raw) else { return .None }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"id\":")
+    buf.push_u64(n.id.raw)
+    buf.push_str(",\"kind\":")
+    buf.push_str(json_escape_str(n.kind.as_str()))
+    buf.push_str(",\"key\":")
+    buf.push_str(json_escape_str(n.key))
+    buf.push_str(",\"parent\":")
+    match n.parent {
+        .Some(pid) => buf.push_u64(pid.raw)
+        .None => buf.push_str("null")
+    }
+    buf.push_str(",\"children\":[")
+    let child_emitted: u64 = 0u64
+    for i in 0..n.children.len() {
+        let cid = n.children[i]
+        if owner_content_filter is .Some(oc) {
+            if !scene.is_node_visible_to(cid, oc, cand_gen, .None) { continue }
+        }
+        if child_emitted > 0u64 { buf.push_byte(',') }
+        buf.push_u64(cid.raw)
+        child_emitted += 1u64
+    }
+    buf.push_str("],\"bounds\":")
+    match n.bounds {
+        .Some(b) => buf.push_str("{\"x\":${b.x},\"y\":${b.y},\"width\":${b.width},\"height\":${b.height}}")
+        .None => buf.push_str("null")
+    }
+    let ent_s = if n.entered { "true" } else { "false" }
+    let rdy_s = if n.ready { "true" } else { "false" }
+    buf.push_str(",\"lifecycle\":{\"entered\":$ent_s,\"ready\":$rdy_s},\"state\":")
+    match n.state {
+        .RootScene => buf.push_str("{}")
+        .Camera => buf.push_str("{}")
+        .Background { state } => {
+            match state.color {
+                .Some(c) => buf.push_str("{\"color\":[${c.r},${c.g},${c.b},${c.a}]}")
+                .None => buf.push_str("{\"color\":null}")
+            }
+        }
+        .Grid { state } => {
+            let vis_s = if state.visible { "true" } else { "false" }
+            buf.push_str("{\"visible\":$vis_s}")
+        }
+        .Content { tool_dir, live, error } => {
+            let live_s = if live { "true" } else { "false" }
+            buf.push_str("{\"toolDir\":")
+            buf.push_str(json_escape_str(tool_dir))
+            buf.push_str(",\"live\":$live_s,\"error\":")
+            match error {
+                .Some(e) => buf.push_str(json_escape_str(e))
+                .None => buf.push_str("null")
+            }
+            buf.push_str("}")
+        }
+        .Controller { label, owner_content, .. } => {
+            buf.push_str("{\"label\":")
+            buf.push_str(json_escape_str(label))
+            buf.push_str(",\"ownerContent\":")
+            match owner_content {
+                .Some(oc) => buf.push_u64(oc.raw)
+                .None => buf.push_str("null")
+            }
+            buf.push_str("}")
+        }
+        .Element { state } => {
+            buf.push_str("{\"ownerContent\":")
+            match state.owner_content {
+                .Some(oc) => buf.push_u64(oc.raw)
+                .None => buf.push_str("null")
+            }
+            buf.push_str(",\"export\":")
+            buf.push_str(json_escape_str(state.export_name))
+            buf.push_str(",\"props\":")
+            buf.push_str(state.props_json)
+            buf.push_str(",\"pause\":{\"mode\":")
+            buf.push_str(json_escape_str(state.pause.mode.as_str()))
+            buf.push_str(",\"timeoutMs\":${state.pause.timeout_ms},\"manual\":")
+            buf.push_str(json_escape_str(state.pause.manual.as_str()))
+            buf.push_str("},\"groups\":[")
+            for i in 0..state.groups.len() {
+                if i > 0u64 { buf.push_byte(',') }
+                buf.push_str(json_escape_str(state.groups[i]))
+            }
+            buf.push_byte(']')
+            if state.script is .Some(sp) {
+                buf.push_str(",\"script\":")
+                buf.push_str(json_escape_str(sp))
+            }
+            let vis_s = if state.runtime.visible { "true" } else { "false" }
+            let cull_s = if state.runtime.render_culled { "true" } else { "false" }
+            let lp_s = if state.runtime.logic_paused { "true" } else { "false" }
+            let bw_s = if state.runtime.background_wake { "true" } else { "false" }
+            buf.push_str(",\"runtime\":{\"visible\":$vis_s,\"renderCulled\":$cull_s,\"logicPaused\":$lp_s,\"backgroundWake\":$bw_s,\"effectiveMode\":")
+            buf.push_str(json_escape_str(state.runtime.effective_mode.as_str()))
+            buf.push_str("}}")
+        }
+    }
+    buf.push_byte('}')
+    let s = buf.to_str() catch { std.Malformed { .. } => "{}" }
+    .Some(s)
+}
+
+/// Full `SceneSnapshot` JSON `{world, root, revision, nodes}` in pre-order (for `@app/nodes.list()`).
+pub fn RootScene.list_scene_snapshot_json(
+    scene: RootScene,
+    scope_root: Option<NodeId>,
+    owner_content_filter: Option<NodeId>,
+    cand_gen: Option<u64>,
+) -> str {
+    let start = scope_root ?? scene.root
+    let preorder: Vec<NodeId> = []
+    scene.collect_preorder(start, mut preorder)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"world\":${scene.world.raw},\"root\":${start.raw},\"revision\":${scene.revision},\"nodes\":[")
+    let emitted: u64 = 0u64
+    for id in preorder {
+        if owner_content_filter is .Some(oc) {
+            if !scene.is_node_visible_to(id, oc, cand_gen, scope_root) { continue }
+        }
+        if scene.node_snapshot_json_filtered(id, owner_content_filter, cand_gen) is .Some(js) {
+            if emitted > 0u64 { buf.push_byte(',') }
+            buf.push_str(js)
+            emitted += 1u64
+        }
+    }
+    buf.push_str("]}")
+    buf.to_str() catch { std.Malformed { .. } => "{\"world\":0,\"root\":0,\"revision\":0,\"nodes\":[]}" }
+}
+
 /// Pre-order traversal of renderable nodes (skipping hidden Grid and render-culled Element subtrees).
 pub fn RootScene.render_nodes(scene: RootScene) -> Vec<RenderNode> {
     let out: Vec<RenderNode> = []
@@ -648,8 +1418,12 @@ priv fn RootScene.collect_render_nodes(scene: RootScene, id: NodeId, mut out: Ve
             }
             true
         }
+        .Content { live, error, .. } => {
+            out.push(RenderNode { id, key: node.key.clone(), kind: .Content { live, error: error.clone() } })
+            true
+        }
         .Element { state } => {
-            if state.render_culled {
+            if state.runtime.render_culled {
                 false
             } else {
                 out.push(RenderNode {
@@ -680,8 +1454,8 @@ pub fn RootScene.selection_probe(scene: RootScene, id: NodeId) -> Option<Selecti
         .Element { state } => .Some(SelectionProbe {
             id
             bounds: node.bounds
-            visible: state.visible
-            render_culled: state.render_culled
+            visible: state.runtime.visible
+            render_culled: state.runtime.render_culled
         })
         _ => .None
     }
@@ -698,14 +1472,14 @@ priv fn RootScene.collect_selection_probes(scene: RootScene, id: NodeId, mut out
     let .Some(node) = scene.nodes.get_view(id.raw) else { return }
     let recurse = match node.state {
         .Element { state } => {
-            if state.render_culled {
+            if state.runtime.render_culled {
                 false
             } else {
                 out.push(SelectionProbe {
                     id
                     bounds: node.bounds
-                    visible: state.visible
-                    render_culled: state.render_culled
+                    visible: state.runtime.visible
+                    render_culled: state.runtime.render_culled
                 })
                 true
             }
@@ -730,11 +1504,13 @@ test "root scene default tree, lifecycle, reorder, and controller commands" {
     assert rnodes[1].key == GRID_NODE_KEY
 
     // Controller under Grid can hide grid
-    let ctrl = scene_attach(mut scene, scene.grid_node, NodeSpec { state: .Controller { label: "grid-ctrl" } })?
-    assert scene_apply_controller_command(mut scene, ctrl, .GridSetVisible { visible: false })?
+    let ctrl = scene.attach_node(scene.grid_node, NodeSpec {
+        state: .Controller { label: "grid-ctrl", owner_content: .None, generation: 0u64 }
+    })?
+    assert scene.apply_controller_command(ctrl, .GridSetVisible { visible: false })?
     assert scene.render_nodes().len() == 1u64
-    assert !scene_apply_controller_command(mut scene, ctrl, .GridSetVisible { visible: false })?
-    assert scene_apply_controller_command(mut scene, ctrl, .GridSetVisible { visible: true })?
+    assert !scene.apply_controller_command(ctrl, .GridSetVisible { visible: false })?
+    assert scene.apply_controller_command(ctrl, .GridSetVisible { visible: true })?
     assert scene.render_nodes().len() == 2u64
 
     // Reorder Grid before Background changes render order immediately without lifecycle entries
@@ -746,7 +1522,7 @@ test "root scene default tree, lifecycle, reorder, and controller commands" {
     assert reordered[1].key == BACKGROUND_NODE_KEY
 
     // Detach runs exit
-    scene_detach(mut scene, ctrl)?
+    scene.detach_node(ctrl)?
     assert !scene.contains(ctrl)
     assert scene.trace.len() == 1u64
 }

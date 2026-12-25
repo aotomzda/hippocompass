@@ -295,7 +295,7 @@ pub fn CameraController.fit_bounds(mut ctrl: CameraController, viewport: Viewpor
 }
 
 /// Center on `point` with an optional clamped `zoom`.
-priv fn camera_focus_point(mut ctrl: CameraController, point: Vec2, zoom: Option<f32>) -> bool {
+pub fn CameraController.focus_point(mut ctrl: CameraController, point: Vec2, zoom: Option<f32>) -> bool {
     if !point.is_finite() { return false }
     let next_zoom = match zoom {
         .Some(z) if is_finite_f32(z) && z > 0.0 => sanitize_zoom(z)
@@ -410,7 +410,7 @@ test "view state json encode decode and memfs persistence" {
         let logs: Vec<str> = []
         let ctrl = CameraController.from_store(.Some(store.clone()), mut logs)
         assert ctrl.camera == Camera.new()
-        assert camera_focus_point(mut ctrl, Vec2.new(12.5, -7.25), .Some(3.0))
+        assert ctrl.focus_point(Vec2.new(12.5, -7.25), .Some(3.0))
         ctrl.flush(false, mut logs)
         assert !ctrl.dirty
         let reloaded = CameraController.from_store(.Some(move store), mut logs)

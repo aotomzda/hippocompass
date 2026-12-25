@@ -1,0 +1,1610 @@
+/// Pure-Blood PsychoScript host bridge, sandboxed capability layer (`ps.Host`),
+/// runtime-only `@app/signals` graph, and CommonJS module bootstrap.
+///
+/// Content VMs receive `@app/camera`, `@app/config`, `@app/nodes`, `@app/tools`, `@app/signals`,
+/// and `@rune/ui` / `@hippo/ui`. Scripted-Element node VMs receive `@app/camera`, `@app/config`,
+/// `@app/signals`, subtree-scoped `@app/nodes` (no controller ops or `@app/tools`), and
+/// `@rune/ui` / `@hippo/ui`. Direct input hook VMs receive only `@app/camera` and `@app/config`
+/// (all node/tool/signal/ui ops fail closed). Zero direct OS/fs/net access from JS.
+namespace hippocompass
+
+pub const SIGNAL_QUEUE_CAP: u64 = 256u64
+pub const MAX_BRIDGE_LOGS: u64 = 128u64
+pub const MAX_SCRIPT_ERROR_BYTES: u64 = 512u64
+pub const MAX_NODE_GROUPS: u64 = 32u64
+pub const MAX_TAG_LEN: u64 = 64u64
+pub const MAX_EXPORT_LEN: u64 = 128u64
+pub const SCRIPT_HOST_FN: str = "__hippo_call"
+
+/// Capability scope bound to a single PsychoScript VM execution.
+@derive(Eq, Show)
+pub enum ScriptScope {
+    Content { content_id: NodeId, generation: u64, is_candidate: bool }
+    NodeVm { content_id: NodeId, root_element: NodeId, generation: u64, is_candidate: bool }
+    Hook { hook_id: str }
+}
+
+/// Runtime-only signal declaration on a content-owned `Element`.
+@derive(Eq, Show)
+pub struct SignalDecl {
+    pub node_id: NodeId
+    pub name: str
+    pub generation: u64
+}
+
+/// Runtime-only signal connection between two content-owned `Element`s.
+@derive(Eq, Show)
+pub struct SignalConn {
+    pub id: u64
+    pub src: NodeId
+    pub signal: str
+    pub dst: NodeId
+    pub handler: str
+    pub generation: u64
+}
+
+/// Queued host-mediated FIFO signal delivery drained outside VM call frames.
+@derive(Eq, Show)
+pub struct QueuedSignal {
+    pub conn_id: u64
+    pub src: NodeId
+    pub signal: str
+    pub dst: NodeId
+    pub handler: str
+    pub payload_json: str
+    pub generation: u64
+}
+
+/// Runtime-only signal graph owned by a `ContentUnit` (never persisted to disk).
+pub struct SignalGraph {
+    pub decls: Vec<SignalDecl> = []
+    pub conns: Vec<SignalConn> = []
+    pub queue: Vec<QueuedSignal> = []
+    pub next_conn_id: u64 = 1u64
+}
+
+pub fn SignalGraph.new() -> SignalGraph { SignalGraph {} }
+
+pub fn SignalGraph.clone_graph(g: SignalGraph) -> SignalGraph {
+    let decls: Vec<SignalDecl> = []
+    for d in g.decls { decls.push(d.clone()) }
+    let conns: Vec<SignalConn> = []
+    for c in g.conns { conns.push(c.clone()) }
+    let queue: Vec<QueuedSignal> = []
+    for q in g.queue { queue.push(q.clone()) }
+    SignalGraph { decls: move decls, conns: move conns, queue: move queue, next_conn_id: g.next_conn_id }
+}
+
+pub fn SignalGraph.has_connection(g: SignalGraph, conn_id: u64) -> bool {
+    for c in g.conns {
+        if c.id == conn_id { return true }
+    }
+    false
+}
+
+/// Remove declarations, connections, and queued deliveries for removed node or non-matching gen.
+pub fn SignalGraph.prune_except_generation(mut g: SignalGraph, keep_gen: Option<u64>, scene: RootScene) {
+    let kept_decls: Vec<SignalDecl> = []
+    for d in g.decls {
+        let gen_ok = match keep_gen { .Some(kg) => d.generation == kg, .None => false }
+        if gen_ok && scene.contains(d.node_id) {
+            kept_decls.push(d.clone())
+        }
+    }
+    g.decls = move kept_decls
+    let kept_conns: Vec<SignalConn> = []
+    for c in g.conns {
+        let gen_ok = match keep_gen { .Some(kg) => c.generation == kg, .None => false }
+        if gen_ok && scene.contains(c.src) && scene.contains(c.dst) {
+            kept_conns.push(c.clone())
+        }
+    }
+    g.conns = move kept_conns
+    let kept_queue: Vec<QueuedSignal> = []
+    for q in g.queue {
+        let gen_ok = match keep_gen { .Some(kg) => q.generation == kg, .None => false }
+        if gen_ok && scene.contains(q.src) && scene.contains(q.dst) && g.has_connection(q.conn_id) {
+            kept_queue.push(q.clone())
+        }
+    }
+    g.queue = move kept_queue
+}
+
+pub fn SignalGraph.prune_node(mut g: SignalGraph, node_id: NodeId) {
+    let kept_decls: Vec<SignalDecl> = []
+    for d in g.decls {
+        if d.node_id != node_id { kept_decls.push(d.clone()) }
+    }
+    g.decls = move kept_decls
+    let kept_conns: Vec<SignalConn> = []
+    for c in g.conns {
+        if c.src != node_id && c.dst != node_id { kept_conns.push(c.clone()) }
+    }
+    g.conns = move kept_conns
+    let kept_queue: Vec<QueuedSignal> = []
+    for q in g.queue {
+        if q.src != node_id && q.dst != node_id { kept_queue.push(q.clone()) }
+    }
+    g.queue = move kept_queue
+}
+
+pub fn SignalGraph.disconnect_by_id(
+    mut g: SignalGraph,
+    conn_id: u64,
+    owner_content: NodeId,
+    cand_gen: Option<u64>,
+    scope_root: Option<NodeId>,
+    scene: RootScene,
+) -> bool {
+    let found = false
+    let kept_conns: Vec<SignalConn> = []
+    for c in g.conns {
+        if c.id == conn_id {
+            let src_ok = scene.is_node_visible_to(c.src, owner_content, cand_gen, scope_root)
+            let dst_ok = scene.is_node_visible_to(c.dst, owner_content, cand_gen, scope_root)
+            if src_ok && dst_ok {
+                found = true
+            } else {
+                kept_conns.push(c.clone())
+            }
+        } else {
+            kept_conns.push(c.clone())
+        }
+    }
+    if !found { return false }
+    g.conns = move kept_conns
+    let kept_queue: Vec<QueuedSignal> = []
+    for q in g.queue {
+        if q.conn_id != conn_id { kept_queue.push(q.clone()) }
+    }
+    g.queue = move kept_queue
+    true
+}
+
+pub fn SignalGraph.has_queued_for_subtree(g: SignalGraph, root_id: NodeId, scene: RootScene) -> bool {
+    for q in g.queue {
+        if scene.is_descendant_or_self(root_id, q.dst) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn SignalGraph.clear(mut g: SignalGraph) {
+    g.decls.clear()
+    g.conns.clear()
+    g.queue.clear()
+}
+
+/// Safe default execution limits for every sandboxed PsychoScript VM.
+pub fn default_vm_limits() -> ps.VmLimits {
+    let lim = ps.diag_limits_default()
+    lim.timeout_ms = 250u64
+    lim.slice_ms = 250u64
+    lim.has_max_steps = true
+    lim.max_steps = 5_000_000u64
+    lim.has_max_heap_bytes = true
+    lim.max_heap_bytes = 67_108_864u64
+    lim.max_source_bytes = 2_097_152u64
+    lim
+}
+
+/// Truncate diagnostic text to `MAX_SCRIPT_ERROR_BYTES` safely on a UTF-8 boundary.
+pub fn bound_diag(msg: str) -> str {
+    if msg.len() <= MAX_SCRIPT_ERROR_BYTES { return msg.clone() }
+    let end = msg.floor_char_boundary(MAX_SCRIPT_ERROR_BYTES)
+    let prefix: view str = msg[0u64..end]
+    let out = prefix.to_owned()
+    out.push("...")
+    out
+}
+
+/// Shared mutable bridge state passed to `layer HippoPsHost`.
+/// Contains only plain owned `Portable + Discard` values so candidate reload rollbacks
+/// simply discard the candidate bridge without mutating live `HostState`.
+pub struct ScriptBridge {
+    pub scope: ScriptScope
+    pub viewport: Viewport
+    pub camera: CameraController
+    pub config_json: str
+    pub scene: RootScene
+    pub tools: ToolLayer
+    pub signals: SignalGraph
+    pub sources: Map<str, str>
+    pub logs: Vec<str> = []
+    pub newly_scripted_elements: Vec<NodeId> = []
+    pub removed_elements: Vec<NodeId> = []
+    pub woken_elements: Vec<NodeId> = []
+    pub resumed_elements: Vec<NodeId> = []
+}
+
+/// Snapshot a `ScriptBridge` from `HostState` (clones state; used for isolated candidate reloads).
+pub fn bridge_from_state(state: HostState, scope: ScriptScope, sources: Map<str, str>) -> ScriptBridge {
+    let sigs = match state.content {
+        .Some(c) => SignalGraph.clone_graph(c.signals)
+        .None => SignalGraph.new()
+    }
+    ScriptBridge {
+        scope: scope.clone()
+        viewport: state.viewport
+        camera: CameraController {
+            camera: state.camera.camera
+            store: state.camera.store.clone()
+            dirty: state.camera.dirty
+            drag_active: false
+        }
+        config_json: state.config.encoded.clone()
+        scene: state.root_scene.clone_scene()
+        tools: state.tools.clone_tools()
+        signals: move sigs
+        sources: sources.clone()
+    }
+}
+
+/// Move live `RootScene`, `ToolLayer`, `SignalGraph`, `sources`, and `CameraController` into a
+/// `ScriptBridge` in O(1) with zero deep cloning. Caller must restore with `bridge_return_to_state`.
+pub fn bridge_take_from_state(mut state: HostState, scope: ScriptScope) -> ScriptBridge {
+    let world_id = state.world.id
+    let scene = std.mem.replace(mut state.root_scene, RootScene.empty_placeholder(world_id))
+    let tools = std.mem.replace(mut state.tools, ToolLayer.new())
+    let camera = std.mem.replace(mut state.camera, CameraController.new(Camera.new(), .None))
+    let (signals, sources): (SignalGraph, Map<str, str>) = match std.mem.replace(mut state.content, .None) {
+        .Some(c) => {
+            let sg = std.mem.replace(mut c.signals, SignalGraph.new())
+            let srcs = std.mem.replace(mut c.sources, Map.new())
+            state.content = .Some(move c)
+            (move sg, move srcs)
+        }
+        .None => (SignalGraph.new(), Map.new())
+    }
+    ScriptBridge {
+        scope: scope.clone()
+        viewport: state.viewport
+        camera: move camera
+        config_json: state.config.encoded.clone()
+        scene: move scene
+        tools: move tools
+        signals: move signals
+        sources: move sources
+    }
+}
+
+/// Move live state back out of a `ScriptBridge` in O(1) with zero deep cloning.
+pub fn bridge_return_to_state(mut state: HostState, move b: ScriptBridge) {
+    state.camera = move b.camera
+    state.root_scene = move b.scene
+    state.tools = move b.tools
+    if std.mem.replace(mut state.content, .None) is .Some(c) {
+        c.signals = move b.signals
+        c.sources = move b.sources
+        state.content = .Some(move c)
+    }
+    for line in b.logs {
+        if state.logs.len() < MAX_BRIDGE_LOGS {
+            state.logs.push(line.clone())
+        }
+    }
+}
+
+/// Lightweight O(1) bridge for direct input hook VMs (moves only `camera` and `sources`).
+pub fn hook_bridge_take(mut state: HostState, hook_id: str, move sources: Map<str, str>) -> ScriptBridge {
+    let camera = std.mem.replace(mut state.camera, CameraController.new(Camera.new(), .None))
+    ScriptBridge {
+        scope: .Hook { hook_id: hook_id.clone() }
+        viewport: state.viewport
+        camera: move camera
+        config_json: state.config.encoded.clone()
+        scene: RootScene.empty_placeholder(state.world.id)
+        tools: ToolLayer.new()
+        signals: SignalGraph.new()
+        sources: move sources
+    }
+}
+
+/// Restore `camera` and `sources` from a finished hook bridge (zero scene/tool/signal work).
+pub fn hook_bridge_return(mut state: HostState, move b: ScriptBridge) -> Map<str, str> {
+    state.camera = move b.camera
+    for line in b.logs {
+        if state.logs.len() < MAX_BRIDGE_LOGS {
+            state.logs.push(line.clone())
+        }
+    }
+    move b.sources
+}
+
+priv fn bridge_push_log(mut b: ScriptBridge, line: str) {
+    if b.logs.len() < MAX_BRIDGE_LOGS {
+        b.logs.push(bound_diag(line))
+    }
+}
+
+priv fn has_ctrl(s: str) -> bool {
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch < 32u8 || ch == 127u8 { return true }
+    }
+    false
+}
+
+priv fn valid_export_name(raw: str) -> Option<str> {
+    let name = raw.trim()
+    if name.is_empty() || name.len() > MAX_EXPORT_LEN || has_ctrl(name) {
+        .None
+    } else {
+        .Some(name)
+    }
+}
+
+priv fn valid_tag(raw: str, max_len: u64) -> Option<str> {
+    let tag = raw.trim()
+    if tag.is_empty() || tag.len() > max_len || has_ctrl(tag) {
+        .None
+    } else {
+        .Some(tag)
+    }
+}
+
+/// Path-confined relative module lookup (rejects absolute paths, backslashes, control chars, and `..`).
+pub fn normalize_rel_module(raw: str) -> Option<str> {
+    if raw.is_empty() || has_ctrl(raw) { return .None }
+    if raw.starts_with("/") || raw.starts_with("\\") || raw.contains("\\") { return .None }
+    let s = if raw.starts_with("./") {
+        let rest: view str = raw[2u64..raw.len()]
+        rest.to_owned()
+    } else {
+        raw.clone()
+    }
+    let parts = s.split("/")
+    let clean: Vec<str> = []
+    for part in parts {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { return .None }
+        clean.push(part.clone())
+    }
+    if clean.is_empty() { return .None }
+    .Some(std.text.join(clean, "/"))
+}
+
+priv fn has_script_ext(path: str) -> bool {
+    if path.ends_with(".d.ts") { return false }
+    path.ends_with(".js") || path.ends_with(".ts") || path.ends_with(".jsx") || path.ends_with(".tsx")
+}
+
+pub fn lookup_source_module(sources: Map<str, str>, raw: str) -> Option<str> {
+    let .Some(norm) = normalize_rel_module(raw) else { return .None }
+    if sources.get_view(norm) is .Some(code) { return .Some(code.to_owned()) }
+    let with_js = "$norm.js"
+    if sources.get_view(with_js) is .Some(code) { return .Some(code.to_owned()) }
+    let with_ts = "$norm.ts"
+    if sources.get_view(with_ts) is .Some(code) { return .Some(code.to_owned()) }
+    let with_json = "$norm.json"
+    if sources.get_view(with_json) is .Some(code) { return .Some(code.to_owned()) }
+    .None
+}
+
+priv fn json_f64(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) {
+        .Some(inner) => inner.as_f64()
+        .None => .None
+    }
+}
+
+priv fn json_num(v: std.json.Value, key: str) -> Option<f32> {
+    match json_f64(v, key) {
+        .Some(n) => .Some(n.to_f32())
+        .None => .None
+    }
+}
+
+priv fn json_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(inner) => inner.as_u64()
+        .None => .None
+    }
+}
+
+priv fn json_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(inner) => inner.as_str()
+        .None => .None
+    }
+}
+
+priv fn json_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(inner) => inner.as_bool()
+        .None => .None
+    }
+}
+
+priv fn parse_bounds_obj(v: std.json.Value) -> Option<Rect> {
+    if !v.is_object() { return .None }
+    let .Some(x) = json_num(v, "x") else { return .None }
+    let .Some(y) = json_num(v, "y") else { return .None }
+    let .Some(w) = json_num(v, "width") else { return .None }
+    let .Some(h) = json_num(v, "height") else { return .None }
+    let r = Rect.new(x, y, w, h)
+    if r.is_valid() { .Some(r) } else { .None }
+}
+
+priv fn parse_color_value(v: std.json.Value) -> Option<ui.Color> {
+    if v.is_array() {
+        if v.len() != 4u64 && v.len() != 3u64 { return .None }
+        let .Some(r) = v.at_view(0u64) else { return .None }
+        let .Some(g) = v.at_view(1u64) else { return .None }
+        let .Some(b) = v.at_view(2u64) else { return .None }
+        let .Some(rf) = r.as_f64() else { return .None }
+        let .Some(gf) = g.as_f64() else { return .None }
+        let .Some(bf) = b.as_f64() else { return .None }
+        let af: f64 = if v.len() == 4u64 {
+            let .Some(a) = v.at_view(3u64) else { return .None }
+            let .Some(av) = a.as_f64() else { return .None }
+            av
+        } else {
+            1.0
+        }
+        let c = ui.Color { r: rf.to_f32(), g: gf.to_f32(), b: bf.to_f32(), a: af.to_f32() }
+        if is_finite_f32(c.r) && is_finite_f32(c.g) && is_finite_f32(c.b) && is_finite_f32(c.a) {
+            return .Some(c)
+        }
+        return .None
+    }
+    if v.is_object() {
+        let .Some(rf) = json_f64(v, "r") else { return .None }
+        let .Some(gf) = json_f64(v, "g") else { return .None }
+        let .Some(bf) = json_f64(v, "b") else { return .None }
+        let af: f64 = match v.get_view("a") {
+            .Some(av) => if av.is_null() { 1.0 } else {
+                let .Some(n) = av.as_f64() else { return .None }
+                n
+            }
+            .None => 1.0
+        }
+        let c = ui.Color { r: rf.to_f32(), g: gf.to_f32(), b: bf.to_f32(), a: af.to_f32() }
+        if is_finite_f32(c.r) && is_finite_f32(c.g) && is_finite_f32(c.b) && is_finite_f32(c.a) {
+            return .Some(c)
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn parse_hex_nibble(b: u8) -> i32 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_i32()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_i32() + 10
+    } else if b >= 'A' && b <= 'F' {
+        (b - 'A').to_i32() + 10
+    } else {
+        -1
+    }
+}
+
+priv fn parse_hex_byte(hex: str, idx: u64) -> Option<u8> {
+    let hi = parse_hex_nibble(hex.byte(idx))
+    let lo = parse_hex_nibble(hex.byte(idx + 1u64))
+    if hi < 0 || lo < 0 { .None } else { .Some((hi * 16 + lo).to_u8()) }
+}
+
+pub fn parse_hex_color(hex: str) -> Option<ui.Color> {
+    if !hex.starts_with("#") { return .None }
+    let n = hex.len()
+    if n != 7u64 && n != 9u64 { return .None }
+    let .Some(r) = parse_hex_byte(hex, 1u64) else { return .None }
+    let .Some(g) = parse_hex_byte(hex, 3u64) else { return .None }
+    let .Some(b) = parse_hex_byte(hex, 5u64) else { return .None }
+    let a: f32 = if n == 9u64 {
+        let .Some(ab) = parse_hex_byte(hex, 7u64) else { return .None }
+        ab.to_f32() / 255.0
+    } else {
+        1.0
+    }
+    .Some(ui.Color.srgb(r, g, b, a))
+}
+
+priv fn parse_pause_mode(s: str) -> Option<PauseMode> {
+    if s == "off" { .Some(.Off) }
+    else if s == "render" { .Some(.Render) }
+    else if s == "full" { .Some(.Full) }
+    else { .None }
+}
+
+priv fn parse_manual_pause(s: str) -> Option<ManualPause> {
+    if s == "none" { .Some(.None) }
+    else if s == "render" { .Some(.Render) }
+    else if s == "full" { .Some(.Full) }
+    else { .None }
+}
+
+priv fn parse_pause_patch(v: std.json.Value, base: ElementPause) -> Option<ElementPause> {
+    if !v.is_object() { return .None }
+    let mode = match v.get_view("mode") {
+        .Some(mv) => {
+            let .Some(ms) = mv.as_str() else { return .None }
+            let .Some(pm) = parse_pause_mode(ms) else { return .None }
+            pm
+        }
+        .None => base.mode
+    }
+    let timeout_ms = match v.get_view("timeoutMs") {
+        .Some(tv) => {
+            let .Some(tf) = tv.as_f64() else { return .None }
+            if !is_finite_f32(tf.to_f32()) || tf < 0.0 { return .None }
+            tf
+        }
+        .None => base.timeout_ms
+    }
+    let manual = match v.get_view("manual") {
+        .Some(mv) => {
+            let .Some(ms) = mv.as_str() else { return .None }
+            let .Some(mp) = parse_manual_pause(ms) else { return .None }
+            mp
+        }
+        .None => base.manual
+    }
+    .Some(ElementPause { mode, timeout_ms, manual })
+}
+
+priv fn parse_groups_strict(v: std.json.Value) -> Option<Vec<str>> {
+    if !v.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { return .None }
+        let .Some(raw) = item.as_str() else { return .None }
+        let .Some(tag) = valid_tag(raw, MAX_TAG_LEN) else { return .None }
+        if !out.contains(tag) {
+            if out.len() >= MAX_NODE_GROUPS { return .None }
+            out.push(move tag)
+        }
+    }
+    .Some(move out)
+}
+
+priv fn camera_state_json(b: ScriptBridge) -> str {
+    let vt = b.camera.view_transform(b.viewport)
+    let vis = vt.visible_world_rect(0.0)
+    "{\"centerX\":${vt.center.x},\"centerY\":${vt.center.y},\"zoom\":${vt.zoom},\"viewportWidth\":${vt.viewport_width},\"viewportHeight\":${vt.viewport_height},\"visibleWorld\":{\"x\":${vis.x},\"y\":${vis.y},\"w\":${vis.width},\"h\":${vis.height}}}"
+}
+
+priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) -> ps.Return {
+    let payload = std.json.Value.parse(payload_json) catch {
+        std.json.Bad { .. } => std.json.Value.Null
+    }
+    // --- Shared capabilities (Content + NodeVm + Hook) ---
+    if op == "camera.get" {
+        return .Value { value: ps.str(camera_state_json(b)) }
+    }
+    if op == "camera.panBy" {
+        let dx = json_num(payload, "dx") ?? 0.0
+        let dy = json_num(payload, "dy") ?? 0.0
+        let changed = b.camera.pan_by_screen_delta(b.viewport, dx, dy)
+        return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+    }
+    if op == "camera.zoomAt" {
+        let x = json_num(payload, "screenX") ?? b.viewport.width * 0.5
+        let y = json_num(payload, "screenY") ?? b.viewport.height * 0.5
+        let .Some(factor) = json_num(payload, "factor") else { return .Value { value: ps.str("false") } }
+        let changed = b.camera.zoom_at_screen(b.viewport, Vec2.new(x, y), factor)
+        return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+    }
+    if op == "camera.focusBounds" {
+        let .Some(x) = json_num(payload, "x") else { return .Value { value: ps.str("false") } }
+        let .Some(y) = json_num(payload, "y") else { return .Value { value: ps.str("false") } }
+        let .Some(w) = json_num(payload, "w") else { return .Value { value: ps.str("false") } }
+        let .Some(h) = json_num(payload, "h") else { return .Value { value: ps.str("false") } }
+        let pad = json_num(payload, "padding") ?? 0.0
+        let changed = b.camera.fit_bounds(b.viewport, Rect.new(x, y, w, h), pad)
+        return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+    }
+    if op == "camera.focusPoint" {
+        let .Some(x) = json_num(payload, "x") else { return .Value { value: ps.str("false") } }
+        let .Some(y) = json_num(payload, "y") else { return .Value { value: ps.str("false") } }
+        let z = json_num(payload, "zoom")
+        let changed = b.camera.focus_point(Vec2.new(x, y), z)
+        return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+    }
+    if op == "camera.reset" {
+        let changed = b.camera.reset()
+        return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+    }
+    if op == "config.get" {
+        return .Value { value: ps.str(b.config_json) }
+    }
+    if op == "host.log" {
+        let msg = json_str(payload, "message") ?? ""
+        bridge_push_log(mut b, msg)
+        return .Value { value: ps.str("null") }
+    }
+    if op == "module.read" {
+        let spec = json_str(payload, "spec") ?? ""
+        match lookup_source_module(b.sources, spec) {
+            .Some(code) => return .Value { value: ps.str(json_escape_str(code)) }
+            .None => return .Fail { failure: ps.failure("ModuleNotFound", "module '$spec' not found") }
+        }
+    }
+
+    // --- Extract Content / NodeVm scope (Hook fails closed here) ---
+    let (content_id, generation, is_candidate, is_content_vm, scope_root): (NodeId, u64, bool, bool, Option<NodeId>) = match b.scope {
+        .Content { content_id, generation, is_candidate } => (content_id, generation, is_candidate, true, .None)
+        .NodeVm { content_id, root_element, generation, is_candidate } => (content_id, generation, is_candidate, false, .Some(root_element))
+        .Hook { .. } => {
+            return .Fail { failure: ps.failure("PermissionDenied", "operation '$op' is not available in hook scope") }
+        }
+    }
+    let cand_gen: Option<u64> = if is_candidate { .Some(generation) } else { .None }
+
+    // --- @app/nodes ---
+    if op == "nodes.root" {
+        let rid = scope_root ?? b.scene.root
+        let snap = b.scene.node_snapshot_json_filtered(rid, .Some(content_id), cand_gen) ?? "null"
+        return .Value { value: ps.str(snap) }
+    }
+    if op == "nodes.get" {
+        let .Some(id_raw) = json_u64(payload, "id") else { return .Value { value: ps.str("null") } }
+        let nid = NodeId.new(id_raw)
+        if !b.scene.is_node_visible_to(nid, content_id, cand_gen, scope_root) {
+            return .Value { value: ps.str("null") }
+        }
+        let snap = b.scene.node_snapshot_json_filtered(nid, .Some(content_id), cand_gen) ?? "null"
+        return .Value { value: ps.str(snap) }
+    }
+    if op == "nodes.list" {
+        return .Value { value: ps.str(b.scene.list_scene_snapshot_json(scope_root, .Some(content_id), cand_gen)) }
+    }
+    if op == "nodes.attachController" {
+        if !is_content_vm { return .Value { value: ps.str("null") } }
+        let .Some(pid_raw) = json_u64(payload, "parentId") else { return .Value { value: ps.str("null") } }
+        let pid = NodeId.new(pid_raw)
+        if !b.scene.is_node_visible_to(pid, content_id, cand_gen, .None) {
+            return .Value { value: ps.str("null") }
+        }
+        let label: str = match payload.get_view("label") {
+            .Some(lv) => {
+                if lv.is_null() { "" } else {
+                    let .Some(ls) = lv.as_str() else { return .Value { value: ps.str("null") } }
+                    valid_tag(ls, MAX_TAG_LEN) ?? ""
+                }
+            }
+            .None => ""
+        }
+        let res = try b.scene.attach_node(pid, NodeSpec {
+            state: .Controller { label, owner_content: .Some(content_id), generation }
+        })
+        match res {
+            .Ok(nid) => return .Value { value: ps.str("${nid.raw}") }
+            .Err(_) => return .Value { value: ps.str("null") }
+        }
+    }
+    if op == "nodes.removeController" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let .Some(id_raw) = json_u64(payload, "id") else { return .Value { value: ps.str("false") } }
+        let nid = NodeId.new(id_raw)
+        if !b.scene.is_node_visible_to(nid, content_id, cand_gen, .None) { return .Value { value: ps.str("false") } }
+        if b.scene.node_kind(nid) != .Some(.Controller) { return .Value { value: ps.str("false") } }
+        if b.scene.node_owner(nid) != .Some(content_id) { return .Value { value: ps.str("false") } }
+        let res = try b.scene.detach_node(nid)
+        return .Value { value: ps.str(if res.is_ok() { "true" } else { "false" }) }
+    }
+    if op == "nodes.command" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let .Some(id_raw) = json_u64(payload, "id") else { return .Value { value: ps.str("false") } }
+        let nid = NodeId.new(id_raw)
+        if !b.scene.is_node_visible_to(nid, content_id, cand_gen, .None) { return .Value { value: ps.str("false") } }
+        if b.scene.node_owner(nid) != .Some(content_id) { return .Value { value: ps.str("false") } }
+        let .Some(cmd_name) = json_str(payload, "command") else { return .Value { value: ps.str("false") } }
+        let cmd_opt: Option<ControllerCommand> = if cmd_name == "setColor" {
+            match payload.get_view("payload") {
+                .Some(pv) => match parse_color_value(pv) {
+                    .Some(color) => .Some(.BackgroundSetColor { color })
+                    .None => .None
+                }
+                .None => .None
+            }
+        } else if cmd_name == "clearColor" {
+            .Some(.BackgroundClearColor)
+        } else if cmd_name == "setVisible" {
+            match payload.get_view("payload") {
+                .Some(pv) => match pv.as_bool() {
+                    .Some(visible) => .Some(.GridSetVisible { visible })
+                    .None => match json_bool(pv, "visible") {
+                        .Some(visible) => .Some(.GridSetVisible { visible })
+                        .None => .None
+                    }
+                }
+                .None => .None
+            }
+        } else if cmd_name == "setColors" {
+            match payload.get_view("payload") {
+                .Some(pv) => {
+                    let minor_v: Option<view std.json.Value> = match pv.get_view("minor") {
+                        .Some(mv) => .Some(mv)
+                        .None => pv.get_view("minorColor")
+                    }
+                    let major_v: Option<view std.json.Value> = match pv.get_view("major") {
+                        .Some(mv) => .Some(mv)
+                        .None => pv.get_view("majorColor")
+                    }
+                    let minor: Option<ui.Color> = match minor_v {
+                        .Some(mv) => if mv.is_null() { .None } else {
+                            let .Some(c) = parse_color_value(mv) else { return .Value { value: ps.str("false") } }
+                            .Some(c)
+                        }
+                        .None => .None
+                    }
+                    let major: Option<ui.Color> = match major_v {
+                        .Some(mv) => if mv.is_null() { .None } else {
+                            let .Some(c) = parse_color_value(mv) else { return .Value { value: ps.str("false") } }
+                            .Some(c)
+                        }
+                        .None => .None
+                    }
+                    .Some(.GridSetColors { minor, major })
+                }
+                .None => .None
+            }
+        } else if cmd_name == "clearColors" {
+            .Some(.GridClearColors)
+        } else {
+            .None
+        }
+        let .Some(cmd) = cmd_opt else { return .Value { value: ps.str("false") } }
+        let res = try b.scene.apply_controller_command(nid, cmd)
+        match res {
+            .Ok(changed) => return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+            .Err(_) => return .Value { value: ps.str("false") }
+        }
+    }
+    if op == "nodes.attachElement" {
+        let .Some(pid_raw) = json_u64(payload, "parentId") else { return .Value { value: ps.str("null") } }
+        let pid = NodeId.new(pid_raw)
+        if !b.scene.is_node_visible_to(pid, content_id, cand_gen, scope_root) {
+            return .Value { value: ps.str("null") }
+        }
+        let .Some(raw_export) = json_str(payload, "export") else { return .Value { value: ps.str("null") } }
+        let .Some(export_name) = valid_export_name(raw_export) else { return .Value { value: ps.str("null") } }
+        let props_json = match payload.get_view("props") {
+            .Some(pv) => pv.encode()
+            .None => "null"
+        }
+        let label = json_str(payload, "label") ?? ""
+        let fill: Option<ui.Color> = match json_str(payload, "fill") {
+            .Some(hex) => parse_hex_color(hex)
+            .None => match payload.get_view("fill") {
+                .Some(fv) => parse_color_value(fv)
+                .None => .None
+            }
+        }
+        let bounds: Option<Rect> = match payload.get_view("bounds") {
+            .Some(bv) => {
+                if bv.is_null() { .None } else {
+                    let .Some(r) = parse_bounds_obj(bv) else { return .Value { value: ps.str("null") } }
+                    .Some(r)
+                }
+            }
+            .None => .None
+        }
+        let pause: ElementPause = match payload.get_view("pause") {
+            .Some(pv) => {
+                if pv.is_null() {
+                    ElementPause {}
+                } else {
+                    let .Some(ep) = parse_pause_patch(pv, ElementPause {}) else { return .Value { value: ps.str("null") } }
+                    ep
+                }
+            }
+            .None => ElementPause {}
+        }
+        let groups: Vec<str> = match payload.get_view("groups") {
+            .Some(gv) => {
+                if gv.is_null() {
+                    []
+                } else {
+                    let .Some(gs) = parse_groups_strict(gv) else { return .Value { value: ps.str("null") } }
+                    gs
+                }
+            }
+            .None => []
+        }
+        let script_opt: Option<str> = match payload.get_view("script") {
+            .Some(sv) => {
+                if sv.is_null() {
+                    .None
+                } else {
+                    let .Some(raw_sp) = sv.as_str() else { return .Value { value: ps.str("null") } }
+                    let .Some(norm) = normalize_rel_module(raw_sp) else { return .Value { value: ps.str("null") } }
+                    if !has_script_ext(norm) || !b.sources.contains(norm) {
+                        return .Value { value: ps.str("null") }
+                    }
+                    .Some(norm)
+                }
+            }
+            .None => .None
+        }
+        let has_script = script_opt is .Some(_)
+        let key_opt: Option<str> = json_str(payload, "key")
+        let res = try b.scene.attach_node(pid, NodeSpec {
+            key: move key_opt
+            bounds
+            state: .Element {
+                state: ElementState {
+                    label: move label
+                    fill
+                    owner_content: .Some(content_id)
+                    export_name: move export_name
+                    props_json: move props_json
+                    pause
+                    groups: move groups
+                    script: move script_opt
+                    runtime: ElementRuntime {}
+                    generation
+                }
+            }
+        })
+        match res {
+            .Ok(nid) => {
+                if has_script {
+                    b.newly_scripted_elements.push(nid)
+                }
+                return .Value { value: ps.str("${nid.raw}") }
+            }
+            .Err(_) => return .Value { value: ps.str("null") }
+        }
+    }
+    if op == "nodes.setElement" {
+        let .Some(id_raw) = json_u64(payload, "id") else { return .Value { value: ps.str("false") } }
+        let nid = NodeId.new(id_raw)
+        if !b.scene.is_node_visible_to(nid, content_id, cand_gen, scope_root) { return .Value { value: ps.str("false") } }
+        if b.scene.node_kind(nid) != .Some(.Element) { return .Value { value: ps.str("false") } }
+        if b.scene.node_owner(nid) != .Some(content_id) { return .Value { value: ps.str("false") } }
+        let .Some(patch_v) = payload.get_view("payload") else { return .Value { value: ps.str("false") } }
+        if !patch_v.is_object() { return .Value { value: ps.str("false") } }
+        // Changing `script` after attach is forbidden fail-closed.
+        if patch_v.get_view("script") is .Some(_) {
+            return .Value { value: ps.str("false") }
+        }
+        let .Some(cur_state) = b.scene.element_state_copy(nid) else { return .Value { value: ps.str("false") } }
+        let recognized = false
+        let export_name: Option<str> = match patch_v.get_view("export") {
+            .Some(ev) => {
+                recognized = true
+                let .Some(es) = ev.as_str() else { return .Value { value: ps.str("false") } }
+                let .Some(valid) = valid_export_name(es) else { return .Value { value: ps.str("false") } }
+                .Some(valid)
+            }
+            .None => .None
+        }
+        let props_json: Option<str> = match patch_v.get_view("props") {
+            .Some(pv) => {
+                recognized = true
+                .Some(pv.encode())
+            }
+            .None => .None
+        }
+        let label: Option<str> = match patch_v.get_view("label") {
+            .Some(lv) => {
+                let .Some(ls) = lv.as_str() else { return .Value { value: ps.str("false") } }
+                recognized = true
+                .Some(ls)
+            }
+            .None => .None
+        }
+        let fill: Option<Option<ui.Color>> = match patch_v.get_view("fill") {
+            .Some(fv) => {
+                recognized = true
+                if fv.is_null() {
+                    .Some(.None)
+                } else if fv.as_str() is .Some(hex) {
+                    .Some(parse_hex_color(hex))
+                } else {
+                    .Some(parse_color_value(fv))
+                }
+            }
+            .None => .None
+        }
+        let bounds: Option<Option<Rect>> = match patch_v.get_view("bounds") {
+            .Some(bv) => {
+                recognized = true
+                if bv.is_null() {
+                    .Some(.None)
+                } else {
+                    let .Some(r) = parse_bounds_obj(bv) else { return .Value { value: ps.str("false") } }
+                    .Some(.Some(r))
+                }
+            }
+            .None => .None
+        }
+        let pause: Option<ElementPause> = match patch_v.get_view("pause") {
+            .Some(pv) => {
+                recognized = true
+                let .Some(next_p) = parse_pause_patch(pv, cur_state.pause) else { return .Value { value: ps.str("false") } }
+                .Some(next_p)
+            }
+            .None => .None
+        }
+        let groups: Option<Vec<str>> = match patch_v.get_view("groups") {
+            .Some(gv) => {
+                recognized = true
+                let .Some(gs) = parse_groups_strict(gv) else { return .Value { value: ps.str("false") } }
+                .Some(gs)
+            }
+            .None => .None
+        }
+        if !recognized { return .Value { value: ps.str("false") } }
+        let res = try b.scene.patch_element(nid, ElementPatch {
+            export_name: move export_name
+            props_json: move props_json
+            label: move label
+            fill
+            bounds
+            pause
+            groups: move groups
+        })
+        match res {
+            .Ok(changed) => return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+            .Err(_) => return .Value { value: ps.str("false") }
+        }
+    }
+    if op == "nodes.removeElement" {
+        let .Some(id_raw) = json_u64(payload, "id") else { return .Value { value: ps.str("false") } }
+        let nid = NodeId.new(id_raw)
+        if !b.scene.is_node_visible_to(nid, content_id, cand_gen, scope_root) { return .Value { value: ps.str("false") } }
+        if b.scene.node_kind(nid) != .Some(.Element) { return .Value { value: ps.str("false") } }
+        if b.scene.node_owner(nid) != .Some(content_id) { return .Value { value: ps.str("false") } }
+        let res = try b.scene.detach_node(nid)
+        if res.is_ok() {
+            b.signals.prune_node(nid)
+            b.removed_elements.push(nid)
+            return .Value { value: ps.str("true") }
+        }
+        return .Value { value: ps.str("false") }
+    }
+    if op == "nodes.pauseElement" {
+        let .Some(id_raw) = json_u64(payload, "id") else { return .Value { value: ps.str("false") } }
+        let nid = NodeId.new(id_raw)
+        if !b.scene.is_node_visible_to(nid, content_id, cand_gen, scope_root) { return .Value { value: ps.str("false") } }
+        if b.scene.node_kind(nid) != .Some(.Element) || b.scene.node_owner(nid) != .Some(content_id) {
+            return .Value { value: ps.str("false") }
+        }
+        let mode_s = json_str(payload, "mode") ?? "full"
+        let manual: ManualPause = if mode_s == "render" { .Render } else if mode_s == "full" { .Full } else {
+            return .Value { value: ps.str("false") }
+        }
+        let res = try b.scene.set_element_manual_pause(nid, manual)
+        match res {
+            .Ok(changed) => return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+            .Err(_) => return .Value { value: ps.str("false") }
+        }
+    }
+    if op == "nodes.resumeElement" {
+        let .Some(id_raw) = json_u64(payload, "id") else { return .Value { value: ps.str("false") } }
+        let nid = NodeId.new(id_raw)
+        if !b.scene.is_node_visible_to(nid, content_id, cand_gen, scope_root) { return .Value { value: ps.str("false") } }
+        if b.scene.node_kind(nid) != .Some(.Element) || b.scene.node_owner(nid) != .Some(content_id) {
+            return .Value { value: ps.str("false") }
+        }
+        let res = try b.scene.set_element_manual_pause(nid, .None)
+        let changed = match res { .Ok(c) => c, .Err(_) => false }
+        if !b.resumed_elements.contains(nid) {
+            b.resumed_elements.push(nid)
+            changed = true
+        }
+        return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+    }
+    if op == "nodes.wakeElement" {
+        let .Some(id_raw) = json_u64(payload, "id") else { return .Value { value: ps.str("false") } }
+        let nid = NodeId.new(id_raw)
+        if !b.scene.is_node_visible_to(nid, content_id, cand_gen, scope_root) { return .Value { value: ps.str("false") } }
+        if b.scene.node_kind(nid) != .Some(.Element) || b.scene.node_owner(nid) != .Some(content_id) {
+            return .Value { value: ps.str("false") }
+        }
+        if !b.woken_elements.contains(nid) {
+            b.woken_elements.push(nid)
+        }
+        return .Value { value: ps.str("true") }
+    }
+    if op == "nodes.pauseGroup" {
+        let .Some(raw_g) = json_str(payload, "group") else { return .Value { value: ps.str("false") } }
+        let .Some(group) = valid_tag(raw_g, MAX_TAG_LEN) else { return .Value { value: ps.str("false") } }
+        let mode_s = json_str(payload, "mode") ?? "full"
+        let manual: ManualPause = if mode_s == "render" { .Render } else if mode_s == "full" { .Full } else {
+            return .Value { value: ps.str("false") }
+        }
+        let ids = b.scene.nodes_in_group_scoped(content_id, scope_root, group, cand_gen)
+        let changed = false
+        for nid in ids {
+            if (try b.scene.set_element_manual_pause(nid, manual)).ok() == .Some(true) {
+                changed = true
+            }
+        }
+        return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+    }
+    if op == "nodes.resumeGroup" {
+        let .Some(raw_g) = json_str(payload, "group") else { return .Value { value: ps.str("false") } }
+        let .Some(group) = valid_tag(raw_g, MAX_TAG_LEN) else { return .Value { value: ps.str("false") } }
+        let ids = b.scene.nodes_in_group_scoped(content_id, scope_root, group, cand_gen)
+        let changed = false
+        for nid in ids {
+            if (try b.scene.set_element_manual_pause(nid, .None)).ok() == .Some(true) {
+                changed = true
+            }
+            if !b.resumed_elements.contains(nid) {
+                b.resumed_elements.push(nid)
+                changed = true
+            }
+        }
+        return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+    }
+    if op == "nodes.wakeGroup" {
+        let .Some(raw_g) = json_str(payload, "group") else { return .Value { value: ps.str("false") } }
+        let .Some(group) = valid_tag(raw_g, MAX_TAG_LEN) else { return .Value { value: ps.str("false") } }
+        let ids = b.scene.nodes_in_group_scoped(content_id, scope_root, group, cand_gen)
+        if ids.is_empty() { return .Value { value: ps.str("false") } }
+        for nid in ids {
+            if !b.woken_elements.contains(nid) {
+                b.woken_elements.push(nid)
+            }
+        }
+        return .Value { value: ps.str("true") }
+    }
+    if op == "nodes.nodesInGroup" {
+        let .Some(raw_g) = json_str(payload, "group") else { return .Value { value: ps.str("[]") } }
+        let .Some(group) = valid_tag(raw_g, MAX_TAG_LEN) else { return .Value { value: ps.str("[]") } }
+        let ids = b.scene.nodes_in_group_scoped(content_id, scope_root, group, cand_gen)
+        let buf = std.bytes.Bytes.new()
+        buf.push_byte('[')
+        for i in 0..ids.len() {
+            if i > 0u64 { buf.push_byte(',') }
+            buf.push_u64(ids[i].raw)
+        }
+        buf.push_byte(']')
+        return .Value { value: ps.str(buf.to_str() catch { std.Malformed { .. } => "[]" }) }
+    }
+
+    // --- @app/tools (Content VM only) ---
+    if op == "tools.register" {
+        if !is_content_vm { return .Value { value: ps.str("null") } }
+        let .Some(name) = json_str(payload, "name") else { return .Value { value: ps.str("null") } }
+        let handler = json_str(payload, "handler") ?? "handleToolInput"
+        match b.tools.register_scripted(name, handler, content_id, generation, cand_gen) {
+            .Some(tid) => return .Value { value: ps.str("${tid.raw}") }
+            .None => return .Value { value: ps.str("null") }
+        }
+    }
+    if op == "tools.session" {
+        if !is_content_vm { return .Value { value: ps.str("null") } }
+        return .Value { value: ps.str(b.tools.session_json(b.scene, content_id, cand_gen)) }
+    }
+    if op == "tools.selectNode" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let id_opt: Option<NodeId> = match payload.get_view("id") {
+            .Some(iv) => {
+                if iv.is_null() {
+                    .None
+                } else {
+                    let .Some(raw) = iv.as_u64() else { return .Value { value: ps.str("false") } }
+                    let nid = NodeId.new(raw)
+                    if !b.scene.is_node_visible_to(nid, content_id, cand_gen, .None) {
+                        return .Value { value: ps.str("false") }
+                    }
+                    .Some(nid)
+                }
+            }
+            .None => .None
+        }
+        let changed = b.tools.select_node(b.scene, id_opt)
+        return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+    }
+    if op == "tools.focusNode" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let id_opt: Option<NodeId> = match payload.get_view("id") {
+            .Some(iv) => {
+                if iv.is_null() {
+                    .None
+                } else {
+                    let .Some(raw) = iv.as_u64() else { return .Value { value: ps.str("false") } }
+                    let nid = NodeId.new(raw)
+                    if !b.scene.is_node_visible_to(nid, content_id, cand_gen, .None) {
+                        return .Value { value: ps.str("false") }
+                    }
+                    .Some(nid)
+                }
+            }
+            .None => .None
+        }
+        let changed = b.tools.focus_node(b.scene, id_opt)
+        return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+    }
+
+    // --- Host-managed @app/signals (queued FIFO; never re-enters VM inside call) ---
+    if op == "signals.declareSignal" {
+        let .Some(id_raw) = json_u64(payload, "nodeId") else { return .Value { value: ps.str("false") } }
+        let .Some(raw_name) = json_str(payload, "name") else { return .Value { value: ps.str("false") } }
+        let .Some(name) = valid_tag(raw_name, MAX_TAG_LEN) else { return .Value { value: ps.str("false") } }
+        let nid = NodeId.new(id_raw)
+        if !b.scene.is_node_visible_to(nid, content_id, cand_gen, scope_root) { return .Value { value: ps.str("false") } }
+        if b.scene.node_kind(nid) != .Some(.Element) || b.scene.node_owner(nid) != .Some(content_id) {
+            return .Value { value: ps.str("false") }
+        }
+        for d in b.signals.decls {
+            if d.node_id == nid && d.name == name { return .Value { value: ps.str("false") } }
+        }
+        b.signals.decls.push(SignalDecl { node_id: nid, name, generation })
+        return .Value { value: ps.str("true") }
+    }
+    if op == "signals.connect" {
+        let .Some(src_raw) = json_u64(payload, "srcNodeId") else { return .Value { value: ps.str("null") } }
+        let .Some(dst_raw) = json_u64(payload, "dstNodeId") else { return .Value { value: ps.str("null") } }
+        let .Some(raw_sig) = json_str(payload, "signalName") else { return .Value { value: ps.str("null") } }
+        let .Some(signal) = valid_tag(raw_sig, MAX_TAG_LEN) else { return .Value { value: ps.str("null") } }
+        let .Some(raw_handler) = json_str(payload, "handlerExport") else { return .Value { value: ps.str("null") } }
+        let .Some(handler) = valid_export_name(raw_handler) else { return .Value { value: ps.str("null") } }
+        let src = NodeId.new(src_raw)
+        let dst = NodeId.new(dst_raw)
+        if !b.scene.is_node_visible_to(src, content_id, cand_gen, scope_root) { return .Value { value: ps.str("null") } }
+        if !b.scene.is_node_visible_to(dst, content_id, cand_gen, scope_root) { return .Value { value: ps.str("null") } }
+        if b.scene.node_kind(src) != .Some(.Element) || b.scene.node_kind(dst) != .Some(.Element) {
+            return .Value { value: ps.str("null") }
+        }
+        if b.scene.node_owner(src) != .Some(content_id) || b.scene.node_owner(dst) != .Some(content_id) {
+            return .Value { value: ps.str("null") }
+        }
+        let declared = for d in b.signals.decls {
+            if d.node_id == src && d.name == signal { break true }
+        } else { false }
+        if !declared { return .Value { value: ps.str("null") } }
+        for c in b.signals.conns {
+            if c.src == src && c.signal == signal && c.dst == dst && c.handler == handler {
+                return .Value { value: ps.str("null") }
+            }
+        }
+        let cid = b.signals.next_conn_id
+        b.signals.next_conn_id += 1u64
+        b.signals.conns.push(SignalConn { id: cid, src, signal, dst, handler, generation })
+        return .Value { value: ps.str("$cid") }
+    }
+    if op == "signals.disconnect" {
+        let .Some(cid) = json_u64(payload, "connectionId") else { return .Value { value: ps.str("false") } }
+        let removed = b.signals.disconnect_by_id(cid, content_id, cand_gen, scope_root, b.scene)
+        return .Value { value: ps.str(if removed { "true" } else { "false" }) }
+    }
+    if op == "signals.emit" {
+        let .Some(src_raw) = json_u64(payload, "nodeId") else { return .Value { value: ps.str("false") } }
+        let .Some(raw_sig) = json_str(payload, "signalName") else { return .Value { value: ps.str("false") } }
+        let .Some(signal) = valid_tag(raw_sig, MAX_TAG_LEN) else { return .Value { value: ps.str("false") } }
+        let src = NodeId.new(src_raw)
+        if !b.scene.is_node_visible_to(src, content_id, cand_gen, scope_root) { return .Value { value: ps.str("false") } }
+        if b.scene.node_kind(src) != .Some(.Element) || b.scene.node_owner(src) != .Some(content_id) {
+            return .Value { value: ps.str("false") }
+        }
+        let declared = for d in b.signals.decls {
+            if d.node_id == src && d.name == signal { break true }
+        } else { false }
+        if !declared { return .Value { value: ps.str("false") } }
+        let payload_s = match payload.get_view("payload") {
+            .Some(pv) => pv.encode()
+            .None => "null"
+        }
+        let overflowed = for c in b.signals.conns {
+            if c.src == src && c.signal == signal {
+                if b.signals.queue.len() >= SIGNAL_QUEUE_CAP {
+                    break true
+                }
+                b.signals.queue.push(QueuedSignal {
+                    conn_id: c.id
+                    src
+                    signal: signal.clone()
+                    dst: c.dst
+                    handler: c.handler.clone()
+                    payload_json: payload_s.clone()
+                    generation: c.generation
+                })
+            }
+        } else { false }
+        if overflowed {
+            bridge_push_log(mut b, "hippocompass: signal queue overflow; dropping newest delivery")
+        }
+        return .Value { value: ps.str("true") }
+    }
+    if op == "signals.ports" {
+        let .Some(nid_raw) = json_u64(payload, "nodeId") else { return .Value { value: ps.str("[]") } }
+        let nid = NodeId.new(nid_raw)
+        if !b.scene.is_node_visible_to(nid, content_id, cand_gen, scope_root) { return .Value { value: ps.str("[]") } }
+        let buf = std.bytes.Bytes.new()
+        buf.push_byte('[')
+        let n: u64 = 0u64
+        for d in b.signals.decls {
+            if d.node_id != nid { continue }
+            if cand_gen is .Some(cg) && d.generation != cg { continue }
+            if n > 0u64 { buf.push_byte(',') }
+            buf.push_str(json_escape_str(d.name))
+            n += 1u64
+        }
+        buf.push_byte(']')
+        return .Value { value: ps.str(buf.to_str() catch { std.Malformed { .. } => "[]" }) }
+    }
+    if op == "signals.connections" {
+        let buf = std.bytes.Bytes.new()
+        buf.push_byte('[')
+        let n: u64 = 0u64
+        for c in b.signals.conns {
+            if cand_gen is .Some(cg) && c.generation != cg { continue }
+            if !b.scene.is_node_visible_to(c.src, content_id, cand_gen, scope_root) { continue }
+            if !b.scene.is_node_visible_to(c.dst, content_id, cand_gen, scope_root) { continue }
+            if n > 0u64 { buf.push_byte(',') }
+            buf.push_str("{\"id\":${c.id},\"sourceNodeId\":${c.src.raw},\"signal\":")
+            buf.push_str(json_escape_str(c.signal))
+            buf.push_str(",\"targetNodeId\":${c.dst.raw},\"handler\":")
+            buf.push_str(json_escape_str(c.handler))
+            buf.push_byte('}')
+            n += 1u64
+        }
+        buf.push_byte(']')
+        return .Value { value: ps.str(buf.to_str() catch { std.Malformed { .. } => "[]" }) }
+    }
+
+    .Fail { failure: ps.failure("UnknownOp", "unknown host operation '$op'") }
+}
+
+/// Stateful `ps.Host` layer backed by a `Shared<Mutex<ScriptBridge>>`.
+pub layer HippoPsHost(move bridge: Shared<Mutex<ScriptBridge>>): ps.Host {
+    fn call(name: str, args: Vec<ps.Value>) -> ps.Return {
+        if name != SCRIPT_HOST_FN {
+            return .Fail { failure: ps.failure("HostFailure", "unknown host function '$name'") }
+        }
+        let op = if args.len() >= 1u64 { args[0u64].text() ?? "" } else { "" }
+        let payload_json = if args.len() >= 2u64 { args[1u64].text() ?? "null" } else { "null" }
+        bridge.with_mutex { mut b =>
+            bridge_dispatch_call(mut b, op, payload_json)
+        }
+    }
+    fn decide(_d: ps.Decision) -> ps.Verdict { .Allow }
+    fn derive(_d: ps.Derivation) -> ps.Derived { .Allow }
+    fn resolve(ns: str, _path: Vec<str>) -> ps.Resolved {
+        .Missing { failure: ps.failure("NotFound", "no resolver registered for '$ns'") }
+    }
+    fn module(name: str) -> ps.ModuleSource {
+        .Missing { failure: ps.failure("ModuleNotFound", "module '$name' not found") }
+    }
+    fn fetch(_req: ps.FetchRequest) -> ps.FetchResponse { .Unhandled }
+}
+
+/// Capability profile controlling virtual module exposure in `script_bootstrap_source`.
+@derive(Copy, Eq, Show)
+pub enum BootstrapMode {
+    Content
+    NodeVm
+    Hook
+}
+
+/// Wrap JS/TS entry source in a CommonJS IIFE providing exact `docs/scripting.md` virtual
+/// `@app/*` modules, `@rune/ui`, deterministic virtual-clock timers, console forwarding,
+/// UI action registry, and cached relative `require("./...")` over the source snapshot.
+pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
+    let caps_flag = match mode { .Hook => "false", _ => "true" }
+    let tools_flag = match mode { .Content => "true", _ => "false" }
+    let header = """
+(function() {
+  const __ALLOW_CONTENT__ = $caps_flag;
+  const __ALLOW_TOOLS__ = $tools_flag;
+  function __hc(op, payload) {
+    const raw = __hippo_call(op, JSON.stringify(payload === undefined ? null : payload));
+    return raw === undefined || raw === null ? null : JSON.parse(raw);
+  }
+  function __fmtArgs(args) {
+    let msg = "";
+    for (let i = 0; i < args.length; i += 1) {
+      if (i > 0) msg = msg + " ";
+      msg = msg + String(args[i]);
+    }
+    return msg;
+  }
+  const console = {
+    log(...args) { __hc("host.log", { message: __fmtArgs(args) }); },
+    warn(...args) { __hc("host.log", { message: "warn: " + __fmtArgs(args) }); },
+    error(...args) { __hc("host.log", { message: "error: " + __fmtArgs(args) }); },
+  };
+  let __nowMs = 0;
+  let __nextTimerId = 1;
+  const __timers = [];
+  function __scheduleTimer(fn, delayMs, repeat) {
+    if (typeof fn !== "function") return 0;
+    const d = typeof delayMs === "number" && isFinite(delayMs) && delayMs > 0 ? delayMs : 0;
+    const id = __nextTimerId;
+    __nextTimerId += 1;
+    __timers.push({ id, fn, interval: repeat ? d : 0, repeat, due: __nowMs + d, active: true });
+    return id;
+  }
+  function setTimeout(fn, delayMs) { return __scheduleTimer(fn, delayMs, false); }
+  function setInterval(fn, intervalMs) { return __scheduleTimer(fn, intervalMs, true); }
+  function clearTimeout(id) {
+    for (let i = 0; i < __timers.length; i += 1) {
+      if (__timers[i].id === id) { __timers[i].active = false; break; }
+    }
+  }
+  function clearInterval(id) { clearTimeout(id); }
+  function __makeSignal() {
+    const listeners = [];
+    return {
+      Connect(cb) {
+        if (typeof cb !== "function") return { Disconnect() {} };
+        const entry = { cb, active: true, once: false };
+        listeners.push(entry);
+        return { Disconnect() { entry.active = false; } };
+      },
+      Once(cb) {
+        if (typeof cb !== "function") return { Disconnect() {} };
+        const entry = { cb, active: true, once: true };
+        listeners.push(entry);
+        return { Disconnect() { entry.active = false; } };
+      },
+      __fire(arg) {
+        const snapshot = listeners.slice();
+        for (let i = 0; i < snapshot.length; i += 1) {
+          const e = snapshot[i];
+          if (!e.active) continue;
+          if (e.once) e.active = false;
+          e.cb(arg);
+        }
+      },
+      __hasListeners() {
+        for (let i = 0; i < listeners.length; i += 1) {
+          if (listeners[i].active) return true;
+        }
+        return false;
+      },
+    };
+  }
+  const __configChanged = __makeSignal();
+  const __nodeEvents = __makeSignal();
+  const __camMod = {
+    get() { return __hc("camera.get"); },
+    panBy(dx, dy) { return __hc("camera.panBy", { dx, dy }); },
+    zoomAt(screenX, screenY, factor) { return __hc("camera.zoomAt", { screenX, screenY, factor }); },
+    focusBounds(x, y, w, h, padding) { return __hc("camera.focusBounds", { x, y, w, h, padding }); },
+    focusPoint(x, y, zoom) { return __hc("camera.focusPoint", { x, y, zoom }); },
+    reset() { return __hc("camera.reset"); },
+  };
+  const __cfgMod = {
+    get() { return __hc("config.get"); },
+    changed: __configChanged,
+  };
+  const __nodesMod = {
+    root() { return __hc("nodes.root"); },
+    get(id) { return __hc("nodes.get", { id }); },
+    list() { return __hc("nodes.list"); },
+    attachController(parentId, label) { return __hc("nodes.attachController", { parentId, label }); },
+    removeController(id) { return __hc("nodes.removeController", { id }); },
+    command(id, command, payload) { return __hc("nodes.command", { id, command, payload }); },
+    attachElement(parentId, exportName, props, options) {
+      const p = {
+        parentId,
+        export: exportName,
+        props: props === undefined ? null : props,
+      };
+      if (options && typeof options === "object") {
+        if (options.key !== undefined) p.key = options.key;
+        if (options.label !== undefined) p.label = options.label;
+        if (options.fill !== undefined) p.fill = options.fill;
+        if (options.bounds !== undefined) p.bounds = options.bounds;
+        if (options.pause !== undefined) p.pause = options.pause;
+        if (options.groups !== undefined) p.groups = options.groups;
+        if (options.script !== undefined) p.script = options.script;
+      }
+      return __hc("nodes.attachElement", p);
+    },
+    setElement(id, payload) { return __hc("nodes.setElement", { id, payload }); },
+    removeElement(id) { return __hc("nodes.removeElement", { id }); },
+    pauseElement(id, mode) { return __hc("nodes.pauseElement", { id, mode }); },
+    resumeElement(id) { return __hc("nodes.resumeElement", { id }); },
+    wakeElement(id) { return __hc("nodes.wakeElement", { id }); },
+    pauseGroup(group, mode) { return __hc("nodes.pauseGroup", { group, mode }); },
+    resumeGroup(group) { return __hc("nodes.resumeGroup", { group }); },
+    wakeGroup(group) { return __hc("nodes.wakeGroup", { group }); },
+    nodesInGroup(group) { return __hc("nodes.nodesInGroup", { group }); },
+    events: __nodeEvents,
+  };
+  const __toolsMod = {
+    register(name, handler) { return __hc("tools.register", { name, handler }); },
+    session() { return __hc("tools.session"); },
+    selectNode(id) { return __hc("tools.selectNode", { id: id === undefined ? null : id }); },
+    focusNode(id) { return __hc("tools.focusNode", { id: id === undefined ? null : id }); },
+  };
+  const __signalsMod = {
+    declareSignal(nodeId, name) { return __hc("signals.declareSignal", { nodeId, name }); },
+    connect(srcNodeId, signalName, dstNodeId, handlerExport) {
+      return __hc("signals.connect", { srcNodeId, signalName, dstNodeId, handlerExport });
+    },
+    disconnect(connectionId) { return __hc("signals.disconnect", { connectionId }); },
+    emit(nodeId, signalName, payload) {
+      return __hc("signals.emit", { nodeId, signalName, payload: payload === undefined ? null : payload });
+    },
+    ports(nodeId) { return __hc("signals.ports", { nodeId }); },
+    connections() { return __hc("signals.connections"); },
+  };
+  const __uiMod = {
+    box(props, children) { return { __kind: "box", props: props || {}, children: Array.isArray(children) ? children : [] }; },
+    text(value, props) { return { __kind: "text", text: String(value), props: props || {} }; },
+    hex(s) { return String(s); },
+  };
+  const __actionsByNode = {};
+  let __nextActionId = 1;
+  function __serializeUi(node, bucket) {
+    if (!node || typeof node !== "object") return null;
+    const p = node.props || {};
+    const out = { kind: node.__kind === "text" ? "text" : "box" };
+    if (node.__kind === "text") out.text = String(node.text === undefined ? "" : node.text);
+    if (typeof p.key === "string") out.key = p.key;
+    if (p.pin && typeof p.pin === "object") {
+      if (typeof p.pin.left === "number" && isFinite(p.pin.left)) out.pinLeft = p.pin.left;
+      if (typeof p.pin.top === "number" && isFinite(p.pin.top)) out.pinTop = p.pin.top;
+    }
+    if (typeof p.w === "number" && isFinite(p.w)) out.w = p.w;
+    if (typeof p.h === "number" && isFinite(p.h)) out.h = p.h;
+    if (typeof p.radius === "number" && isFinite(p.radius)) out.radius = p.radius;
+    if (typeof p.fill === "string") out.fill = p.fill;
+    if (typeof p.border === "string") out.border = p.border;
+    if (typeof p.borderWidth === "number" && isFinite(p.borderWidth)) out.borderWidth = p.borderWidth;
+    if (typeof p.role === "string") out.role = p.role;
+    if (typeof p.label === "string") out.label = p.label;
+    if (typeof p.size === "number" && isFinite(p.size)) out.size = p.size;
+    if (typeof p.color === "string") out.color = p.color;
+    if (typeof p.onPress === "function") {
+      const aid = __nextActionId;
+      __nextActionId += 1;
+      bucket[aid] = p.onPress;
+      out.actionId = aid;
+    }
+    if (Array.isArray(node.children) && node.children.length > 0) {
+      const kids = [];
+      for (let i = 0; i < node.children.length; i += 1) {
+        const s = __serializeUi(node.children[i], bucket);
+        if (s !== null) kids.push(s);
+      }
+      if (kids.length > 0) out.children = kids;
+    }
+    return out;
+  }
+  const __modCache = {};
+  function require(spec) {
+    if (spec === "@app/camera") return __camMod;
+    if (spec === "@app/config") return __cfgMod;
+    if (__ALLOW_CONTENT__) {
+      if (spec === "@app/nodes") return __nodesMod;
+      if (spec === "@app/signals") return __signalsMod;
+      if (spec === "@rune/ui" || spec === "@hippo/ui") return __uiMod;
+      if (__ALLOW_TOOLS__ && spec === "@app/tools") return __toolsMod;
+      if (!__ALLOW_TOOLS__ && spec === "@app/tools") {
+        throw new Error("module '@app/tools' is not available in node VM scope");
+      }
+    } else if (spec === "@app/nodes" || spec === "@app/tools" || spec === "@app/signals" || spec === "@rune/ui" || spec === "@hippo/ui") {
+      throw new Error("module '" + spec + "' is not available in hook scope");
+    }
+    if (Object.prototype.hasOwnProperty.call(__modCache, spec)) return __modCache[spec];
+    const code = __hc("module.read", { spec });
+    if (spec.endsWith(".json")) {
+      const parsed = JSON.parse(code);
+      __modCache[spec] = parsed;
+      return parsed;
+    }
+    const m = { exports: {} };
+    __modCache[spec] = m.exports;
+    const fn = new Function("require", "module", "exports", "console", "setTimeout", "setInterval", "clearTimeout", "clearInterval", code);
+    fn(require, m, m.exports, console, setTimeout, setInterval, clearTimeout, clearInterval);
+    __modCache[spec] = m.exports;
+    return m.exports;
+  }
+  const module = { exports: {} };
+  const exports = module.exports;
+"""
+    let footer = """
+  const __exp = module.exports && typeof module.exports === "object" ? module.exports : {};
+  __exp.__hippo_set_now = function(ms) {
+    if (typeof ms === "number" && isFinite(ms) && ms >= 0) __nowMs = ms;
+  };
+  __exp.__hippo_poll_timers = function(ms) {
+    if (typeof ms === "number" && isFinite(ms) && ms >= 0) __nowMs = ms;
+    let fired = 0;
+    let guard = 0;
+    while (guard < 64) {
+      guard += 1;
+      let dueIdx = -1;
+      let dueTime = Infinity;
+      for (let i = 0; i < __timers.length; i += 1) {
+        const t = __timers[i];
+        if (t.active && t.due <= __nowMs && t.due < dueTime) {
+          dueTime = t.due;
+          dueIdx = i;
+        }
+      }
+      if (dueIdx < 0) break;
+      const t = __timers[dueIdx];
+      if (!t.repeat) {
+        t.active = false;
+      } else {
+        const step = t.interval > 0 ? t.interval : 1;
+        t.due = t.due + step;
+        if (t.due <= __nowMs) t.due = __nowMs + step;
+      }
+      fired += 1;
+      t.fn();
+    }
+    let write = 0;
+    for (let i = 0; i < __timers.length; i += 1) {
+      if (__timers[i].active) { __timers[write] = __timers[i]; write += 1; }
+    }
+    __timers.length = write;
+    return fired;
+  };
+  __exp.__hippo_next_deadline = function() {
+    let best = null;
+    for (let i = 0; i < __timers.length; i += 1) {
+      const t = __timers[i];
+      if (t.active && (best === null || t.due < best)) best = t.due;
+    }
+    return best;
+  };
+  __exp.__hippo_fire_config = function(cfg) {
+    __configChanged.__fire(cfg);
+  };
+  __exp.__hippo_has_config_listeners = function() {
+    return __configChanged.__hasListeners();
+  };
+  __exp.__hippo_fire_node_event = function(ev) {
+    __nodeEvents.__fire(ev);
+  };
+  __exp.__hippo_has_node_event_listeners = function() {
+    return __nodeEvents.__hasListeners();
+  };
+  __exp.__hippo_has_export = function(name) {
+    return typeof __exp[name] === "function";
+  };
+  __exp.__hippo_invoke_signal = function(handlerName, payload) {
+    const fn = __exp[handlerName];
+    if (typeof fn !== "function") {
+      throw new Error("missing signal handler export '" + handlerName + "'");
+    }
+    return fn(payload);
+  };
+  __exp.__hippo_invoke_export = function(exportName, args) {
+    const fn = __exp[exportName];
+    if (typeof fn !== "function") {
+      throw new Error("missing export '" + exportName + "'");
+    }
+    return fn.apply(__exp, Array.isArray(args) ? args : []);
+  };
+  __exp.__hippo_render_export = function(exportName, viewInfo, props, nodeId) {
+    const fn = __exp[exportName];
+    if (typeof fn !== "function") return null;
+    const bucket = {};
+    __actionsByNode[nodeId] = bucket;
+    const tree = fn(viewInfo, props);
+    return __serializeUi(tree, bucket);
+  };
+  __exp.__hippo_invoke_action = function(nodeId, actionId) {
+    const bucket = __actionsByNode[nodeId];
+    if (!bucket) return false;
+    const fn = bucket[actionId];
+    if (typeof fn !== "function") return false;
+    fn();
+    return true;
+  };
+  return __exp;
+})()
+"""
+    let out = header.clone()
+    out.push("\n")
+    out.push(entry_code)
+    out.push("\n")
+    out.push(footer)
+    out
+}
+
+/// Inspect a `ps.OutcomeData` for failure message.
+pub fn outcome_error_message(out: ps.OutcomeData) -> Option<str> {
+    if out.ok {
+        .None
+    } else {
+        .Some(bound_diag(out.error.message))
+    }
+}

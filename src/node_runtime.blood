@@ -1,0 +1,979 @@
+/// Host-managed node runtime for scripted `Element` VMs, single-pass visibility & pause
+/// resolution, render culling, per-node virtual clock freezing (with deduped clock syncs),
+/// uniform wake / auto re-quiesce, memoized `@rune/ui` surface caching keyed by per-Element
+/// `render_version`, and button action dispatch.
+namespace hippocompass
+
+pub const MAX_SURFACE_DEPTH: u32 = 32u32
+pub const MAX_SURFACE_CHILDREN: u64 = 128u64
+
+/// Kind of a parsed `@rune/ui` surface descriptor node.
+@derive(Copy, Eq, Show)
+pub enum UiSurfaceKind {
+    Box
+    Text
+}
+
+/// Plain Blood descriptor tree produced by a scripted `Element` or content `render*` export.
+@derive(Eq)
+pub struct UiSurfaceNode {
+    pub kind: UiSurfaceKind = .Box
+    pub key: str = ""
+    pub text: str = ""
+    pub has_pin: bool = false
+    pub pin_left: f32 = 0.0
+    pub pin_top: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub radius: f32 = 0.0
+    pub fill: Option<ui.Color> = .None
+    pub border: Option<ui.Color> = .None
+    pub border_w: f32 = 0.0
+    pub role_button: bool = false
+    pub label: str = ""
+    pub action_id: Option<u64> = .None
+    pub text_size: f32 = 14.0
+    pub text_color: Option<ui.Color> = .None
+    pub children: Vec<UiSurfaceNode> = []
+}
+
+priv fn parse_surface_color(v: std.json.Value, key: str) -> Option<ui.Color> {
+    match json_str(v, key) {
+        .Some(s) => parse_hex_color(s)
+        .None => .None
+    }
+}
+
+priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceNode> {
+    if depth > MAX_SURFACE_DEPTH || !v.is_object() { return .None }
+    let kind_s = json_str(v, "kind") ?? "box"
+    let kind: UiSurfaceKind = if kind_s == "text" { .Text } else { .Box }
+    let pin_left = json_num(v, "pinLeft") ?? 0.0
+    let pin_top = json_num(v, "pinTop") ?? 0.0
+    let has_pin = v.get_view("pinLeft") is .Some(_) || v.get_view("pinTop") is .Some(_)
+    let role_button = (json_str(v, "role") ?? "") == "button"
+    let children: Vec<UiSurfaceNode> = []
+    if v.get_view("children") is .Some(cv) {
+        if cv.is_array() {
+            let n = cv.len()
+            if n > MAX_SURFACE_CHILDREN { n = MAX_SURFACE_CHILDREN }
+            for i in 0..n {
+                if cv.at_view(i) is .Some(child_v) {
+                    if parse_ui_surface_rec(child_v, depth + 1u32) is .Some(child_node) {
+                        children.push(move child_node)
+                    }
+                }
+            }
+        }
+    }
+    .Some(UiSurfaceNode {
+        kind
+        key: json_str(v, "key") ?? ""
+        text: json_str(v, "text") ?? ""
+        has_pin
+        pin_left
+        pin_top
+        w: json_num(v, "w") ?? 0.0
+        h: json_num(v, "h") ?? 0.0
+        radius: json_num(v, "radius") ?? 0.0
+        fill: parse_surface_color(v, "fill")
+        border: parse_surface_color(v, "border")
+        border_w: json_num(v, "borderWidth") ?? 0.0
+        role_button
+        label: json_str(v, "label") ?? ""
+        action_id: json_u64(v, "actionId")
+        text_size: json_num(v, "size") ?? 14.0
+        text_color: parse_surface_color(v, "color")
+        children: move children
+    })
+}
+
+pub fn parse_ui_surface_json(json: str) -> Option<UiSurfaceNode> {
+    let val = std.json.Value.parse(json) catch {
+        std.json.Bad { .. } => return .None
+    }
+    if val.is_null() { return .None }
+    parse_ui_surface_rec(val, 0u32)
+}
+
+/// Isolated host-managed PsychoScript VM backing one scripted `Element` root.
+pub struct NodeVmUnit {
+    pub node_id: NodeId
+    pub script_path: str
+    pub generation: u64
+    pub rt: ps.Runtime
+    pub live: bool = true
+    pub origin_ms: u64
+    pub accumulated_paused_ms: u64 = 0u64
+    pub pause_started_ms: Option<u64> = .None
+    pub last_synced_vnow_ms: Option<u64> = .None
+    pub next_deadline_ms: Option<u64> = .None
+    pub last_error: Option<str> = .None
+}
+
+/// Current monotonic host clock in milliseconds.
+pub fn host_clock_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+/// Virtual clock for `unit` at `host_now_ms` (frozen while `pause_started_ms` is `.Some`).
+pub fn NodeVmUnit.virtual_now_ms(u: NodeVmUnit, host_now_ms: u64) -> u64 {
+    let elapsed = if host_now_ms > u.origin_ms { host_now_ms - u.origin_ms } else { 0u64 }
+    let paused = u.accumulated_paused_ms
+    if u.pause_started_ms is .Some(ps) {
+        if host_now_ms > ps {
+            paused += host_now_ms - ps
+        }
+    }
+    if elapsed > paused { elapsed - paused } else { 0u64 }
+}
+
+/// Sync `__hippo_set_now` only when `vnow_ms` changed since the last sync.
+priv fn sync_vm_clock_dedup(
+    mut unit: NodeVmUnit,
+    vnow_ms: u64,
+    move bridge: Shared<Mutex<ScriptBridge>>,
+) -> Shared<Mutex<ScriptBridge>> needs { std.sys.Clock } {
+    if unit.last_synced_vnow_ms == .Some(vnow_ms) {
+        return move bridge
+    }
+    let _ = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
+        ps.rt_session_call(mut unit.rt, "__hippo_set_now", "[$vnow_ms]")
+    }
+    unit.last_synced_vnow_ms = .Some(vnow_ms)
+    move bridge
+}
+
+priv fn query_vm_deadline(
+    mut rt: ps.Runtime,
+    move bridge: Shared<Mutex<ScriptBridge>>,
+) -> (Option<u64>, Shared<Mutex<ScriptBridge>>) needs { std.sys.Clock } {
+    let out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
+        ps.rt_session_call(mut rt, "__hippo_next_deadline", "[]")
+    }
+    if !out.ok {
+        return (.None, move bridge)
+    }
+    let val = std.json.Value.parse(out.value_json) catch {
+        std.json.Bad { .. } => return (.None, move bridge)
+    }
+    if val.is_null() {
+        return (.None, move bridge)
+    }
+    match val.as_f64() {
+        .Some(f) if f >= 0.0 => (.Some(f.to_u64()), move bridge)
+        _ => (.None, move bridge)
+    }
+}
+
+/// Minimum milliseconds until the next live awake node VM timer fires (`.None` when idle).
+pub fn next_timer_wake_ms(state: HostState, now_ms: u64) -> Option<u64> {
+    let .Some(c) = state.content else { return .None }
+    if !c.live { return .None }
+    if !c.signals.queue.is_empty() { return .Some(0u64) }
+    let best: Option<u64> = .None
+    c.node_vms.for_each { _k, u =>
+        if !u.live || u.pause_started_ms is .Some(_) { return }
+        if u.next_deadline_ms is .Some(due) {
+            let vnow = u.virtual_now_ms(now_ms)
+            let wait = if due > vnow { due - vnow } else { 0u64 }
+            best = match best {
+                .Some(prev) => if wait < prev { .Some(wait) } else { .Some(prev) }
+                .None => .Some(wait)
+            }
+        }
+    }
+    best
+}
+
+/// Boot isolated `NodeVmUnit`s for every scripted `Element` listed in `bridge.newly_scripted_elements`.
+/// Repeats until empty so nested scripted Elements attached during `enter()` also boot.
+pub fn boot_scripted_elements(
+    mut node_vms: Map<u64, NodeVmUnit>,
+    content_id: NodeId,
+    generation: u64,
+    is_candidate: bool,
+    sources: Map<str, str>,
+    now_ms: u64,
+    move bridge: Shared<Mutex<ScriptBridge>>,
+    mut logs: Vec<str>,
+) -> Shared<Mutex<ScriptBridge>> needs { std.sys.Clock } {
+    let guard: u64 = 0u64
+    while guard < 128u64 {
+        guard += 1u64
+        let next_opt: Option<(NodeId, str)> = bridge.with_mutex { mut b =>
+            if b.newly_scripted_elements.is_empty() {
+                .None
+            } else {
+                let .Some(nid) = (try b.newly_scripted_elements.remove(0u64)).ok() else {
+                    return .None
+                }
+                match b.scene.element_state_copy(nid) {
+                    .Some(es) => match es.script {
+                        .Some(sp) => .Some((nid, sp.clone()))
+                        .None => .None
+                    }
+                    .None => .None
+                }
+            }
+        }
+        let .Some((nid, script_path)) = next_opt else { break }
+        if node_vms.contains(nid.raw) { continue }
+        let .Some(code) = sources.get_view(script_path) else {
+            logs.push("hippocompass: node VM script missing: $script_path")
+            continue
+        }
+        let code_owned = code.to_owned()
+        let node_rt = new_sandboxed_runtime()
+        let wrapped = script_bootstrap_source(code_owned, .NodeVm)
+
+        let prev_scope: ScriptScope = bridge.with_mutex { mut b =>
+            let s = b.scope.clone()
+            b.scope = .NodeVm { content_id, root_element: nid, generation, is_candidate }
+            s
+        }
+        let start_out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
+            ps.rt_session_start(mut node_rt, wrapped)
+        }
+        if !start_out.ok {
+            let err_msg = bound_diag(start_out.error.message)
+            logs.push("hippocompass: node VM '$script_path' start failed: $err_msg")
+            bridge.with_mutex { mut b => b.scope = move prev_scope }
+            node_vms.insert(nid.raw, NodeVmUnit {
+                node_id: nid
+                script_path
+                generation
+                rt: move node_rt
+                live: false
+                origin_ms: now_ms
+                last_error: .Some(err_msg)
+            })
+            continue
+        }
+        let unit = NodeVmUnit {
+            node_id: nid
+            script_path: script_path.clone()
+            generation
+            rt: move node_rt
+            live: true
+            origin_ms: now_ms
+        }
+        bridge = sync_vm_clock_dedup(mut unit, 0u64, move bridge)
+        let (enter_err, b2) = call_required_or_optional_lifecycle(mut unit.rt, "enter", "[]", move bridge)
+        bridge = move b2
+        if enter_err is .Some(err_msg) {
+            logs.push("hippocompass: node VM '$script_path' enter() error: $err_msg")
+        }
+        let (ready_err, b3) = call_required_or_optional_lifecycle(mut unit.rt, "ready", "[]", move bridge)
+        bridge = move b3
+        if ready_err is .Some(err_msg) {
+            logs.push("hippocompass: node VM '$script_path' ready() error: $err_msg")
+        }
+        let (deadline, b4) = query_vm_deadline(mut unit.rt, move bridge)
+        bridge = move b4
+        unit.next_deadline_ms = deadline
+        bridge.with_mutex { mut b => b.scope = move prev_scope }
+        node_vms.insert(nid.raw, move unit)
+    }
+    move bridge
+}
+
+/// Dispose one `NodeVmUnit`, calling optional `exit()` so intervals/timers clear cleanly.
+pub fn dispose_node_vm_unit(
+    mut unit: NodeVmUnit,
+    content_id: NodeId,
+    mut state: HostState,
+) needs { std.sys.Clock } {
+    if !unit.live { return }
+    let bridge = Shared.new_mutex(bridge_take_from_state(
+        mut state,
+        .NodeVm { content_id, root_element: unit.node_id, generation: unit.generation, is_candidate: false },
+    ))
+    let (_, b_back) = call_required_or_optional_lifecycle(mut unit.rt, "exit", "[]", move bridge)
+    if unwrap_bridge(move b_back) is .Some(b) {
+        bridge_return_to_state(mut state, move b)
+    }
+    unit.live = false
+}
+
+/// Dispose all `NodeVmUnit`s in `node_vms` in reverse id order (zero source-map clones).
+pub fn dispose_all_node_vms(
+    mut node_vms: Map<u64, NodeVmUnit>,
+    content_id: NodeId,
+    mut state: HostState,
+) needs { std.sys.Clock } {
+    if node_vms.is_empty() { return }
+    let ids: Vec<u64> = []
+    node_vms.for_each { k, _v => ids.push(k) }
+    ids.sort()
+    loop (i: u64 = ids.len()) {
+        if i == 0u64 { break }
+        let idx = i - 1u64
+        if node_vms.remove(ids[idx]) is .Some(unit) {
+            dispose_node_vm_unit(mut unit, content_id, mut state)
+        }
+        continue(idx)
+    }
+}
+
+priv fn strongest_pause_mode(a: PauseMode, b: PauseMode) -> PauseMode {
+    match (a, b) {
+        (.Full, _) => .Full
+        (_, .Full) => .Full
+        (.Render, _) => .Render
+        (_, .Render) => .Render
+        _ => .Off
+    }
+}
+
+priv fn strongest_manual_pause(a: ManualPause, b: ManualPause) -> ManualPause {
+    match (a, b) {
+        (.Full, _) => .Full
+        (_, .Full) => .Full
+        (.Render, _) => .Render
+        (_, .Render) => .Render
+        _ => .None
+    }
+}
+
+priv fn manual_to_mode(m: ManualPause) -> PauseMode {
+    match m {
+        .Full => .Full
+        .Render => .Render
+        .None => .Off
+    }
+}
+
+/// Single-pass host visibility, pause inheritance, render culling, virtual-clock freeze/resume,
+/// and background-wake auto re-quiesce resolver using flat `ElementMeta` vectors (no HashMaps,
+/// no string clones, zero VM entries). Includes an O(1) skip when scene revision & visible rect
+/// are unchanged and no offscreen/wake timers are active.
+pub fn resolve_element_runtimes(mut state: HostState, now_ms: u64) -> bool {
+    let vis_world = state.view_transform().visible_world_rect(0.0)
+    let cur_rev = state.root_scene.revision
+    let content_id_opt: Option<NodeId> = match state.content {
+        .Some(c) => {
+            if c.last_resolved_rev == .Some(cur_rev)
+                && c.last_resolved_vis == .Some(vis_world)
+                && c.offscreen_since.is_empty()
+                && c.bg_wakes.is_empty()
+            {
+                return false
+            }
+            .Some(c.content_id)
+        }
+        .None => .None
+    }
+    let .Some(content_id) = content_id_opt else { return false }
+    let metas = state.root_scene.collect_element_metas(content_id)
+    let n = metas.len()
+    if n == 0u64 {
+        if std.mem.replace(mut state.content, .None) is .Some(c) {
+            c.last_resolved_rev = .Some(cur_rev)
+            c.last_resolved_vis = .Some(vis_world)
+            state.content = .Some(move c)
+        }
+        return false
+    }
+
+    // Reverse linear pass: compute bottom-up subtree visibility without recursion or HashMaps.
+    let has_bounds: Vec<bool> = Vec.with_capacity(n)
+    let subtree_vis: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        match metas[i].bounds {
+            .Some(b) => {
+                has_bounds.push(true)
+                subtree_vis.push(b.intersects(vis_world))
+            }
+            .None => {
+                has_bounds.push(false)
+                subtree_vis.push(false)
+            }
+        }
+    }
+    loop (i: u64 = n) {
+        if i == 0u64 { break }
+        let idx = i - 1u64
+        if metas[idx].parent_idx is .Some(pidx) {
+            if has_bounds[idx] { has_bounds[pidx] = true }
+            if subtree_vis[idx] { subtree_vis[pidx] = true }
+        }
+        continue(idx)
+    }
+
+    // Forward linear pass: propagate effective pause/culling/logic-paused/bg-wake in O(N).
+    let eff_mode_vec: Vec<PauseMode> = Vec.with_capacity(n)
+    let eff_manual_vec: Vec<ManualPause> = Vec.with_capacity(n)
+    let eff_culled_vec: Vec<bool> = Vec.with_capacity(n)
+    let eff_lp_vec: Vec<bool> = Vec.with_capacity(n)
+    let eff_bw_vec: Vec<bool> = Vec.with_capacity(n)
+    let changed = false
+
+    for idx in 0..n {
+        let id = metas[idx].id
+        let pause = metas[idx].pause
+        let parent_manual: ManualPause = match metas[idx].parent_idx {
+            .Some(pidx) => eff_manual_vec[pidx]
+            .None => .None
+        }
+        let parent_mode: PauseMode = match metas[idx].parent_idx {
+            .Some(pidx) => eff_mode_vec[pidx]
+            .None => .Off
+        }
+        let parent_culled: bool = match metas[idx].parent_idx {
+            .Some(pidx) => eff_culled_vec[pidx]
+            .None => false
+        }
+        let parent_lp: bool = match metas[idx].parent_idx {
+            .Some(pidx) => eff_lp_vec[pidx]
+            .None => false
+        }
+        let parent_bw: bool = match metas[idx].parent_idx {
+            .Some(pidx) => eff_bw_vec[pidx]
+            .None => false
+        }
+        let hb = has_bounds[idx]
+        let sv = subtree_vis[idx]
+        let visible = if hb { sv } else { true }
+
+        let offscreen_elapsed_ms: u64 = 0u64
+        if std.mem.replace(mut state.content, .None) is .Some(c) {
+            if hb && !sv {
+                let since: u64 = match c.offscreen_since.get_view(id.raw) {
+                    .Some(s) => s.to_owned()
+                    .None => {
+                        c.offscreen_since.insert(id.raw, now_ms)
+                        now_ms
+                    }
+                }
+                offscreen_elapsed_ms = if now_ms > since { now_ms - since } else { 0u64 }
+            } else if !c.offscreen_since.is_empty() {
+                let _ = c.offscreen_since.remove(id.raw)
+            }
+            state.content = .Some(move c)
+        }
+
+        let eff_manual = strongest_manual_pause(parent_manual, pause.manual)
+        let auto_mode: PauseMode = if hb && !sv && !(pause.mode is .Off) {
+            let timeout_u64: u64 = if pause.timeout_ms > 0.0 { pause.timeout_ms.to_u64() } else { 0u64 }
+            if offscreen_elapsed_ms >= timeout_u64 { pause.mode } else { .Off }
+        } else {
+            .Off
+        }
+        let eff_mode = strongest_pause_mode(
+            strongest_pause_mode(parent_mode, manual_to_mode(eff_manual)),
+            auto_mode,
+        )
+        let want_culled = parent_culled || !(eff_mode is .Off)
+        let want_lp = parent_lp || (eff_mode is .Full)
+        let bg_wake = false
+
+        if want_lp {
+            let wake_since_opt: Option<u64> = match state.content {
+                .Some(c) => match c.bg_wakes.get_view(id.raw) { .Some(ws) => .Some(ws.to_owned()), .None => .None }
+                .None => .None
+            }
+            if wake_since_opt is .Some(ws) {
+                let has_queued = match state.content {
+                    .Some(c) => c.signals.has_queued_for_subtree(id, state.root_scene)
+                    .None => false
+                }
+                let has_timer = match state.content {
+                    .Some(c) => match c.node_vms.get_view(id.raw) {
+                        .Some(u) => u.next_deadline_ms is .Some(_)
+                        .None => false
+                    }
+                    .None => false
+                }
+                let timeout_u64: u64 = if pause.timeout_ms > 0.0 { pause.timeout_ms.to_u64() } else { 0u64 }
+                let wake_elapsed = if now_ms > ws { now_ms - ws } else { 0u64 }
+                let timed_out = timeout_u64 > 0u64 && wake_elapsed >= timeout_u64
+                if (!has_queued && !has_timer) || timed_out {
+                    content_remove_bg_wake(mut state, id.raw)
+                } else {
+                    want_lp = false
+                    bg_wake = true
+                }
+            } else if parent_bw {
+                want_lp = false
+                bg_wake = true
+            }
+        } else {
+            content_remove_bg_wake(mut state, id.raw)
+        }
+
+        if metas[idx].has_script {
+            if content_remove_node_vm(mut state, id.raw) is .Some(unit) {
+                let u = unit
+                if want_lp && u.pause_started_ms is .None {
+                    u.pause_started_ms = .Some(now_ms)
+                } else if !want_lp && u.pause_started_ms is .Some(ps) {
+                    if now_ms > ps { u.accumulated_paused_ms += now_ms - ps }
+                    u.pause_started_ms = .None
+                }
+                content_insert_node_vm(mut state, id.raw, move u)
+            }
+        }
+
+        eff_mode_vec.push(eff_mode)
+        eff_manual_vec.push(eff_manual)
+        eff_culled_vec.push(want_culled)
+        eff_lp_vec.push(want_lp)
+        eff_bw_vec.push(bg_wake)
+
+        let next_rt = ElementRuntime {
+            visible
+            render_culled: want_culled
+            logic_paused: want_lp
+            background_wake: bg_wake
+            effective_mode: eff_mode
+        }
+        if next_rt != metas[idx].runtime {
+            match (try state.root_scene.set_element_runtime(id, next_rt)) {
+                .Ok(c_flag) => { if c_flag { changed = true } }
+                .Err(err) => { state.logs.push("hippocompass: runtime update error: ${err}") }
+            }
+        }
+    }
+
+    if std.mem.replace(mut state.content, .None) is .Some(c) {
+        c.last_resolved_rev = .Some(state.root_scene.revision)
+        c.last_resolved_vis = .Some(vis_world)
+        state.content = .Some(move c)
+    }
+    changed
+}
+
+priv fn compute_subtree_vis(scene: RootScene, id: NodeId, vis_world: Rect) -> (bool, bool) {
+    let self_has = false
+    let self_vis = false
+    if scene.node_bounds(id) is .Some(b) {
+        self_has = true
+        self_vis = b.intersects(vis_world)
+    }
+    let any_has = self_has
+    let any_vis = self_vis
+    let kids = scene.node_children(id)
+    for cid in kids {
+        if scene.node_kind(cid) == .Some(.Element) {
+            let (ch, cv) = compute_subtree_vis(scene, cid, vis_world)
+            if ch { any_has = true }
+            if cv { any_vis = true }
+        }
+    }
+    (any_has, any_vis)
+}
+
+/// Apply the uniform wake rule to `target_id` (and its nearest scripted ancestor if any).
+pub fn apply_uniform_wake(mut state: HostState, target_id: NodeId, now_ms: u64) -> bool {
+    let wake_root = state.root_scene.nearest_scripted_ancestor(target_id) ?? target_id
+    let .Some(es) = state.root_scene.element_state_copy(wake_root) else { return false }
+    if !es.runtime.logic_paused { return true }
+
+    let vis_world = state.view_transform().visible_world_rect(0.0)
+    let (has_bounds, subtree_vis) = compute_subtree_vis(state.root_scene, wake_root, vis_world)
+    let visible = if has_bounds { subtree_vis } else { true }
+    let fg_ok = visible && (es.pause.manual is .None)
+
+    if fg_ok {
+        let next_rt = ElementRuntime {
+            visible: true
+            render_culled: false
+            logic_paused: false
+            background_wake: false
+            effective_mode: .Off
+        }
+        match (try state.root_scene.set_element_runtime(wake_root, next_rt)) {
+            .Ok(_) => {}
+            .Err(err) => { state.logs.push("hippocompass: wake runtime error: $err") }
+        }
+        content_remove_bg_wake(mut state, wake_root.raw)
+    } else {
+        let next_rt = ElementRuntime {
+            visible
+            render_culled: true
+            logic_paused: false
+            background_wake: true
+            effective_mode: es.runtime.effective_mode
+        }
+        match (try state.root_scene.set_element_runtime(wake_root, next_rt)) {
+            .Ok(_) => {}
+            .Err(err) => { state.logs.push("hippocompass: wake runtime error: $err") }
+        }
+        if std.mem.replace(mut state.content, .None) is .Some(c) {
+            c.bg_wakes.insert(wake_root.raw, now_ms)
+            state.content = .Some(move c)
+        }
+    }
+
+    if content_remove_node_vm(mut state, wake_root.raw) is .Some(unit) {
+        let u = unit
+        if u.pause_started_ms is .Some(ps) {
+            if now_ms > ps { u.accumulated_paused_ms += now_ms - ps }
+            u.pause_started_ms = .None
+        }
+        content_insert_node_vm(mut state, wake_root.raw, move u)
+    }
+    true
+}
+
+/// Apply post-call wake/resume/remove/spawn side effects without cloning `sources` in loops.
+priv fn apply_lifecycle_lists(
+    mut state: HostState,
+    move newly_scripted: Vec<NodeId>,
+    move removed: Vec<NodeId>,
+    move woken: Vec<NodeId>,
+    move resumed: Vec<NodeId>,
+    now_ms: u64,
+) needs { std.sys.Clock } {
+    let content_id_opt: Option<NodeId> = match state.content { .Some(c) => .Some(c.content_id), .None => .None }
+    let gen = match state.content { .Some(c) => c.generation, .None => 0u64 }
+
+    if content_id_opt is .Some(cid) {
+        for rid in removed {
+            let rem_unit: Option<NodeVmUnit> = match std.mem.replace(mut state.content, .None) {
+                .Some(c) => {
+                    let _ = c.surfaces.remove(rid.raw)
+                    let _ = c.surface_versions.remove(rid.raw)
+                    let _ = c.offscreen_since.remove(rid.raw)
+                    let _ = c.bg_wakes.remove(rid.raw)
+                    let ru = c.node_vms.remove(rid.raw)
+                    state.content = .Some(move c)
+                    ru
+                }
+                .None => .None
+            }
+            if rem_unit is .Some(u) {
+                dispose_node_vm_unit(mut u, cid, mut state)
+            }
+        }
+    }
+
+    if !newly_scripted.is_empty() {
+        if content_id_opt is .Some(cid) {
+            let srcs = match state.content { .Some(c) => c.sources.clone(), .None => Map.new() }
+            let boot_bridge = bridge_take_from_state(
+                mut state,
+                .Content { content_id: cid, generation: gen, is_candidate: false },
+            )
+            boot_bridge.newly_scripted_elements = move newly_scripted
+            let shared = Shared.new_mutex(move boot_bridge)
+            let temp_vms: Map<u64, NodeVmUnit> = Map.new()
+            let logs: Vec<str> = []
+            let shared_back = boot_scripted_elements(
+                mut temp_vms,
+                cid,
+                gen,
+                false,
+                srcs,
+                now_ms,
+                move shared,
+                mut logs,
+            )
+            for l in logs {
+                if state.logs.len() < MAX_BRIDGE_LOGS { state.logs.push(l.clone()) }
+            }
+            if unwrap_bridge(move shared_back) is .Some(final_b) {
+                bridge_return_to_state(mut state, move final_b)
+            }
+            if std.mem.replace(mut state.content, .None) is .Some(c) {
+                let tk: Vec<u64> = []
+                temp_vms.for_each { k, _v => tk.push(k) }
+                for k in tk {
+                    if temp_vms.remove(k) is .Some(v) {
+                        c.node_vms.insert(k, move v)
+                    }
+                }
+                state.content = .Some(move c)
+            }
+        }
+    }
+
+    for wid in woken {
+        let _ = apply_uniform_wake(mut state, wid, now_ms)
+    }
+    for rid in resumed {
+        content_remove_bg_wake(mut state, rid.raw)
+    }
+}
+
+/// Poll awake `NodeVmUnit`s whose virtual-clock timer deadline is due (zero-clone bridges).
+pub fn poll_node_vms(mut state: HostState, now_ms: u64) -> bool needs { std.sys.Clock } {
+    let any_changed = resolve_element_runtimes(mut state, now_ms)
+    let .Some((content_id, gen)) = (match state.content {
+        .Some(c) => if c.live { .Some((c.content_id, c.generation)) } else { .None }
+        .None => .None
+    }) else { return any_changed }
+
+    let vm_ids: Vec<u64> = []
+    if state.content is .Some(c) {
+        c.node_vms.for_each { k, _v => vm_ids.push(k) }
+    }
+    if vm_ids.is_empty() {
+        drain_content_signals(mut state, now_ms)
+        drain_node_events(mut state, now_ms)
+        return any_changed
+    }
+    vm_ids.sort()
+
+    for id_raw in vm_ids {
+        let nid = NodeId.new(id_raw)
+        let .Some(es_rt) = (match state.root_scene.element_state_copy(nid) {
+            .Some(es) => .Some(es.runtime)
+            .None => .None
+        }) else { continue }
+        if es_rt.logic_paused { continue }
+
+        let due_info: Option<u64> = match state.content {
+            .Some(c) => match c.node_vms.get_view(id_raw) {
+                .Some(u) => {
+                    if !u.live { .None } else {
+                        let vnow = u.virtual_now_ms(now_ms)
+                        match u.next_deadline_ms {
+                            .Some(due) if due <= vnow => .Some(vnow)
+                            _ => .None
+                        }
+                    }
+                }
+                .None => .None
+            }
+            .None => .None
+        }
+        let .Some(vnow) = due_info else { continue }
+
+        let .Some(unit) = content_remove_node_vm(mut state, id_raw) else { continue }
+        let bridge = Shared.new_mutex(bridge_take_from_state(
+            mut state,
+            .NodeVm { content_id, root_element: nid, generation: gen, is_candidate: false },
+        ))
+        let out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
+            ps.rt_session_call(mut unit.rt, "__hippo_poll_timers", "[$vnow]")
+        }
+        unit.last_synced_vnow_ms = .Some(vnow)
+        if !out.ok {
+            state.logs.push("hippocompass: node VM timer error: ${bound_diag(out.error.message)}")
+        }
+        let (next_due, b2) = query_vm_deadline(mut unit.rt, move bridge)
+        unit.next_deadline_ms = next_due
+        content_insert_node_vm(mut state, id_raw, move unit)
+        if unwrap_bridge(move b2) is .Some(b) {
+            bridge_return_to_state(mut state, move b)
+            any_changed = true
+        }
+    }
+
+    drain_content_signals(mut state, now_ms)
+    drain_node_events(mut state, now_ms)
+    if resolve_element_runtimes(mut state, now_ms) {
+        any_changed = true
+    }
+    if any_changed {
+        refresh_element_surfaces(mut state, now_ms)
+    }
+    any_changed
+}
+
+/// Memoized surface refresh: skips completely when `root_scene.revision == surfaces_revision`,
+/// skips culled Elements (removing stale cache), and skips unchanged Elements whose
+/// `render_version` matches `surface_versions[id]` (zero VM calls, zero cloning).
+pub fn refresh_element_surfaces(mut state: HostState, now_ms: u64) needs { std.sys.Clock } {
+    let cur_rev = state.root_scene.revision
+    let .Some((content_id, gen)) = (match state.content {
+        .Some(c) => {
+            if !c.live || c.surfaces_revision == cur_rev {
+                .None
+            } else {
+                .Some((c.content_id, c.generation))
+            }
+        }
+        .None => .None
+    }) else { return }
+
+    let metas = state.root_scene.collect_element_metas(content_id)
+    let vt = state.view_transform()
+    let view_info = "{\"width\":${vt.viewport_width},\"height\":${vt.viewport_height},\"zoom\":${vt.zoom}}"
+    let live_ids: Set<u64> = Set.new()
+
+    for meta in metas {
+        let id = meta.id
+        if meta.runtime.render_culled {
+            if std.mem.replace(mut state.content, .None) is .Some(c) {
+                let _ = c.surfaces.remove(id.raw)
+                let _ = c.surface_versions.remove(id.raw)
+                state.content = .Some(move c)
+            }
+            continue
+        }
+        live_ids.insert(id.raw)
+        let up_to_date = match state.content {
+            .Some(c) => {
+                c.surfaces.contains(id.raw)
+                    && match c.surface_versions.get_view(id.raw) {
+                        .Some(ver) => ver.to_owned() == meta.render_version
+                        .None => false
+                    }
+            }
+            .None => false
+        }
+        if up_to_date { continue }
+
+        let .Some(es) = state.root_scene.element_state_copy(id) else { continue }
+        let host_vm_root = state.root_scene.nearest_scripted_ancestor(id)
+        let export_name = if host_vm_root == .Some(id) && es.script is .Some(_) {
+            "render"
+        } else {
+            es.export_name
+        }
+        let call_args = "[${json_escape_str(export_name)},$view_info,${es.props_json},${id.raw}]"
+        let render_json: Option<str> = .None
+
+        match host_vm_root {
+            .Some(vm_id) => {
+                let vm_es = state.root_scene.element_state_copy(vm_id)
+                if vm_es is .Some(ves) && ves.runtime.logic_paused {
+                    continue
+                }
+                if content_remove_node_vm(mut state, vm_id.raw) is .Some(unit) {
+                    if unit.live {
+                        let vnow = unit.virtual_now_ms(now_ms)
+                        let bridge = Shared.new_mutex(bridge_take_from_state(
+                            mut state,
+                            .NodeVm { content_id, root_element: vm_id, generation: gen, is_candidate: false },
+                        ))
+                        let b2 = sync_vm_clock_dedup(mut unit, vnow, move bridge)
+                        let out = provide { HippoPsHost(b2.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
+                            ps.rt_session_call(mut unit.rt, "__hippo_render_export", call_args)
+                        }
+                        if unwrap_bridge(move b2) is .Some(b) {
+                            bridge_return_to_state(mut state, move b)
+                        }
+                        if out.ok {
+                            render_json = .Some(out.value_json)
+                        } else {
+                            state.logs.push("hippocompass: element render error ($export_name): ${bound_diag(out.error.message)}")
+                        }
+                    }
+                    content_insert_node_vm(mut state, vm_id.raw, move unit)
+                }
+            }
+            .None => {
+                let bridge = Shared.new_mutex(bridge_take_from_state(
+                    mut state,
+                    .Content { content_id, generation: gen, is_candidate: false },
+                ))
+                if content_take_rt(mut state) is .Some(rt) {
+                    let out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
+                        ps.rt_session_call(mut rt, "__hippo_render_export", call_args)
+                    }
+                    if out.ok {
+                        render_json = .Some(out.value_json)
+                    } else {
+                        state.logs.push("hippocompass: content element render error ($export_name): ${bound_diag(out.error.message)}")
+                    }
+                    content_put_rt(mut state, move rt)
+                }
+                if unwrap_bridge(move bridge) is .Some(b) {
+                    bridge_return_to_state(mut state, move b)
+                }
+            }
+        }
+        if render_json is .Some(rj) {
+            if parse_ui_surface_json(rj) is .Some(node) {
+                if std.mem.replace(mut state.content, .None) is .Some(c) {
+                    c.surfaces.insert(id.raw, move node)
+                    c.surface_versions.insert(id.raw, meta.render_version)
+                    c.surface_renders += 1u64
+                    state.content = .Some(move c)
+                }
+            }
+        }
+    }
+
+    if std.mem.replace(mut state.content, .None) is .Some(c) {
+        let stale: Vec<u64> = []
+        c.surfaces.for_each { k, _v =>
+            if !live_ids.contains(k) { stale.push(k) }
+        }
+        for sk in stale {
+            let _ = c.surfaces.remove(sk)
+            let _ = c.surface_versions.remove(sk)
+        }
+        c.surfaces_revision = cur_rev
+        state.content = .Some(move c)
+    }
+}
+
+/// Dispatch an interactive `@rune/ui` button `onPress` callback registered during render.
+pub fn invoke_element_action(
+    mut state: HostState,
+    node_id: NodeId,
+    action_id: u64,
+    now_ms: u64,
+) -> bool needs { std.sys.Clock } {
+    let .Some((content_id, gen)) = (match state.content {
+        .Some(c) => if c.live { .Some((c.content_id, c.generation)) } else { .None }
+        .None => .None
+    }) else { return false }
+    let .Some(es) = state.root_scene.element_state_copy(node_id) else { return false }
+    if es.runtime.render_culled { return false }
+
+    let host_vm_root = state.root_scene.nearest_scripted_ancestor(node_id)
+    let args = "[${node_id.raw},$action_id]"
+    let ok = false
+    let err_opt: Option<str> = .None
+    let bridge = Shared.new_mutex(bridge_take_from_state(
+        mut state,
+        match host_vm_root {
+            .Some(vm_id) => .NodeVm { content_id, root_element: vm_id, generation: gen, is_candidate: false }
+            .None => .Content { content_id, generation: gen, is_candidate: false }
+        },
+    ))
+
+    match host_vm_root {
+        .Some(vm_id) => {
+            if content_remove_node_vm(mut state, vm_id.raw) is .Some(unit) {
+                if unit.live {
+                    let vnow = unit.virtual_now_ms(now_ms)
+                    bridge = sync_vm_clock_dedup(mut unit, vnow, move bridge)
+                    let out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
+                        ps.rt_session_call(mut unit.rt, "__hippo_invoke_action", args)
+                    }
+                    ok = out.ok && out.value_json == "true"
+                    if !out.ok { err_opt = .Some(bound_diag(out.error.message)) }
+                    let (due, b2) = query_vm_deadline(mut unit.rt, move bridge)
+                    unit.next_deadline_ms = due
+                    bridge = move b2
+                }
+                content_insert_node_vm(mut state, vm_id.raw, move unit)
+            }
+        }
+        .None => {
+            if content_take_rt(mut state) is .Some(rt) {
+                let out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
+                    ps.rt_session_call(mut rt, "__hippo_invoke_action", args)
+                }
+                ok = out.ok && out.value_json == "true"
+                if !out.ok { err_opt = .Some(bound_diag(out.error.message)) }
+                content_put_rt(mut state, move rt)
+            }
+        }
+    }
+
+    if unwrap_bridge(move bridge) is .Some(b) {
+        let saved_news = b.newly_scripted_elements.clone()
+        let saved_rems = b.removed_elements.clone()
+        let saved_wakes = b.woken_elements.clone()
+        let saved_resumes = b.resumed_elements.clone()
+        bridge_return_to_state(mut state, move b)
+        apply_lifecycle_lists(mut state, move saved_news, move saved_rems, move saved_wakes, move saved_resumes, now_ms)
+    }
+    if err_opt is .Some(msg) {
+        state.logs.push("hippocompass: element action error: $msg")
+    }
+    drain_content_signals(mut state, now_ms)
+    drain_node_events(mut state, now_ms)
+    let _ = resolve_element_runtimes(mut state, now_ms)
+    refresh_element_surfaces(mut state, now_ms)
+    state.sync_caches()
+    ok
+}

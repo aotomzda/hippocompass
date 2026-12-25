@@ -1,0 +1,128 @@
+/// Parity and cache-discipline tests for Blood host performance optimizations:
+/// - incremental `ActiveStrokeFilter` matches `smoothed_centerline` bit-for-bit
+/// - `InkPrimCache`, `InkWorldCache`, `GridPrimCache`, and `RenderPlanCache` hit on static & active frames
+/// - memoized `refresh_element_surfaces` re-renders only dirty Elements on proof stopwatch ticks
+/// - `resolve_element_runtimes` skips unchanged frames and `next_timer_wake_ms` reports idle `.None`
+namespace hippocompass
+
+test "incremental ActiveStrokeFilter matches reference smoothed_centerline bit-for-bit" {
+    let style = StrokeStyle.theme_default(true)
+    let stroke = Stroke { id: 1u64, points: [], style }
+    let filter = ActiveStrokeFilter.new()
+
+    let i: u64 = 0u64
+    while i < 200u64 {
+        let fi = i.to_f32()
+        // Mix large curves, micro-jitter (< threshold), and occasional duplicate samples.
+        let p = if i % 7u64 == 0u64 && !stroke.points.is_empty() {
+            stroke.points[stroke.points.len() - 1u64]
+        } else if i % 5u64 == 0u64 {
+            Vec2.new(fi * 3.0 + 0.05, std.f32.sin(fi * 0.15) * 40.0 + 0.05)
+        } else {
+            Vec2.new(fi * 3.0, std.f32.sin(fi * 0.15) * 40.0)
+        }
+        stroke.points.push(p)
+        let inc = filter.centerline(stroke)
+        let ref_cl = smoothed_centerline(stroke.points, stroke.style.width)
+        assert inc == ref_cl
+        i += 1u64
+    }
+}
+
+test "ink prim cache, grid prim cache, and render plan cache reuse work on static and active frames" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    let style = StrokeStyle.theme_default(true)
+
+    // Populate 200 visible completed strokes x 64 points each.
+    let s: u64 = 0u64
+    while s < 200u64 {
+        let base_x = (s % 20u64).to_f32() * 35.0 - 350.0
+        let base_y = (s / 20u64).to_f32() * 45.0 - 225.0
+        assert state.drawing.begin(Vec2.new(base_x, base_y), style)
+        let p: u64 = 1u64
+        while p < 64u64 {
+            let pf = p.to_f32()
+            let _ = state.drawing.extend(Vec2.new(base_x + pf * 0.4, base_y + std.f32.sin(pf * 0.2) * 8.0))
+            p += 1u64
+        }
+        assert state.drawing.finish() is .Some(_)
+        s += 1u64
+    }
+
+    state.sync_caches()
+    assert state.ink_cache.smoothed_count == 200u64
+    let misses_after_build = state.ink_prim_cache.completed_misses
+    let grid_misses_after_build = state.grid_prim_cache.misses
+    let plan_rebuilds_after_build = state.render_plan_cache.rebuilds
+
+    // Repeated static syncs hit every cache with zero rebuilds.
+    state.sync_caches()
+    state.sync_caches()
+    assert state.ink_prim_cache.completed_misses == misses_after_build
+    assert state.ink_prim_cache.completed_hits >= 2u64
+    assert state.grid_prim_cache.misses == grid_misses_after_build
+    assert state.grid_prim_cache.hits >= 2u64
+    assert state.render_plan_cache.rebuilds == plan_rebuilds_after_build
+
+    // 50 active stroke extend() calls never rebuild completed layer or re-smooth completed strokes.
+    assert state.drawing.begin(Vec2.new(-200.0, -200.0), style)
+    let k: u64 = 1u64
+    while k <= 50u64 {
+        let kf = k.to_f32()
+        assert state.drawing.extend(Vec2.new(-200.0 + kf * 4.0, -200.0 + kf * 2.0))
+        state.sync_caches()
+        k += 1u64
+    }
+    assert state.ink_prim_cache.completed_misses == misses_after_build
+    assert state.ink_cache.smoothed_count == 200u64
+    assert state.ink_prim_cache.active_misses >= 50u64
+    let _ = state.drawing.cancel()
+
+    // Camera pan rebuilds completed prims once from cached world centerlines (zero re-smoothing).
+    assert state.camera.pan_by_screen_delta(state.viewport, 40.0, 20.0)
+    state.sync_caches()
+    assert state.ink_prim_cache.completed_misses == misses_after_build + 1u64
+    assert state.ink_cache.smoothed_count == 200u64
+    assert state.grid_prim_cache.misses == grid_misses_after_build + 1u64
+}
+
+test "proof stopwatch tick re-renders only dirty stopwatch Elements and idle poll is a no-op" {
+    let (init_src, card_src) = provide { std.sys.Host } {
+        (
+            std.sys.Fs.read_text("scripts/proof/init.js")?,
+            std.sys.Fs.read_text("scripts/proof/card.js")?,
+        )
+    }
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("proof")?
+        std.sys.write_text("proof/init.js", init_src)?
+        std.sys.write_text("proof/card.js", card_src)?
+        std.sys.write_text("config.json", "{\"proof\":{\"label\":\"Perf\",\"accent\":\"#4ade80\",\"spinSeconds\":4}}")?
+
+        let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("proof"), hooks: .None }
+        let state = HostState.load(move paths, Viewport.new(960.0, 640.0))
+
+        let renders_after_mount = match state.content {
+            .Some(c) => c.surface_renders
+            .None => { assert false; return }
+        }
+        assert renders_after_mount == 16u64
+
+        // Idle poll with no due timer skips resolve and performs zero renders.
+        assert !state.poll_frame(10u64)
+        let renders_after_idle = match state.content { .Some(c) => c.surface_renders, .None => 0u64 }
+        assert renders_after_idle == renders_after_mount
+
+        // Next timer wakeup reports finite wait (~100 ms), never idle None while running.
+        assert next_timer_wake_ms(state, 0u64) is .Some(_)
+
+        // First 100 ms stopwatch tick re-renders ONLY the 2 dirty stopwatch Elements (+2, not +16!).
+        assert state.poll_frame(150u64)
+        let renders_after_tick = match state.content { .Some(c) => c.surface_renders, .None => 0u64 }
+        std.test.assert_msg(
+            renders_after_tick == renders_after_mount + 2u64,
+            "expected +2 dirty renders, got ${renders_after_tick - renders_after_mount}",
+        )
+    }
+}

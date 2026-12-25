@@ -13,10 +13,11 @@ pub enum ConfigChange {
     Invalid
 }
 
-/// Generic JSON config store with last-attempted text tracking.
+/// Generic JSON config store with last-attempted text tracking and cached encoded JSON.
 pub struct ConfigStore {
     pub path: str
     pub value: std.json.Value
+    pub encoded: str = "{}"
     priv last_text: Option<str> = .None
 }
 
@@ -49,6 +50,7 @@ pub fn ConfigStore.load(path: str, mut logs: Vec<str>) -> ConfigStore needs { st
             return store
         }
     }
+    store.encoded = parsed.encode()
     store.value = move parsed
     store
 }
@@ -74,6 +76,7 @@ pub fn ConfigStore.scan(mut store: ConfigStore, mut logs: Vec<str>) -> ConfigCha
             return .Invalid
         }
     }
+    store.encoded = parsed.encode()
     store.value = parsed.clone()
     .Valid { value: move parsed }
 }

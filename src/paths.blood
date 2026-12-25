@@ -1,18 +1,22 @@
-/// Filesystem paths for host-local configuration and persisted view state.
+/// Filesystem paths for host-local configuration, persisted view state, and opt-in script roots.
 namespace hippocompass
 
 pub const ENV_CONFIG: str = "HIPPOCOMPASS_CONFIG"
 pub const ENV_STATE: str = "HIPPOCOMPASS_STATE"
+pub const ENV_TOOL: str = "HIPPOCOMPASS_TOOL"
+pub const ENV_HOOKS: str = "HIPPOCOMPASS_HOOKS"
 
 pub const CONFIG_FILE: str = "config.json"
 pub const STATE_DIR: str = "state"
 pub const VIEW_STATE_FILE: str = "workspace-view.json"
 
-/// Resolved host paths.
+/// Resolved host paths. `tool` and `hooks` default to `.None` (no script VMs, no dir scans).
 @derive(Eq, Show)
 pub struct Paths {
     pub config: str
     pub state: str
+    pub tool: Option<str> = .None
+    pub hooks: Option<str> = .None
 }
 
 /// Default paths under `root`.
@@ -21,31 +25,86 @@ pub fn Paths.for_root(root: str) -> Paths {
     Paths {
         config: std.path.join(root, CONFIG_FILE)
         state: std.path.join(state_dir, VIEW_STATE_FILE)
+        tool: .None
+        hooks: .None
     }
 }
 
-/// Resolve paths under `root`, overriding from `HIPPOCOMPASS_CONFIG` / `HIPPOCOMPASS_STATE`
-/// when set and non-empty.
-pub fn Paths.from_env_at(root: str) -> Paths needs { std.sys.Env } {
+priv fn parse_dir_arg(args: [str], flag: str) -> Option<str> {
+    let prefix = "$flag="
+    let out: Option<str> = .None
+    let i: u64 = 0u64
+    let n = args.len()
+    while i < n {
+        let arg = args[i]
+        if arg.starts_with(prefix) {
+            let val: view str = arg[prefix.len()..arg.len()]
+            if !val.is_empty() {
+                out = .Some(val.to_owned())
+            }
+        } else if arg == flag {
+            if i + 1u64 < n {
+                let next = args[i + 1u64]
+                if !next.is_empty() {
+                    out = .Some(next.clone())
+                    i += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Parse `--tool DIR` / `--tool=DIR` from command-line arguments.
+priv fn parse_tool_arg(args: [str]) -> Option<str> {
+    parse_dir_arg(args, "--tool")
+}
+
+/// Parse `--hooks DIR` / `--hooks=DIR` from command-line arguments.
+priv fn parse_hooks_arg(args: [str]) -> Option<str> {
+    parse_dir_arg(args, "--hooks")
+}
+
+priv fn non_empty_env(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) if !v.is_empty() => .Some(v)
+        _ => .None
+    }
+}
+
+/// Resolve paths under `root`, environment overrides, and explicit CLI args.
+/// CLI wins over env; empty values are ignored.
+pub fn Paths.from_env_at_and_args(root: str, args: [str]) -> Paths needs { std.sys.Env } {
     let base = Paths.for_root(root)
-    let config = match std.sys.Env.var(ENV_CONFIG) {
-        .Some(v) if !v.is_empty() => v
-        _ => base.config
+    let config = non_empty_env(ENV_CONFIG) ?? base.config
+    let state = non_empty_env(ENV_STATE) ?? base.state
+    let tool: Option<str> = match parse_tool_arg(args) {
+        .Some(v) => .Some(v)
+        .None => non_empty_env(ENV_TOOL)
     }
-    let state = match std.sys.Env.var(ENV_STATE) {
-        .Some(v) if !v.is_empty() => v
-        _ => base.state
+    let hooks: Option<str> = match parse_hooks_arg(args) {
+        .Some(v) => .Some(v)
+        .None => non_empty_env(ENV_HOOKS)
     }
-    Paths { config, state }
+    Paths { config, state, tool, hooks }
 }
 
-/// Resolve paths relative to the current working directory.
+/// Resolve paths relative to the current working directory using env and process args.
 pub fn Paths.from_env() -> Paths needs { std.sys.Env } {
-    Paths.from_env_at(".")
+    let args = std.os.args()
+    Paths.from_env_at_and_args(".", args)
 }
 
-test "paths defaults and env resolution" {
+test "paths defaults and CLI parsing" {
     let p = Paths.for_root("/work/hippo")
     assert p.config == "/work/hippo/config.json"
     assert p.state == "/work/hippo/state/workspace-view.json"
+    assert p.tool is .None
+    assert p.hooks is .None
+    assert parse_tool_arg(["--tool", "scripts/proof"]) == .Some("scripts/proof")
+    assert parse_tool_arg(["--tool=custom/dir"]) == .Some("custom/dir")
+    assert parse_tool_arg(["--tool="]) is .None
+    assert parse_hooks_arg(["--hooks", "hooks/dir"]) == .Some("hooks/dir")
+    assert parse_hooks_arg(["--hooks=hooks/alt"]) == .Some("hooks/alt")
 }

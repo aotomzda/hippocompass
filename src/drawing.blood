@@ -324,24 +324,132 @@ pub struct CachedStrokeWorld {
     pub style: StrokeStyle
 }
 
+/// Incremental Stage-1 filter for the active freehand stroke.
+/// Processes each newly finalized interior point in O(1) while producing bit-exact identical
+/// output to `smoothed_centerline(stroke.points, stroke.style.width)`.
+pub struct ActiveStrokeFilter {
+    priv stroke_id: u64 = 0u64
+    priv width: f32 = 0.0
+    priv threshold: f64 = 0.0
+    priv scanned_raw: u64 = 0u64
+    priv prefix: Vec<Vec2> = []
+    priv pending_last: Option<Vec2> = .None
+}
+
+pub fn ActiveStrokeFilter.new() -> ActiveStrokeFilter { ActiveStrokeFilter {} }
+
+pub fn ActiveStrokeFilter.reset(mut f: ActiveStrokeFilter) {
+    f.stroke_id = 0u64
+    f.width = 0.0
+    f.threshold = 0.0
+    f.scanned_raw = 0u64
+    f.prefix.clear()
+    f.pending_last = .None
+}
+
+pub fn ActiveStrokeFilter.centerline(mut f: ActiveStrokeFilter, stroke: Stroke) -> Option<SmoothedCenterline> {
+    let n = stroke.points.len()
+    if stroke.id != f.stroke_id || stroke.style.width != f.width || n < f.scanned_raw {
+        f.stroke_id = stroke.id
+        f.width = stroke.style.width
+        f.threshold = micro_move_threshold(stroke.style.width)
+        f.scanned_raw = 0u64
+        f.prefix.clear()
+        f.pending_last = .None
+    }
+    while f.scanned_raw < n {
+        let p = stroke.points[f.scanned_raw]
+        f.scanned_raw += 1u64
+        if !p.is_finite() { continue }
+        if f.prefix.is_empty() {
+            f.prefix.push(p)
+        } else if f.pending_last is .Some(prev_last) {
+            let prev = f.prefix[f.prefix.len() - 1u64]
+            let next = point_lerp(prev, prev_last, STREAMLINE_ALPHA)
+            if next != prev && next.is_finite() && point_dist(prev, next) >= f.threshold {
+                f.prefix.push(next)
+            }
+            f.pending_last = .Some(p)
+        } else {
+            f.pending_last = .Some(p)
+        }
+    }
+    let .Some(last) = f.pending_last else { return .None }
+    let plen = f.prefix.len()
+    if plen == 0u64 { return .None }
+    let tail_len = plen
+    let replace_last = false
+    let push_last = false
+    let prev = f.prefix[plen - 1u64]
+    if plen == 1u64 {
+        if last == prev { return .None }
+        push_last = true
+        tail_len = 2u64
+    } else if last == prev {
+        // Exact last sample already coincides with prefix tail.
+    } else if point_dist(prev, last) >= f.threshold {
+        push_last = true
+        tail_len = plen + 1u64
+    } else {
+        replace_last = true
+        if plen >= 2u64 && f.prefix[plen - 2u64] == last {
+            tail_len = plen - 1u64
+            replace_last = false
+        }
+    }
+    if tail_len < 2u64 { return .None }
+    let last_idx = tail_len - 1u64
+    let start = f.prefix[0u64]
+    if last_idx == 1u64 {
+        let p1 = if push_last || replace_last { last } else { f.prefix[1u64] }
+        return .Some(SmoothedCenterline {
+            start
+            segments: [.Line { to: p1 }]
+        })
+    }
+    let segments: Vec<CenterlineSegment> = Vec.with_capacity((last_idx - 1u64) + 2u64)
+    let p1 = if replace_last && 1u64 == last_idx { last } else { f.prefix[1u64] }
+    segments.push(.Line { to: point_mid(start, p1) })
+    for i in 1u64..last_idx {
+        let ci = if replace_last && i == last_idx { last } else { f.prefix[i] }
+        let ni = if (push_last || replace_last) && (i + 1u64) == last_idx { last } else { f.prefix[i + 1u64] }
+        segments.push(.Quad { control: ci, to: point_mid(ci, ni) })
+    }
+    let end_pt = if push_last || replace_last { last } else { f.prefix[last_idx] }
+    segments.push(.Line { to: end_pt })
+    .Some(SmoothedCenterline { start, segments: move segments })
+}
+
 /// Session-only world-space ink cache keyed by `completed_revision`.
 /// Completed strokes are append-only after commit, so active strokes never re-smooth completed ones.
 pub struct InkWorldCache {
     pub synced_completed_revision: u64 = 0u64
     pub entries: Vec<CachedStrokeWorld> = []
     pub smoothed_count: u64 = 0u64
+    priv last_visible: Option<Rect> = .None
+    priv uncomputed_count: u64 = 0u64
 }
 
 pub fn InkWorldCache.new() -> InkWorldCache { InkWorldCache {} }
 
 /// Synchronize metadata entries with `doc.strokes` and lazily smooth only strokes intersecting `visible`.
+/// Early-returns in O(1) when `completed_revision` is unchanged and either all strokes are already
+/// smoothed or `visible` matches the last sync rect.
 pub fn InkWorldCache.sync_visible(mut cache: InkWorldCache, doc: DrawingDocument, visible: Rect) {
     if !doc.has_ink() {
-        cache.entries.clear()
+        if !cache.entries.is_empty() {
+            cache.entries.clear()
+        }
         cache.synced_completed_revision = doc.completed_revision
+        cache.last_visible = .Some(visible)
+        cache.uncomputed_count = 0u64
         return
     }
-    // Check if completed strokes match prefix; rebuild if revision rolled back or ids mismatched.
+    if cache.synced_completed_revision == doc.completed_revision
+        && (cache.uncomputed_count == 0u64 || cache.last_visible == .Some(visible))
+    {
+        return
+    }
     let prefix_ok = cache.entries.len() <= doc.strokes.len()
         && cache.synced_completed_revision <= doc.completed_revision
     if prefix_ok {
@@ -354,8 +462,8 @@ pub fn InkWorldCache.sync_visible(mut cache: InkWorldCache, doc: DrawingDocument
     }
     if !prefix_ok {
         cache.entries.clear()
+        cache.uncomputed_count = 0u64
     }
-    // Append newly committed strokes (metadata only; centerline stays lazy until visible).
     let start_i = cache.entries.len()
     for i in start_i..doc.strokes.len() {
         let st = doc.strokes[i]
@@ -366,14 +474,15 @@ pub fn InkWorldCache.sync_visible(mut cache: InkWorldCache, doc: DrawingDocument
             centerline: .None
             style: st.style
         })
+        cache.uncomputed_count += 1u64
     }
     cache.synced_completed_revision = doc.completed_revision
 
-    // Lazily compute smoothed centerlines only for strokes whose padded bounds intersect `visible`.
     for i in 0..cache.entries.len() {
         if cache.entries[i].computed { continue }
         let .Some(b) = cache.entries[i].bounds else {
             cache.entries[i].computed = true
+            if cache.uncomputed_count > 0u64 { cache.uncomputed_count -= 1u64 }
             continue
         }
         if !b.intersects(visible) { continue }
@@ -381,8 +490,10 @@ pub fn InkWorldCache.sync_visible(mut cache: InkWorldCache, doc: DrawingDocument
         let cl = smoothed_centerline(st.points, st.style.width)
         cache.entries[i].centerline = move cl
         cache.entries[i].computed = true
+        if cache.uncomputed_count > 0u64 { cache.uncomputed_count -= 1u64 }
         cache.smoothed_count += 1u64
     }
+    cache.last_visible = .Some(visible)
 }
 
 test "drawing lifecycle, revisions, smoothing, and lazy culling cache" {

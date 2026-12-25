@@ -46,6 +46,7 @@ pub const MENU_TEXT_PT: f32 = 13.0
 @derive(Copy, Eq, Show)
 pub enum CaptureKind {
     Pan
+    ToolDrag
 }
 
 @derive(Copy, Eq, Show)
@@ -53,6 +54,17 @@ pub struct InputCapture {
     pub tool: ToolId
     pub kind: CaptureKind
     pub start_center: Vec2
+}
+
+/// Content-owned scripted tool registered through `@app/tools.register`.
+@derive(Eq, Show)
+pub struct ScriptedTool {
+    pub id: ToolId
+    pub name: str
+    pub handler: str
+    pub owner_content: NodeId
+    pub generation: u64
+    pub active: bool = true
 }
 
 /// Editor session state.
@@ -150,9 +162,214 @@ pub struct ToolLayer {
     pub session: EditorSession = EditorSession {}
     pub menu: Option<MenuState> = .None
     pub revision: u64 = 0u64
+    pub scripted: Vec<ScriptedTool> = []
+    priv next_tool_id: u64 = 4u64
 }
 
 pub fn ToolLayer.new() -> ToolLayer { ToolLayer {} }
+
+pub fn ToolLayer.clone_tools(src: ToolLayer) -> ToolLayer {
+    let copied: Vec<ScriptedTool> = []
+    for t in src.scripted { copied.push(t.clone()) }
+    ToolLayer {
+        navigation_active: src.navigation_active
+        middle_pan_active: src.middle_pan_active
+        hold_menu_active: src.hold_menu_active
+        session: src.session.clone()
+        menu: src.menu
+        revision: src.revision
+        scripted: move copied
+        next_tool_id: src.next_tool_id
+    }
+}
+
+priv fn has_control_chars(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+/// Register a content-owned scripted tool. Rejects duplicate names against native tools
+/// and visible scripted tools (old-generation tools of the same owner are ignored during candidate boot).
+pub fn ToolLayer.register_scripted(
+    mut tools: ToolLayer,
+    raw_name: str,
+    raw_handler: str,
+    owner_content: NodeId,
+    generation: u64,
+    cand_gen: Option<u64>,
+) -> Option<ToolId> {
+    let name = raw_name.trim()
+    let handler = raw_handler.trim()
+    if name.is_empty() || name.len() > 64u64 || has_control_chars(name) { return .None }
+    if handler.is_empty() || handler.len() > 128u64 || has_control_chars(handler) { return .None }
+    if name == NAVIGATION_TOOL_NAME || name == MIDDLE_PAN_TOOL_NAME || name == HOLD_MENU_TOOL_NAME {
+        return .None
+    }
+    for t in tools.scripted {
+        let hidden = match cand_gen {
+            .Some(cg) => t.owner_content == owner_content && t.generation != cg
+            .None => false
+        }
+        if !hidden && t.name == name { return .None }
+    }
+    let id = ToolId { raw: tools.next_tool_id }
+    tools.next_tool_id += 1u64
+    tools.scripted.push(ScriptedTool {
+        id
+        name
+        handler
+        owner_content
+        generation
+        active: true
+    })
+    tools.revision += 1u64
+    .Some(id)
+}
+
+/// Remove scripted tools owned by `owner_content` whose generation does not match `keep_gen`
+/// (or all owned scripted tools when `keep_gen` is `.None`).
+pub fn ToolLayer.remove_owned_except(mut tools: ToolLayer, owner_content: NodeId, keep_gen: Option<u64>) {
+    let kept: Vec<ScriptedTool> = []
+    let removed_ids: Vec<ToolId> = []
+    for t in tools.scripted {
+        let keep = if t.owner_content != owner_content {
+            true
+        } else {
+            match keep_gen {
+                .Some(kg) => t.generation == kg
+                .None => false
+            }
+        }
+        if keep {
+            kept.push(t.clone())
+        } else {
+            removed_ids.push(t.id)
+        }
+    }
+    tools.scripted = move kept
+    if tools.session.active_tool is .Some(act) {
+        if removed_ids.contains(act) {
+            tools.session.active_tool = if tools.navigation_active { .Some(NAVIGATION_TOOL) } else { .None }
+        }
+    }
+    if tools.session.capture is .Some(cap) {
+        if removed_ids.contains(cap.tool) {
+            tools.session.capture = .None
+        }
+    }
+    if !removed_ids.is_empty() { tools.revision += 1u64 }
+}
+
+pub fn ToolLayer.begin_tool_drag_capture(mut tools: ToolLayer, id: ToolId) {
+    tools.session.capture = .Some(InputCapture {
+        tool: id
+        kind: .ToolDrag
+        start_center: Vec2.zero()
+    })
+    tools.revision += 1u64
+}
+
+pub fn ToolLayer.scripted_tool_handler(tools: ToolLayer, id: ToolId) -> Option<(str, str)> {
+    for t in tools.scripted {
+        if t.id == id {
+            return .Some((t.name.clone(), t.handler.clone()))
+        }
+    }
+    .None
+}
+
+/// Build the exact `@app/tools.session()` JSON snapshot matching `docs/scripting.md`.
+pub fn ToolLayer.session_json(
+    tools: ToolLayer,
+    scene: RootScene,
+    owner_content: NodeId,
+    cand_gen: Option<u64>,
+) -> str {
+    let buf = std.bytes.Bytes.new()
+    let act_opt: Option<ToolId> = match tools.session.active_tool {
+        .Some(aid) => {
+            let hidden = false
+            for t in tools.scripted {
+                if t.id == aid {
+                    if cand_gen is .Some(cg) && t.owner_content == owner_content && t.generation != cg {
+                        hidden = true
+                    }
+                    break
+                }
+            }
+            if hidden {
+                if tools.navigation_active { .Some(NAVIGATION_TOOL) } else { .None }
+            } else {
+                .Some(aid)
+            }
+        }
+        .None => .None
+    }
+    buf.push_str("{\"activeTool\":")
+    match act_opt { .Some(id) => buf.push_u64(id.raw), .None => buf.push_str("null") }
+    buf.push_str(",\"activeTools\":[")
+    let emitted: u64 = 0u64
+    if tools.navigation_active {
+        buf.push_str("{\"id\":1,\"name\":\"navigation\",\"active\":true,\"scripted\":false,\"owner\":null,\"handler\":null}")
+        emitted += 1u64
+    }
+    if tools.middle_pan_active {
+        if emitted > 0u64 { buf.push_byte(',') }
+        buf.push_str("{\"id\":2,\"name\":\"middle-pan\",\"active\":true,\"scripted\":false,\"owner\":null,\"handler\":null}")
+        emitted += 1u64
+    }
+    if tools.hold_menu_active {
+        if emitted > 0u64 { buf.push_byte(',') }
+        buf.push_str("{\"id\":3,\"name\":\"hold-menu\",\"active\":true,\"scripted\":false,\"owner\":null,\"handler\":null}")
+        emitted += 1u64
+    }
+    for t in tools.scripted {
+        if !t.active { continue }
+        if cand_gen is .Some(cg) && t.owner_content == owner_content && t.generation != cg { continue }
+        if emitted > 0u64 { buf.push_byte(',') }
+        buf.push_str("{\"id\":${t.id.raw},\"name\":")
+        buf.push_str(json_escape_str(t.name))
+        buf.push_str(",\"active\":true,\"scripted\":true,\"owner\":${t.owner_content.raw},\"handler\":")
+        buf.push_str(json_escape_str(t.handler))
+        buf.push_byte('}')
+        emitted += 1u64
+    }
+    buf.push_str("],\"selectedNode\":")
+    match tools.session.selected_node {
+        .Some(nid) if scene.is_node_visible_to(nid, owner_content, cand_gen, .None) => buf.push_u64(nid.raw)
+        _ => buf.push_str("null")
+    }
+    buf.push_str(",\"focusedNode\":")
+    match tools.session.focused_node {
+        .Some(nid) if scene.is_node_visible_to(nid, owner_content, cand_gen, .None) => buf.push_u64(nid.raw)
+        _ => buf.push_str("null")
+    }
+    buf.push_str(",\"capture\":")
+    match tools.session.capture {
+        .Some(cap) => {
+            let hidden = false
+            for t in tools.scripted {
+                if t.id == cap.tool && cand_gen is .Some(cg) && t.owner_content == owner_content && t.generation != cg {
+                    hidden = true
+                }
+            }
+            if hidden {
+                buf.push_str("null")
+            } else {
+                match cap.kind {
+                    .Pan => buf.push_str("{\"tool\":${cap.tool.raw},\"kind\":\"pan\",\"startCenter\":[${cap.start_center.x},${cap.start_center.y}]}")
+                    .ToolDrag => buf.push_str("{\"tool\":${cap.tool.raw},\"kind\":\"toolDrag\"}")
+                }
+            }
+        }
+        .None => buf.push_str("null")
+    }
+    buf.push_byte('}')
+    buf.to_str() catch { std.Malformed { .. } => "{\"activeTool\":null,\"activeTools\":[],\"selectedNode\":null,\"focusedNode\":null,\"capture\":null}" }
+}
 
 pub fn ToolLayer.is_active(tools: ToolLayer, id: ToolId) -> bool {
     if id == NAVIGATION_TOOL {
@@ -162,6 +379,9 @@ pub fn ToolLayer.is_active(tools: ToolLayer, id: ToolId) -> bool {
     } else if id == HOLD_MENU_TOOL {
         tools.hold_menu_active
     } else {
+        for t in tools.scripted {
+            if t.id == id { return t.active }
+        }
         false
     }
 }

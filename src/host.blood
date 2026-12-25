@@ -1,5 +1,6 @@
 /// Unified host state coordinating viewport, camera, scene, tools, config/bindings,
-/// session-only freehand drawing, render caches, and input precedence.
+/// session-only freehand drawing, render caches, optional PsychoScript content,
+/// optional direct input hooks, and input precedence.
 namespace hippocompass
 
 pub const DEFAULT_WINDOW_WIDTH: f32 = 960.0
@@ -31,14 +32,21 @@ pub struct HostState {
     pub bindings: InputBindingsState
     pub drawing: DrawingDocument
     pub grid_cache: GridCache
+    pub grid_prim_cache: GridPrimCache = GridPrimCache.new()
     pub ink_cache: InkWorldCache
+    pub ink_prim_cache: InkPrimCache = InkPrimCache.new()
+    pub render_plan_cache: RenderPlanCache = RenderPlanCache.new()
+    pub content: Option<ContentUnit> = .None
+    pub hooks: InputHooksPipeline = InputHooksPipeline.empty()
     pub system_dark: bool = true
     pub logs: Vec<str> = []
     pub gesture: Option<PointerGesture> = .None
+    pub poll_armed: bool = false
+    pub frame_armed: bool = false
     priv next_hold_token: u64 = 1u64
 }
 
-/// Pure in-memory host state (no filesystem access; ideal for unit and headless UI tests).
+/// Pure in-memory host state (no filesystem access, no script VMs).
 pub fn HostState.new_in_memory(viewport: Viewport) -> HostState {
     let world = World.empty()
     let root_scene = RootScene.new(world.id)
@@ -62,8 +70,9 @@ pub fn HostState.new_in_memory(viewport: Viewport) -> HostState {
     state
 }
 
-/// Load host state from `paths`, reading generic config + `input.bindings` and persisted camera pose.
-pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs { std.sys.Fs } {
+/// Load host state from `paths`, reading config + `input.bindings`, persisted camera pose,
+/// optional mounted content (`paths.tool`), and optional direct input hooks (`paths.hooks`).
+pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs { std.sys.Fs, std.sys.Clock } {
     let state = HostState.new_in_memory(viewport)
     let logs: Vec<str> = []
     let config = ConfigStore.load(paths.config, mut logs)
@@ -71,11 +80,21 @@ pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs 
     let _ = bindings.apply_config(config.value, mut logs)
     let store = ViewStore.new(paths.state)
     let camera = CameraController.from_store(.Some(move store), mut logs)
+    let tool_opt = paths.tool.clone()
+    let hooks_opt = paths.hooks.clone()
     state.paths = move paths
     state.camera = move camera
     state.config = move config
     state.bindings = move bindings
     state.logs = move logs
+    if tool_opt is .Some(dir) {
+        let (sources, fp) = scan_source_dir(dir)
+        let _ = mount_or_reload_content(mut state, dir, sources, fp, false, host_clock_ms())
+    }
+    if hooks_opt is .Some(hdir) {
+        state.hooks.root_dir = .Some(hdir)
+        let _ = hooks_load_or_reload(mut state)
+    }
     state.sync_caches()
     state
 }
@@ -95,12 +114,31 @@ pub fn HostState.set_viewport_size(mut state: HostState, width: f32, height: f32
     }
 }
 
-/// Synchronize host-owned grid and ink caches with the current transform and drawing document.
+/// Synchronize host-owned render-plan, grid, grid-prim, ink-world, and ink-prim caches.
 pub fn HostState.sync_caches(mut state: HostState) {
     let vt = state.view_transform()
+    state.render_plan_cache.sync(state.root_scene)
     state.grid_cache.sync(vt)
+    let (minor, major) = grid_resolved_colors(state)
+    if state.grid_cache.geometry_view() is .Some(g) {
+        state.grid_prim_cache.sync(g, vt, minor, major)
+    }
     let vis = vt.visible_world_rect(0.0)
     state.ink_cache.sync_visible(state.drawing, vis)
+    state.ink_prim_cache.sync(state.drawing, state.ink_cache, vt)
+}
+
+priv fn grid_resolved_colors(state: HostState) -> (ui.Color, ui.Color) {
+    let minor = theme_grid_minor(state.system_dark)
+    let major = theme_grid_major(state.system_dark)
+    for rn in state.render_plan_cache.nodes {
+        if rn.kind is .Grid { state: gs } {
+            minor = gs.minor_color ?? minor
+            major = gs.major_color ?? major
+            break
+        }
+    }
+    (minor, major)
 }
 
 /// Hit-test `RootScene` Elements at `world_point`; misses leave selection unchanged.
@@ -118,7 +156,7 @@ pub fn HostState.handle_click(mut state: HostState, button: BindingButton, scree
     state.select_at(world_point)
 }
 
-/// Handle wheel input through the native default policy when `navigation` is active.
+/// Handle wheel input through the native default policy (pure path, no hooks).
 pub fn HostState.handle_wheel(mut state: HostState, event: WheelInput) -> bool {
     if !state.tools.is_active(NAVIGATION_TOOL) { return false }
     state.camera.begin_continuous_input()
@@ -128,8 +166,56 @@ pub fn HostState.handle_wheel(mut state: HostState, event: WheelInput) -> bool {
     changed
 }
 
+/// Handle wheel input through active scripted tools -> direct input hooks -> native default
+/// once when `navigation` is active. Refreshes element visibility/pause runtimes on camera change.
+pub fn HostState.handle_wheel_full(mut state: HostState, event: WheelInput, now_ms: u64) -> bool needs { std.sys.Clock } {
+    let nav_active = state.tools.is_active(NAVIGATION_TOOL)
+    let before_cam = state.camera.camera
+    if !state.tools.scripted.is_empty() {
+        let ex = finite_or_f32(event.x, 0.0)
+        let ey = finite_or_f32(event.y, 0.0)
+        let edx = finite_or_f32(event.dx, 0.0)
+        let edy = finite_or_f32(event.dy, 0.0)
+        let prec_s = if event.precise { "true" } else { "false" }
+        let touch_s = if event.touch { "true" } else { "false" }
+        let shift_s = if event.shift { "true" } else { "false" }
+        let alt_s = if event.alt { "true" } else { "false" }
+        let canc_s = if event.cancelled { "true" } else { "false" }
+        let body = "\"kind\":\"wheel\",\"x\":$ex,\"y\":$ey,\"dx\":$edx,\"dy\":$edy,\"mods\":{\"shift\":$shift_s,\"alt\":$alt_s,\"ctrl\":false,\"cmd\":false,\"logo\":false},\"touch\":$touch_s,\"precise\":$prec_s,\"notch\":false,\"page\":false,\"cancelled\":$canc_s,\"momentum\":false,\"ticks\":null,\"ticks_x\":null,\"unrouted_dy\":null,\"phase\":\"moved\""
+        state.camera.begin_continuous_input()
+        let claimed = dispatch_scripted_tool_event(mut state, body, .None, now_ms)
+        state.camera.end_continuous_input()
+        if claimed is .Some(_) {
+            if state.camera.camera != before_cam {
+                state.sync_caches()
+                let _ = resolve_element_runtimes(mut state, now_ms)
+                refresh_element_surfaces(mut state, now_ms)
+            }
+            return true
+        }
+    }
+    let changed = if state.hooks.units.is_empty() {
+        if !nav_active { false } else { state.handle_wheel(event) }
+    } else {
+        hooks_dispatch_wheel(mut state, event, nav_active, now_ms)
+    }
+    if changed || state.camera.camera != before_cam {
+        state.sync_caches()
+        let _ = resolve_element_runtimes(mut state, now_ms)
+        refresh_element_surfaces(mut state, now_ms)
+        return true
+    }
+    false
+}
+
+/// Handle wheel input through scripted tools, mounted direct input hooks, then native default once
+/// when `navigation` is active.
+pub fn HostState.handle_wheel_with_hooks(mut state: HostState, event: WheelInput) -> bool needs { std.sys.Clock } {
+    state.handle_wheel_full(event, host_clock_ms())
+}
+
 /// Handle magnify gesture when `navigation` is active.
-pub fn HostState.handle_magnify(mut state: HostState, anchor_screen: Vec2, delta: f32) -> bool {
+priv fn host_handle_magnify(mut state: HostState, anchor_screen: Vec2, delta: f32) -> bool {
     if !state.tools.is_active(NAVIGATION_TOOL) { return false }
     let .Some(factor) = magnify_zoom_factor(delta) else { return false }
     state.camera.begin_continuous_input()
@@ -302,12 +388,46 @@ pub fn HostState.handle_menu_item(mut state: HostState, index: u8) -> bool {
     state.tools.close_menu()
 }
 
-/// Scan `config.json` and re-apply `input.bindings` when valid JSON changes.
-pub fn HostState.poll_config(mut state: HostState) -> bool needs { std.sys.Fs } {
-    match state.config.scan(mut state.logs) {
-        .Valid { value } => state.bindings.apply_config(value, mut state.logs)
-        _ => false
+/// Advance host-managed node runtimes, due virtual-clock timers, queued signals/events, and
+/// Element surface caches at `now_ms`.
+pub fn HostState.poll_frame(mut state: HostState, now_ms: u64) -> bool needs { std.sys.Clock } {
+    if state.content is .None { return false }
+    let changed = poll_node_vms(mut state, now_ms)
+    if changed {
+        state.sync_caches()
     }
+    changed
+}
+
+/// Scan config, mounted content sources, and hook sources on the 200 ms watch cadence at `now_ms`.
+pub fn HostState.poll_watch_at(mut state: HostState, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let changed = false
+    match state.config.scan(mut state.logs) {
+        .Valid { value } => {
+            let _ = state.bindings.apply_config(value, mut state.logs)
+            content_fire_config_changed(mut state, now_ms)
+            hooks_fire_config_changed(mut state)
+            changed = true
+        }
+        _ => {}
+    }
+    if content_poll_sources(mut state, now_ms) {
+        changed = true
+    }
+    if hooks_load_or_reload(mut state) {
+        changed = true
+    }
+    if changed {
+        let _ = resolve_element_runtimes(mut state, now_ms)
+        refresh_element_surfaces(mut state, now_ms)
+        state.sync_caches()
+    }
+    changed
+}
+
+/// Scan config, mounted content sources, and hook sources on the 200 ms watch cadence.
+pub fn HostState.poll_watch(mut state: HostState) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    state.poll_watch_at(host_clock_ms())
 }
 
 /// Flush pending camera view state to disk.
@@ -317,7 +437,7 @@ pub fn HostState.flush_camera(mut state: HostState, force: bool) needs { std.sys
 
 test "host state click selection, draw precedence, middle pan, and hold menu" {
     let state = HostState.new_in_memory(Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
-    let el = scene_attach(mut state.root_scene, state.root_scene.root, NodeSpec {
+    let el = state.root_scene.attach_node(state.root_scene.root, NodeSpec {
         key: .Some("el.box")
         bounds: .Some(Rect.new(-50.0, -50.0, 100.0, 100.0))
         state: .Element { state: ElementState { label: "box" } }

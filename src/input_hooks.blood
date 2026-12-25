@@ -1,0 +1,441 @@
+/// Opt-in direct input hooks pipeline (`--hooks` / `HIPPOCOMPASS_HOOKS`).
+///
+/// When `root_dir == .None`, zero hook VMs exist and no hook directory is scanned.
+/// Each valid hook unit gets its own isolated PsychoScript VM receiving only `@app/camera`
+/// and `@app/config` (never `@app/nodes`, `@app/tools`, `@app/signals`, or `@rune/ui`).
+/// Units run in ascending `(priority, id)` order on raw wheel events with the exact
+/// `docs/scripting.md` `handleInput` envelope, result rules, and 1000 ms error rate limiting.
+namespace hippocompass
+
+pub const HOOK_MANIFEST_FILE: str = "hook.json"
+pub const HOOK_SCHEMA_VERSION: u64 = 1u64
+pub const HOOK_ERROR_RATE_MS: u64 = 1000u64
+
+/// Validated `hook.json` manifest.
+@derive(Eq, Show)
+pub struct HookManifest {
+    pub id: str
+    pub priority: i64
+    pub points: Vec<str>
+}
+
+/// One mounted invisible hook VM.
+pub struct HookUnit {
+    pub dir: str
+    pub manifest: HookManifest
+    pub rt: ps.Runtime
+    pub sources: Map<str, str>
+    pub fingerprint: str
+    pub last_bad_fingerprint: Option<str> = .None
+    pub live: bool = true
+    pub dispatchable: bool = true
+    pub last_error_ms: Option<u64> = .None
+    pub suppressed_errors: u64 = 0u64
+}
+
+/// Host direct input hook pipeline.
+pub struct InputHooksPipeline {
+    pub root_dir: Option<str> = .None
+    pub units: Vec<HookUnit> = []
+    pub last_fingerprint: str = ""
+    pub sequence: u64 = 0u64
+    pub last_time_ms: u64 = 0u64
+}
+
+pub fn InputHooksPipeline.empty() -> InputHooksPipeline { InputHooksPipeline {} }
+
+priv fn parse_hook_manifest(text: str) -> Result<HookManifest, str> {
+    let root = std.json.Value.parse(text) catch {
+        e => return .Err("invalid hook.json: ${e.format()}")
+    }
+    if !root.is_object() {
+        return .Err("hook.json must be a JSON object")
+    }
+    let .Some(ver_v) = root.get_view("schema_version") else {
+        return .Err("hook.json missing schema_version")
+    }
+    let .Some(ver) = ver_v.as_u64() else {
+        return .Err("hook.json schema_version must be numeric 1")
+    }
+    if ver != HOOK_SCHEMA_VERSION {
+        return .Err("unsupported hook.json schema_version $ver")
+    }
+    let .Some(id) = json_str(root, "id") else {
+        return .Err("hook.json missing string id")
+    }
+    if id.is_empty() {
+        return .Err("hook.json id must be non-empty")
+    }
+    let .Some(prio_v) = root.get_view("priority") else {
+        return .Err("hook.json missing integer priority")
+    }
+    let .Some(priority) = prio_v.as_i64() else {
+        return .Err("hook.json priority must be an integer")
+    }
+    let .Some(pts_v) = root.get_view("points") else {
+        return .Err("hook.json missing points array")
+    }
+    if !pts_v.is_array() || pts_v.len() == 0u64 {
+        return .Err("hook.json points must be a non-empty array")
+    }
+    let points: Vec<str> = []
+    for i in 0..pts_v.len() {
+        let .Some(pv) = pts_v.at_view(i) else { return .Err("hook.json invalid point entry") }
+        let .Some(p) = pv.as_str() else { return .Err("hook.json point must be a string") }
+        if p != "wheel" {
+            return .Err("unsupported hook point '$p' (only 'wheel' is supported)")
+        }
+        if points.contains(p) {
+            return .Err("duplicate hook point '$p'")
+        }
+        points.push(move p)
+    }
+    .Ok(HookManifest { id, priority, points: move points })
+}
+
+priv fn boot_hook_unit(
+    state: HostState,
+    unit_dir: str,
+    manifest: HookManifest,
+    sources: Map<str, str>,
+    fingerprint: str,
+) -> Result<HookUnit, str> needs { std.sys.Clock } {
+    let .Some(entry_code) = find_entry_source(sources) else {
+        return .Err("missing init.js (or init.ts) in hook '$unit_dir'")
+    }
+    let bridge = Shared.new_mutex(ScriptBridge {
+        scope: .Hook { hook_id: manifest.id.clone() }
+        viewport: state.viewport
+        camera: CameraController {
+            camera: state.camera.camera
+            store: state.camera.store.clone()
+            dirty: state.camera.dirty
+            drag_active: false
+        }
+        config_json: state.config.encoded.clone()
+        scene: RootScene.empty_placeholder(state.world.id)
+        tools: ToolLayer.new()
+        signals: SignalGraph.new()
+        sources: sources.clone()
+    })
+    let rt = new_sandboxed_runtime()
+    let wrapped = script_bootstrap_source(entry_code, .Hook)
+    let out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
+        ps.rt_session_start(mut rt, wrapped)
+    }
+    if !out.ok {
+        Shared.release_mutex(move bridge)
+        return .Err(bound_diag(out.error.message))
+    }
+    let exp_out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
+        ps.rt_session_call(mut rt, "__hippo_has_export", "[\"handleInput\"]")
+    }
+    Shared.release_mutex(move bridge)
+    let dispatchable = exp_out.ok && exp_out.value_json == "true"
+    .Ok(HookUnit {
+        dir: unit_dir.clone()
+        manifest: manifest.clone()
+        rt: move rt
+        sources: sources.clone()
+        fingerprint: fingerprint.clone()
+        live: true
+        dispatchable
+    })
+}
+
+priv fn sort_hook_units(mut units: Vec<HookUnit>) {
+    let n = units.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let a = units[j - 1u64].manifest
+            let b = units[j].manifest
+            let swap_needed = if a.priority != b.priority {
+                a.priority > b.priority
+            } else {
+                a.id > b.id
+            }
+            if !swap_needed { break }
+            let moved = units.remove(j) catch { std.NotFound { .. } => break }
+            units.insert(j - 1u64, move moved) catch { std.NotFound { .. } => break }
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Load or hot-reload all hook units under `root_dir`.
+/// When `root_dir == .None`, returns immediately with zero filesystem access.
+pub fn hooks_load_or_reload(mut state: HostState) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(root) = state.hooks.root_dir.clone() else { return false }
+    let exists = std.sys.Fs.exists(root) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return false
+    }
+    let entries = std.sys.Fs.list(root) catch {
+        std.sys.IoError { .. } => {
+            state.logs.push("hippocompass: hooks root unreadable: $root")
+            return false
+        }
+    }
+    let subdirs: Vec<str> = []
+    for e in entries {
+        if (e.kind is std.sys.FileKind.Dir) && !e.name.starts_with(".") {
+            subdirs.push(e.name.clone())
+        }
+    }
+    subdirs.sort()
+
+    let fp_buf = std.bytes.Bytes.new()
+    let scanned_srcs: Vec<(str, Map<str, str>, str)> = []
+    for sub in subdirs {
+        let unit_dir = std.path.join(root, sub)
+        let (srcs, ufp) = scan_source_dir(unit_dir)
+        fp_buf.push_str(sub)
+        fp_buf.push_byte('=')
+        fp_buf.push_str(ufp)
+        fp_buf.push_str(";\n")
+        scanned_srcs.push((unit_dir, move srcs, ufp))
+    }
+    let combined_fp = match (try fp_buf.to_str()) {
+        .Ok(s) => s
+        .Err(_) => "invalid-utf8-fingerprint"
+    }
+    if combined_fp == state.hooks.last_fingerprint && !state.hooks.units.is_empty() {
+        return false
+    }
+
+    let next_units: Vec<HookUnit> = []
+    let seen_ids: Set<str> = Set.new()
+    let old_units = std.mem.take(mut state.hooks.units)
+
+    for item in move scanned_srcs {
+        let (unit_dir, srcs, ufp) = move item
+        let reused = false
+        let kept_old: Vec<HookUnit> = []
+        for old_u in move old_units {
+            if !reused && old_u.dir == unit_dir && old_u.fingerprint == ufp && old_u.live {
+                if !seen_ids.contains(old_u.manifest.id) {
+                    seen_ids.insert(old_u.manifest.id.clone())
+                    next_units.push(move old_u)
+                    reused = true
+                    continue
+                }
+            }
+            kept_old.push(move old_u)
+        }
+        old_units = move kept_old
+        if reused { continue }
+
+        let .Some(manifest_text) = srcs.get_view(HOOK_MANIFEST_FILE) else {
+            state.logs.push("hippocompass: hook missing hook.json at $unit_dir")
+            continue
+        }
+        let manifest = match parse_hook_manifest(manifest_text.to_owned()) {
+            .Ok(m) => m
+            .Err(err) => {
+                state.logs.push("hippocompass: invalid hook manifest at $unit_dir: $err")
+                continue
+            }
+        }
+        if seen_ids.contains(manifest.id) {
+            state.logs.push("hippocompass: duplicate hook id '${manifest.id}' at $unit_dir")
+            continue
+        }
+        match boot_hook_unit(state, unit_dir, manifest, srcs, ufp) {
+            .Ok(unit) => {
+                if !unit.dispatchable {
+                    state.logs.push("hippocompass-host: input hook ${unit.manifest.id} is missing handleInput export in $unit_dir")
+                }
+                seen_ids.insert(unit.manifest.id.clone())
+                next_units.push(move unit)
+            }
+            .Err(err) => {
+                state.logs.push("hippocompass-host: input hook reload failed for $unit_dir: $err")
+                let kept_after: Vec<HookUnit> = []
+                for old_u in move old_units {
+                    if old_u.dir == unit_dir && old_u.live && !seen_ids.contains(old_u.manifest.id) {
+                        seen_ids.insert(old_u.manifest.id.clone())
+                        next_units.push(move old_u)
+                    } else {
+                        kept_after.push(move old_u)
+                    }
+                }
+                old_units = move kept_after
+            }
+        }
+    }
+
+    sort_hook_units(mut next_units)
+    state.hooks.units = move next_units
+    state.hooks.last_fingerprint = combined_fp
+    true
+}
+
+priv fn log_hook_error_rate_limited(
+    mut unit: HookUnit,
+    seq: u64,
+    time_ms: u64,
+    reason: str,
+    mut logs: Vec<str>,
+) {
+    let should_log = match unit.last_error_ms {
+        .Some(prev) => time_ms >= prev && (time_ms - prev) >= HOOK_ERROR_RATE_MS
+        .None => true
+    }
+    if should_log {
+        let sup = unit.suppressed_errors
+        unit.last_error_ms = .Some(time_ms)
+        unit.suppressed_errors = 0u64
+        if sup > 0u64 {
+            logs.push("hippocompass-host: input hook ${unit.manifest.id} handleInput error on wheel event $seq: $reason; event consumed ($sup suppressed)")
+        } else {
+            logs.push("hippocompass-host: input hook ${unit.manifest.id} handleInput error on wheel event $seq: $reason; event consumed")
+        }
+    } else {
+        unit.suppressed_errors += 1u64
+    }
+}
+
+priv fn interpret_hook_result(value_json: str) -> Result<bool, str> {
+    let parsed = std.json.Value.parse(value_json) catch {
+        std.json.Bad { .. } => return .Err("invalid JSON result")
+    }
+    match parsed {
+        std.json.Value.Null => .Ok(false)
+        std.json.Value.Bool { value } => .Ok(value)
+        std.json.Value.Number { .. } => {
+            match parsed.as_f64() {
+                .Some(fv) => {
+                    if !is_finite_f32(fv.to_f32()) {
+                        .Err("non-finite numeric result")
+                    } else {
+                        .Ok(fv != 0.0)
+                    }
+                }
+                .None => .Err("invalid numeric result")
+            }
+        }
+        std.json.Value.Str { value } => .Ok(!value.is_empty())
+        std.json.Value.List { .. } => .Ok(true)
+        std.json.Value.Object { .. } => {
+            match parsed.get_view("handled") {
+                .Some(hv) => match hv.as_bool() {
+                    .Some(hb) => .Ok(hb)
+                    .None => .Err("non-boolean handled field")
+                }
+                .None => .Ok(true)
+            }
+        }
+    }
+}
+
+/// Dispatch a wheel event through active hook units in `(priority, id)` order,
+/// then fall back to `apply_wheel_default` once if no hook consumed it and `nav_active`.
+pub fn hooks_dispatch_wheel(
+    mut state: HostState,
+    event: WheelInput,
+    nav_active: bool,
+    now_ms: u64,
+) -> bool needs { std.sys.Clock } {
+    state.hooks.sequence += 1u64
+    let seq = state.hooks.sequence
+    let time_ms = if now_ms >= state.hooks.last_time_ms { now_ms } else { state.hooks.last_time_ms }
+    state.hooks.last_time_ms = time_ms
+    let any_camera_changed = false
+    let consumed = false
+
+    // Capture one immutable context snapshot before any hook runs.
+    let vt = state.view_transform()
+    let vis = vt.visible_world_rect(0.0)
+    let ex = finite_or_f32(event.x, 0.0)
+    let ey = finite_or_f32(event.y, 0.0)
+    let edx = finite_or_f32(event.dx, 0.0)
+    let edy = finite_or_f32(event.dy, 0.0)
+    let prec_s = if event.precise { "true" } else { "false" }
+    let touch_s = if event.touch { "true" } else { "false" }
+    let shift_s = if event.shift { "true" } else { "false" }
+    let alt_s = if event.alt { "true" } else { "false" }
+    let canc_s = if event.cancelled { "true" } else { "false" }
+    let env_json = "{\"schema\":1,\"point\":\"wheel\",\"sequence\":$seq,\"time_ms\":$time_ms,\"event\":{\"kind\":\"wheel\",\"x\":$ex,\"y\":$ey,\"dx\":$edx,\"dy\":$edy,\"mods\":{\"shift\":$shift_s,\"alt\":$alt_s,\"ctrl\":false,\"cmd\":false,\"logo\":false},\"touch\":$touch_s,\"precise\":$prec_s,\"notch\":false,\"page\":false,\"cancelled\":$canc_s,\"momentum\":false,\"ticks\":null,\"ticks_x\":null,\"unrouted_dy\":null,\"phase\":\"moved\"},\"context\":{\"viewport\":{\"width\":${vt.viewport_width},\"height\":${vt.viewport_height}},\"camera\":{\"centerX\":${vt.center.x},\"centerY\":${vt.center.y},\"zoom\":${vt.zoom}},\"visibleWorld\":{\"x\":${vis.x},\"y\":${vis.y},\"w\":${vis.width},\"h\":${vis.height}}}}"
+
+    let unit_count = state.hooks.units.len()
+    let idx: u64 = 0u64
+    while idx < unit_count {
+        let should_run = state.hooks.units[idx].live
+            && state.hooks.units[idx].dispatchable
+            && state.hooks.units[idx].manifest.points.contains("wheel")
+        if !should_run {
+            idx += 1u64
+            continue
+        }
+        let hook_id = state.hooks.units[idx].manifest.id.clone()
+        let hook_sources = std.mem.replace(mut state.hooks.units[idx].sources, Map.new())
+        let before_cam = state.camera.camera
+        let bridge = Shared.new_mutex(hook_bridge_take(mut state, hook_id, move hook_sources))
+        let out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
+            ps.rt_session_call(mut state.hooks.units[idx].rt, "handleInput", "[$env_json]")
+        }
+        if unwrap_bridge(move bridge) is .Some(b) {
+            state.hooks.units[idx].sources = hook_bridge_return(mut state, move b)
+        }
+        if state.camera.camera != before_cam {
+            any_camera_changed = true
+        }
+        if !out.ok {
+            log_hook_error_rate_limited(mut state.hooks.units[idx], seq, time_ms, bound_diag(out.error.message), mut state.logs)
+            consumed = true
+            break
+        }
+        match interpret_hook_result(out.value_json) {
+            .Ok(handled) => {
+                if handled {
+                    consumed = true
+                    break
+                }
+            }
+            .Err(reason) => {
+                log_hook_error_rate_limited(mut state.hooks.units[idx], seq, time_ms, reason, mut state.logs)
+                consumed = true
+                break
+            }
+        }
+        idx += 1u64
+    }
+
+    if !consumed && nav_active {
+        state.camera.begin_continuous_input()
+        let native_changed = apply_wheel_default(mut state.camera, state.viewport, event)
+        state.camera.end_continuous_input()
+        if native_changed { any_camera_changed = true }
+    }
+    if any_camera_changed { state.sync_caches() }
+    any_camera_changed
+}
+
+/// Notify all live hook units of a valid config snapshot change (zero scene/tool/signal cloning).
+pub fn hooks_fire_config_changed(mut state: HostState) needs { std.sys.Clock } {
+    let cfg_json = state.config.encoded.clone()
+    let n = state.hooks.units.len()
+    let i: u64 = 0u64
+    while i < n {
+        if !state.hooks.units[i].live {
+            i += 1u64
+            continue
+        }
+        let hook_id = state.hooks.units[i].manifest.id.clone()
+        let hook_sources = std.mem.replace(mut state.hooks.units[i].sources, Map.new())
+        let bridge = Shared.new_mutex(hook_bridge_take(mut state, hook_id, move hook_sources))
+        let out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
+            ps.rt_session_call(mut state.hooks.units[i].rt, "__hippo_fire_config", "[$cfg_json]")
+        }
+        if unwrap_bridge(move bridge) is .Some(b) {
+            state.hooks.units[i].sources = hook_bridge_return(mut state, move b)
+        }
+        if !out.ok {
+            state.logs.push("hippocompass-host: input hook '$hook_id' config-changed error: ${bound_diag(out.error.message)}")
+        }
+        i += 1u64
+    }
+}

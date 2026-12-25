@@ -7,6 +7,7 @@
 namespace hippocompass
 
 pub const VIEWPORT_KEY: str = "editor.viewport"
+pub const CONTENT_ERROR_KEY: str = "editor.content.error"
 pub const INK_KEY: str = "editor.ink"
 pub const INK_COMPLETED_KEY: str = "editor.ink.completed"
 pub const INK_ACTIVE_KEY: str = "editor.ink.active"
@@ -23,6 +24,8 @@ pub enum HostMsg {
     HoldTimer { token: u64 }
     MenuItem { index: u8 }
     MenuPadding
+    ElementAction { node_id: u64, action_id: u64 }
+    FrameTick
     PollTick
 }
 
@@ -64,9 +67,147 @@ priv fn theme_text(dark: bool) -> ui.Color {
 
 /// One flat viewport-space ink stroke primitive ready to batch into `ui.canvas.Ctx`.
 @derive(Copy)
-priv enum CanvasPrim {
+pub enum CanvasPrim {
     Line { a: ui.canvas.Pt, b: ui.canvas.Pt, style: ui.canvas.StrokeStyle }
     Quad { p0: ui.canvas.Pt, ctrl: ui.canvas.Pt, p1: ui.canvas.Pt, style: ui.canvas.StrokeStyle }
+}
+
+/// Bit-exact viewport/camera key used by projected ink and grid primitive caches.
+@derive(Copy, Eq)
+pub struct TransformKey {
+    pub vw: u32
+    pub vh: u32
+    pub cx: u32
+    pub cy: u32
+    pub zoom: u32
+}
+
+pub fn TransformKey.from_vt(vt: ViewTransform) -> TransformKey {
+    TransformKey {
+        vw: vt.viewport_width.to_bits()
+        vh: vt.viewport_height.to_bits()
+        cx: vt.center.x.to_bits()
+        cy: vt.center.y.to_bits()
+        zoom: vt.zoom.to_bits()
+    }
+}
+
+/// Projected completed/active ink primitive cache keyed by `(revision, TransformKey)`.
+/// Active drawing never rebuilds completed primitives; unrelated redraws hit both layers.
+pub struct InkPrimCache {
+    priv completed_key: Option<(u64, TransformKey)> = .None
+    pub completed_prims: Vec<CanvasPrim> = []
+    pub completed_hits: u64 = 0u64
+    pub completed_misses: u64 = 0u64
+    priv active_key: Option<(u64, TransformKey)> = .None
+    pub active_prims: Vec<CanvasPrim> = []
+    pub active_hits: u64 = 0u64
+    pub active_misses: u64 = 0u64
+    pub active_filter: ActiveStrokeFilter = ActiveStrokeFilter.new()
+}
+
+pub fn InkPrimCache.new() -> InkPrimCache { InkPrimCache {} }
+
+pub fn InkPrimCache.sync(
+    mut cache: InkPrimCache,
+    doc: DrawingDocument,
+    world_cache: InkWorldCache,
+    vt: ViewTransform,
+) {
+    if !doc.has_ink() {
+        cache.completed_prims.clear()
+        cache.active_prims.clear()
+        cache.completed_key = .None
+        cache.active_key = .None
+        cache.active_filter.reset()
+        return
+    }
+    let tk = TransformKey.from_vt(vt)
+    let ckey = (doc.completed_revision, tk)
+    if cache.completed_key == .Some(ckey) {
+        cache.completed_hits += 1u64
+    } else {
+        cache.completed_prims.clear()
+        let vis = vt.visible_world_rect(0.0)
+        for i in 0..world_cache.entries.len() {
+            let entry = world_cache.entries[i]
+            let .Some(b) = entry.bounds else { continue }
+            if !b.intersects(vis) { continue }
+            if entry.centerline is .Some(cl) {
+                append_centerline_prims(cl, entry.style, vt, mut cache.completed_prims)
+            }
+        }
+        cache.completed_key = .Some(ckey)
+        cache.completed_misses += 1u64
+    }
+
+    let akey = (doc.revision, tk)
+    if cache.active_key == .Some(akey) {
+        cache.active_hits += 1u64
+    } else {
+        cache.active_prims.clear()
+        match doc.active {
+            .Some(active_stroke) => {
+                if cache.active_filter.centerline(active_stroke) is .Some(cl) {
+                    append_centerline_prims(cl, active_stroke.style, vt, mut cache.active_prims)
+                }
+            }
+            .None => {
+                cache.active_filter.reset()
+            }
+        }
+        cache.active_key = .Some(akey)
+        cache.active_misses += 1u64
+    }
+}
+
+/// Projected adaptive grid primitive cache keyed by `(TransformKey, minor, major)`.
+pub struct GridPrimCache {
+    priv key: Option<(TransformKey, ui.Color, ui.Color)> = .None
+    pub prims: Vec<CanvasPrim> = []
+    pub hits: u64 = 0u64
+    pub misses: u64 = 0u64
+}
+
+pub fn GridPrimCache.new() -> GridPrimCache { GridPrimCache {} }
+
+pub fn GridPrimCache.sync(
+    mut cache: GridPrimCache,
+    geom: GridGeometry,
+    vt: ViewTransform,
+    minor: ui.Color,
+    major: ui.Color,
+) {
+    let key = (TransformKey.from_vt(vt), minor, major)
+    if cache.key == .Some(key) {
+        cache.hits += 1u64
+        return
+    }
+    cache.prims.clear()
+    let needed = geom.line_count()
+    if cache.prims.len() < needed {
+        cache.prims.reserve(needed)
+    }
+    for line in geom.vertical {
+        let ink = if line.major { major } else { minor }
+        let st = ui.canvas.StrokeStyle { width: geom.line_width, ink }
+        cache.prims.push(.Line {
+            a: ui.canvas.Pt.new(line.screen, 0.0)
+            b: ui.canvas.Pt.new(line.screen, vt.viewport_height)
+            style: st
+        })
+    }
+    for line in geom.horizontal {
+        let ink = if line.major { major } else { minor }
+        let st = ui.canvas.StrokeStyle { width: geom.line_width, ink }
+        cache.prims.push(.Line {
+            a: ui.canvas.Pt.new(0.0, line.screen)
+            b: ui.canvas.Pt.new(vt.viewport_width, line.screen)
+            style: st
+        })
+    }
+    cache.key = .Some(key)
+    cache.misses += 1u64
 }
 
 priv fn append_centerline_prims(
@@ -186,19 +327,103 @@ priv fn draw_grid_node(
 ) {
     let minor = grid_state.minor_color ?? theme_grid_minor(s.system_dark)
     let major = grid_state.major_color ?? theme_grid_major(s.system_dark)
+    let tk = TransformKey.from_vt(vt)
+    if s.grid_prim_cache.key == .Some((tk, minor, major)) && !s.grid_prim_cache.prims.is_empty() {
+        v.stack(key, ui.Box.fill()) { mut v =>
+            emit_chunked_canvas(mut v, "chunk", size, s.grid_prim_cache.prims)
+        }
+        return
+    }
     match s.grid_cache.geometry_view() {
         .Some(g) => draw_grid_geom(mut v, key, g, minor, major, vt, size)
         .None => draw_grid_geom(mut v, key, grid_geometry(vt), minor, major, vt, size)
     }
 }
 
+priv fn draw_surface_node(
+    mut v: ui.View<HostMsg>,
+    node_id: u64,
+    surf: UiSurfaceNode,
+    lt: LayerTransform,
+    idx: u64,
+) {
+    let key = if !surf.key.is_empty() { surf.key.clone() } else { "s$idx" }
+    match surf.kind {
+        .Text => {
+            let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { Vec2.zero() }
+            let col = surf.text_color ?? ui.Color.srgb(240u8, 244u8, 248u8, 1.0)
+            let st = v.style(ui.Style { color: .Some(col) })
+            let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
+            v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+                v.label_styled(surf.text, st)
+            }
+        }
+        .Box => {
+            let has_visual = surf.fill is .Some(_) || surf.border is .Some(_) || surf.role_button
+            if has_visual && surf.w > 0.0 && surf.h > 0.0 {
+                let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { Vec2.zero() }
+                let w = surf.w * lt.scale
+                let h = surf.h * lt.scale
+                let st = v.style(ui.Style {
+                    bg: surf.fill
+                    border: surf.border
+                    border_w: surf.border_w * lt.scale
+                    radius: surf.radius * lt.scale
+                })
+                let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
+                let text_lbl: Option<str> = .None
+                for ch in surf.children {
+                    if ch.kind is .Text && !ch.text.is_empty() {
+                        text_lbl = .Some(ch.text.clone())
+                        break
+                    }
+                }
+                v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+                    if surf.role_button {
+                        if surf.action_id is .Some(aid) {
+                            v.button_box(
+                                "btn",
+                                text_lbl ?? surf.label,
+                                .Fixed(w),
+                                .Fixed(h),
+                                st,
+                                .ElementAction { node_id, action_id: aid },
+                            )
+                        } else {
+                            v.rect("box", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
+                        }
+                    } else {
+                        v.rect("box", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
+                    }
+                }
+            } else {
+                v.stack(key, ui.Box.fill()) { mut v =>
+                    for i in 0..surf.children.len() {
+                        draw_surface_node(mut v, node_id, surf.children[i], lt, i)
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn draw_element_node(
     mut v: ui.View<HostMsg>,
+    node_id: NodeId,
     key: str,
     fill: Option<ui.Color>,
     bounds: Option<Rect>,
     lt: LayerTransform,
+    s: HostState,
 ) {
+    if s.content is .Some(c) {
+        if c.surfaces.get_view(node_id.raw) is .Some(surf) {
+            v.stack(key, ui.Box.fill()) { mut v =>
+                draw_surface_node(mut v, node_id.raw, surf, lt, 0u64)
+            }
+            return
+        }
+    }
     let .Some(b) = bounds else { return }
     if !b.is_valid() || b.width <= 0.0 || b.height <= 0.0 { return }
     let tl = lt.apply(Vec2.new(b.x, b.y))
@@ -212,33 +437,17 @@ priv fn draw_element_node(
     }
 }
 
-priv fn draw_ink_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransform, size: ui.Size) {
+priv fn draw_ink_overlay(mut v: ui.View<HostMsg>, s: HostState, _vt: ViewTransform, size: ui.Size) {
     if !s.drawing.has_ink() { return }
-    let vis = vt.visible_world_rect(0.0)
-    let completed_prims: Vec<CanvasPrim> = []
-    for i in 0..s.ink_cache.entries.len() {
-        let entry = s.ink_cache.entries[i]
-        let .Some(b) = entry.bounds else { continue }
-        if !b.intersects(vis) { continue }
-        if entry.centerline is .Some(cl) {
-            append_centerline_prims(cl, entry.style, vt, mut completed_prims)
-        }
-    }
-    let active_prims: Vec<CanvasPrim> = []
-    if s.drawing.active is .Some(active_stroke) {
-        if smoothed_centerline(active_stroke.points, active_stroke.style.width) is .Some(cl) {
-            append_centerline_prims(cl, active_stroke.style, vt, mut active_prims)
-        }
-    }
     v.stack(INK_KEY, ui.Box.fill()) { mut v =>
-        if !completed_prims.is_empty() {
+        if !s.ink_prim_cache.completed_prims.is_empty() {
             v.stack(INK_COMPLETED_KEY, ui.Box.fill()) { mut v =>
-                emit_chunked_canvas(mut v, "chunk", size, completed_prims)
+                emit_chunked_canvas(mut v, "chunk", size, s.ink_prim_cache.completed_prims)
             }
         }
-        if !active_prims.is_empty() {
+        if !s.ink_prim_cache.active_prims.is_empty() {
             v.stack(INK_ACTIVE_KEY, ui.Box.fill()) { mut v =>
-                emit_chunked_canvas(mut v, "chunk", size, active_prims)
+                emit_chunked_canvas(mut v, "chunk", size, s.ink_prim_cache.active_prims)
             }
         }
     }
@@ -328,6 +537,27 @@ priv fn draw_host_menu(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransform)
     }
 }
 
+priv fn draw_content_error_card(mut v: ui.View<HostMsg>, msg: str, dark: bool) {
+    let bg = if dark { ui.Color.srgb(52u8, 24u8, 26u8, 0.94) } else { ui.Color.srgb(254u8, 242u8, 242u8, 0.96) }
+    let border = if dark { ui.Color.srgb(220u8, 80u8, 80u8, 1.0) } else { ui.Color.srgb(185u8, 28u8, 28u8, 1.0) }
+    let card_st = v.style(ui.Style {
+        bg: .Some(bg)
+        border: .Some(border)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(16.0)
+        overlay: true
+        blocks_input: true
+    })
+    let pos = ui.Insets { left: 24.0, top: 24.0, right: 24.0, bottom: 0.0, specified: true }
+    v.stack(CONTENT_ERROR_KEY, ui.Box { w: .Fill, h: .Fill, pad: pos }) { mut v =>
+        v.col("card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+            v.label("Content error")
+            v.label(msg)
+        }
+    }
+}
+
 /// Top-level `pkg/ui` view builder for Hippocompass.
 pub fn host_draw(s: HostState, mut v: ui.View<HostMsg>) {
     let vt = s.view_transform()
@@ -335,7 +565,16 @@ pub fn host_draw(s: HostState, mut v: ui.View<HostMsg>) {
     let size = ui.Size { w: vt.viewport_width, h: vt.viewport_height }
 
     v.stack(VIEWPORT_KEY, ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-        let rnodes = s.root_scene.render_nodes()
+        let rnodes_fresh: Vec<RenderNode> = if s.render_plan_cache.cached_revision == .Some(s.root_scene.revision) {
+            []
+        } else {
+            s.root_scene.render_nodes()
+        }
+        let rnodes: [RenderNode] = if s.render_plan_cache.cached_revision == .Some(s.root_scene.revision) {
+            s.render_plan_cache.nodes.view_of()
+        } else {
+            rnodes_fresh.view_of()
+        }
         for rn in rnodes {
             match rn.kind {
                 .Background { state } => {
@@ -346,8 +585,15 @@ pub fn host_draw(s: HostState, mut v: ui.View<HostMsg>) {
                 .Grid { state } => {
                     draw_grid_node(mut v, rn.key, state, s, vt, size)
                 }
+                .Content { live, error } => {
+                    if !live {
+                        if error is .Some(msg) {
+                            draw_content_error_card(mut v, msg, s.system_dark)
+                        }
+                    }
+                }
                 .Element { fill, bounds, .. } => {
-                    draw_element_node(mut v, rn.key, fill, bounds, lt)
+                    draw_element_node(mut v, rn.id, rn.key, fill, bounds, lt, s)
                 }
             }
         }
@@ -414,6 +660,8 @@ pub fn host_on(mut s: HostState, move msg: HostMsg, mut cmds: ui.Cmds<HostMsg>) 
             let _ = s.handle_menu_item(index)
         }
         .MenuPadding => {}
+        .ElementAction { .. } => {}
+        .FrameTick => {}
         .PollTick => {}
     }
 }
@@ -454,7 +702,7 @@ test "headless ui empty workspace invariant, wheel zoom, drag ink, selection, an
     assert sc.slab.shown.find(vp_id.child(INK_KEY).child(INK_COMPLETED_KEY)) is .Some(_)
 
     // Attach an Element and click it -> selection outline mounts.
-    let el = scene_attach(mut state.root_scene, state.root_scene.root, NodeSpec {
+    let el = state.root_scene.attach_node(state.root_scene.root, NodeSpec {
         key: .Some("el.card")
         bounds: .Some(Rect.new(-40.0, -40.0, 80.0, 80.0))
         state: .Element { state: ElementState { label: "card" } }

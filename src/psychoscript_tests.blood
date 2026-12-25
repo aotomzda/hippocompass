@@ -1,0 +1,481 @@
+/// Integration tests for embedded pure-Blood PsychoScript content, reload generation
+/// transactions, `@app/*` capabilities, `@app/signals`, `@app/tools`, host-managed
+/// scripted-Element node VMs (pause/culling/virtual-clock timers/uniform wake),
+/// real `scripts/proof/{init,card}.js`, and direct input hooks.
+namespace hippocompass
+
+test "psychoscript pure eval, typescript stripping, and max_steps limit" {
+    provide { std.sys.Clock.Fixed } {
+        let rt = new_sandboxed_runtime()
+        let out = provide { ps.NoHost, ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
+            ps.rt_eval(mut rt, "const x: number = 21; x * 2")
+        }
+        assert out.ok
+        assert out.value_json == "42"
+
+        let lim = default_vm_limits()
+        lim.max_steps = 500u64
+        let _ = ps.rt_set_limits(mut rt, lim)
+        let loop_out = provide { ps.NoHost, ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
+            ps.rt_eval(mut rt, "while (true) {}")
+        }
+        assert !loop_out.ok
+    }
+}
+
+test "mounted content uses exact @app/camera, @app/config, @app/nodes, @app/tools contracts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("tool")?
+        std.sys.write_text("config.json", "{\"label\":\"Alpha\"}")?
+        std.sys.write_text("tool/init.js", """
+const camera = require("@app/camera");
+const config = require("@app/config");
+const nodes = require("@app/nodes");
+const tools = require("@app/tools");
+
+let count = 0;
+let elemId = null;
+let bgCtrlId = null;
+let eventsSeen = 0;
+
+nodes.events.Connect((ev) => {
+  if (ev && ev.phase) eventsSeen += 1;
+});
+
+config.changed.Connect((next) => {
+  if (elemId !== null) {
+    nodes.setElement(elemId, { props: { label: next.label, count } });
+  }
+});
+
+function enter() {
+  const cfg = config.get();
+  const scene = nodes.list();
+  const bg = scene.nodes.find((n) => n.kind === "background");
+  bgCtrlId = nodes.attachController(bg.id, "bg-ctrl");
+  nodes.command(bgCtrlId, "setColor", [0.1, 0.2, 0.3, 1.0]);
+  elemId = nodes.attachElement(nodes.root().id, "renderCard", { label: cfg.label, count }, {
+    bounds: { x: -40, y: -40, width: 80, height: 80 },
+    groups: ["cards"],
+  });
+  camera.focusPoint(10, 20, 2.0);
+  tools.register("my-zoom", "onTool");
+}
+
+function onTool(ev) {
+  if (ev.kind === "wheel" && ev.mods && ev.mods.shift) {
+    camera.panBy(5, 0);
+    return { handled: true };
+  }
+  return false;
+}
+
+function saveHotState() {
+  return { count: count + 7 };
+}
+
+function loadHotState(saved) {
+  if (saved && typeof saved.count === "number") count = saved.count;
+}
+
+function info() {
+  return {
+    cam: camera.get(),
+    session: tools.session(),
+    eventsSeen,
+    sceneRev: nodes.list().revision,
+  };
+}
+
+module.exports = { enter, onTool, saveHotState, loadHotState, info };
+""")?
+
+        let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("tool"), hooks: .None }
+        let state = HostState.load(move paths, Viewport.new(960.0, 640.0))
+        assert state.content is .Some(_)
+        assert state.hooks.units.is_empty()
+        std.test.assert_msg(state.camera.camera.center == Vec2.new(10.0, 20.0), "cam=${state.camera.camera.center.x},${state.camera.camera.center.y} logs=${std.text.join(state.logs, " | ")}")
+        assert state.camera.camera.zoom == 2.0
+
+        // Exact camera.get() and tools.session() shapes.
+        let info_json = content_query_json(mut state, "info", "[]", 0u64) ?? ""
+        assert info_json.contains("\"centerX\":10")
+        assert info_json.contains("\"viewportWidth\":960")
+        assert info_json.contains("\"visibleWorld\"")
+        assert info_json.contains("\"my-zoom\"")
+
+        // Scripted tool consumes shift+wheel before native zoom.
+        assert state.handle_wheel_full(WheelInput { x: 480.0, y: 320.0, dy: 120.0, shift: true }, 0u64)
+        assert state.camera.camera.zoom == 2.0
+        assert abs_f32(state.camera.camera.center.x - 7.5) < 0.01
+
+        // Script-attached Element is selectable at world (0, 0).
+        assert state.select_at(Vec2.new(0.0, 0.0))
+        let .Some(sel) = state.tools.session.selected_node else { assert false; return }
+        assert state.root_scene.node_kind(sel) == .Some(.Element)
+
+        // Live config update fires config.changed.Connect without reloading script.
+        std.sys.write_text("config.json", "{\"label\":\"Beta\"}")?
+        assert state.poll_watch_at(200u64)
+        let snap_after = state.root_scene.node_snapshot_json(sel) ?? ""
+        assert snap_after.contains("\"Beta\"")
+
+        // Draw a session-only stroke -> must survive content reload and unmount.
+        let style = StrokeStyle.theme_default(true)
+        assert state.drawing.begin(Vec2.new(0.0, 0.0), style)
+        assert state.drawing.extend(Vec2.new(30.0, 40.0))
+        assert state.drawing.finish() == .Some(1u64)
+
+        // Hot reload with new script preserves hot state and removes old-generation Element + tool.
+        std.sys.write_text("tool/init.js", """
+const nodes = require("@app/nodes");
+let count = 0;
+function loadHotState(saved) {
+  if (saved && typeof saved.count === "number") count = saved.count;
+}
+function enter() {
+  nodes.attachElement(nodes.root().id, "renderCard", { count }, {
+    bounds: { x: 100, y: 100, width: 50, height: 50 },
+    groups: ["cards"],
+  });
+}
+module.exports = { enter, loadHotState };
+""")?
+        assert state.poll_watch_at(400u64)
+        assert !state.root_scene.contains(sel)
+        assert state.tools.session.selected_node is .None
+        assert state.tools.scripted.is_empty()
+        assert state.drawing.strokes.len() == 1u64
+
+        let cid = match state.content {
+            .Some(c) => c.content_id
+            .None => { assert false; return }
+        }
+        let grouped = state.root_scene.nodes_in_group_scoped(cid, .None, "cards", .None)
+        assert grouped.len() == 1u64
+        let snap = state.root_scene.node_snapshot_json(grouped[0u64]) ?? ""
+        assert snap.contains("\"count\":7")
+
+        // Unmount leaves drawing intact and removes Content + Element nodes.
+        unmount_content(mut state)
+        assert state.content is .None
+        assert !state.root_scene.contains(cid)
+        assert state.drawing.strokes.len() == 1u64
+    }
+}
+
+test "reload generation rollback preserves last-good VM and initial failure shows error card" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("broken")?
+        std.sys.write_text("broken/init.js", "function bad( {")?
+        let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("broken"), hooks: .None }
+        let state = HostState.load(move paths, Viewport.new(960.0, 640.0))
+        match state.content {
+            .Some(c) => {
+                assert !c.live
+                assert c.last_error is .Some(_)
+            }
+            .None => assert false
+        }
+
+        // Headless view emits error card when initial content failed.
+        let sc = ui.Scene.open<HostMsg>(256, 960.0, 640.0)
+        let sh = ui.FakeShell {}
+        sc.prefer(.Instant)
+        let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+        assert sc.slab.shown.find(ui.Id.root().child(VIEWPORT_KEY).child(CONTENT_ERROR_KEY)) is .Some(_)
+
+        // Fix source -> recovers live.
+        std.sys.write_text("broken/init.js", """
+const nodes = require("@app/nodes");
+function enter() {
+  nodes.attachElement(nodes.root().id, "okCard", { v: 1 }, {
+    bounds: { x: 0, y: 0, width: 40, height: 40 },
+  });
+}
+module.exports = { enter };
+""")?
+        assert state.poll_watch_at(200u64)
+        match state.content {
+            .Some(c) => {
+                std.test.assert_msg(c.live, "not live; err=${c.last_error ?? "none"} logs=${std.text.join(state.logs, " | ")}")
+                assert c.last_error is .None
+            }
+            .None => assert false
+        }
+        let gen1 = match state.content { .Some(c) => c.generation, .None => 0u64 }
+
+        // Broken reload mutating camera before throwing rolls back completely.
+        std.sys.write_text("broken/init.js", """
+const camera = require("@app/camera");
+camera.focusPoint(999, 999, 4.0);
+throw new Error("boom");
+""")?
+        let _ = state.poll_watch_at(400u64)
+        assert state.camera.camera.center == Vec2.zero()
+        assert state.camera.camera.zoom == 1.0
+        match state.content {
+            .Some(c) => {
+                std.test.assert_msg(c.live, "not live; err=${c.last_error ?? "none"} logs=${std.text.join(state.logs, " | ")}")
+                assert c.generation == gen1
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "host-managed @app/signals returns connection id, disconnects by id, and drains FIFO" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("sigtool")?
+        std.sys.write_text("sigtool/init.js", """
+const nodes = require("@app/nodes");
+const signals = require("@app/signals");
+const camera = require("@app/camera");
+
+let a = null;
+let b = null;
+let connId = null;
+
+function enter() {
+  a = nodes.attachElement(nodes.root().id, "a", {});
+  b = nodes.attachElement(nodes.root().id, "b", {});
+  signals.declareSignal(a, "ping");
+  connId = signals.connect(a, "ping", b, "onPing");
+  signals.emit(a, "ping", { dx: 25 });
+}
+
+function onPing(payload) {
+  camera.focusPoint(payload.dx, 0, 1.0);
+}
+
+function stats() {
+  return {
+    connId,
+    ports: signals.ports(a),
+    conns: signals.connections(),
+    disconnected: signals.disconnect(connId),
+    afterConns: signals.connections().length,
+  };
+}
+
+module.exports = { enter, onPing, stats };
+""")?
+        let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("sigtool"), hooks: .None }
+        let state = HostState.load(move paths, Viewport.new(960.0, 640.0))
+        std.test.assert_msg(state.camera.camera.center == Vec2.new(25.0, 0.0), "sig cam=${state.camera.camera.center.x},${state.camera.camera.center.y} logs=${std.text.join(state.logs, " | ")}")
+        let st_json = content_query_json(mut state, "stats", "[]", 0u64) ?? ""
+        assert st_json.contains("\"connId\":1")
+        assert st_json.contains("\"ping\"")
+        assert st_json.contains("\"disconnected\":true")
+        assert st_json.contains("\"afterConns\":0")
+        unmount_content(mut state)
+        assert state.content is .None
+    }
+}
+
+test "real scripts/proof init.js + card.js mounts isolated node VMs, timers, pause, sync, stop, and hot reload" {
+    let (init_src, card_src) = provide { std.sys.Host } {
+        (
+            std.sys.Fs.read_text("scripts/proof/init.js")?,
+            std.sys.Fs.read_text("scripts/proof/card.js")?,
+        )
+    }
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("proof")?
+        std.sys.write_text("proof/init.js", init_src)?
+        std.sys.write_text("proof/card.js", card_src)?
+        std.sys.write_text("config.json", "{\"proof\":{\"label\":\"LiveProof\",\"accent\":\"#4ade80\",\"spinSeconds\":4}}")?
+
+        let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("proof"), hooks: .None }
+        let state = HostState.load(move paths, Viewport.new(960.0, 640.0))
+        let cid = match state.content {
+            .Some(c) => {
+                std.test.assert_msg(c.live, "not live; err=${c.last_error ?? "none"} logs=${std.text.join(state.logs, " | ")}")
+                assert c.node_vms.len() == 2u64
+                c.content_id
+            }
+            .None => { assert false; return }
+        }
+
+        // Both card roots exist with 7 plain child Elements each.
+        let orig_ids = state.root_scene.nodes_in_group_scoped(cid, .None, "proof-original", .None)
+        let copy_ids = state.root_scene.nodes_in_group_scoped(cid, .None, "proof-copy", .None)
+        assert orig_ids.len() == 8u64
+        assert copy_ids.len() == 8u64
+        let orig_root = orig_ids[0u64]
+        let copy_root = copy_ids[0u64]
+
+        // Advance virtual clock by 250 ms -> both stopwatches tick to 200 ms.
+        let _ = state.poll_frame(250u64)
+        let _ = state.poll_frame(350u64)
+        let orig_snap1 = state.root_scene.list_scene_snapshot_json(.Some(orig_root), .Some(cid), .None)
+        let copy_snap1 = state.root_scene.list_scene_snapshot_json(.Some(copy_root), .Some(cid), .None)
+        assert orig_snap1.contains("LiveProof")
+        assert orig_snap1.contains("\"elapsedMs\":200")
+        assert copy_snap1.contains("\"elapsedMs\":200")
+
+        // Pan camera far away -> both full-pause cards are render-culled & logic-paused.
+        assert state.camera.focus_point(Vec2.new(5000.0, 5000.0), .Some(1.0))
+        let _ = state.poll_frame(400u64)
+        let orig_rt = state.root_scene.element_state_copy(orig_root) ?? ElementState {}
+        assert orig_rt.runtime.render_culled
+        assert orig_rt.runtime.logic_paused
+
+        // Advance clock by 500 ms while paused -> frozen (no catch-up).
+        let _ = state.poll_frame(900u64)
+        let orig_snap_paused = state.root_scene.list_scene_snapshot_json(.Some(orig_root), .Some(cid), .None)
+        assert orig_snap_paused.contains("\"elapsedMs\":200")
+
+        // Return camera to origin -> cards wake with zero catch-up burst.
+        assert state.camera.focus_point(Vec2.zero(), .Some(1.0))
+        let _ = state.poll_frame(950u64)
+        let orig_snap_back = state.root_scene.list_scene_snapshot_json(.Some(orig_root), .Some(cid), .None)
+        assert orig_snap_back.contains("\"elapsedMs\":200")
+
+        // Config change updates label without reloading content.
+        std.sys.write_text("config.json", "{\"proof\":{\"label\":\"Renamed\",\"accent\":\"#60a5fa\",\"spinSeconds\":2}}")?
+        assert state.poll_watch_at(1150u64)
+        let orig_snap_cfg = state.root_scene.list_scene_snapshot_json(.Some(orig_root), .Some(cid), .None)
+        assert orig_snap_cfg.contains("Renamed")
+
+        // Interactive Press button updates only original card (isolated node VMs).
+        let find_btn: fn(HostState, NodeId, str) -> Option<(NodeId, u64)> = { st, root, btn_key =>
+            let found: Option<(NodeId, u64)> = .None
+            if st.content is .Some(c) {
+                let ids = scene_element_ids_preorder(st.root_scene, c.content_id)
+                for eid in ids {
+                    if !st.root_scene.is_descendant_or_self(root, eid) { continue }
+                    if st.content is .Some(cc) {
+                        if cc.surfaces.get_view(eid.raw) is .Some(surf) {
+                            if surf.key == btn_key && surf.action_id is .Some(aid) {
+                                found = .Some((eid, aid))
+                                break
+                            }
+                            for ch in surf.children {
+                                if ch.key == btn_key && ch.action_id is .Some(aid) {
+                                    found = .Some((eid, aid))
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if found is .Some(_) { break }
+                }
+            }
+            found
+        }
+        let .Some((press_el, press_aid)) = find_btn(state, orig_root, "proof.press") else {
+            std.test.fail_msg("missing proof.press button action")
+            return
+        }
+        assert invoke_element_action(mut state, press_el, press_aid, 1200u64)
+        let orig_pressed = state.root_scene.list_scene_snapshot_json(.Some(orig_root), .Some(cid), .None)
+        let copy_pressed = state.root_scene.list_scene_snapshot_json(.Some(copy_root), .Some(cid), .None)
+        assert orig_pressed.contains("\"presses\":1")
+        assert copy_pressed.contains("\"presses\":0")
+
+        // Enable BG logic (render pause mode) on copy card -> keeps ticking off-screen while render-culled.
+        let .Some((tog_el, tog_aid)) = find_btn(state, copy_root, "proof.copy.toggle") else {
+            std.test.fail_msg("missing proof.copy.toggle button action")
+            return
+        }
+        assert invoke_element_action(mut state, tog_el, tog_aid, 1250u64)
+        assert state.camera.focus_point(Vec2.new(5000.0, 5000.0), .Some(1.0))
+        let _ = state.poll_frame(1300u64)
+        let _ = state.poll_frame(1550u64)
+        let orig_off = state.root_scene.element_state_copy(orig_root) ?? ElementState {}
+        let copy_off = state.root_scene.element_state_copy(copy_root) ?? ElementState {}
+        assert orig_off.runtime.logic_paused
+        assert copy_off.runtime.render_culled
+        assert !copy_off.runtime.logic_paused
+        let orig_t_off = state.root_scene.list_scene_snapshot_json(.Some(orig_root), .Some(cid), .None)
+        let copy_t_off = state.root_scene.list_scene_snapshot_json(.Some(copy_root), .Some(cid), .None)
+        assert orig_t_off.contains("\"elapsedMs\":200")
+        assert !copy_t_off.contains("\"elapsedMs\":200")
+
+        // Return to origin and press Sync -> cross-card @app/signals "time-sync" aligns elapsedMs.
+        assert state.camera.focus_point(Vec2.zero(), .Some(1.0))
+        let _ = state.poll_frame(1600u64)
+        let .Some((sync_el, sync_aid)) = find_btn(state, copy_root, "proof.copy.sync") else {
+            std.test.fail_msg("missing proof.copy.sync button action")
+            return
+        }
+        assert invoke_element_action(mut state, sync_el, sync_aid, 1650u64)
+        let orig_synced = state.root_scene.list_scene_snapshot_json(.Some(orig_root), .Some(cid), .None)
+        assert !orig_synced.contains("\"elapsedMs\":200")
+
+        // Stop button emits "time-stop" stopping both cards' timers.
+        let .Some((stop_el, stop_aid)) = find_btn(state, orig_root, "proof.stop") else {
+            std.test.fail_msg("missing proof.stop button action")
+            return
+        }
+        assert invoke_element_action(mut state, stop_el, stop_aid, 1700u64)
+        let orig_stopped = state.root_scene.list_scene_snapshot_json(.Some(orig_root), .Some(cid), .None)
+        let copy_stopped = state.root_scene.list_scene_snapshot_json(.Some(copy_root), .Some(cid), .None)
+        assert orig_stopped.contains("\"stopped\":true")
+        assert copy_stopped.contains("\"stopped\":true")
+
+        // Unmount disposes both card node VMs cleanly and logs proof:exit once.
+        unmount_content(mut state)
+        assert state.content is .None
+        std.test.assert_msg(state.logs.contains("proof:exit"), "logs=${std.text.join(state.logs, " | ")}")
+    }
+}
+
+test "direct input hooks ordering, exact envelope, consumption, error rate limiting, and sandboxing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("hooks/h_pass")?
+        std.sys.Fs.make_dir_all("hooks/h_consume")?
+        std.sys.write_text("hooks/h_pass/hook.json", "{\"schema_version\":1,\"id\":\"passer\",\"priority\":1,\"points\":[\"wheel\"]}")?
+        std.sys.write_text("hooks/h_pass/init.js", """
+const camera = require("@app/camera");
+module.exports = {
+  handleInput(env) {
+    if (env.schema === 1 && env.point === "wheel" && env.context && env.context.visibleWorld && typeof env.context.visibleWorld.w === "number") {
+      camera.panBy(10, 0);
+    }
+    return false;
+  },
+};
+""")?
+        std.sys.write_text("hooks/h_consume/hook.json", "{\"schema_version\":1,\"id\":\"consumer\",\"priority\":2,\"points\":[\"wheel\"]}")?
+        std.sys.write_text("hooks/h_consume/init.js", """
+module.exports = {
+  handleInput(env) {
+    return { handled: true };
+  },
+};
+""")?
+        let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .None, hooks: .Some("hooks") }
+        let state = HostState.load(move paths, Viewport.new(960.0, 640.0))
+        assert state.hooks.units.len() == 2u64
+        assert state.hooks.units[0u64].manifest.id == "passer"
+        assert state.hooks.units[1u64].manifest.id == "consumer"
+
+        // passer verifies exact envelope, pans -10 in world x, and returns false; consumer consumes.
+        assert state.handle_wheel_full(WheelInput { x: 480.0, y: 320.0, dy: 120.0 }, 100u64)
+        assert state.camera.camera.center == Vec2.new(-10.0, 0.0)
+        assert state.camera.camera.zoom == 1.0
+
+        // Hook attempting to require @app/nodes fails boot and retains last-good unit.
+        std.sys.write_text("hooks/h_consume/init.js", """
+const nodes = require("@app/nodes");
+module.exports = { handleInput() { return false; } };
+""")?
+        let _ = state.poll_watch_at(300u64)
+        assert state.hooks.units[1u64].live
+
+        // Throwing hook consumes event without native zoom and rate-limits error logs to 1000 ms.
+        std.sys.write_text("hooks/h_consume/init.js", """
+module.exports = { handleInput() { throw new Error("hook boom"); } };
+""")?
+        let _ = state.poll_watch_at(500u64)
+        let before_zoom = state.camera.camera.zoom
+        let logs_before = state.logs.len()
+        let _ = state.handle_wheel_full(WheelInput { x: 480.0, y: 320.0, dy: 120.0 }, 1000u64)
+        let _ = state.handle_wheel_full(WheelInput { x: 480.0, y: 320.0, dy: 120.0 }, 1200u64)
+        assert state.camera.camera.zoom == before_zoom
+        assert state.logs.len() == logs_before + 1u64
+    }
+}

@@ -15,9 +15,52 @@ pub fn main() -> u8 {
                 let is_wheel = msg is .Wheel { .. }
                 let is_up = msg is .PointerUp { .. } || msg is .PointerCancel
                 let is_tick = msg is .PollTick
-                host_on(mut s, move msg, mut cmds)
+                let is_frame = msg is .FrameTick
+                let is_el_action = msg is .ElementAction { .. }
+                let now_ms = host_clock_ms()
+                if !s.poll_armed {
+                    s.poll_armed = true
+                    cmds.after(std.time.millis(WATCH_INTERVAL_MS.to_i64()), .PollTick)
+                }
+                if !s.frame_armed {
+                    if next_timer_wake_ms(s, now_ms) is .Some(wait_ms) {
+                        let clamped = if wait_ms < 16u64 { 16u64 } else if wait_ms > 200u64 { 200u64 } else { wait_ms }
+                        s.frame_armed = true
+                        cmds.after(std.time.millis(clamped.to_i64()), .FrameTick)
+                    }
+                }
+                if is_wheel {
+                    match msg {
+                        .Wheel { x, y, dx, dy, precise, shift, alt, vw, vh } => {
+                            if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
+                            let _ = s.handle_wheel_full(WheelInput { x, y, dx, dy, precise, shift, alt }, now_ms)
+                        }
+                        _ => {}
+                    }
+                } else if is_el_action {
+                    match msg {
+                        .ElementAction { node_id, action_id } => {
+                            let _ = invoke_element_action(mut s, NodeId.new(node_id), action_id, now_ms)
+                        }
+                        _ => {}
+                    }
+                } else {
+                    host_on(mut s, move msg, mut cmds)
+                }
+                if is_frame {
+                    let _ = s.poll_frame(now_ms)
+                    match next_timer_wake_ms(s, now_ms) {
+                        .Some(wait_ms) => {
+                            let clamped = if wait_ms < 16u64 { 16u64 } else if wait_ms > 200u64 { 200u64 } else { wait_ms }
+                            cmds.after(std.time.millis(clamped.to_i64()), .FrameTick)
+                        }
+                        .None => {
+                            s.frame_armed = false
+                        }
+                    }
+                }
                 if is_tick {
-                    let _ = s.poll_config()
+                    let _ = s.poll_watch_at(now_ms)
                     cmds.after(std.time.millis(WATCH_INTERVAL_MS.to_i64()), .PollTick)
                 }
                 if is_wheel || is_up {
