@@ -14,7 +14,8 @@ use hippocompass_host::drawing::{
 use hippocompass_host::paths::Paths;
 use hippocompass_host::scene::NodeId;
 use hippocompass_host::view::{
-    BACKGROUND_KEY, GRID_KEY, INK_KEY, MENU_KEY, SELECTION_KEY, VIEWPORT_KEY, ink_shape,
+    BACKGROUND_KEY, GRID_KEY, INK_ACTIVE_KEY, INK_COMPLETED_KEY, INK_KEY, MENU_KEY, SELECTION_KEY,
+    VIEWPORT_KEY, ink_shape,
 };
 use hippocompass_host::viewport::{Rect, ViewTransform};
 use hippocompass_host::{State, poll, view};
@@ -297,6 +298,60 @@ fn drawing_document_begin_extend_dedupe_nonfinite_ids_commit_and_cancel() {
 }
 
 #[test]
+fn completed_revision_bumps_only_when_finish_commits_a_stroke() {
+    let style = StrokeStyle::default();
+    let mut doc = DrawingDocument::new();
+    assert_eq!(doc.completed_revision(), 0);
+
+    // Failed begin, begin, extend, and cancel never bump completed_revision; total revision
+    // keeps its existing begin/extend/cancel semantics.
+    assert!(!doc.begin([f32::NAN, 0.0], style));
+    assert_eq!(doc.completed_revision(), 0);
+    assert_eq!(doc.revision(), 0);
+    assert!(doc.begin([0.0, 0.0], style));
+    assert_eq!(doc.completed_revision(), 0);
+    assert_eq!(doc.revision(), 1);
+    assert!(doc.extend([10.0, 0.0]));
+    assert_eq!(doc.completed_revision(), 0);
+    assert_eq!(doc.revision(), 2);
+    let revision_before_noop = doc.revision();
+    assert!(!doc.extend([10.0, 0.0]));
+    assert_eq!(doc.revision(), revision_before_noop);
+    assert_eq!(doc.completed_revision(), 0);
+    assert!(doc.cancel());
+    assert_eq!(doc.completed_revision(), 0);
+    assert!(doc.revision() > revision_before_noop);
+
+    // Finish commits atomically and bumps completed_revision (and total revision).
+    assert!(doc.begin([1.0, 1.0], style));
+    assert!(doc.extend([2.0, 2.0]));
+    let revision_before_finish = doc.revision();
+    assert_eq!(doc.finish(), Some(2));
+    assert_eq!(doc.completed_revision(), 1);
+    assert!(doc.revision() > revision_before_finish);
+    let revision_after_finish = doc.revision();
+
+    // Finish without an active stroke is a no-op for both revisions.
+    assert_eq!(doc.finish(), None);
+    assert_eq!(doc.completed_revision(), 1);
+    assert_eq!(doc.revision(), revision_after_finish);
+
+    // A single-point finished stroke still commits and bumps completed_revision.
+    assert!(doc.begin([3.0, 3.0], style));
+    assert_eq!(doc.completed_revision(), 1);
+    assert_eq!(doc.finish(), Some(3));
+    assert_eq!(doc.completed_revision(), 2);
+    assert_eq!(doc.strokes().len(), 2);
+    assert_eq!(doc.to_json()["strokes"].as_array().unwrap().len(), 2);
+
+    // A canceled stroke after a commit leaves completed_revision unchanged.
+    assert!(doc.begin([4.0, 4.0], style));
+    assert!(doc.extend([5.0, 5.0]));
+    assert!(doc.cancel());
+    assert_eq!(doc.completed_revision(), 2);
+}
+
+#[test]
 fn stroke_records_store_pressure_simulation_style_and_serializable_json() {
     let style = StrokeStyle {
         color: StrokeColor {
@@ -427,23 +482,29 @@ fn ink_overlay_present_only_with_strokes_and_tracks_active_and_completed_strokes
     assert!(rt.state.drawing.strokes().is_empty());
     assert!(rt.state.drawing.active_stroke().is_none());
 
-    // An active stroke with one point renders the overlay while it is in progress.
+    // An active stroke with one point renders the overlay container while it is in progress,
+    // with no geometry child canvas.
     assert!(rt.state.draw_begin([0.0, 0.0]));
     rt.frame(1.0 / 60.0);
     assert!(has_key(&rt, INK_KEY));
+    assert!(!has_key(&rt, INK_COMPLETED_KEY));
+    assert!(!has_key(&rt, INK_ACTIVE_KEY));
     assert!(rt.state.drawing.strokes().is_empty());
     assert!(rt.state.draw_cancel());
     rt.frame(1.0 / 60.0);
     assert!(!has_key(&rt, INK_KEY));
     assert_eq!(keys(&rt), vec![VIEWPORT_KEY, BACKGROUND_KEY, GRID_KEY]);
 
-    // A completed stroke renders the overlay; a canceled active stroke keeps it from the
-    // earlier completed stroke but an overlay with only a canceled stroke is absent.
+    // A completed stroke renders the overlay container with a completed child layer; a
+    // canceled active stroke keeps it from the earlier completed stroke but an overlay with
+    // only a canceled stroke is absent.
     assert!(rt.state.draw_begin([0.0, 0.0]));
     assert!(rt.state.draw_extend([40.0, 20.0]));
     assert_eq!(rt.state.draw_finish(), Some(3));
     rt.frame(1.0 / 60.0);
     assert!(has_key(&rt, INK_KEY));
+    assert!(has_key(&rt, INK_COMPLETED_KEY));
+    assert!(!has_key(&rt, INK_ACTIVE_KEY));
     assert_eq!(rt.state.drawing.strokes().len(), 1);
 
     // Canceled active stroke never appears in the view: start fresh empty workspace.
@@ -452,6 +513,8 @@ fn ink_overlay_present_only_with_strokes_and_tracks_active_and_completed_strokes
     assert!(rt2.state.draw_extend([30.0, 0.0]));
     rt2.frame(1.0 / 60.0);
     assert!(has_key(&rt2, INK_KEY));
+    assert!(has_key(&rt2, INK_ACTIVE_KEY));
+    assert!(!has_key(&rt2, INK_COMPLETED_KEY));
     assert!(rt2.state.draw_cancel());
     rt2.frame(1.0 / 60.0);
     assert!(!has_key(&rt2, INK_KEY));
@@ -489,12 +552,38 @@ fn ink_overlay_order_noninteractive_and_does_not_block_selection_or_controls() {
     assert_eq!(ink.rect, [0.0, 0.0, 960.0, 640.0]);
     assert_eq!(ink.opacity, 1.0);
 
+    // The completed layer is a non-interactive canvas child of the overlay container.
+    let completed = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(INK_COMPLETED_KEY))
+        .expect("completed ink layer");
+    assert_eq!(completed.role, "none");
+    assert!(
+        !completed.focusable,
+        "completed layer must not be focusable"
+    );
+    assert_eq!(completed.rect, [0.0, 0.0, 960.0, 640.0]);
+    assert_eq!(completed.opacity, 1.0);
+    assert!(
+        !has_key(&rt, INK_ACTIVE_KEY),
+        "no active child without an active stroke"
+    );
+
     // Ink sits above every scene node, below the selection outline, and below the menu.
     let ink_index = key_index(&rt, INK_KEY);
+    let completed_index = key_index(&rt, INK_COMPLETED_KEY);
     let content_index = key_index(&rt, "draw.control");
     let selection_index = key_index(&rt, SELECTION_KEY);
     assert!(content_index < ink_index, "ink above scene content");
-    assert!(ink_index < selection_index, "ink below selection outline");
+    assert!(
+        ink_index < completed_index,
+        "completed layer child renders inside the ink overlay"
+    );
+    assert!(
+        completed_index < selection_index,
+        "ink layers below selection outline"
+    );
     let content_node_index = key_index(&rt, "editor.content");
     assert!(
         content_node_index < ink_index,
@@ -510,6 +599,10 @@ fn ink_overlay_order_noninteractive_and_does_not_block_selection_or_controls() {
     let menu_index = key_index(&rt, MENU_KEY);
     assert!(selection_index < menu_index, "selection outline below menu");
     assert!(ink_index < menu_index, "ink below menu");
+    assert!(
+        completed_index < menu_index,
+        "completed ink layer below menu"
+    );
 
     // The ink overlay has no press handlers: a click passes through to the control beneath.
     let before_strokes = rt.state.drawing.strokes().len();
@@ -574,6 +667,134 @@ fn ink_overlay_order_noninteractive_and_does_not_block_selection_or_controls() {
             .unwrap()
             .is_empty(),
         "Rune control receives its drag events"
+    );
+}
+
+#[test]
+fn ink_overlay_layers_children_keys_order_and_offscreen_child_omission() {
+    let (_temp, mut rt) = empty_rt("drawing-ink-layers-tree", "{}\n");
+    assert_eq!(keys(&rt), vec![VIEWPORT_KEY, BACKGROUND_KEY, GRID_KEY]);
+
+    // Single-point active: container present with no child canvas.
+    assert!(rt.state.draw_begin([0.0, 0.0]));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        keys(&rt),
+        vec![VIEWPORT_KEY, BACKGROUND_KEY, GRID_KEY, INK_KEY]
+    );
+    assert!(!has_key(&rt, INK_COMPLETED_KEY));
+    assert!(!has_key(&rt, INK_ACTIVE_KEY));
+
+    // Active geometry emits the active child in the documented slot.
+    assert!(rt.state.draw_extend([40.0, 20.0]));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        keys(&rt),
+        vec![
+            VIEWPORT_KEY,
+            BACKGROUND_KEY,
+            GRID_KEY,
+            INK_KEY,
+            INK_ACTIVE_KEY
+        ]
+    );
+    let active = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(INK_ACTIVE_KEY))
+        .expect("active canvas child");
+    assert_eq!(active.role, "none");
+    assert!(!active.focusable);
+    assert_eq!(active.rect, [0.0, 0.0, 960.0, 640.0]);
+    assert_eq!(active.opacity, 1.0);
+
+    // Finish: active child disappears and the completed child appears once.
+    assert_eq!(rt.state.draw_finish(), Some(1));
+    let drawing_before = rt.state.drawing.clone();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        keys(&rt),
+        vec![
+            VIEWPORT_KEY,
+            BACKGROUND_KEY,
+            GRID_KEY,
+            INK_KEY,
+            INK_COMPLETED_KEY
+        ]
+    );
+    let completed = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(INK_COMPLETED_KEY))
+        .expect("completed canvas child");
+    assert_eq!(completed.role, "none");
+    assert!(!completed.focusable);
+    assert_eq!(completed.rect, [0.0, 0.0, 960.0, 640.0]);
+    assert_eq!(completed.opacity, 1.0);
+    assert_eq!(
+        rt.state.drawing, drawing_before,
+        "cached ink rendering leaves the raw drawing document unchanged"
+    );
+
+    // Active stroke over completed geometry: completed then active in visual order.
+    assert!(rt.state.draw_begin([-20.0, 10.0]));
+    assert!(rt.state.draw_extend([10.0, 30.0]));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        keys(&rt),
+        vec![
+            VIEWPORT_KEY,
+            BACKGROUND_KEY,
+            GRID_KEY,
+            INK_KEY,
+            INK_COMPLETED_KEY,
+            INK_ACTIVE_KEY
+        ]
+    );
+    assert!(key_index(&rt, INK_KEY) < key_index(&rt, INK_COMPLETED_KEY));
+    assert!(key_index(&rt, INK_COMPLETED_KEY) < key_index(&rt, INK_ACTIVE_KEY));
+
+    // Cancel removes only the active child; completed layer remains.
+    assert!(rt.state.draw_cancel());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        keys(&rt),
+        vec![
+            VIEWPORT_KEY,
+            BACKGROUND_KEY,
+            GRID_KEY,
+            INK_KEY,
+            INK_COMPLETED_KEY
+        ]
+    );
+
+    // An offscreen completed stroke still needs the container for has_ink but has no geometry
+    // child; panning it into view emits the completed child.
+    let (_temp2, mut offscreen) = empty_rt("drawing-ink-layers-offscreen", "{}\n");
+    assert!(offscreen.state.draw_begin([1000.0, 1000.0]));
+    assert!(offscreen.state.draw_extend([1100.0, 1000.0]));
+    assert_eq!(offscreen.state.draw_finish(), Some(1));
+    offscreen.frame(1.0 / 60.0);
+    assert_eq!(
+        keys(&offscreen),
+        vec![VIEWPORT_KEY, BACKGROUND_KEY, GRID_KEY, INK_KEY]
+    );
+    assert!(
+        offscreen
+            .state
+            .camera
+            .focus_point([1050.0, 1000.0], Some(1.0))
+    );
+    offscreen.frame(1.0 / 60.0);
+    assert_eq!(
+        keys(&offscreen),
+        vec![
+            VIEWPORT_KEY,
+            BACKGROUND_KEY,
+            GRID_KEY,
+            INK_KEY,
+            INK_COMPLETED_KEY
+        ]
     );
 }
 

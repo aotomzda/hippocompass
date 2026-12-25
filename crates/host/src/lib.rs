@@ -119,6 +119,9 @@ pub struct State {
     pub(crate) grid_cache: GridShapeCache,
     /// Scene-revision-keyed cached render-node plan for repeated view builds.
     pub(crate) render_plan: RefCell<crate::view::RenderPlanCache>,
+    /// Host-owned UI-thread ink render cache (world stroke centerlines + completed/active
+    /// rendered layers keyed by revision and bit-exact transform); session memory only.
+    pub(crate) ink_cache: crate::view::InkRenderCache,
     /// Mouse button that began the active host drawing gesture, if any. Kept as host gesture
     /// state (not `EditorSession.capture`) so the view can keep accepting that button's drag
     /// through release even when live binding changes drop it.
@@ -254,6 +257,7 @@ impl State {
             draw_diag,
             grid_cache: GridShapeCache::default(),
             render_plan: RefCell::new(crate::view::RenderPlanCache::default()),
+            ink_cache: crate::view::InkRenderCache::default(),
             draw_gesture_button: None,
             config,
             bindings,

@@ -270,6 +270,8 @@ pub(crate) struct StrokeGeometry {
 #[derive(Clone)]
 pub(crate) struct InkBuildSample {
     pub active: bool,
+    pub completed_hit: bool,
+    pub active_hit: bool,
     pub completed_strokes: u64,
     pub raw_points: u64,
     pub filtered_points: u64,
@@ -389,6 +391,10 @@ struct RollingWindow {
     cause_poll: u64,
     cause_both: u64,
     cause_other: u64,
+    completed_hits: u64,
+    completed_misses: u64,
+    active_hits: u64,
+    active_misses: u64,
 }
 
 impl RollingWindow {
@@ -416,6 +422,10 @@ impl RollingWindow {
             cause_poll: 0,
             cause_both: 0,
             cause_other: 0,
+            completed_hits: 0,
+            completed_misses: 0,
+            active_hits: 0,
+            active_misses: 0,
         }
     }
 
@@ -451,12 +461,24 @@ impl RollingWindow {
             Cause::Both => self.cause_both = self.cause_both.saturating_add(1),
             Cause::Other => self.cause_other = self.cause_other.saturating_add(1),
         }
+        if sample.completed_hit {
+            self.completed_hits = self.completed_hits.saturating_add(1);
+        } else {
+            self.completed_misses = self.completed_misses.saturating_add(1);
+        }
+        if sample.active {
+            if sample.active_hit {
+                self.active_hits = self.active_hits.saturating_add(1);
+            } else {
+                self.active_misses = self.active_misses.saturating_add(1);
+            }
+        }
     }
 
     fn format_line(&self, now_ns: u64) -> String {
         let elapsed_ns = now_ns.saturating_sub(self.start_ns);
         let line = format!(
-            "{LOG_PREFIX} rolling window_ms={} builds={} active={} idle={} interval_avg_ms={} interval_max_ms={} rate_hz={} smooth_avg_us={} smooth_max_us={} flatten_avg_us={} flatten_max_us={} ink_avg_us={} ink_max_us={} view_avg_us={} view_max_us={} strokes_peak={} strokes_total={} raw_peak={} raw_total={} filtered_peak={} filtered_total={} flat_peak={} flat_total={} cause_drag={} cause_poll={} cause_both={} cause_other={}",
+            "{LOG_PREFIX} rolling window_ms={} builds={} active={} idle={} interval_avg_ms={} interval_max_ms={} rate_hz={} smooth_avg_us={} smooth_max_us={} flatten_avg_us={} flatten_max_us={} ink_avg_us={} ink_max_us={} view_avg_us={} view_max_us={} strokes_peak={} strokes_total={} raw_peak={} raw_total={} filtered_peak={} filtered_total={} flat_peak={} flat_total={} cause_drag={} cause_poll={} cause_both={} cause_other={} completed_hits={} completed_misses={} active_hits={} active_misses={}",
             fmt_ms3(elapsed_ns),
             self.builds,
             self.active_builds,
@@ -484,6 +506,10 @@ impl RollingWindow {
             self.cause_poll,
             self.cause_both,
             self.cause_other,
+            self.completed_hits,
+            self.completed_misses,
+            self.active_hits,
+            self.active_misses,
         );
         bounded_line(line, MAX_LINE_BYTES)
     }
@@ -820,7 +846,8 @@ impl DrawDiag {
         }
     }
 
-    /// Whether the monitor needs per-stroke geometry for this stroke id.
+    /// Whether the monitor needs per-stroke geometry for this stroke id (uncached
+    /// `ink_shape` measurement path; enabled path only).
     pub(crate) fn stroke_interesting(&self, stroke_id: u64) -> bool {
         if !self.active.get() {
             return false;
@@ -833,6 +860,22 @@ impl DrawDiag {
             .pending
             .iter()
             .any(|pending| pending.id == stroke_id)
+    }
+
+    /// Pending committed stroke ids whose commit summary will consume per-stroke geometry on
+    /// the next ink build (enabled path only; empty without allocation/clock when disabled).
+    pub(crate) fn pending_commit_ids(&self) -> Vec<u64> {
+        if !self.active.get() {
+            return Vec::new();
+        }
+        let Some(monitor) = &self.monitor else {
+            return Vec::new();
+        };
+        let monitor = monitor.borrow();
+        if monitor.pending.is_empty() {
+            return Vec::new();
+        }
+        monitor.pending.iter().map(|pending| pending.id).collect()
     }
 
     pub(crate) fn note_drag_input(&self) {
@@ -902,6 +945,8 @@ mod tests {
     ) -> InkBuildSample {
         InkBuildSample {
             active,
+            completed_hit: false,
+            active_hit: false,
             completed_strokes: completed,
             raw_points: raw,
             filtered_points: filtered,
@@ -1331,6 +1376,10 @@ mod tests {
         assert_eq!(field(line, "cause_poll"), "0");
         assert_eq!(field(line, "cause_both"), "0");
         assert_eq!(field(line, "cause_other"), "2");
+        assert_eq!(field(line, "completed_hits"), "0");
+        assert_eq!(field(line, "completed_misses"), "3");
+        assert_eq!(field(line, "active_hits"), "0");
+        assert_eq!(field(line, "active_misses"), "1");
         assert!(line.len() <= MAX_LINE_BYTES);
 
         // Same timestamp build after reset does not re-emit immediately.
@@ -1407,6 +1456,8 @@ mod tests {
         let (diag, sink) = memory_monitor(&clock);
         let saturated = InkBuildSample {
             active: true,
+            completed_hit: true,
+            active_hit: true,
             completed_strokes: u64::MAX,
             raw_points: u64::MAX,
             filtered_points: u64::MAX,
@@ -1426,6 +1477,8 @@ mod tests {
             0,
             Some(InkBuildSample {
                 active: true,
+                completed_hit: false,
+                active_hit: false,
                 completed_strokes: u64::MAX,
                 raw_points: u64::MAX,
                 filtered_points: u64::MAX,
@@ -1445,6 +1498,33 @@ mod tests {
         assert!(sink.lines().iter().any(|line| line.contains(" rolling ")));
     }
 
+    #[test]
+    fn rolling_summary_counts_completed_and_active_cache_hits_and_misses() {
+        let clock = ManualDrawClock::new();
+        let (diag, sink) = memory_monitor(&clock);
+        let hit_sample = |active: bool, completed_hit: bool, active_hit: bool| {
+            let mut value = sample(active, 1, 2, 2, 2, 10, 10, 20, vec![]);
+            value.completed_hit = completed_hit;
+            value.active_hit = active_hit;
+            value
+        };
+        // completed miss + active miss, then completed hit + active hit, then completed hit
+        // with no active stroke (does not count active hit/miss).
+        diag.finish_view(0, Some(hit_sample(true, false, false)));
+        diag.finish_view(0, Some(hit_sample(true, true, true)));
+        diag.finish_view(0, Some(hit_sample(false, true, false)));
+        clock.advance_ms(1_000);
+        diag.finish_view(clock.now_ns_current(), Some(hit_sample(false, false, true)));
+        let lines = sink.lines();
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        assert!(line.contains(" rolling "));
+        assert_eq!(field(line, "completed_hits"), "2");
+        assert_eq!(field(line, "completed_misses"), "2");
+        assert_eq!(field(line, "active_hits"), "1");
+        assert_eq!(field(line, "active_misses"), "1");
+        assert!(line.len() <= MAX_LINE_BYTES);
+    }
     #[test]
     fn window_without_ink_builds_emits_nothing() {
         let clock = ManualDrawClock::new();

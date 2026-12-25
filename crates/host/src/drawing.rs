@@ -21,7 +21,9 @@
 //!
 //! A drag begins one in-progress stroke (`begin`), moves append raw samples (`extend`, ignoring
 //! an identical last sample and non-finite points), `finish` commits the stroke atomically, and
-//! `cancel` discards the in-progress stroke without adding it.
+//! `cancel` discards the in-progress stroke without adding it. `revision` tracks every mutation
+//! (`begin`/`extend`/`finish`/`cancel`); `completed_revision` bumps only when `finish` commits a
+//! stroke, so completed strokes are append-only and immutable after commit for render caches.
 
 use serde_json::{Value, json};
 
@@ -304,6 +306,7 @@ pub fn smoothed_centerline(points: &[[f32; 2]], width: f32) -> Option<SmoothedCe
 pub struct DrawingDocument {
     next_id: u64,
     revision: u64,
+    completed_revision: u64,
     strokes: Vec<Stroke>,
     active: Option<Stroke>,
 }
@@ -320,6 +323,7 @@ impl DrawingDocument {
         Self {
             next_id: 1,
             revision: 0,
+            completed_revision: 0,
             strokes: Vec::new(),
             active: None,
         }
@@ -353,6 +357,13 @@ impl DrawingDocument {
     /// Monotonic mutation revision (bumped on begin/extend/finish/cancel that mutate).
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Monotonic completed-stroke revision bumped only when `finish` commits a stroke (never
+    /// on begin/extend/cancel). Existing completed strokes are append-only and immutable after
+    /// commit, so render caches keyed by this revision can retain completed-stroke geometry.
+    pub fn completed_revision(&self) -> u64 {
+        self.completed_revision
     }
 
     /// Start an in-progress stroke at a finite world point with a concrete style. Returns false
@@ -400,6 +411,7 @@ impl DrawingDocument {
         let id = stroke.id;
         self.strokes.push(stroke);
         self.revision = self.revision.saturating_add(1);
+        self.completed_revision = self.completed_revision.saturating_add(1);
         Some(id)
     }
 

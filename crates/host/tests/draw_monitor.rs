@@ -9,7 +9,9 @@ use hippocompass_host::draw_diag::{
 use hippocompass_host::drawing::{
     CenterlineSegment, DrawingDocument, StrokeStyle, smoothed_centerline,
 };
-use hippocompass_host::view::{BACKGROUND_KEY, GRID_KEY, INK_KEY, VIEWPORT_KEY, ink_shape};
+use hippocompass_host::view::{
+    BACKGROUND_KEY, GRID_KEY, INK_COMPLETED_KEY, INK_KEY, VIEWPORT_KEY, ink_shape,
+};
 use hippocompass_host::viewport::ViewTransform;
 use hippocompass_host::{State, poll, view};
 use rune::shape::Op;
@@ -765,6 +767,181 @@ fn active_build_stats_accumulate_while_drawing_then_commit() {
     assert_eq!(field(&lines[0], "accepted"), "3");
 }
 
+#[test]
+fn rolling_summary_reports_ink_cache_hits_misses_and_cached_counts() {
+    let (_temp, mut rt, sink, clock) = memory_rt("draw-monitor-cache-counters");
+    sink.clear();
+
+    // Build 1: active 2-point stroke; completed empty layer misses, active layer misses.
+    assert!(rt.state.draw_begin([0.0, 0.0]));
+    assert!(rt.state.draw_extend([40.0, 20.0]));
+    rt.frame(0.0);
+    let two_points = rt
+        .state
+        .drawing
+        .active_stroke()
+        .expect("active stroke")
+        .points
+        .clone();
+
+    // Build 2: unrelated view rebuild with unchanged active stroke/transform hits both.
+    rt.invalidate();
+    rt.frame(0.0);
+
+    // Build 3: active extend rebuilds only the active layer; completed stays hit.
+    assert!(rt.state.draw_extend([80.0, 40.0]));
+    rt.frame(0.0);
+    let three_points = rt
+        .state
+        .drawing
+        .active_stroke()
+        .expect("active stroke")
+        .points
+        .clone();
+    let style = rt
+        .state
+        .drawing
+        .active_stroke()
+        .expect("active style")
+        .style;
+    let transform = rt.state.camera.view_transform();
+
+    // Build 4: finish bumps completed revision -> completed miss, no active layer; commit
+    // summary drains with final geometry counts.
+    assert_eq!(rt.state.draw_finish(), Some(1));
+    rt.frame(0.0);
+
+    // Build 5: static unrelated rebuild at +500 ms hits completed; no rolling yet.
+    clock.advance_ms(500);
+    rt.invalidate();
+    rt.frame(0.0);
+
+    // Build 6: at +1100 ms emits one rolling summary including all six builds.
+    clock.advance_ms(600);
+    rt.invalidate();
+    rt.frame(0.0);
+
+    let lines = sink.lines();
+    assert_eq!(lines.len(), 2, "lines: {lines:?}");
+    let commit = &lines[0];
+    let rolling = &lines[1];
+
+    let (g2_filtered, g2_segments, g2_flat) = expected_geometry(&two_points, style, &transform);
+    let (g3_filtered, g3_segments, g3_flat) = expected_geometry(&three_points, style, &transform);
+    assert_eq!(g2_segments, 1);
+    assert!(g3_filtered > 0 && g3_segments > 0 && g3_flat > 0);
+
+    assert_eq!(field(commit, "id"), "1");
+    assert_eq!(field(commit, "outcome"), "commit");
+    assert_eq!(field(commit, "raw"), "3");
+    assert_eq!(field(commit, "filtered"), g3_filtered.to_string());
+    assert_eq!(field(commit, "segments"), g3_segments.to_string());
+    assert_eq!(field(commit, "flat"), g3_flat.to_string());
+
+    assert!(rolling.contains(" rolling "));
+    assert!(rolling.len() <= 1536);
+    assert_eq!(field(rolling, "builds"), "6");
+    assert_eq!(field(rolling, "active"), "3");
+    assert_eq!(field(rolling, "idle"), "3");
+    // Builds 2,3,5,6 hit completed; builds 1 (empty) and 4 (new stroke) missed.
+    assert_eq!(field(rolling, "completed_hits"), "4");
+    assert_eq!(field(rolling, "completed_misses"), "2");
+    // Build 2 hit unchanged active; builds 1 and 3 missed; idle builds do not count active.
+    assert_eq!(field(rolling, "active_hits"), "1");
+    assert_eq!(field(rolling, "active_misses"), "2");
+    assert_eq!(field(rolling, "strokes_peak"), "1");
+    assert_eq!(field(rolling, "strokes_total"), "6");
+    assert_eq!(field(rolling, "raw_peak"), "3");
+    assert_eq!(field(rolling, "raw_total"), "16");
+    assert_eq!(
+        field(rolling, "filtered_total"),
+        (2 * g2_filtered + 4 * g3_filtered).to_string(),
+        "cache hits report stored filtered counts rather than zero"
+    );
+    assert_eq!(
+        field(rolling, "flat_total"),
+        (2 * g2_flat + 4 * g3_flat).to_string(),
+        "cache hits report stored flattened counts rather than zero"
+    );
+    assert_eq!(
+        field(rolling, "filtered_peak"),
+        g2_filtered.max(g3_filtered).to_string()
+    );
+    assert_eq!(
+        field(rolling, "flat_peak"),
+        g2_flat.max(g3_flat).to_string()
+    );
+    for name in [
+        "smooth_avg_us",
+        "smooth_max_us",
+        "flatten_avg_us",
+        "flatten_max_us",
+        "ink_avg_us",
+        "ink_max_us",
+        "view_avg_us",
+        "view_max_us",
+    ] {
+        let value = field(rolling, name);
+        assert!(
+            value.parse::<u64>().is_ok(),
+            "{name}={value} must be numeric"
+        );
+    }
+}
+
+#[test]
+fn commit_summary_reports_final_geometry_for_culled_offscreen_stroke_and_pan_reveals_child() {
+    let (_temp, mut rt, sink, _clock) = memory_rt("draw-monitor-culled-commit");
+    sink.clear();
+
+    assert!(rt.state.draw_begin([1000.0, 1000.0]));
+    assert!(rt.state.draw_extend([1100.0, 1000.0]));
+    let stroke = rt
+        .state
+        .drawing
+        .active_stroke()
+        .expect("active stroke")
+        .clone();
+    assert_eq!(rt.state.draw_finish(), Some(1));
+    let transform = rt.state.camera.view_transform();
+    rt.frame(0.0);
+
+    let lines = sink.lines();
+    assert_eq!(lines.len(), 1, "lines: {lines:?}");
+    let line = &lines[0];
+    let (filtered, segments, flat) = expected_geometry(&stroke.points, stroke.style, &transform);
+    assert!(filtered > 0 && segments > 0 && flat > 0);
+    assert_eq!(field(line, "outcome"), "commit");
+    assert_eq!(field(line, "raw"), "2");
+    assert_eq!(field(line, "filtered"), filtered.to_string());
+    assert_eq!(field(line, "segments"), segments.to_string());
+    assert_eq!(field(line, "flat"), flat.to_string());
+    assert_eq!(field(line, "builds"), "1");
+
+    // The culled stroke still has ink so the container is present, but no completed shape
+    // child is emitted until it is visible.
+    assert_eq!(
+        keys(&rt),
+        vec![VIEWPORT_KEY, BACKGROUND_KEY, GRID_KEY, INK_KEY]
+    );
+    assert!(rt.state.camera.focus_point([1050.0, 1000.0], Some(1.0)));
+    rt.frame(0.0);
+    assert_eq!(
+        keys(&rt),
+        vec![
+            VIEWPORT_KEY,
+            BACKGROUND_KEY,
+            GRID_KEY,
+            INK_KEY,
+            INK_COMPLETED_KEY
+        ]
+    );
+    assert_eq!(
+        sink.lines().len(),
+        1,
+        "revealing emits no duplicate summary"
+    );
+}
 #[test]
 fn memory_sink_does_not_write_state_or_logs_and_ids_are_deterministic() {
     let (temp, mut rt, sink, _clock) = memory_rt("draw-monitor-isolation");

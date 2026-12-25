@@ -23,14 +23,21 @@
 //!   the same canonical layer transform as healthy content) containing the owning content's
 //!   memoized export surface or an empty element when the export is unavailable/failing.
 //!
-//! Above all scene-node children, the host-drawn ink overlay `editor.ink` (role `none`,
-//! non-interactive, non-focusable, no handlers) renders completed and active strokes as
-//! constant-width smoothed curves derived at render time from the stored raw world samples via
-//! the canonical `ViewTransform`: a world-space Hex-style exponential streamline filter anchors
+//! Above all scene-node children, the host-drawn ink overlay container `editor.ink` (role
+//! `none`, non-interactive, non-focusable, no handlers) renders up to two non-interactive
+//! canvas layer children in visual order — `editor.ink.completed` then `editor.ink.active` —
+//! as constant-width smoothed curves derived from the stored raw world samples via the
+//! canonical `ViewTransform`: a world-space Hex-style exponential streamline filter anchors
 //! the exact endpoints, drops width-relative micro-moves, and midpoint quadratic Bézier
 //! smoothing removes polygonal facets, then viewport-space adaptive quadratic flattening
 //! produces the stroked viewport polyline (width scales with zoom; stored color/opacity applied;
-//! round caps/joins). It is omitted when there are no completed or active strokes.
+//! round caps/joins). The host `InkRenderCache` keeps per-completed-stroke world centerlines
+//! and rendered completed/active `El` layers keyed by `completed_revision`/drawing revision and
+//! a bit-exact transform key so active moves reuse the completed layer and unchanged builds
+//! clone shared `Rc<Shape>` canvases; completed-layer rebuilds cull strokes whose padded world
+//! bounds do not intersect the visible world rect and only flatten visible strokes. The
+//! container is omitted when there are no completed or active strokes; children are emitted
+//! only when their shape has geometry.
 //! Above the ink overlay, the host-drawn selection outline `editor.selection` (role `none`,
 //! non-interactive, non-focusable, no handlers) surrounds the selected Element's current world
 //! `bounds` transformed through the canonical `ViewTransform` when the selected target is a
@@ -74,6 +81,7 @@
 //! Handlers invalidate the render with `tx.instant()` when camera/menu/selection/drawing state
 //! changes and flush coalesced view state on gesture end or drag Up.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -87,12 +95,14 @@ use crate::State;
 use crate::bindings::{BindingButton, ClickAction, DragAction};
 use crate::content::bounded_element_diagnostic;
 use crate::draw_diag::{DrawDiag, InkBuildSample, StrokeGeometry};
-use crate::drawing::{CenterlineSegment, DrawingDocument, Stroke, smoothed_centerline};
+use crate::drawing::{
+    CenterlineSegment, DrawingDocument, SmoothedCenterline, Stroke, smoothed_centerline,
+};
 use crate::scene::{GridState, NodeId, RenderNode, SceneHandle};
 use crate::selection;
 use crate::tools::{MENU_CONTAINER_LABEL, MENU_ITEM_LABELS, MenuScreenLayout, NativeTool};
 pub use crate::tools::{MENU_ITEM1_KEY, MENU_ITEM2_KEY, MENU_KEY};
-use crate::viewport::ViewTransform;
+use crate::viewport::{Rect, ViewTransform};
 
 /// Stable key of the clipped full-window viewport.
 pub const VIEWPORT_KEY: &str = "editor.viewport";
@@ -102,9 +112,13 @@ pub const BACKGROUND_KEY: &str = crate::scene::BACKGROUND_NODE_KEY;
 pub const GRID_KEY: &str = crate::scene::GRID_NODE_KEY;
 /// Stable key of the mounted camera-transformed content wrapper.
 pub const CONTENT_KEY: &str = crate::scene::CONTENT_NODE_KEY;
-/// Stable key of the host-drawn ink overlay (present only while completed or in-progress
-/// strokes have points).
+/// Stable key of the host-drawn ink overlay container (present only while completed or
+/// in-progress strokes have points).
 pub const INK_KEY: &str = "editor.ink";
+/// Stable key of the cached completed-stroke ink layer canvas child of `editor.ink`.
+pub const INK_COMPLETED_KEY: &str = "editor.ink.completed";
+/// Stable key of the active-stroke ink layer canvas child of `editor.ink`.
+pub const INK_ACTIVE_KEY: &str = "editor.ink.active";
 /// Stable key of the host-drawn selection highlight outline (present only while the selected
 /// target is a currently selectable Element).
 pub const SELECTION_KEY: &str = "editor.selection";
@@ -133,6 +147,493 @@ impl RenderPlanCache {
             self.revision = Some(revision);
         }
         Rc::clone(self.nodes.as_ref().expect("render plan built above"))
+    }
+}
+
+/// Conservative world-space padding added to a stroke's raw sample bounds for culling:
+/// Rune flattens quadratic segments within 0.1 viewport point; at the minimum camera zoom
+/// (0.1) that is 1.0 world unit, plus headroom for midpoint/lerp/f32 transform rounding.
+const INK_CULL_WORLD_MARGIN: f32 = 1.25;
+
+/// Bit-exact transform key for cached ink layers: camera center, zoom, and viewport size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InkTransformKey {
+    center_x: u32,
+    center_y: u32,
+    zoom: u32,
+    viewport_width: u32,
+    viewport_height: u32,
+}
+
+impl InkTransformKey {
+    fn new(transform: &ViewTransform) -> Self {
+        let center = transform.center();
+        let viewport = transform.viewport_size();
+        Self {
+            center_x: center[0].to_bits(),
+            center_y: center[1].to_bits(),
+            zoom: transform.zoom().to_bits(),
+            viewport_width: viewport[0].to_bits(),
+            viewport_height: viewport[1].to_bits(),
+        }
+    }
+}
+
+/// Conservative world-space bounds (f64 to avoid f32 overflow for extreme finite inputs).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct InkBounds {
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+}
+
+impl InkBounds {
+    /// Inclusive rectangle intersection against the visible world rectangle.
+    fn intersects(&self, rect: Rect) -> bool {
+        let min_x = f64::from(rect.x);
+        let min_y = f64::from(rect.y);
+        let max_x = min_x + f64::from(rect.width);
+        let max_y = min_y + f64::from(rect.height);
+        self.min_x <= max_x && self.max_x >= min_x && self.min_y <= max_y && self.max_y >= min_y
+    }
+}
+
+fn stroke_world_bounds(stroke: &Stroke) -> Option<InkBounds> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut found = false;
+    for point in &stroke.points {
+        if point[0].is_finite() && point[1].is_finite() {
+            found = true;
+            let x = f64::from(point[0]);
+            let y = f64::from(point[1]);
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+    if !found {
+        return None;
+    }
+    let half_width = if stroke.style.width.is_finite() && stroke.style.width > 0.0 {
+        f64::from(stroke.style.width) * 0.5
+    } else {
+        0.0
+    };
+    let pad = half_width + f64::from(INK_CULL_WORLD_MARGIN);
+    Some(InkBounds {
+        min_x: min_x - pad,
+        min_y: min_y - pad,
+        max_x: max_x + pad,
+        max_y: max_y + pad,
+    })
+}
+
+#[derive(Clone)]
+struct CachedCenterline {
+    curve: SmoothedCenterline,
+    filtered: u64,
+    segments: u64,
+}
+
+enum CenterlineState {
+    Pending,
+    Computed(Option<CachedCenterline>),
+}
+
+/// Per-completed-stroke world cache: cheap raw counts/bounds at commit time; smoothed
+/// world centerline computed lazily the first time the stroke is visible (or measured).
+struct CachedStroke {
+    id: u64,
+    raw_points: u64,
+    renderable: bool,
+    bounds: Option<InkBounds>,
+    centerline: CenterlineState,
+}
+
+impl CachedStroke {
+    fn new(stroke: &Stroke) -> Self {
+        let width_valid = stroke.style.width.is_finite() && stroke.style.width > 0.0;
+        Self {
+            id: stroke.id,
+            raw_points: stroke.points.len() as u64,
+            renderable: stroke.points.len() >= 2 && width_valid,
+            bounds: stroke_world_bounds(stroke),
+            centerline: CenterlineState::Pending,
+        }
+    }
+}
+
+/// Counts and pending commit geometry captured for one rendered ink layer.
+#[derive(Clone, Default)]
+struct LayerMeta {
+    raw_points: u64,
+    filtered_points: u64,
+    flattened_points: u64,
+    geometry: Vec<StrokeGeometry>,
+}
+
+#[derive(Default)]
+struct LayerTiming {
+    smoothing_ns: u64,
+    flatten_ns: u64,
+}
+
+struct CompletedLayerCache {
+    completed_revision: u64,
+    transform_key: InkTransformKey,
+    layer: Option<El>,
+    meta: LayerMeta,
+}
+
+struct ActiveLayerCache {
+    revision: u64,
+    transform_key: InkTransformKey,
+    layer: Option<El>,
+    meta: LayerMeta,
+}
+
+#[derive(Default)]
+struct InkCacheState {
+    strokes: Vec<CachedStroke>,
+    completed: Option<CompletedLayerCache>,
+    active: Option<ActiveLayerCache>,
+}
+
+impl InkCacheState {
+    fn clear(&mut self) {
+        if self.strokes.is_empty() && self.completed.is_none() && self.active.is_none() {
+            return;
+        }
+        self.strokes.clear();
+        self.completed = None;
+        self.active = None;
+    }
+}
+
+/// Output of one cached ink-layer render (completed + active layers).
+struct InkLayerResult {
+    completed: Option<El>,
+    active: Option<El>,
+    completed_hit: bool,
+    active_hit: bool,
+    completed_meta: LayerMeta,
+    active_meta: LayerMeta,
+    smoothing_ns: u64,
+    flatten_ns: u64,
+}
+
+/// Host-owned UI-thread ink render cache (in `State`; session memory only, never persisted).
+///
+/// Keeps per-completed-stroke world centerlines/bounds by stroke id/order plus one rendered
+/// completed layer and one rendered active layer for the current transform key. Completed
+/// strokes are append-only and immutable after commit, so existing centerlines are never
+/// re-smoothed while the completed revision is unchanged; only new strokes are appended and
+/// culled strokes keep pending centerlines until visible. Cache entries clear when the
+/// drawing has no ink and cleanly rebuild on id/order or revision rollback mismatch.
+#[derive(Default)]
+pub struct InkRenderCache {
+    inner: RefCell<InkCacheState>,
+}
+
+fn sync_stroke_cache(cache: &mut Vec<CachedStroke>, strokes: &[Stroke]) {
+    let matches = cache.len() <= strokes.len()
+        && cache
+            .iter()
+            .zip(strokes.iter())
+            .all(|(cached, stroke)| cached.id == stroke.id);
+    if !matches {
+        cache.clear();
+    }
+    for stroke in &strokes[cache.len()..] {
+        cache.push(CachedStroke::new(stroke));
+    }
+}
+
+fn centerline_counts(segments: &[CenterlineSegment]) -> (u64, u64) {
+    let quad_count = segments
+        .iter()
+        .filter(|segment| matches!(segment, CenterlineSegment::Quad { .. }))
+        .count() as u64;
+    (quad_count.saturating_add(2), segments.len() as u64)
+}
+
+fn centerline_path(curve: &SmoothedCenterline, transform: &ViewTransform) -> Path {
+    let mut path = Path::new().move_to(transform.world_to_viewport(curve.start));
+    for segment in &curve.segments {
+        path = match *segment {
+            CenterlineSegment::Line { to } => path.line_to(transform.world_to_viewport(to)),
+            CenterlineSegment::Quad { control, to } => path.quad_to(
+                transform.world_to_viewport(control),
+                transform.world_to_viewport(to),
+            ),
+        };
+    }
+    path
+}
+
+fn flattened_point_count(path: &Path) -> u64 {
+    path.subpaths.iter().fold(0u64, |acc, subpath| {
+        acc.saturating_add(subpath.points.len() as u64)
+    })
+}
+
+fn stroke_render_color(stroke: &Stroke) -> Color {
+    Color {
+        r: stroke.style.color.r,
+        g: stroke.style.color.g,
+        b: stroke.style.color.b,
+        a: stroke.style.color.a * stroke.style.opacity,
+    }
+}
+
+fn ink_layer_el(key: &'static str, shape: Shape, viewport_size: [f32; 2]) -> El {
+    canvas(shape)
+        .key(key)
+        .role("none")
+        .absolute(0.0, 0.0)
+        .size(viewport_size[0], viewport_size[1])
+        .transition(Transition::none())
+        .motion(Spring::NONE)
+        .focusable(false)
+}
+
+fn build_completed_layer(
+    strokes: &[Stroke],
+    cache: &mut [CachedStroke],
+    transform: &ViewTransform,
+    pending_ids: &[u64],
+    diag: Option<&DrawDiag>,
+    timing: &mut LayerTiming,
+) -> (Option<El>, LayerMeta) {
+    let visible = transform.visible_world_rect(0.0);
+    let zoom = transform.zoom();
+    let viewport = transform.viewport_size();
+    let mut shape = Shape::new();
+    let mut meta = LayerMeta::default();
+    for (stroke, cached) in strokes.iter().zip(cache.iter_mut()) {
+        debug_assert_eq!(stroke.id, cached.id);
+        let Some(bounds) = cached.bounds else {
+            continue;
+        };
+        if !bounds.intersects(visible) {
+            continue;
+        }
+        meta.raw_points = meta.raw_points.saturating_add(cached.raw_points);
+        if !cached.renderable {
+            continue;
+        }
+        let width = stroke.style.width * zoom;
+        if !(width.is_finite() && width > 0.0) {
+            continue;
+        }
+        if matches!(cached.centerline, CenterlineState::Pending) {
+            let curve = if let Some(diag) = diag {
+                let start_ns = diag.now_ns();
+                let curve = smoothed_centerline(&stroke.points, stroke.style.width);
+                timing.smoothing_ns = timing
+                    .smoothing_ns
+                    .saturating_add(diag.now_ns().saturating_sub(start_ns));
+                curve
+            } else {
+                smoothed_centerline(&stroke.points, stroke.style.width)
+            };
+            cached.centerline = CenterlineState::Computed(curve.map(|curve| {
+                let (filtered, segments) = centerline_counts(&curve.segments);
+                CachedCenterline {
+                    curve,
+                    filtered,
+                    segments,
+                }
+            }));
+        }
+        let CenterlineState::Computed(computed) = &cached.centerline else {
+            unreachable!("centerline initialized above");
+        };
+        let Some(centerline) = computed else {
+            continue;
+        };
+        meta.filtered_points = meta.filtered_points.saturating_add(centerline.filtered);
+        let flatten_start_ns = diag.map(|diag| diag.now_ns());
+        let path = centerline_path(&centerline.curve, transform);
+        let flattened = flattened_point_count(&path);
+        shape = shape.stroke_path(&path, width, LineCap::Round, stroke_render_color(stroke));
+        if let (Some(diag), Some(start_ns)) = (diag, flatten_start_ns) {
+            timing.flatten_ns = timing
+                .flatten_ns
+                .saturating_add(diag.now_ns().saturating_sub(start_ns));
+        }
+        meta.flattened_points = meta.flattened_points.saturating_add(flattened);
+        if diag.is_some() && pending_ids.contains(&stroke.id) {
+            meta.geometry.push(StrokeGeometry {
+                id: stroke.id,
+                filtered: centerline.filtered,
+                segments: centerline.segments,
+                flattened,
+            });
+        }
+    }
+    let layer = if shape.ops.is_empty() {
+        None
+    } else {
+        Some(ink_layer_el(INK_COMPLETED_KEY, shape, viewport))
+    };
+    (layer, meta)
+}
+
+fn build_active_layer(
+    stroke: &Stroke,
+    transform: &ViewTransform,
+    diag: Option<&DrawDiag>,
+    timing: &mut LayerTiming,
+) -> (Option<El>, LayerMeta) {
+    let mut meta = LayerMeta {
+        raw_points: stroke.points.len() as u64,
+        ..LayerMeta::default()
+    };
+    if stroke.points.len() < 2 {
+        return (None, meta);
+    }
+    let zoom = transform.zoom();
+    let width = stroke.style.width * zoom;
+    if !(width.is_finite() && width > 0.0) {
+        return (None, meta);
+    }
+    let curve = if let Some(diag) = diag {
+        let start_ns = diag.now_ns();
+        let curve = smoothed_centerline(&stroke.points, stroke.style.width);
+        timing.smoothing_ns = timing
+            .smoothing_ns
+            .saturating_add(diag.now_ns().saturating_sub(start_ns));
+        curve
+    } else {
+        smoothed_centerline(&stroke.points, stroke.style.width)
+    };
+    let Some(curve) = curve else {
+        return (None, meta);
+    };
+    let (filtered, _segments) = centerline_counts(&curve.segments);
+    let flatten_start_ns = diag.map(|diag| diag.now_ns());
+    let path = centerline_path(&curve, transform);
+    let flattened = flattened_point_count(&path);
+    let mut shape = Shape::new();
+    shape = shape.stroke_path(&path, width, LineCap::Round, stroke_render_color(stroke));
+    if let (Some(diag), Some(start_ns)) = (diag, flatten_start_ns) {
+        timing.flatten_ns = timing
+            .flatten_ns
+            .saturating_add(diag.now_ns().saturating_sub(start_ns));
+    }
+    meta.filtered_points = filtered;
+    meta.flattened_points = flattened;
+    let layer = if shape.ops.is_empty() {
+        None
+    } else {
+        Some(ink_layer_el(
+            INK_ACTIVE_KEY,
+            shape,
+            transform.viewport_size(),
+        ))
+    };
+    (layer, meta)
+}
+
+impl InkRenderCache {
+    /// Drop cached world geometry and rendered layers (empty drawing/rollback reset).
+    pub(crate) fn clear(&self) {
+        self.inner.borrow_mut().clear();
+    }
+
+    fn render_layers(
+        &self,
+        drawing: &DrawingDocument,
+        transform: &ViewTransform,
+        diag: Option<&DrawDiag>,
+        pending_ids: &[u64],
+    ) -> InkLayerResult {
+        let transform_key = InkTransformKey::new(transform);
+        let mut inner = self.inner.borrow_mut();
+        let mut timing = LayerTiming::default();
+
+        let completed_hit = inner.completed.as_ref().is_some_and(|cache| {
+            cache.completed_revision == drawing.completed_revision()
+                && cache.transform_key == transform_key
+        });
+        let (completed, completed_meta) = if completed_hit {
+            let cache = inner.completed.as_ref().expect("completed cache hit");
+            (cache.layer.clone(), cache.meta.clone())
+        } else {
+            if inner
+                .completed
+                .as_ref()
+                .is_some_and(|cache| cache.completed_revision > drawing.completed_revision())
+            {
+                inner.completed = None;
+                inner.strokes.clear();
+            }
+            sync_stroke_cache(&mut inner.strokes, drawing.strokes());
+            let (layer, meta) = build_completed_layer(
+                drawing.strokes(),
+                &mut inner.strokes,
+                transform,
+                pending_ids,
+                diag,
+                &mut timing,
+            );
+            inner.completed = Some(CompletedLayerCache {
+                completed_revision: drawing.completed_revision(),
+                transform_key,
+                layer: layer.clone(),
+                meta: meta.clone(),
+            });
+            (layer, meta)
+        };
+
+        let (active, active_meta, active_hit) = match drawing.active_stroke() {
+            None => {
+                inner.active = None;
+                (None, LayerMeta::default(), false)
+            }
+            Some(stroke) => {
+                if inner
+                    .active
+                    .as_ref()
+                    .is_some_and(|cache| cache.revision > drawing.revision())
+                {
+                    inner.active = None;
+                }
+                let hit = inner.active.as_ref().is_some_and(|cache| {
+                    cache.revision == drawing.revision() && cache.transform_key == transform_key
+                });
+                if hit {
+                    let cache = inner.active.as_ref().expect("active cache hit");
+                    (cache.layer.clone(), cache.meta.clone(), true)
+                } else {
+                    let (layer, meta) = build_active_layer(stroke, transform, diag, &mut timing);
+                    inner.active = Some(ActiveLayerCache {
+                        revision: drawing.revision(),
+                        transform_key,
+                        layer: layer.clone(),
+                        meta: meta.clone(),
+                    });
+                    (layer, meta, false)
+                }
+            }
+        };
+
+        InkLayerResult {
+            completed,
+            active,
+            completed_hit,
+            active_hit,
+            completed_meta,
+            active_meta,
+            smoothing_ns: timing.smoothing_ns,
+            flatten_ns: timing.flatten_ns,
+        }
     }
 }
 
@@ -390,11 +891,7 @@ pub fn ink_shape(drawing: &DrawingDocument, transform: &ViewTransform) -> Option
 fn measured_centerline_counts(segments: &[CenterlineSegment]) -> (u64, u64) {
     #[cfg(test)]
     tests::record_stats_pass();
-    let quad_count = segments
-        .iter()
-        .filter(|segment| matches!(segment, CenterlineSegment::Quad { .. }))
-        .count() as u64;
-    (quad_count.saturating_add(2), segments.len() as u64)
+    centerline_counts(segments)
 }
 
 /// Final geometry counts for one stroke at cancellation time (enabled monitor path only).
@@ -424,19 +921,8 @@ pub(crate) fn stroke_geometry_counts(stroke: &Stroke, transform: &ViewTransform)
         };
     };
     let (filtered, segments) = measured_centerline_counts(&curve.segments);
-    let mut path = Path::new().move_to(transform.world_to_viewport(curve.start));
-    for segment in &curve.segments {
-        path = match *segment {
-            CenterlineSegment::Line { to } => path.line_to(transform.world_to_viewport(to)),
-            CenterlineSegment::Quad { control, to } => path.quad_to(
-                transform.world_to_viewport(control),
-                transform.world_to_viewport(to),
-            ),
-        };
-    }
-    let flattened = path.subpaths.iter().fold(0u64, |acc, subpath| {
-        acc.saturating_add(subpath.points.len() as u64)
-    });
+    let path = centerline_path(&curve, transform);
+    let flattened = flattened_point_count(&path);
     StrokeGeometry {
         id,
         filtered,
@@ -456,6 +942,7 @@ struct InkMeasure<'a> {
 }
 
 impl<'a> InkMeasure<'a> {
+    #[cfg(test)]
     fn new(diag: &'a DrawDiag) -> Self {
         Self {
             diag,
@@ -511,22 +998,8 @@ fn ink_shape_inner(
             continue;
         };
         let build_start_ns = measure.as_deref_mut().map(|measure| measure.diag.now_ns());
-        let mut path = Path::new().move_to(transform.world_to_viewport(curve.start));
-        for segment in &curve.segments {
-            path = match *segment {
-                CenterlineSegment::Line { to } => path.line_to(transform.world_to_viewport(to)),
-                CenterlineSegment::Quad { control, to } => path.quad_to(
-                    transform.world_to_viewport(control),
-                    transform.world_to_viewport(to),
-                ),
-            };
-        }
-        let color = Color {
-            r: stroke.style.color.r,
-            g: stroke.style.color.g,
-            b: stroke.style.color.b,
-            a: stroke.style.color.a * stroke.style.opacity,
-        };
+        let path = centerline_path(&curve, transform);
+        let color = stroke_render_color(stroke);
         shape = shape.stroke_path(&path, width, LineCap::Round, color);
         if let Some(measure) = measure.as_deref_mut() {
             let end_ns = measure.diag.now_ns();
@@ -535,9 +1008,7 @@ fn ink_shape_inner(
                     .flatten_ns
                     .saturating_add(end_ns.saturating_sub(start_ns));
             }
-            let flattened = path.subpaths.iter().fold(0u64, |acc, subpath| {
-                acc.saturating_add(subpath.points.len() as u64)
-            });
+            let flattened = flattened_point_count(&path);
             // Stats/count passes are computed only inside the enabled measurement branch so the
             // disabled `ink_shape`/view path adds no extra per-segment work.
             let (filtered_count, segment_count) = measured_centerline_counts(&curve.segments);
@@ -556,6 +1027,32 @@ fn ink_shape_inner(
     Some(shape)
 }
 
+fn commit_geometry_for_pending(
+    drawing: &DrawingDocument,
+    transform: &ViewTransform,
+    completed_geometry: &[StrokeGeometry],
+    active_geometry: &[StrokeGeometry],
+    pending_ids: &[u64],
+) -> Vec<StrokeGeometry> {
+    let mut geometry = Vec::new();
+    for stroke in drawing
+        .strokes()
+        .iter()
+        .chain(drawing.active_stroke().into_iter())
+    {
+        if !pending_ids.contains(&stroke.id) {
+            continue;
+        }
+        let rendered = completed_geometry
+            .iter()
+            .chain(active_geometry.iter())
+            .find(|geometry| geometry.id == stroke.id)
+            .cloned();
+        geometry.push(rendered.unwrap_or_else(|| stroke_geometry_counts(stroke, transform)));
+    }
+    geometry
+}
+
 fn ink_overlay(
     state: &State,
     transform: &ViewTransform,
@@ -563,14 +1060,33 @@ fn ink_overlay(
     ink_sample: &mut Option<InkBuildSample>,
 ) -> Option<El> {
     let enabled = draw_view_start_ns.is_some();
-    if enabled && !state.drawing.has_ink() {
+    if !state.drawing.has_ink() {
+        state.ink_cache.clear();
         return None;
     }
     let ink_start_ns = enabled.then(|| state.draw_diag.now_ns());
-    let mut measure = enabled.then(|| InkMeasure::new(&state.draw_diag));
-    let shape = ink_shape_inner(&state.drawing, transform, measure.as_mut())?;
+    let pending_ids = if enabled {
+        state.draw_diag.pending_commit_ids()
+    } else {
+        Vec::new()
+    };
+    let InkLayerResult {
+        completed,
+        active,
+        completed_hit,
+        active_hit,
+        completed_meta,
+        active_meta,
+        smoothing_ns,
+        flatten_ns,
+    } = state.ink_cache.render_layers(
+        &state.drawing,
+        transform,
+        enabled.then_some(&state.draw_diag),
+        &pending_ids,
+    );
     let viewport_size = transform.viewport_size();
-    let ink = canvas(shape)
+    let mut ink = el()
         .key(INK_KEY)
         .role("none")
         .absolute(0.0, 0.0)
@@ -578,18 +1094,43 @@ fn ink_overlay(
         .transition(Transition::none())
         .motion(Spring::NONE)
         .focusable(false);
-    if let (Some(start_ns), Some(measure)) = (ink_start_ns, measure) {
+    if let Some(completed) = completed {
+        ink = ink.child(completed);
+    }
+    if let Some(active) = active {
+        ink = ink.child(active);
+    }
+    if let Some(start_ns) = ink_start_ns {
         let ink_ns = state.draw_diag.now_ns().saturating_sub(start_ns);
+        let geometry = if pending_ids.is_empty() {
+            Vec::new()
+        } else {
+            commit_geometry_for_pending(
+                &state.drawing,
+                transform,
+                &completed_meta.geometry,
+                &active_meta.geometry,
+                &pending_ids,
+            )
+        };
         *ink_sample = Some(InkBuildSample {
             active: state.drawing.active_stroke().is_some(),
+            completed_hit,
+            active_hit,
             completed_strokes: state.drawing.strokes().len() as u64,
-            raw_points: measure.raw_points,
-            filtered_points: measure.filtered_points,
-            flattened_points: measure.flattened_points,
-            smoothing_ns: measure.smoothing_ns,
-            flatten_ns: measure.flatten_ns,
+            raw_points: completed_meta
+                .raw_points
+                .saturating_add(active_meta.raw_points),
+            filtered_points: completed_meta
+                .filtered_points
+                .saturating_add(active_meta.filtered_points),
+            flattened_points: completed_meta
+                .flattened_points
+                .saturating_add(active_meta.flattened_points),
+            smoothing_ns,
+            flatten_ns,
             ink_ns,
-            geometry: measure.geometry,
+            geometry,
         });
     }
     Some(ink)
@@ -870,6 +1411,540 @@ mod tests {
         assert_eq!(
             format!("{:?}", *third),
             format!("{:?}", scene.render_nodes())
+        );
+    }
+
+    use rune::shape::Op;
+
+    fn add_stroke(doc: &mut DrawingDocument, points: &[[f32; 2]], style: StrokeStyle) -> u64 {
+        assert!(doc.begin(points[0], style));
+        for &point in &points[1..] {
+            assert!(doc.extend(point));
+        }
+        doc.finish().expect("finished stroke")
+    }
+
+    fn layer_shape(el: &El) -> &Rc<Shape> {
+        el.vis
+            .cold
+            .get()
+            .and_then(|cold| cold.shape.as_ref())
+            .expect("canvas layer has a cached shape")
+    }
+
+    fn cached_ops(result: &InkLayerResult) -> Vec<Op> {
+        let mut ops = Vec::new();
+        if let Some(el) = &result.completed {
+            ops.extend(layer_shape(el).ops.iter().cloned());
+        }
+        if let Some(el) = &result.active {
+            ops.extend(layer_shape(el).ops.iter().cloned());
+        }
+        ops
+    }
+
+    fn dense_stroke_points(count: usize, phase: f32) -> Vec<[f32; 2]> {
+        (0..count)
+            .map(|index| {
+                let t = index as f32;
+                [
+                    -120.0 + t * 240.0 / (count as f32 - 1.0),
+                    (t * 0.35 + phase).sin() * 40.0,
+                ]
+            })
+            .collect()
+    }
+
+    fn test_style(r: f32, width: f32, opacity: f32) -> StrokeStyle {
+        StrokeStyle {
+            color: crate::drawing::StrokeColor {
+                r,
+                g: 0.35,
+                b: 0.65,
+                a: 1.0,
+            },
+            width,
+            opacity,
+            ..StrokeStyle::default()
+        }
+    }
+
+    #[test]
+    fn ink_render_cache_matches_uncached_ink_shape_across_strokes_transforms_and_active_composition()
+     {
+        let mut doc = DrawingDocument::new();
+        add_stroke(
+            &mut doc,
+            &dense_stroke_points(18, 0.0),
+            test_style(0.2, 2.0, 1.0),
+        );
+        add_stroke(
+            &mut doc,
+            &[[-30.0, -20.0], [0.0, 25.0], [30.0, -10.0], [45.0, 5.0]],
+            test_style(0.8, 3.5, 0.6),
+        );
+        // A single-point completed stroke renders no op but stays part of the document.
+        add_stroke(&mut doc, &[[5.0, 5.0]], test_style(0.4, 2.0, 1.0));
+        add_stroke(
+            &mut doc,
+            &[[-40.0, 10.0], [-25.0, 12.0], [-10.0, -15.0], [20.0, 20.0]],
+            test_style(0.5, 1.5, 0.8),
+        );
+        assert!(doc.begin([10.0, -25.0], test_style(0.9, 2.5, 0.7)));
+        assert!(doc.extend([20.0, -5.0]));
+        assert!(doc.extend([35.0, -20.0]));
+        let doc_before = doc.clone();
+
+        let transforms = [
+            ViewTransform::new([960.0, 640.0], [0.0, 0.0], 1.0),
+            ViewTransform::new([960.0, 640.0], [20.0, -10.0], 2.5),
+            ViewTransform::new([800.0, 500.0], [-10.0, 5.0], 0.75),
+            ViewTransform::new([1200.0, 700.0], [37.0, -19.0], 1.8),
+        ];
+        let cache = InkRenderCache::default();
+        for transform in transforms {
+            let result = cache.render_layers(&doc, &transform, None, &[]);
+            let expected = ink_shape(&doc, &transform).expect("uncached reference shape");
+            assert_eq!(
+                cached_ops(&result),
+                expected.ops,
+                "cached completed+active layers match uncached ink_shape at {:?}",
+                transform
+            );
+            assert_eq!(
+                doc, doc_before,
+                "cached rendering leaves raw strokes and revisions unchanged"
+            );
+        }
+        assert_eq!(doc.strokes().len(), 4);
+    }
+
+    #[test]
+    fn ink_render_cache_hits_misses_invalidate_and_share_shape_storage() {
+        let mut doc = DrawingDocument::new();
+        let style = StrokeStyle::default();
+        add_stroke(
+            &mut doc,
+            &[[-40.0, -20.0], [-20.0, -10.0], [0.0, 10.0], [20.0, 0.0]],
+            style,
+        );
+        let base = ViewTransform::new([960.0, 640.0], [0.0, 0.0], 1.0);
+        let cache = InkRenderCache::default();
+        let clock = ManualDrawClock::new();
+        let (diag, _sink) = memory_monitor(&clock);
+
+        let first = cache.render_layers(&doc, &base, Some(&diag), &[]);
+        assert!(!first.completed_hit);
+        assert!(first.completed.is_some());
+        assert!(first.active.is_none());
+        assert_eq!(first.smoothing_ns, 0, "manual clock timing only");
+        assert_eq!(first.flatten_ns, 0);
+        let first_shape_ptr = Rc::as_ptr(layer_shape(first.completed.as_ref().expect("layer")));
+
+        let second = cache.render_layers(&doc, &base, Some(&diag), &[]);
+        assert!(second.completed_hit);
+        assert_eq!(
+            Rc::as_ptr(layer_shape(second.completed.as_ref().expect("layer"))),
+            first_shape_ptr,
+            "cache hits clone the cached El and share its Rc<Shape>"
+        );
+        assert_eq!(second.smoothing_ns, 0);
+        assert_eq!(second.flatten_ns, 0);
+        assert_eq!(cached_ops(&second), ink_shape(&doc, &base).unwrap().ops);
+
+        // Active stroke: completed layer stays cached, active layer rebuilds only on changes.
+        assert!(doc.begin([10.0, 10.0], style));
+        assert!(doc.extend([30.0, 20.0]));
+        let active_first = cache.render_layers(&doc, &base, None, &[]);
+        assert!(
+            active_first.completed_hit,
+            "active change keeps completed hit"
+        );
+        assert!(!active_first.active_hit);
+        assert!(active_first.active.is_some());
+        let active_ptr = Rc::as_ptr(layer_shape(
+            active_first.active.as_ref().expect("active layer"),
+        ));
+        assert_eq!(
+            cached_ops(&active_first),
+            ink_shape(&doc, &base).unwrap().ops
+        );
+
+        let active_second = cache.render_layers(&doc, &base, None, &[]);
+        assert!(active_second.completed_hit);
+        assert!(active_second.active_hit);
+        assert_eq!(
+            Rc::as_ptr(layer_shape(
+                active_second.active.as_ref().expect("active layer")
+            )),
+            active_ptr,
+            "unchanged active layer reuses cached Rc<Shape>"
+        );
+
+        assert!(doc.extend([50.0, 40.0]));
+        let extended = cache.render_layers(&doc, &base, None, &[]);
+        assert!(extended.completed_hit);
+        assert!(
+            !extended.active_hit,
+            "extend rebuilds only the active layer"
+        );
+        assert_eq!(cached_ops(&extended), ink_shape(&doc, &base).unwrap().ops);
+
+        assert_eq!(doc.finish(), Some(2));
+        let finished = cache.render_layers(&doc, &base, None, &[]);
+        assert!(
+            !finished.completed_hit,
+            "finish invalidates completed layer"
+        );
+        assert!(finished.active.is_none(), "finish clears active layer");
+        assert_eq!(cached_ops(&finished), ink_shape(&doc, &base).unwrap().ops);
+        let static_finished = cache.render_layers(&doc, &base, None, &[]);
+        assert!(static_finished.completed_hit);
+
+        assert!(doc.begin([5.0, 5.0], style));
+        assert!(doc.extend([15.0, 15.0]));
+        let active_again = cache.render_layers(&doc, &base, None, &[]);
+        assert!(active_again.completed_hit);
+        assert!(!active_again.active_hit);
+        assert!(doc.cancel());
+        let after_cancel = cache.render_layers(&doc, &base, None, &[]);
+        assert!(
+            after_cancel.completed_hit,
+            "cancel clears only the active layer cache"
+        );
+        assert!(after_cancel.active.is_none());
+        assert_eq!(
+            cached_ops(&after_cancel),
+            ink_shape(&doc, &base).unwrap().ops
+        );
+
+        // Transform key parts each invalidate the completed layer.
+        let changes = [
+            (
+                "center",
+                ViewTransform::new([960.0, 640.0], [24.0, -16.0], 1.0),
+            ),
+            (
+                "zoom",
+                ViewTransform::new([960.0, 640.0], [24.0, -16.0], 1.5),
+            ),
+            (
+                "viewport width",
+                ViewTransform::new([1000.0, 640.0], [24.0, -16.0], 1.5),
+            ),
+            (
+                "viewport height",
+                ViewTransform::new([1000.0, 700.0], [24.0, -16.0], 1.5),
+            ),
+        ];
+        for (label, transform) in changes {
+            let result = cache.render_layers(&doc, &transform, None, &[]);
+            assert!(!result.completed_hit, "{label} invalidates completed cache");
+            assert_eq!(
+                cached_ops(&result),
+                ink_shape(&doc, &transform).unwrap().ops,
+                "{label} rebuild matches uncached reference"
+            );
+        }
+    }
+
+    #[test]
+    fn ink_render_cache_culls_offscreen_strokes_and_keeps_near_edge_strokes() {
+        let mut doc = DrawingDocument::new();
+        let style = StrokeStyle {
+            width: 2.0,
+            ..StrokeStyle::default()
+        };
+        let onscreen = add_stroke(&mut doc, &[[-10.0, -10.0], [10.0, 10.0]], style);
+        // Viewport 200x200 at center 0 shows world [-100, 100]^2. This centerline sits at
+        // x=100.6 just outside the rect, but its 1-unit stroke half-width reaches x=99.6.
+        let near_edge = add_stroke(&mut doc, &[[100.6, -20.0], [100.6, 20.0]], style);
+        let far_offscreen = add_stroke(&mut doc, &[[200.0, 0.0], [210.0, 0.0]], style);
+        let _ = (onscreen, near_edge);
+        let transform = ViewTransform::new([200.0, 200.0], [0.0, 0.0], 1.0);
+        let cache = InkRenderCache::default();
+        let result = cache.render_layers(&doc, &transform, None, &[]);
+        assert_eq!(
+            result.completed_meta.raw_points, 4,
+            "only visible strokes counted"
+        );
+        let mut expected_doc = DrawingDocument::new();
+        add_stroke(&mut expected_doc, &[[-10.0, -10.0], [10.0, 10.0]], style);
+        add_stroke(&mut expected_doc, &[[100.6, -20.0], [100.6, 20.0]], style);
+        assert_eq!(
+            cached_ops(&result),
+            ink_shape(&expected_doc, &transform).unwrap().ops,
+            "near-edge stroke whose stroke edge enters the viewport is included"
+        );
+        {
+            let state = cache.inner.borrow();
+            assert!(matches!(
+                state.strokes[0].centerline,
+                CenterlineState::Computed(Some(_))
+            ));
+            assert!(matches!(
+                state.strokes[1].centerline,
+                CenterlineState::Computed(Some(_))
+            ));
+            assert!(
+                matches!(state.strokes[2].centerline, CenterlineState::Pending),
+                "culled stroke avoids centerline smoothing until visible"
+            );
+        }
+
+        // Pan so only the previously offscreen stroke is visible.
+        let panned = ViewTransform::new([200.0, 200.0], [300.0, 0.0], 1.0);
+        let panned_result = cache.render_layers(&doc, &panned, None, &[]);
+        assert!(!panned_result.completed_hit);
+        assert_eq!(panned_result.completed_meta.raw_points, 2);
+        let mut far_doc = DrawingDocument::new();
+        add_stroke(&mut far_doc, &[[200.0, 0.0], [210.0, 0.0]], style);
+        assert_eq!(
+            cached_ops(&panned_result),
+            ink_shape(&far_doc, &panned).unwrap().ops
+        );
+        {
+            let state = cache.inner.borrow();
+            assert!(matches!(
+                state.strokes[2].centerline,
+                CenterlineState::Computed(Some(_))
+            ));
+        }
+
+        // Pan back: the earlier strokes reappear with parity.
+        let back = cache.render_layers(&doc, &transform, None, &[]);
+        assert_eq!(
+            cached_ops(&back),
+            ink_shape(&expected_doc, &transform).unwrap().ops
+        );
+        let _ = far_offscreen;
+    }
+
+    #[test]
+    fn ink_render_cache_reuses_world_centerlines_across_finish_and_camera_change() {
+        let style = StrokeStyle::default();
+        let mut doc = DrawingDocument::new();
+        add_stroke(
+            &mut doc,
+            &[
+                [-20.0, 0.0],
+                [-10.0, 5.0],
+                [0.0, 0.0],
+                [10.0, 5.0],
+                [20.0, 0.0],
+            ],
+            style,
+        );
+        let base = ViewTransform::new([960.0, 640.0], [0.0, 0.0], 1.0);
+        let cache = InkRenderCache::default();
+        let first = cache.render_layers(&doc, &base, None, &[]);
+        assert_eq!(cached_ops(&first), ink_shape(&doc, &base).unwrap().ops);
+
+        // Replace the cached world centerline with a distinctive sentinel: a later rebuild
+        // must reuse it (not re-smooth) when a new stroke finishes or the camera changes.
+        {
+            let mut state = cache.inner.borrow_mut();
+            state.strokes[0].centerline = CenterlineState::Computed(Some(CachedCenterline {
+                curve: SmoothedCenterline {
+                    start: [100.0, 100.0],
+                    segments: vec![CenterlineSegment::Line { to: [110.0, 110.0] }],
+                },
+                filtered: 2,
+                segments: 1,
+            }));
+        }
+        let second_points = [[-30.0, -20.0], [0.0, -10.0], [30.0, -20.0]];
+        add_stroke(&mut doc, &second_points, style);
+        let finished = cache.render_layers(&doc, &base, None, &[]);
+        assert!(!finished.completed_hit);
+        let ops = cached_ops(&finished);
+        assert_eq!(ops.len(), 2);
+        let Op::Stroke { points, width, .. } = &ops[0] else {
+            panic!("expected sentinel stroke op");
+        };
+        assert_eq!(*width, style.width);
+        assert_eq!(
+            points.as_slice(),
+            &[
+                base.world_to_viewport([100.0, 100.0]),
+                base.world_to_viewport([110.0, 110.0])
+            ],
+            "existing stroke keeps its cached centerline when a new stroke finishes"
+        );
+        let mut second_doc = DrawingDocument::new();
+        add_stroke(&mut second_doc, &second_points, style);
+        assert_eq!(ops[1], ink_shape(&second_doc, &base).unwrap().ops[0]);
+
+        // Camera change re-flattens visible cached centerlines without re-smoothing them.
+        let panned = ViewTransform::new([960.0, 640.0], [10.0, -5.0], 1.5);
+        let panned_result = cache.render_layers(&doc, &panned, None, &[]);
+        let panned_ops = cached_ops(&panned_result);
+        let Op::Stroke { points, width, .. } = &panned_ops[0] else {
+            panic!("expected sentinel stroke op after pan");
+        };
+        assert_eq!(*width, style.width * 1.5);
+        assert_eq!(
+            points.as_slice(),
+            &[
+                panned.world_to_viewport([100.0, 100.0]),
+                panned.world_to_viewport([110.0, 110.0])
+            ],
+            "camera change reuses the cached world centerline"
+        );
+        assert_eq!(
+            panned_ops[1],
+            ink_shape(&second_doc, &panned).unwrap().ops[0]
+        );
+    }
+
+    #[test]
+    fn ink_render_cache_clears_on_empty_and_resets_on_rollback_or_id_mismatch() {
+        let mut doc = DrawingDocument::new();
+        let style = StrokeStyle::default();
+        add_stroke(&mut doc, &[[-20.0, 0.0], [0.0, 10.0], [20.0, 0.0]], style);
+        add_stroke(&mut doc, &[[0.0, -20.0], [10.0, 0.0], [0.0, 20.0]], style);
+        let transform = ViewTransform::new([960.0, 640.0], [0.0, 0.0], 1.0);
+        let cache = InkRenderCache::default();
+        let first = cache.render_layers(&doc, &transform, None, &[]);
+        assert!(!first.completed_hit);
+        assert_eq!(cache.inner.borrow().strokes.len(), 2);
+
+        cache.clear();
+        {
+            let state = cache.inner.borrow();
+            assert!(state.strokes.is_empty());
+            assert!(state.completed.is_none());
+            assert!(state.active.is_none());
+        }
+        let after_clear = cache.render_layers(&doc, &transform, None, &[]);
+        assert!(!after_clear.completed_hit, "cleared cache misses again");
+        assert_eq!(
+            cached_ops(&after_clear),
+            ink_shape(&doc, &transform).unwrap().ops
+        );
+
+        // Unexpected completed revision rollback resets the completed cache.
+        {
+            let mut state = cache.inner.borrow_mut();
+            let completed = state.completed.as_mut().expect("completed cache");
+            completed.completed_revision = doc.completed_revision().saturating_add(10);
+        }
+        let after_rollback = cache.render_layers(&doc, &transform, None, &[]);
+        assert!(!after_rollback.completed_hit);
+        assert_eq!(
+            cached_ops(&after_rollback),
+            ink_shape(&doc, &transform).unwrap().ops
+        );
+        assert_eq!(
+            cache
+                .inner
+                .borrow()
+                .completed
+                .as_ref()
+                .unwrap()
+                .completed_revision,
+            doc.completed_revision()
+        );
+
+        // Corrupting a cached stroke id/order makes the next rebuild discard and rebuild all
+        // entries from the raw document.
+        cache.inner.borrow_mut().strokes[0].id = 999;
+        add_stroke(&mut doc, &[[-15.0, 15.0], [15.0, -15.0]], style);
+        let after_mismatch = cache.render_layers(&doc, &transform, None, &[]);
+        assert!(!after_mismatch.completed_hit);
+        assert_eq!(
+            cached_ops(&after_mismatch),
+            ink_shape(&doc, &transform).unwrap().ops
+        );
+        let state = cache.inner.borrow();
+        let cached_ids: Vec<u64> = state.strokes.iter().map(|stroke| stroke.id).collect();
+        let doc_ids: Vec<u64> = doc.strokes().iter().map(|stroke| stroke.id).collect();
+        assert_eq!(cached_ids, doc_ids);
+        drop(state);
+
+        // Active revision rollback resets only the active layer cache.
+        assert!(doc.begin([25.0, 25.0], style));
+        assert!(doc.extend([35.0, 35.0]));
+        let active = cache.render_layers(&doc, &transform, None, &[]);
+        assert!(active.completed_hit);
+        assert!(!active.active_hit);
+        {
+            let mut state = cache.inner.borrow_mut();
+            state.active.as_mut().expect("active cache").revision =
+                doc.revision().saturating_add(10);
+        }
+        let after_active_rollback = cache.render_layers(&doc, &transform, None, &[]);
+        assert!(after_active_rollback.completed_hit);
+        assert!(!after_active_rollback.active_hit);
+        assert_eq!(
+            cached_ops(&after_active_rollback),
+            ink_shape(&doc, &transform).unwrap().ops
+        );
+    }
+
+    #[test]
+    fn ink_render_cache_times_only_miss_work_and_preserves_counts_on_hits() {
+        let mut doc = DrawingDocument::new();
+        let style = StrokeStyle::default();
+        for phase in [0.0_f32, 1.0, 2.0] {
+            add_stroke(&mut doc, &dense_stroke_points(96, phase), style);
+        }
+        let base = ViewTransform::new([960.0, 640.0], [0.0, 0.0], 1.0);
+        let cache = InkRenderCache::default();
+        let (diag, _warning) = DrawDiag::from_spec(crate::draw_diag::DrawLogSpec::Stderr);
+
+        let first = cache.render_layers(&doc, &base, Some(&diag), &[]);
+        assert!(!first.completed_hit);
+        assert!(first.smoothing_ns > 0, "miss times smoothing work");
+        assert!(first.flatten_ns > 0, "miss times flatten/stroke work");
+        assert!(first.completed_meta.raw_points > 0);
+        assert!(first.completed_meta.filtered_points > 0);
+        assert!(first.completed_meta.flattened_points > 0);
+
+        let hit = cache.render_layers(&doc, &base, Some(&diag), &[]);
+        assert!(hit.completed_hit);
+        assert_eq!(hit.smoothing_ns, 0, "completed hit does no smoothing work");
+        assert_eq!(hit.flatten_ns, 0, "completed hit does no flatten work");
+        assert_eq!(
+            hit.completed_meta.raw_points,
+            first.completed_meta.raw_points
+        );
+        assert_eq!(
+            hit.completed_meta.filtered_points,
+            first.completed_meta.filtered_points
+        );
+        assert_eq!(
+            hit.completed_meta.flattened_points,
+            first.completed_meta.flattened_points
+        );
+
+        // Active misses time only the active stroke; active hits times nothing.
+        let active_points = dense_stroke_points(32, 0.5);
+        assert!(doc.begin(active_points[0], style));
+        for &point in &active_points[1..] {
+            assert!(doc.extend(point));
+        }
+        let active_miss = cache.render_layers(&doc, &base, Some(&diag), &[]);
+        assert!(active_miss.completed_hit);
+        assert!(!active_miss.active_hit);
+        assert!(active_miss.smoothing_ns > 0);
+        assert!(active_miss.flatten_ns > 0);
+        assert_eq!(
+            active_miss.completed_meta.raw_points,
+            hit.completed_meta.raw_points
+        );
+        let active_hit = cache.render_layers(&doc, &base, Some(&diag), &[]);
+        assert!(active_hit.completed_hit);
+        assert!(active_hit.active_hit);
+        assert_eq!(active_hit.smoothing_ns, 0);
+        assert_eq!(active_hit.flatten_ns, 0);
+        assert_eq!(
+            active_hit.active_meta.raw_points,
+            active_miss.active_meta.raw_points
+        );
+        assert_eq!(
+            active_hit.active_meta.flattened_points,
+            active_miss.active_meta.flattened_points
         );
     }
 }
