@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: implemented
 category: architecture
 topic: drawing performance monitor
 scope:
@@ -20,7 +20,7 @@ superseded_by: []
 
 ## Problem
 
-The user reports that freehand drawing feels a little laggy and wants a way to monitor the drawing path's performance before changing any drawing behavior. This is an observability-only increment: it must not change smoothing, geometry, flattening, caching, redraw decisions, input cadence, bindings, config, or persistence.
+The user reports that freehand drawing feels a little laggy and wants a way to monitor the drawing path's performance before changing any drawing behavior. This is an observability-only increment: it does not change smoothing, geometry, flattening, caching, redraw decisions, input cadence, bindings, config, or persistence.
 
 Likely costs to distinguish with real measurements: every view build with ink re-smooths and re-flattens all completed strokes plus the active stroke, and each pointer move can request an instant redraw while the drawing revision also changes `poll`. Host-side timing cannot see Rune's GPU/paint cost, so the monitor needs to separate host ink-build time, total host view-build time, build cadence, and per-stroke input/sample counts.
 
@@ -28,7 +28,7 @@ Existing host logging is the in-memory `LogBuffer` (used by tests and script con
 
 ## Decision
 
-Add a dedicated host-only diagnostics module, `crates/host/src/draw_diag.rs`, owned by `State` and instrumented from `lib.rs` (drawing/revision/redraw hooks) and `view.rs` (view and ink-build timings/counts). The monitor is observational and leaves all existing drawing and view behavior unchanged.
+`crates/host/src/draw_diag.rs` is a dedicated host-only diagnostics module, owned by `State` and instrumented from `lib.rs` (drawing/revision/redraw hooks) and `view.rs` (view and ink-build timings/counts). The monitor is observational and leaves all existing drawing and view behavior unchanged.
 
 **Enablement and output.** One environment variable, `HIPPOCOMPASS_DRAW_LOG`, is read at state initialization:
 
@@ -62,5 +62,5 @@ Timing uses `std::time::Instant` only on enabled paths; output rounds to readabl
 
 - **Benefit:** users can opt into readable per-stroke and rolling timing/count/cadence logs with no behavior or default-path change; zero clocks/allocations/I/O when disabled; metrics directly distinguish active-stroke work, all-stroke rebuild cost, flattening vertex growth, per-move sample rates, and one-vs-two redraw causes.
 - **Cost / trade-off:** enabled monitoring adds a few time reads/counters per build and synchronous line writes (bounded; can itself add small overhead, so use only while investigating). It cannot attribute Rune paint/GPU time; if host timings are small while cadence still lags, downstream paint/input is the remaining suspect. No rotation/retention for a file path; user controls the destination. Log format is diagnostic and not a stable public API.
-- **Validation:** unit/integration tests cover env-string parsing (unset/empty/`0` disabled, `1`/`stderr`, path), disabled-mode zero sink/clock/formatted work, bounded/saturating formatting without coordinates/colors, window aggregation/timing and cause combinations (`drag-input`, `poll-drawing-revision`, both, `other`), commit/cancel per-stroke summaries with sample/ignored/build counts, file/stderr sink failure fallback, and no changes to `State::logs()`, drawing operations, view output, redraw behavior, config, or persistence. Full `cargo test -p hippocompass-host` and a manual env-enabled draw smoke are expected after approval.
-- **Docs:** update `docs/architecture.md` (diagnostics module/env/output/metrics, observational only), `README.md` (env flag and where to capture logs), and `docs/changelog.md`. No scripting capability, root `config.json`, state files, proof content, or other notes are changed.
+- **Validation:** authoritative target `cargo fmt --all -- --check`, `cargo build -p hippocompass-host`, and `cargo test -p hippocompass-host` pass 216 tests (15 library tests including 13 `draw_diag`; 11 `draw_monitor` integration tests) with `git diff --check` clean; unit/integration tests cover env-string parsing (unset/empty/`0` disabled, `1`/`stderr`, path), disabled-mode zero sink/clock/formatted work, bounded/saturating formatting without coordinates/colors, window aggregation/timing and cause combinations (`drag-input`, `poll-drawing-revision`, both, `other`), commit/cancel per-stroke summaries with sample/ignored/build counts, file/stderr sink failure fallback, and no changes to `State::logs()`, drawing operations, view output, redraw behavior, config, or persistence. An empty-workspace smoke with `HIPPOCOMPASS_DRAW_LOG` set to a temp path created an empty log with no monitor lines and no `state/` side effects; README test count is 216.
+- **Docs:** `docs/architecture.md` (diagnostics module/env/output/metrics, observational only), `README.md` (env flag, capture examples, test count 216), and `docs/changelog.md` are updated. No scripting capability, root `config.json`, state files, proof content, or other notes changed.
