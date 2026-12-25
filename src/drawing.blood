@@ -172,18 +172,19 @@ pub struct SmoothedCenterline {
     pub segments: Vec<CenterlineSegment>
 }
 
-/// Stages 1 and 2 of constant-width ink smoothing: `filter_centerline` followed by midpoint
-/// quadratic Bézier segments. Returns `.None` when fewer than two distinct points remain.
-pub fn smoothed_centerline(points: [Vec2], width: f32) -> Option<SmoothedCenterline> {
+/// Stages 1 and 2 of constant-width ink smoothing returning `(centerline, filtered_points, segments)`.
+/// Returns `.None` for the centerline when fewer than two distinct points remain.
+pub fn stroke_centerline_stats(points: [Vec2], width: f32) -> (Option<SmoothedCenterline>, u64, u64) {
     let filtered = filter_centerline(points, width)
-    if filtered.len() < 2u64 { return .None }
-    let last = filtered.len() - 1u64
+    let flen = filtered.len()
+    if flen < 2u64 { return (.None, flen, 0u64) }
+    let last = flen - 1u64
     let start = filtered[0u64]
     if last == 1u64 {
-        return .Some(SmoothedCenterline {
+        return (.Some(SmoothedCenterline {
             start
             segments: [.Line { to: filtered[1u64] }]
-        })
+        }), flen, 1u64)
     }
     let segments: Vec<CenterlineSegment> = Vec.with_capacity((last - 1u64) + 2u64)
     let first_mid = point_mid(filtered[0u64], filtered[1u64])
@@ -194,7 +195,15 @@ pub fn smoothed_centerline(points: [Vec2], width: f32) -> Option<SmoothedCenterl
         segments.push(.Quad { control, to: next_mid })
     }
     segments.push(.Line { to: filtered[last] })
-    .Some(SmoothedCenterline { start, segments: move segments })
+    let slen = segments.len()
+    (.Some(SmoothedCenterline { start, segments: move segments }), flen, slen)
+}
+
+/// Stages 1 and 2 of constant-width ink smoothing: `filter_centerline` followed by midpoint
+/// quadratic Bézier segments. Returns `.None` when fewer than two distinct points remain.
+pub fn smoothed_centerline(points: [Vec2], width: f32) -> Option<SmoothedCenterline> {
+    let (cl, _, _) = stroke_centerline_stats(points, width)
+    cl
 }
 
 /// Conservative padded world-space bounds for culling a stroke against `visible_world_rect`.
@@ -347,7 +356,7 @@ pub fn ActiveStrokeFilter.reset(mut f: ActiveStrokeFilter) {
     f.pending_last = .None
 }
 
-pub fn ActiveStrokeFilter.centerline(mut f: ActiveStrokeFilter, stroke: Stroke) -> Option<SmoothedCenterline> {
+pub fn ActiveStrokeFilter.centerline_with_stats(mut f: ActiveStrokeFilter, stroke: Stroke) -> (Option<SmoothedCenterline>, u64, u64) {
     let n = stroke.points.len()
     if stroke.id != f.stroke_id || stroke.style.width != f.width || n < f.scanned_raw {
         f.stroke_id = stroke.id
@@ -374,15 +383,15 @@ pub fn ActiveStrokeFilter.centerline(mut f: ActiveStrokeFilter, stroke: Stroke) 
             f.pending_last = .Some(p)
         }
     }
-    let .Some(last) = f.pending_last else { return .None }
     let plen = f.prefix.len()
-    if plen == 0u64 { return .None }
+    if plen == 0u64 { return (.None, 0u64, 0u64) }
+    let .Some(last) = f.pending_last else { return (.None, plen, 0u64) }
     let tail_len = plen
     let replace_last = false
     let push_last = false
     let prev = f.prefix[plen - 1u64]
     if plen == 1u64 {
-        if last == prev { return .None }
+        if last == prev { return (.None, 1u64, 0u64) }
         push_last = true
         tail_len = 2u64
     } else if last == prev {
@@ -397,15 +406,15 @@ pub fn ActiveStrokeFilter.centerline(mut f: ActiveStrokeFilter, stroke: Stroke) 
             replace_last = false
         }
     }
-    if tail_len < 2u64 { return .None }
+    if tail_len < 2u64 { return (.None, tail_len, 0u64) }
     let last_idx = tail_len - 1u64
     let start = f.prefix[0u64]
     if last_idx == 1u64 {
         let p1 = if push_last || replace_last { last } else { f.prefix[1u64] }
-        return .Some(SmoothedCenterline {
+        return (.Some(SmoothedCenterline {
             start
             segments: [.Line { to: p1 }]
-        })
+        }), tail_len, 1u64)
     }
     let segments: Vec<CenterlineSegment> = Vec.with_capacity((last_idx - 1u64) + 2u64)
     let p1 = if replace_last && 1u64 == last_idx { last } else { f.prefix[1u64] }
@@ -417,7 +426,8 @@ pub fn ActiveStrokeFilter.centerline(mut f: ActiveStrokeFilter, stroke: Stroke) 
     }
     let end_pt = if push_last || replace_last { last } else { f.prefix[last_idx] }
     segments.push(.Line { to: end_pt })
-    .Some(SmoothedCenterline { start, segments: move segments })
+    let slen = segments.len()
+    (.Some(SmoothedCenterline { start, segments: move segments }), tail_len, slen)
 }
 
 /// Session-only world-space ink cache keyed by `completed_revision`.

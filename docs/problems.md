@@ -1,32 +1,32 @@
 # Open problems
 
-Current known problems for the thin Rune host on `exp/thin-host`. Entries are current observations only — not decisions, deferred ideas, or history. Every listed entry is open (there is no status field). When a problem is fixed or no longer holds, remove its entry and record the change in [Changelog](changelog.md) (plus a `.agents/notes/` decision note when the fix is non-trivial); no resolved or archive section is kept here.
+Current known problems for the native Blood host on the `blood` branch. Entries are current observations only — not decisions, deferred ideas, or history. Every listed entry is open (there is no status field). When a problem is fixed or no longer holds, remove its entry and record the change in [Changelog](changelog.md) (plus a `.agents/notes/` decision note when the fix is non-trivial); no resolved or archive section is kept here.
 
 Each entry records fixed bullets: **Area**, **Impact**, **Symptoms and evidence**, **Current mitigation**, **Open questions / next investigation**, and **Links**. Evidence is dated and updated when facts change; rationale and alternatives live in the linked notes.
 
-## Ink drawing cost still scales with stroke count; Rune paint is unmeasured
+## Real-window Blood GPU paint and frame cost are unmeasured on a display
 
-- **Area:** host drawing and ink rendering (`crates/host/src/drawing.rs`, `crates/host/src/view.rs`), ink render cache, drawing performance monitor (`HIPPOCOMPASS_DRAW_LOG`).
-- **Impact:** freehand drawing becomes dramatically slower as stroke count and visible points grow; panning, zooming, or resizing over many strokes still rebuilds visible ink geometry.
-- **Symptoms and evidence:** Debug-profile benchmark (200 completed strokes × 64 points, all visible, host ink build only, 3 runs, noisy): cached static builds ~0.003–0.004 ms vs ~1.92–1.97 ms uncached; active extend ~0.014–0.015 ms vs ~1.91 ms; camera pan rebuilds ~1.08 ms vs ~1.90 ms because cached centerlines still re-flatten visible strokes. Each finished stroke still rebuilds the completed layer from cached centerlines, camera pan/zoom/viewport changes re-flatten visible strokes, and the active stroke rebuilds on each sample; incremental active smoothing was deferred. Rune GPU/paint cost is not measured by the host monitor.
-- **Current mitigation:** session-only `InkRenderCache` with cached world centerlines, padded-bounds culling against the visible world rect, cached `editor.ink.completed`/`editor.ink.active` layers sharing `Rc<Shape>`, and the opt-in `HIPPOCOMPASS_DRAW_LOG` host-side monitor reporting ink/view timings and cache hit/miss counts.
-- **Open questions / next investigation:** measure Rune paint/GPU cost in a real desktop session; evaluate an O(1) world-space pan/zoom layer cache; evaluate incremental active-stroke smoothing/flattening; confirm whether completed-layer rebuild cost on each finished stroke is user-visible.
-- **Links:** [ink render cache](../.agents/notes/implemented/architecture/2026-12-25-ink-render-cache.md), [drawing performance monitor](../.agents/notes/implemented/architecture/2026-12-25-drawing-performance-monitor.md), [host frame performance](../.agents/notes/implemented/architecture/2026-12-25-host-frame-performance.md), [host frame hot-path follow-up](../.agents/notes/implemented/architecture/2026-12-25-host-frame-hot-path-followup.md), [roadmap drawing/smoothing deferrals](roadmap.md#deferred--next-ideas), [README drawing diagnostics](../README.md#drawing-performance-diagnostics-opt-in), [Changelog 2026-12-25](changelog.md#2026-12-25).
+- **Area:** Blood host rendering (`src/view.blood`, `src/host.blood`), `pkg/ui` GPU paint path, and opt-in `HIPPOCOMPASS_DRAW_LOG` monitor (`src/draw_diag.blood`).
+- **Impact:** headless tests verify cache hit rates, GPU stroke coordinates, and memoized surface render counts, but actual desktop compositor/GPU frame times under sustained freehand drawing and proof animations are unmeasured on a live display.
+- **Symptoms and evidence:** O(1) world-space ink transform (`Style.scale` + `View.begin_memo`) eliminates pan/zoom/resize CPU primitive rebuilds, and `HIPPOCOMPASS_DRAW_LOG` measures host-side smoothing/prim/ink timings, but neither measures downstream `pkg/ui` GPU paint or display presentation latency.
+- **Current mitigation:** world-space `InkPrimCache`, incremental `ActiveStrokeFilter`, `GridPrimCache`, `RenderPlanCache`, memoized dirty-only Element surface rendering, and opt-in `HIPPOCOMPASS_DRAW_LOG`.
+- **Open questions / next investigation:** run `HIPPOCOMPASS_DRAW_LOG=stderr blood run --release -- --tool scripts/proof` on a live desktop display to capture real-window draw timings and compare against perceived responsiveness.
+- **Links:** [Blood host performance](../.agents/notes/implemented/architecture/2026-12-25-blood-host-performance.md), [world-space ink and draw diagnostics](../.agents/notes/implemented/architecture/2026-12-25-blood-world-ink-and-draw-diag.md), [README diagnostics](../README.md#drawing-performance-diagnostics-opt-in).
 
-## Debug-profile frame cost and stopwatch text-layout commit spikes
+## Initial `PollTick`/`FrameTick` arming waits for the first UI message
 
-- **Area:** debug host frame/commit path (`crates/host/src/view.rs`, `crates/host/src/node_runtime.rs`, `crates/host/src/scene.rs`), proof content animation and timers, desktop dev launcher (debug `cargo run`).
-- **Impact:** the desktop dev launcher (unoptimized debug dependencies) feels slow in the proof; frames exceed the 120 fps budget and periodic stopwatch updates cause commit spikes.
-- **Symptoms and evidence:** Current proof headless realtime matrix at 60 fps (debug, `RUNE_COMMIT_BUDGET_MS=4`, noisy environment): p50 3.45 ms / p95 10.04 ms; a 120 fps repeat pair had 11/239 frames over the 8.33 ms budget. Stopwatch-poll commits cost ~4.4–4.8 ms (view ~1.7–1.8 ms, layout ~0.8 ms, apply ~0.8–1.1 ms), and the initial commit costs ~19 ms mostly in text layout. Rune paint/compositor cost is not attributable from headless runs, and the per-node snapshot cache still rebuilds on global scene revision.
-- **Current mitigation:** landed host hot-path fixes (compact copyable scene metadata, 200 ms shared watch scan cadence, cached grid shape and render plan, lazy node-event payload construction, shared poll snapshots, direct selection probes) with headless realtime matrix/diagnostics measurement.
-- **Open questions / next investigation:** decide dev-profile/release-launcher policy (currently deferred); attribute Rune paint/compositor and text-layout cost with real-window evidence; evaluate per-node mutation versions if stopwatch-frame snapshot rebuilding still matters.
-- **Links:** [host frame performance](../.agents/notes/implemented/architecture/2026-12-25-host-frame-performance.md), [host frame hot-path follow-up](../.agents/notes/implemented/architecture/2026-12-25-host-frame-hot-path-followup.md), [Changelog 2026-12-25](changelog.md#2026-12-25).
+- **Area:** desktop entry loop (`src/main.blood`).
+- **Impact:** hot-reload/config scanning (`PollTick`) and node-VM timers/stopwatches (`FrameTick`) are armed inside the `ui.app.run` message handler rather than before the first event, so an idle window that has not received any initial pointer/window event will not tick until the first event arrives.
+- **Symptoms and evidence:** in `src/main.blood`, `if !s.poll_armed` and `if !s.frame_armed` run only inside the update closure passed to `ui.app.run`.
+- **Current mitigation:** any first window/input message arms both timers and keeps them rescheduled normally afterward.
+- **Open questions / next investigation:** verify whether `ui.app.run` emits a startup event on launch; if not, arm initial `PollTick`/`FrameTick` via `ui.app` startup hook or initial command support.
+- **Links:** [src/main.blood](../src/main.blood).
 
-## Fast content check is red on a stale `native-middle-drag-pan` expectation
+## Blood binary lacks headless `--tree`/`--snap`/`--script` CLI flags
 
-- **Area:** `scripts/dev/fast-content-check.py` (app-development harness tooling) versus runtime-VM content (`scripts/proof/**`) and the fast-check host scenarios.
-- **Impact:** the fast content check reports 14/15 on baseline, hiding real regressions in that scenario and weakening the quick verification signal.
-- **Symptoms and evidence:** `python3 scripts/dev/fast-content-check.py` reports 14/15 with the stale `native-middle-drag-pan` expectation identically on baseline. The harness stays untouched under the runtime-VM content testing boundary and still carries proof-content assumptions while host tests were decoupled from proof details.
-- **Current mitigation:** none; the failure is a known baseline observation recorded in notes and changelog.
-- **Open questions / next investigation:** update the stale `native-middle-drag-pan` expectation (and audit any other proof-content assumptions) in an app-development harness-tooling scope while keeping runtime-VM content exempt.
-- **Links:** [runtime VM content test boundary](../.agents/notes/implemented/process/2026-12-24-runtime-vm-content-not-app-tests.md), [host tests drop proof-content assertions](../.agents/notes/implemented/testing/2026-12-24-host-tests-drop-proof-content-assertions.md), [isolated prebuilt-host fast harness](../.agents/notes/implemented/testing/2026-12-22-isolated-prebuilt-headless-harness.md), [README fast checks](../README.md#fast-content-native-input-host-menu-nodetool-and-hook-checks-prebuilt-host).
+- **Area:** CLI headless inspection and compatibility with `scripts/dev/fast-content-check.py`.
+- **Impact:** the legacy Python fast-content harness targets the Rust/Rune binary's `--tree`/`--snap`/`--script` flags (on `exp/thin-host`) and cannot drive the Blood binary directly.
+- **Symptoms and evidence:** `src/paths.blood` parses only `--tool` and `--hooks`. Verification on `blood` uses in-process Blood tests (`blood test 'hippocompass.' --engine native`) including `ui.Scene`/`ui.Window.headless` and real unmodified `scripts/proof/{init,card}.js`.
+- **Current mitigation:** comprehensive native test suite covering host state, GPU stroke coordinates, proof content dual node VMs, pause/wake, signals, live config reload, and draw diagnostics.
+- **Open questions / next investigation:** decide whether to add headless CLI flags (`--tree`/`--snap`/`--script`) to the Blood host or replace the Python harness with Blood native integration tests.
+- **Links:** [Roadmap](roadmap.md), [README](../README.md#build-check-lint-and-test).

@@ -92,73 +92,147 @@ pub fn TransformKey.from_vt(vt: ViewTransform) -> TransformKey {
     }
 }
 
-/// Projected completed/active ink primitive cache keyed by `(revision, TransformKey)`.
-/// Active drawing never rebuilds completed primitives; unrelated redraws hit both layers.
+/// World-space completed/active ink primitive cache keyed by document revisions only.
+/// Pan, zoom, and viewport resize never rebuild completed or active ink primitives: the view
+/// applies the canonical camera transform via `Style.scale` + `View.begin_memo`.
 pub struct InkPrimCache {
-    priv completed_key: Option<(u64, TransformKey)> = .None
+    priv completed_rev: Option<u64> = .None
+    priv completed_stroke_ids: Vec<u64> = []
     pub completed_prims: Vec<CanvasPrim> = []
     pub completed_hits: u64 = 0u64
     pub completed_misses: u64 = 0u64
-    priv active_key: Option<(u64, TransformKey)> = .None
+    pub completed_smoothed_appends: u64 = 0u64
+    pub completed_raw_points: u64 = 0u64
+    pub completed_filtered_points: u64 = 0u64
+    pub completed_segments: u64 = 0u64
+    priv active_rev: Option<u64> = .None
     pub active_prims: Vec<CanvasPrim> = []
     pub active_hits: u64 = 0u64
     pub active_misses: u64 = 0u64
+    pub active_raw_points: u64 = 0u64
+    pub active_filtered_points: u64 = 0u64
+    pub active_segments: u64 = 0u64
     pub active_filter: ActiveStrokeFilter = ActiveStrokeFilter.new()
 }
 
 pub fn InkPrimCache.new() -> InkPrimCache { InkPrimCache {} }
 
-pub fn InkPrimCache.sync(
+pub fn InkPrimCache.sync_with_diag(
     mut cache: InkPrimCache,
     doc: DrawingDocument,
     world_cache: InkWorldCache,
-    vt: ViewTransform,
-) {
+    collect_diag: bool,
+) -> (bool, bool, Vec<DrawStrokeGeom>) {
+    let committed_geom: Vec<DrawStrokeGeom> = []
     if !doc.has_ink() {
         cache.completed_prims.clear()
+        cache.completed_stroke_ids.clear()
         cache.active_prims.clear()
-        cache.completed_key = .None
-        cache.active_key = .None
+        cache.completed_rev = .None
+        cache.active_rev = .None
+        cache.completed_raw_points = 0u64
+        cache.completed_filtered_points = 0u64
+        cache.completed_segments = 0u64
+        cache.active_raw_points = 0u64
+        cache.active_filtered_points = 0u64
+        cache.active_segments = 0u64
         cache.active_filter.reset()
-        return
+        return (true, true, committed_geom)
     }
-    let tk = TransformKey.from_vt(vt)
-    let ckey = (doc.completed_revision, tk)
-    if cache.completed_key == .Some(ckey) {
+
+    let completed_hit = cache.completed_rev == .Some(doc.completed_revision)
+    if completed_hit {
         cache.completed_hits += 1u64
     } else {
-        cache.completed_prims.clear()
-        let vis = vt.visible_world_rect(0.0)
-        for i in 0..world_cache.entries.len() {
-            let entry = world_cache.entries[i]
-            let .Some(b) = entry.bounds else { continue }
-            if !b.intersects(vis) { continue }
-            if entry.centerline is .Some(cl) {
-                append_centerline_prims(cl, entry.style, vt, mut cache.completed_prims)
+        let prefix_ok = cache.completed_stroke_ids.len() <= doc.strokes.len()
+        if prefix_ok {
+            for i in 0..cache.completed_stroke_ids.len() {
+                if cache.completed_stroke_ids[i] != doc.strokes[i].id {
+                    prefix_ok = false
+                    break
+                }
             }
         }
-        cache.completed_key = .Some(ckey)
+        if !prefix_ok {
+            cache.completed_prims.clear()
+            cache.completed_stroke_ids.clear()
+            cache.completed_raw_points = 0u64
+            cache.completed_filtered_points = 0u64
+            cache.completed_segments = 0u64
+        }
+        let start_i = cache.completed_stroke_ids.len()
+        for i in start_i..doc.strokes.len() {
+            let st = doc.strokes[i]
+            let reused = i < world_cache.entries.len()
+                && world_cache.entries[i].stroke_id == st.id
+                && world_cache.entries[i].computed
+            let filtered_pts: u64 = 0u64
+            let seg_count: u64 = 0u64
+            if reused && !collect_diag {
+                if world_cache.entries[i].centerline is .Some(cl) {
+                    append_world_centerline_prims(cl, st.style, mut cache.completed_prims)
+                    seg_count = cl.segments.len()
+                }
+            } else {
+                let (cl_opt, flen, slen) = stroke_centerline_stats(st.points, st.style.width)
+                filtered_pts = flen
+                seg_count = slen
+                if cl_opt is .Some(cl) {
+                    append_world_centerline_prims(cl, st.style, mut cache.completed_prims)
+                }
+            }
+            cache.completed_stroke_ids.push(st.id)
+            cache.completed_raw_points += st.points.len()
+            cache.completed_filtered_points += filtered_pts
+            cache.completed_segments += seg_count
+            cache.completed_smoothed_appends += 1u64
+            if collect_diag {
+                committed_geom.push(DrawStrokeGeom {
+                    id: st.id
+                    filtered: filtered_pts
+                    segments: seg_count
+                })
+            }
+        }
+        cache.completed_rev = .Some(doc.completed_revision)
         cache.completed_misses += 1u64
     }
 
-    let akey = (doc.revision, tk)
-    if cache.active_key == .Some(akey) {
+    let active_hit = cache.active_rev == .Some(doc.revision)
+    if active_hit {
         cache.active_hits += 1u64
     } else {
         cache.active_prims.clear()
+        cache.active_raw_points = 0u64
+        cache.active_filtered_points = 0u64
+        cache.active_segments = 0u64
         match doc.active {
             .Some(active_stroke) => {
-                if cache.active_filter.centerline(active_stroke) is .Some(cl) {
-                    append_centerline_prims(cl, active_stroke.style, vt, mut cache.active_prims)
+                cache.active_raw_points = active_stroke.points.len()
+                let (cl_opt, flen, slen) = cache.active_filter.centerline_with_stats(active_stroke)
+                cache.active_filtered_points = flen
+                cache.active_segments = slen
+                if cl_opt is .Some(cl) {
+                    append_world_centerline_prims(cl, active_stroke.style, mut cache.active_prims)
                 }
             }
             .None => {
                 cache.active_filter.reset()
             }
         }
-        cache.active_key = .Some(akey)
+        cache.active_rev = .Some(doc.revision)
         cache.active_misses += 1u64
     }
+    (completed_hit, active_hit, committed_geom)
+}
+
+pub fn InkPrimCache.sync(
+    mut cache: InkPrimCache,
+    doc: DrawingDocument,
+    world_cache: InkWorldCache,
+    _vt: ViewTransform,
+) {
+    let (_, _, _) = cache.sync_with_diag(doc, world_cache, false)
 }
 
 /// Projected adaptive grid primitive cache keyed by `(TransformKey, minor, major)`.
@@ -210,31 +284,26 @@ pub fn GridPrimCache.sync(
     cache.misses += 1u64
 }
 
-priv fn append_centerline_prims(
+priv fn append_world_centerline_prims(
     cl: SmoothedCenterline,
     style: StrokeStyle,
-    vt: ViewTransform,
     mut out: Vec<CanvasPrim>,
 ) {
-    let width = style.width * vt.zoom
+    let width = style.width
     if !is_finite_f32(width) || width <= 0.0 { return }
     let ink = style.effective_color()
     let st = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
-    let cur_vp = vt.world_to_viewport(cl.start)
-    let cur = ui.canvas.Pt.new(cur_vp.x, cur_vp.y)
+    let cur = ui.canvas.Pt.new(cl.start.x, cl.start.y)
     for seg in cl.segments {
         match seg {
             .Line { to } => {
-                let next_vp = vt.world_to_viewport(to)
-                let next = ui.canvas.Pt.new(next_vp.x, next_vp.y)
+                let next = ui.canvas.Pt.new(to.x, to.y)
                 out.push(.Line { a: cur, b: next, style: st })
                 cur = next
             }
             .Quad { control, to } => {
-                let ctrl_vp = vt.world_to_viewport(control)
-                let next_vp = vt.world_to_viewport(to)
-                let ctrl = ui.canvas.Pt.new(ctrl_vp.x, ctrl_vp.y)
-                let next = ui.canvas.Pt.new(next_vp.x, next_vp.y)
+                let ctrl = ui.canvas.Pt.new(control.x, control.y)
+                let next = ui.canvas.Pt.new(to.x, to.y)
                 out.push(.Quad { p0: cur, ctrl, p1: next, style: st })
                 cur = next
             }
@@ -437,18 +506,43 @@ priv fn draw_element_node(
     }
 }
 
-priv fn draw_ink_overlay(mut v: ui.View<HostMsg>, s: HostState, _vt: ViewTransform, size: ui.Size) {
+priv fn emit_world_ink_layer(
+    mut v: ui.View<HostMsg>,
+    layer_key: str,
+    memo_stamp: u64,
+    vt: ViewTransform,
+    prims: [CanvasPrim],
+) {
+    let tx = vt.viewport_width * 0.5 - vt.center.x * vt.zoom
+    let ty = vt.viewport_height * 0.5 - vt.center.y * vt.zoom
+    let pos_x = if tx >= 0.0 { tx } else { 0.0 }
+    let neg_x = if tx < 0.0 { 0.0 - tx } else { 0.0 }
+    let pos_y = if ty >= 0.0 { ty } else { 0.0 }
+    let neg_y = if ty < 0.0 { 0.0 - ty } else { 0.0 }
+    let pad = ui.Insets { left: pos_x, top: pos_y, right: 0.0, bottom: 0.0, specified: true }
+    let shift_st = v.style(ui.Style { scale: 2.0, anchor_x: 1.0, anchor_y: 1.0 })
+    let zoom_st = v.style(ui.Style { scale: vt.zoom * 0.5, anchor_x: 0.0, anchor_y: 0.0 })
+    let unit = ui.Size { w: 1.0, h: 1.0 }
+    v.stack(layer_key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+        v.stack("shift", ui.Box { w: .Fixed(neg_x), h: .Fixed(neg_y), style: shift_st }) { mut v =>
+            v.stack("zoom", ui.Box { w: .Fixed(0.0), h: .Fixed(0.0), style: zoom_st }) { mut v =>
+                if v.begin_memo("world", memo_stamp) is .Some(m) {
+                    emit_chunked_canvas(mut v, "chunk", unit, prims)
+                    v.end_memo(move m)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_ink_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransform, _size: ui.Size) {
     if !s.drawing.has_ink() { return }
     v.stack(INK_KEY, ui.Box.fill()) { mut v =>
         if !s.ink_prim_cache.completed_prims.is_empty() {
-            v.stack(INK_COMPLETED_KEY, ui.Box.fill()) { mut v =>
-                emit_chunked_canvas(mut v, "chunk", size, s.ink_prim_cache.completed_prims)
-            }
+            emit_world_ink_layer(mut v, INK_COMPLETED_KEY, s.drawing.completed_revision, vt, s.ink_prim_cache.completed_prims)
         }
         if !s.ink_prim_cache.active_prims.is_empty() {
-            v.stack(INK_ACTIVE_KEY, ui.Box.fill()) { mut v =>
-                emit_chunked_canvas(mut v, "chunk", size, s.ink_prim_cache.active_prims)
-            }
+            emit_world_ink_layer(mut v, INK_ACTIVE_KEY, s.drawing.revision, vt, s.ink_prim_cache.active_prims)
         }
     }
 }

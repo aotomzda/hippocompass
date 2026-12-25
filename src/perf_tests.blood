@@ -22,7 +22,7 @@ test "incremental ActiveStrokeFilter matches reference smoothed_centerline bit-f
             Vec2.new(fi * 3.0, std.f32.sin(fi * 0.15) * 40.0)
         }
         stroke.points.push(p)
-        let inc = filter.centerline(stroke)
+        let (inc, _, _) = filter.centerline_with_stats(stroke)
         let ref_cl = smoothed_centerline(stroke.points, stroke.style.width)
         assert inc == ref_cl
         i += 1u64
@@ -78,12 +78,117 @@ test "ink prim cache, grid prim cache, and render plan cache reuse work on stati
     assert state.ink_prim_cache.active_misses >= 50u64
     let _ = state.drawing.cancel()
 
-    // Camera pan rebuilds completed prims once from cached world centerlines (zero re-smoothing).
+    // Camera pan and zoom hit completed ink cache with ZERO rebuilds or re-smoothing.
     assert state.camera.pan_by_screen_delta(state.viewport, 40.0, 20.0)
     state.sync_caches()
-    assert state.ink_prim_cache.completed_misses == misses_after_build + 1u64
+    assert state.ink_prim_cache.completed_misses == misses_after_build
+    assert state.ink_prim_cache.completed_smoothed_appends == 200u64
     assert state.ink_cache.smoothed_count == 200u64
     assert state.grid_prim_cache.misses == grid_misses_after_build + 1u64
+
+    assert state.camera.zoom_at_screen(state.viewport, Vec2.new(480.0, 320.0), 2.5)
+    state.sync_caches()
+    assert state.ink_prim_cache.completed_misses == misses_after_build
+    assert state.ink_prim_cache.completed_smoothed_appends == 200u64
+    assert state.ink_cache.smoothed_count == 200u64
+
+    // Finishing stroke #201 appends ONLY that one stroke (+1, not +201).
+    assert state.drawing.begin(Vec2.new(0.0, 0.0), style)
+    assert state.drawing.extend(Vec2.new(25.0, 15.0))
+    assert state.drawing.finish() is .Some(_)
+    state.sync_caches()
+    assert state.ink_prim_cache.completed_misses == misses_after_build + 1u64
+    assert state.ink_prim_cache.completed_smoothed_appends == 201u64
+}
+
+priv fn approx_eq_f32(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "world-space ink layer GPU stroke coordinates match canonical transform across pan, zoom, and culling" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    let style = StrokeStyle.theme_default(true)
+    assert state.drawing.begin(Vec2.new(10.0, 20.0), style)
+    assert state.drawing.extend(Vec2.new(110.0, 80.0))
+    assert state.drawing.finish() is .Some(_)
+    state.sync_caches()
+
+    let sc = ui.Scene.open<HostMsg>(256, 960.0, 640.0)
+    let sh = ui.Window.headless(.Dark)
+    sc.prefer(.Instant)
+
+    let cases: [(f32, f32, f32)] = [
+        (0.0, 0.0, 1.0),
+        (300.0, 250.0, 1.0),
+        (-300.0, -200.0, 1.0),
+        (150.0, 100.0, 4.0),
+        (40.0, -20.0, 3.5),
+        (-100.0, 80.0, 0.25),
+    ]
+    for (cx, cy, zoom) in cases {
+        state.camera.camera = Camera { center: Vec2.new(cx, cy), zoom }
+        state.sync_caches()
+        let vt = state.view_transform()
+        let exp0 = vt.world_to_viewport(Vec2.new(10.0, 20.0))
+        let exp1 = vt.world_to_viewport(Vec2.new(110.0, 80.0))
+        let exp_half_w = style.width * zoom * 0.5
+        sc.pending = .Rebuild(.Msg)
+        let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+        let found = false
+        for st in sh.core.fb.strokes {
+            let c = std.simd.f32x4.to_array(st.ctrl)
+            let e = std.simd.f32x4.to_array(st.end_w)
+            if approx_eq_f32(c[0u64], exp0.x, 0.05)
+                && approx_eq_f32(c[1u64], exp0.y, 0.05)
+                && approx_eq_f32(e[0u64], exp1.x, 0.05)
+                && approx_eq_f32(e[1u64], exp1.y, 0.05)
+                && approx_eq_f32(e[2u64], exp_half_w, 0.05)
+            {
+                found = true
+                break
+            }
+        }
+        std.test.assert_msg(
+            found,
+            "camera ($cx, $cy) @ $zoom: expected stroke (${exp0.x},${exp0.y})->(${exp1.x},${exp1.y}) hw=$exp_half_w",
+        )
+    }
+
+    // Pan far off-screen: viewport clip culls the world stroke completely.
+    state.camera.camera = Camera { center: Vec2.new(10000.0, 10000.0), zoom: 1.0 }
+    state.sync_caches()
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let offscreen_ink = 0u64
+    for st in sh.core.fb.strokes {
+        let e = std.simd.f32x4.to_array(st.end_w)
+        // Grid lines use width 1.0 (hw 0.5); ink stroke uses width 2.0 (hw 1.0).
+        if approx_eq_f32(e[2u64], 1.0, 0.05) { offscreen_ink += 1u64 }
+    }
+    assert offscreen_ink == 0u64
+
+    // Pan back: stroke reappears at exact world-transformed coordinates.
+    state.camera.camera = Camera { center: Vec2.new(0.0, 0.0), zoom: 1.0 }
+    state.sync_caches()
+    let vt_back = state.view_transform()
+    let b0 = vt_back.world_to_viewport(Vec2.new(10.0, 20.0))
+    let b1 = vt_back.world_to_viewport(Vec2.new(110.0, 80.0))
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let found_back = false
+    for st in sh.core.fb.strokes {
+        let c = std.simd.f32x4.to_array(st.ctrl)
+        let e = std.simd.f32x4.to_array(st.end_w)
+        if approx_eq_f32(c[0u64], b0.x, 0.05)
+            && approx_eq_f32(c[1u64], b0.y, 0.05)
+            && approx_eq_f32(e[0u64], b1.x, 0.05)
+            && approx_eq_f32(e[1u64], b1.y, 0.05)
+        {
+            found_back = true
+            break
+        }
+    }
+    assert found_back
 }
 
 test "proof stopwatch tick re-renders only dirty stopwatch Elements and idle poll is a no-op" {

@@ -1,6 +1,6 @@
 # Documentation
 
-Documentation map for Hippocompass (native Blood host with embedded pure-Blood PsychoScript on the `blood` branch; see [Blood host rewrite](../.agents/notes/implemented/architecture/2026-12-25-blood-host-rewrite.md), [pure-Blood PsychoScript embedding](../.agents/notes/implemented/architecture/2026-12-25-blood-psychoscript-embedding.md), and [Blood host performance](../.agents/notes/implemented/architecture/2026-12-25-blood-host-performance.md)). Current behavior is described in present tense; completed milestone history and forward changes are kept separate.
+Documentation map for Hippocompass (native Blood host with embedded pure-Blood PsychoScript on the `blood` branch; see [Blood host rewrite](../.agents/notes/implemented/architecture/2026-12-25-blood-host-rewrite.md), [pure-Blood PsychoScript embedding](../.agents/notes/implemented/architecture/2026-12-25-blood-psychoscript-embedding.md), [Blood host performance](../.agents/notes/implemented/architecture/2026-12-25-blood-host-performance.md), and [world-space ink and draw diagnostics](../.agents/notes/implemented/architecture/2026-12-25-blood-world-ink-and-draw-diag.md)). Current behavior is described in present tense; completed milestone history and forward changes are kept separate.
 
 ## Current facts and guides
 

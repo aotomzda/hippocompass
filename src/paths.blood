@@ -5,6 +5,7 @@ pub const ENV_CONFIG: str = "HIPPOCOMPASS_CONFIG"
 pub const ENV_STATE: str = "HIPPOCOMPASS_STATE"
 pub const ENV_TOOL: str = "HIPPOCOMPASS_TOOL"
 pub const ENV_HOOKS: str = "HIPPOCOMPASS_HOOKS"
+pub const ENV_DRAW_LOG: str = "HIPPOCOMPASS_DRAW_LOG"
 
 pub const CONFIG_FILE: str = "config.json"
 pub const STATE_DIR: str = "state"
@@ -17,6 +18,7 @@ pub struct Paths {
     pub state: str
     pub tool: Option<str> = .None
     pub hooks: Option<str> = .None
+    pub draw_log: Option<str> = .None
 }
 
 /// Default paths under `root`.
@@ -87,7 +89,8 @@ pub fn Paths.from_env_at_and_args(root: str, args: [str]) -> Paths needs { std.s
         .Some(v) => .Some(v)
         .None => non_empty_env(ENV_HOOKS)
     }
-    Paths { config, state, tool, hooks }
+    let draw_log = non_empty_env(ENV_DRAW_LOG)
+    Paths { config, state, tool, hooks, draw_log }
 }
 
 /// Resolve paths relative to the current working directory using env and process args.

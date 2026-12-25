@@ -5,6 +5,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, ui.WindowHost } {
         let paths = Paths.from_env()
         let state = HostState.load(move paths, Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+        state.init_draw_diag()
         ui.app.run(
             "Hippocompass",
             DEFAULT_WINDOW_WIDTH,
@@ -17,7 +18,9 @@ pub fn main() -> u8 {
                 let is_tick = msg is .PollTick
                 let is_frame = msg is .FrameTick
                 let is_el_action = msg is .ElementAction { .. }
-                let now_ms = host_clock_ms()
+                let is_ptr = msg is .PointerDown { .. } || msg is .PointerMove { .. } || msg is .PointerUp { .. } || msg is .PointerCancel || msg is .HoldTimer { .. }
+                let now_ns = if s.draw_diag.enabled { std.sys.Clock.now() } else { 0u64 }
+                let now_ms = if s.draw_diag.enabled { now_ns / 1_000_000u64 } else { host_clock_ms() }
                 if !s.poll_armed {
                     s.poll_armed = true
                     cmds.after(std.time.millis(WATCH_INTERVAL_MS.to_i64()), .PollTick)
@@ -44,6 +47,36 @@ pub fn main() -> u8 {
                         }
                         _ => {}
                     }
+                } else if is_ptr && s.draw_diag.enabled {
+                    match msg {
+                        .PointerDown { button, x, y, vw, vh } => {
+                            if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
+                            let btn = BindingButton.from_ui(button)
+                            if s.handle_pointer_down_at(btn, Vec2.new(x, y), now_ns) is .Some(token) {
+                                cmds.after(std.time.millis(LONG_PRESS_DELAY_MS.to_i64()), .HoldTimer { token })
+                            }
+                        }
+                        .PointerMove { x, y, vw, vh } => {
+                            if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
+                            let _ = s.handle_pointer_move_at(Vec2.new(x, y), now_ns)
+                        }
+                        .PointerUp { button, x, y, vw, vh } => {
+                            if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
+                            let btn = BindingButton.from_ui(button)
+                            let _ = s.handle_pointer_up_at(btn, Vec2.new(x, y), false, now_ns)
+                        }
+                        .PointerCancel => {
+                            if s.gesture is .Some(g) {
+                                let _ = s.handle_pointer_up_at(g.button, g.last_screen, true, now_ns)
+                            }
+                        }
+                        .HoldTimer { token } => {
+                            let _ = s.handle_hold_timer_at(token, now_ns)
+                        }
+                        _ => {}
+                    }
+                    s.sync_caches_timed(now_ns)
+                    s.draw_diag.flush()
                 } else {
                     host_on(mut s, move msg, mut cmds)
                 }
@@ -65,6 +98,9 @@ pub fn main() -> u8 {
                 }
                 if is_wheel || is_up {
                     s.flush_camera(false)
+                }
+                if s.draw_diag.enabled {
+                    s.draw_diag.flush()
                 }
             },
         )

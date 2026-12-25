@@ -31,6 +31,7 @@ pub struct HostState {
     pub config: ConfigStore
     pub bindings: InputBindingsState
     pub drawing: DrawingDocument
+    pub draw_diag: DrawDiag = DrawDiag.disabled()
     pub grid_cache: GridCache
     pub grid_prim_cache: GridPrimCache = GridPrimCache.new()
     pub ink_cache: InkWorldCache
@@ -114,6 +115,16 @@ pub fn HostState.set_viewport_size(mut state: HostState, width: f32, height: f32
     }
 }
 
+/// Initialize `state.draw_diag` from `state.paths.draw_log`, writing any open-failure warning to stderr.
+pub fn HostState.init_draw_diag(mut state: HostState) needs { std.sys.Fs, std.sys.Stdio } {
+    let spec = parse_draw_log(state.paths.draw_log)
+    let (diag, warn) = DrawDiag.from_spec(spec)
+    if warn is .Some(w) {
+        std.sys.Stdio.eprintln(w)
+    }
+    state.draw_diag = move diag
+}
+
 /// Synchronize host-owned render-plan, grid, grid-prim, ink-world, and ink-prim caches.
 pub fn HostState.sync_caches(mut state: HostState) {
     let vt = state.view_transform()
@@ -126,6 +137,61 @@ pub fn HostState.sync_caches(mut state: HostState) {
     let vis = vt.visible_world_rect(0.0)
     state.ink_cache.sync_visible(state.drawing, vis)
     state.ink_prim_cache.sync(state.drawing, state.ink_cache, vt)
+}
+
+/// Synchronize caches and emit a `DrawInkSample` when `state.draw_diag.enabled` is true.
+/// When disabled, performs zero clock reads or diagnostic work.
+pub fn HostState.sync_caches_timed(mut state: HostState, view_start_ns: u64) needs { std.sys.Clock } {
+    if !state.draw_diag.enabled {
+        state.sync_caches()
+        return
+    }
+    let vt = state.view_transform()
+    state.render_plan_cache.sync(state.root_scene)
+    state.grid_cache.sync(vt)
+    let (minor, major) = grid_resolved_colors(state)
+    if state.grid_cache.geometry_view() is .Some(g) {
+        state.grid_prim_cache.sync(g, vt, minor, major)
+    }
+    let t0 = std.sys.Clock.now()
+    let vis = vt.visible_world_rect(0.0)
+    state.ink_cache.sync_visible(state.drawing, vis)
+    let t1 = std.sys.Clock.now()
+    let (completed_hit, active_hit, committed_geom) = state.ink_prim_cache.sync_with_diag(state.drawing, state.ink_cache, true)
+    let t2 = std.sys.Clock.now()
+    if state.drawing.has_ink() {
+        let active = state.drawing.active is .Some(_)
+        let raw_pts = state.ink_prim_cache.completed_raw_points + state.ink_prim_cache.active_raw_points
+        let filt_pts = state.ink_prim_cache.completed_filtered_points + state.ink_prim_cache.active_filtered_points
+        let segs = state.ink_prim_cache.completed_segments + state.ink_prim_cache.active_segments
+        state.draw_diag.record_ink_build(
+            view_start_ns,
+            t2,
+            DrawInkSample {
+                active
+                completed_hit
+                active_hit
+                completed_strokes: state.drawing.strokes.len()
+                raw_points: raw_pts
+                filtered_points: filt_pts
+                segments: segs
+                smooth_ns: t1.saturating_sub(t0)
+                prim_ns: t2.saturating_sub(t1)
+                ink_ns: t2.saturating_sub(t0)
+                committed_geom
+            },
+        )
+    }
+}
+
+priv fn active_stroke_diag_geom(doc: DrawingDocument) -> (u64, u64, DrawStrokeGeom) {
+    match doc.active {
+        .Some(st) => {
+            let (_, flen, slen) = stroke_centerline_stats(st.points, st.style.width)
+            (st.id, st.points.len(), DrawStrokeGeom { id: st.id, filtered: flen, segments: slen })
+        }
+        .None => (0u64, 0u64, DrawStrokeGeom {})
+    }
 }
 
 priv fn grid_resolved_colors(state: HostState) -> (ui.Color, ui.Color) {
@@ -229,9 +295,17 @@ priv fn point_in_rect(p: Vec2, r: Rect) -> bool {
     p.x >= r.x && p.x <= r.x + r.width && p.y >= r.y && p.y <= r.y + r.height
 }
 
-/// Handle pointer button down at viewport-local `screen_point`.
+/// Synchronize caches directly when `draw_diag` is disabled; monitored callers invoke
+/// `sync_caches_timed` immediately afterward so timings measure the actual build work.
+priv fn HostState.sync_if_unmonitored(mut state: HostState) {
+    if !state.draw_diag.enabled {
+        state.sync_caches()
+    }
+}
+
+/// Handle pointer button down at viewport-local `screen_point`, recording draw diagnostics at `now_ns` when enabled.
 /// Returns an optional hold-menu timer token when the caller should arm a `LONG_PRESS_DELAY_MS` timer.
-pub fn HostState.handle_pointer_down(mut state: HostState, button: BindingButton, screen_point: Vec2) -> Option<u64> {
+pub fn HostState.handle_pointer_down_at(mut state: HostState, button: BindingButton, screen_point: Vec2, now_ns: u64) -> Option<u64> {
     // Passive outside primary press closes open menu without consuming the press.
     if button is .Primary {
         if state.tools.menu is .Some(menu) {
@@ -252,7 +326,13 @@ pub fn HostState.handle_pointer_down(mut state: HostState, button: BindingButton
         let style = StrokeStyle.theme_default(state.system_dark)
         if state.drawing.begin(world_point, style) {
             draw_active = true
-            state.sync_caches()
+            if state.draw_diag.enabled {
+                if state.drawing.active is .Some(a) {
+                    state.draw_diag.stroke_begin(a.id, now_ns)
+                    state.draw_diag.note_drag_input()
+                }
+            }
+            state.sync_if_unmonitored()
         }
     } else if button is .Middle && state.tools.is_active(MIDDLE_PAN_TOOL) {
         let start_center = state.camera.begin_drag()
@@ -281,8 +361,13 @@ pub fn HostState.handle_pointer_down(mut state: HostState, button: BindingButton
     arm_hold
 }
 
-/// Handle pointer move at viewport-local `screen_point`.
-pub fn HostState.handle_pointer_move(mut state: HostState, screen_point: Vec2) -> bool {
+/// Handle pointer button down at viewport-local `screen_point`.
+pub fn HostState.handle_pointer_down(mut state: HostState, button: BindingButton, screen_point: Vec2) -> Option<u64> {
+    state.handle_pointer_down_at(button, screen_point, 0u64)
+}
+
+/// Handle pointer move at viewport-local `screen_point`, recording draw diagnostics when enabled.
+pub fn HostState.handle_pointer_move_at(mut state: HostState, screen_point: Vec2, _now_ns: u64) -> bool {
     let .Some(g) = state.gesture else { return false }
     let dx = screen_point.x - g.start_screen.x
     let dy = screen_point.y - g.start_screen.y
@@ -292,11 +377,18 @@ pub fn HostState.handle_pointer_move(mut state: HostState, screen_point: Vec2) -
     let changed = false
 
     if g.draw_active {
+        if state.draw_diag.enabled { state.draw_diag.note_pointer_event() }
         let world_point = state.view_transform().viewport_to_world(screen_point)
         if state.drawing.extend(world_point) {
+            if state.draw_diag.enabled {
+                state.draw_diag.note_accepted()
+                state.draw_diag.note_drag_input()
+            }
             drew_distinct = true
             changed = true
-            state.sync_caches()
+            state.sync_if_unmonitored()
+        } else if state.draw_diag.enabled {
+            state.draw_diag.note_ignored()
         }
     } else if g.pan_active {
         if state.camera.drag_to(state.viewport, dx, dy) {
@@ -314,8 +406,13 @@ pub fn HostState.handle_pointer_move(mut state: HostState, screen_point: Vec2) -
     changed
 }
 
-/// Handle pointer release or cancellation.
-pub fn HostState.handle_pointer_up(mut state: HostState, button: BindingButton, screen_point: Vec2, cancelled: bool) -> bool {
+/// Handle pointer move at viewport-local `screen_point`.
+pub fn HostState.handle_pointer_move(mut state: HostState, screen_point: Vec2) -> bool {
+    state.handle_pointer_move_at(screen_point, 0u64)
+}
+
+/// Handle pointer release or cancellation, recording draw diagnostics at `now_ns` when enabled.
+pub fn HostState.handle_pointer_up_at(mut state: HostState, button: BindingButton, screen_point: Vec2, cancelled: bool, now_ns: u64) -> bool {
     let .Some(g) = state.gesture else { return false }
     if !cancelled && g.button != button { return false }
     state.gesture = .None
@@ -327,18 +424,55 @@ pub fn HostState.handle_pointer_up(mut state: HostState, button: BindingButton, 
 
     if g.draw_active {
         if cancelled {
-            if state.drawing.cancel() { changed = true }
+            let (cid, craw, cgeom) = if state.draw_diag.enabled {
+                active_stroke_diag_geom(state.drawing)
+            } else {
+                (0u64, 0u64, DrawStrokeGeom {})
+            }
+            if state.drawing.cancel() {
+                if state.draw_diag.enabled {
+                    state.draw_diag.stroke_cancel(cid, craw, cgeom, now_ns)
+                    state.draw_diag.note_drag_input()
+                }
+                changed = true
+            }
         } else {
+            if state.draw_diag.enabled { state.draw_diag.note_pointer_event() }
             let world_point = state.view_transform().viewport_to_world(screen_point)
             let extended = state.drawing.extend(world_point)
+            if state.draw_diag.enabled {
+                if extended { state.draw_diag.note_accepted() } else { state.draw_diag.note_ignored() }
+            }
             if g.drew_distinct_sample || extended {
-                if state.drawing.finish() is .Some(_) { changed = true }
+                let raw_pts = if state.draw_diag.enabled {
+                    match state.drawing.active { .Some(a) => a.points.len(), .None => 0u64 }
+                } else {
+                    0u64
+                }
+                if state.drawing.finish() is .Some(fid) {
+                    if state.draw_diag.enabled {
+                        state.draw_diag.stroke_finish(fid, raw_pts, now_ns)
+                        state.draw_diag.note_drag_input()
+                    }
+                    changed = true
+                }
             } else {
                 // Stationary press cancels active stroke so clicks stay click-only.
-                if state.drawing.cancel() { changed = true }
+                let (cid, craw, cgeom) = if state.draw_diag.enabled {
+                    active_stroke_diag_geom(state.drawing)
+                } else {
+                    (0u64, 0u64, DrawStrokeGeom {})
+                }
+                if state.drawing.cancel() {
+                    if state.draw_diag.enabled {
+                        state.draw_diag.stroke_cancel(cid, craw, cgeom, now_ns)
+                        state.draw_diag.note_drag_input()
+                    }
+                    changed = true
+                }
             }
         }
-        state.sync_caches()
+        state.sync_if_unmonitored()
     } else if g.pan_active {
         if state.tools.clear_capture() is .Some(cap) {
             if state.camera.end_drag(state.viewport, cap.start_center, dx, dy, cancelled) {
@@ -357,8 +491,13 @@ pub fn HostState.handle_pointer_up(mut state: HostState, button: BindingButton, 
     changed
 }
 
-/// Handle firing of a scheduled hold-left timer token.
-pub fn HostState.handle_hold_timer(mut state: HostState, token: u64) -> bool {
+/// Handle pointer release or cancellation.
+pub fn HostState.handle_pointer_up(mut state: HostState, button: BindingButton, screen_point: Vec2, cancelled: bool) -> bool {
+    state.handle_pointer_up_at(button, screen_point, cancelled, 0u64)
+}
+
+/// Handle firing of a scheduled hold-left timer token, recording draw diagnostics at `now_ns` when enabled.
+pub fn HostState.handle_hold_timer_at(mut state: HostState, token: u64, now_ns: u64) -> bool {
     let .Some(g) = state.gesture else { return false }
     if g.hold_token != token || g.hold_token == 0u64 { return false }
     if g.moved_past_slop || g.drew_distinct_sample { return false }
@@ -366,13 +505,27 @@ pub fn HostState.handle_hold_timer(mut state: HostState, token: u64) -> bool {
 
     // Cancel any stationary 1-point active stroke so holding does not leave ink behind.
     if g.draw_active {
-        let _ = state.drawing.cancel()
-        state.sync_caches()
+        let (cid, craw, cgeom) = if state.draw_diag.enabled {
+            active_stroke_diag_geom(state.drawing)
+        } else {
+            (0u64, 0u64, DrawStrokeGeom {})
+        }
+        if state.drawing.cancel() {
+            if state.draw_diag.enabled {
+                state.draw_diag.stroke_cancel(cid, craw, cgeom, now_ns)
+            }
+        }
+        state.sync_if_unmonitored()
     }
     state.gesture = .None
     let vt = state.view_transform()
     let anchor_world = vt.viewport_to_world(g.last_screen)
     state.tools.open_menu(anchor_world, vt)
+}
+
+/// Handle firing of a scheduled hold-left timer token.
+pub fn HostState.handle_hold_timer(mut state: HostState, token: u64) -> bool {
+    state.handle_hold_timer_at(token, 0u64)
 }
 
 /// Handle pressing one of the host placeholder menu items (`1` or `2`).
