@@ -136,7 +136,7 @@ Caveats: the wrapper needs a working Cargo/Rust toolchain and expects the checko
 cargo test -p hippocompass-host
 ```
 
-The in-process suite currently has 227 tests: integration tests across `camera`, `content`, `extensions`, `extensions_tools`, `extensions_generation`, `input_default`, `input_gestures`, `input_hooks`, `nodes`, `tools`, and `workspace`, plus the camera unit test.
+The in-process suite currently has 239 tests: integration tests across `camera`, `content`, `extensions`, `extensions_tools`, `extensions_generation`, `input_default`, `input_gestures`, `input_hooks`, `nodes`, `tools`, and `workspace`, plus the camera unit test.
 
 Rune's headless tooling flags work with the host; combine them with `--tool scripts/proof` (or `HIPPOCOMPASS_TOOL`) for proof content:
 
