@@ -26,7 +26,8 @@
 //! After all scene-node children, the host-drawn selection outline `editor.selection` (role
 //! `none`, non-interactive, non-focusable, no handlers) surrounds the selected Element's current
 //! world `bounds` transformed through the canonical `ViewTransform` when the selected target is
-//! a currently selectable Element (exists, Element, visible, non-render-culled, finite bounds).
+//! a currently selectable Element (exists, Element, visible, non-render-culled, positive-area
+//! finite bounds with width and height > 0).
 //! It is omitted when nothing qualifies, so the untouched empty workspace stays exactly
 //! viewport/background/grid. Above it, the host editor menu is rendered topmost when open
 //! (UI/menus first precedence): `editor.menu` (role `menu`) with

@@ -487,9 +487,10 @@ impl State {
 
     /// Click-selection operation: hit-test `RootScene` Elements in paint/pre-order at the world
     /// point and select the last (topmost/deepest) visible, non-render-culled `Element` whose
-    /// finite bounds contain it via the existing tool session API. Misses (background, grid,
-    /// empty, missing bounds, non-Element nodes) leave selection unchanged; focus is untouched.
-    /// Returns whether the selected node changed.
+    /// positive-area finite bounds (width and height > 0) contain it via the existing tool
+    /// session API. Misses (background, grid, empty, missing/zero-extent bounds, non-Element
+    /// nodes) leave selection unchanged; focus is untouched. Returns whether the selected node
+    /// changed.
     pub fn select_at(&mut self, world_point: [f32; 2]) -> bool {
         self.settle_content_boundary();
         let Some(id) = selection::hit_test_element(&self.root_scene, world_point) else {
