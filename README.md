@@ -192,3 +192,7 @@ Design and agent-workflow references (project references in `.opencode/opencode.
 - [Excalidraw](https://github.com/excalidraw/excalidraw): freehand stroke data model (raw samples and pressures, style, atomic stroke commit) behind host drawing; see [host draw operations](.agents/notes/implemented/architecture/2026-12-25-host-draw-operations.md).
 - [Hex](https://github.com/anomalyco/hex): screen annotation and freehand drawing reference (Rune-implemented ink smoothing/annotation).
 - [Code Mode](https://anoma.ly/notes/codemode): agent tool-execution reference (local copy at [`.opencode/references/codemode/README.md`](.opencode/references/codemode/README.md)).
+
+## License
+
+Hippocompass is licensed under the MIT License. See [LICENSE](LICENSE).
