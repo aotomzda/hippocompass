@@ -10,6 +10,7 @@ Documentation map for the thin Rune host experiment on `exp/thin-host` (Mileston
 - [Architecture](architecture.md): implemented host structure, ownership boundaries, `RootScene`/nodes/lifecycle/tree-order rendering, empty-workspace invariant, tool layer/menu, native wheel/hooks, camera/grid, content node/error cards/reload transactions, persistence.
 - [Scripting](scripting.md): host/script boundary, native wheel default, input/tool dispatch, direct hooks contract, proof contract, `@app/nodes`/`@app/tools`/`@app/config`/`@app/camera` (retired `@app/input`), lifecycle subset, hot state, reload generation transactions, errors/limits.
 - [Roadmap](roadmap.md): current status, explicitly deferred/next ideas, and unrecorded-rationale open questions.
+- [Open problems](problems.md): current known problems with area, impact, evidence, mitigations, and next investigations (distinct from roadmap deferrals and decision notes).
 - [Promotion process](promotion.md): current implementation tier/promotion process and applied native wheel policy status.
 - [Rendering pipeline explainer](reports/render-pipeline.html): static single-page visual walkthrough of the implemented host/Rune rendering pipeline (Milestones 1–2); explanatory, with contracts owned by [Architecture](architecture.md) and [Scripting](scripting.md).
 

@@ -1,6 +1,6 @@
 # Roadmap
 
-Current status and explicitly deferred/next ideas for the thin Rune host experiment on `exp/thin-host`. Milestones 1–2 are implemented. Completed detailed checklists live in [History](history.md); landed changes are in [Changelog](changelog.md); rationale, alternatives, and costs live in `.agents/notes/implemented/`. Unchecked items below are not commitments or current behavior.
+Current status and explicitly deferred/next ideas for the thin Rune host experiment on `exp/thin-host`. Milestones 1–2 are implemented. Completed detailed checklists live in [History](history.md); landed changes are in [Changelog](changelog.md); rationale, alternatives, and costs live in `.agents/notes/implemented/`. Unchecked items below are not commitments or current behavior. Known current problems with evidence and mitigations live in [Open problems](problems.md), distinct from deferred/next ideas and open rationale questions.
 
 ## Current status
 
