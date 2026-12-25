@@ -615,9 +615,11 @@ impl State {
     /// Discard the in-progress stroke without adding it.
     pub fn draw_cancel(&mut self) -> bool {
         let before = if self.draw_diag.is_enabled() {
-            self.drawing
-                .active_stroke()
-                .map(|stroke| (stroke.id, stroke.points.len() as u64))
+            let transform = self.camera.view_transform();
+            self.drawing.active_stroke().map(|stroke| {
+                let geometry = crate::view::stroke_geometry_counts(stroke, &transform);
+                (stroke.id, stroke.points.len() as u64, geometry)
+            })
         } else {
             None
         };
@@ -625,8 +627,8 @@ impl State {
         if self.drawing.active_stroke().is_none() {
             self.draw_gesture_button = None;
         }
-        if cancelled && let Some((id, raw)) = before {
-            self.draw_diag.stroke_cancel(id, raw);
+        if cancelled && let Some((id, raw, geometry)) = before {
+            self.draw_diag.stroke_cancel(id, raw, geometry);
         }
         cancelled
     }

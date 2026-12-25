@@ -87,7 +87,7 @@ use crate::State;
 use crate::bindings::{BindingButton, ClickAction, DragAction};
 use crate::content::bounded_element_diagnostic;
 use crate::draw_diag::{DrawDiag, InkBuildSample, StrokeGeometry};
-use crate::drawing::{CenterlineSegment, DrawingDocument, smoothed_centerline};
+use crate::drawing::{CenterlineSegment, DrawingDocument, Stroke, smoothed_centerline};
 use crate::grid::grid_shape;
 use crate::scene::{GridState, NodeId, RenderNode};
 use crate::selection;
@@ -366,6 +366,64 @@ pub fn ink_shape(drawing: &DrawingDocument, transform: &ViewTransform) -> Option
     ink_shape_inner(drawing, transform, None)
 }
 
+fn measured_centerline_counts(segments: &[CenterlineSegment]) -> (u64, u64) {
+    #[cfg(test)]
+    tests::record_stats_pass();
+    let quad_count = segments
+        .iter()
+        .filter(|segment| matches!(segment, CenterlineSegment::Quad { .. }))
+        .count() as u64;
+    (quad_count.saturating_add(2), segments.len() as u64)
+}
+
+/// Final geometry counts for one stroke at cancellation time (enabled monitor path only).
+///
+/// Counts only: uses the same smoothing and viewport-space `Path` flattening as the ink shape
+/// without changing drawing/rendering behavior or doing any work when monitoring is disabled.
+pub(crate) fn stroke_geometry_counts(stroke: &Stroke, transform: &ViewTransform) -> StrokeGeometry {
+    let id = stroke.id;
+    if stroke.points.len() < 2 {
+        return StrokeGeometry {
+            id,
+            ..StrokeGeometry::default()
+        };
+    }
+    let zoom = transform.zoom();
+    let width = stroke.style.width * zoom;
+    if !(width.is_finite() && width > 0.0) {
+        return StrokeGeometry {
+            id,
+            ..StrokeGeometry::default()
+        };
+    }
+    let Some(curve) = smoothed_centerline(&stroke.points, stroke.style.width) else {
+        return StrokeGeometry {
+            id,
+            ..StrokeGeometry::default()
+        };
+    };
+    let (filtered, segments) = measured_centerline_counts(&curve.segments);
+    let mut path = Path::new().move_to(transform.world_to_viewport(curve.start));
+    for segment in &curve.segments {
+        path = match *segment {
+            CenterlineSegment::Line { to } => path.line_to(transform.world_to_viewport(to)),
+            CenterlineSegment::Quad { control, to } => path.quad_to(
+                transform.world_to_viewport(control),
+                transform.world_to_viewport(to),
+            ),
+        };
+    }
+    let flattened = path.subpaths.iter().fold(0u64, |acc, subpath| {
+        acc.saturating_add(subpath.points.len() as u64)
+    });
+    StrokeGeometry {
+        id,
+        filtered,
+        segments,
+        flattened,
+    }
+}
+
 struct InkMeasure<'a> {
     diag: &'a DrawDiag,
     smoothing_ns: u64,
@@ -431,13 +489,6 @@ fn ink_shape_inner(
         let Some(curve) = curve else {
             continue;
         };
-        let quad_count = curve
-            .segments
-            .iter()
-            .filter(|segment| matches!(segment, CenterlineSegment::Quad { .. }))
-            .count() as u64;
-        let segment_count = curve.segments.len() as u64;
-        let filtered_count = quad_count.saturating_add(2);
         let build_start_ns = measure.as_deref_mut().map(|measure| measure.diag.now_ns());
         let mut path = Path::new().move_to(transform.world_to_viewport(curve.start));
         for segment in &curve.segments {
@@ -466,6 +517,9 @@ fn ink_shape_inner(
             let flattened = path.subpaths.iter().fold(0u64, |acc, subpath| {
                 acc.saturating_add(subpath.points.len() as u64)
             });
+            // Stats/count passes are computed only inside the enabled measurement branch so the
+            // disabled `ink_shape`/view path adds no extra per-segment work.
+            let (filtered_count, segment_count) = measured_centerline_counts(&curve.segments);
             measure.filtered_points = measure.filtered_points.saturating_add(filtered_count);
             measure.flattened_points = measure.flattened_points.saturating_add(flattened);
             if measure.diag.stroke_interesting(stroke.id) {
@@ -706,5 +760,61 @@ fn on_secondary_click(state: &mut State, event: PointerEvent, tx: &mut Tx) {
 fn on_any_press(state: &mut State, button: PointerButton, event: PointerEvent, tx: &mut Tx) {
     if state.handle_any_press(button, event.pointer_kind(), [event.x, event.y]) {
         tx.instant();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::draw_diag::{ManualDrawClock, memory_monitor};
+    use crate::drawing::{DrawingDocument, StrokeStyle};
+
+    thread_local! {
+        static STATS_PASSES: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record_stats_pass() {
+        STATS_PASSES.with(|passes| passes.set(passes.get().saturating_add(1)));
+    }
+
+    fn stats_passes() -> u64 {
+        STATS_PASSES.with(Cell::get)
+    }
+
+    #[test]
+    fn unmeasured_ink_shape_skips_monitor_statistics_and_matches_measured_output() {
+        let mut doc = DrawingDocument::new();
+        let style = StrokeStyle::default();
+        assert!(doc.begin([0.0, 0.0], style));
+        assert!(doc.extend([30.0, 10.0]));
+        assert!(doc.extend([70.0, 50.0]));
+        assert_eq!(doc.finish(), Some(1));
+        let transform = ViewTransform::new([960.0, 640.0], [0.0, 0.0], 1.0);
+
+        let before = stats_passes();
+        let unmeasured = ink_shape(&doc, &transform).expect("ink shape");
+        assert_eq!(
+            stats_passes(),
+            before,
+            "disabled/unmeasured ink_shape computes no monitor statistics"
+        );
+
+        let clock = ManualDrawClock::new();
+        let (diag, _sink) = memory_monitor(&clock);
+        let mut measure = InkMeasure::new(&diag);
+        let measured = ink_shape_inner(&doc, &transform, Some(&mut measure));
+        assert_eq!(Some(unmeasured), measured);
+        assert_eq!(stats_passes(), before + 1);
+        assert!(measure.filtered_points > 0);
+        assert!(measure.flattened_points > 0);
+
+        // Cancel-time geometry counts match the measured ink geometry.
+        let geometry = stroke_geometry_counts(&doc.strokes()[0], &transform);
+        assert_eq!(geometry.id, 1);
+        assert_eq!(geometry.filtered, measure.filtered_points);
+        assert_eq!(geometry.segments, 3);
+        assert_eq!(geometry.flattened, measure.flattened_points);
     }
 }

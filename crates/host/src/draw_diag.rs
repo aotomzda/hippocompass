@@ -287,6 +287,16 @@ struct GeometryCounts {
     flattened: u64,
 }
 
+impl From<StrokeGeometry> for GeometryCounts {
+    fn from(geometry: StrokeGeometry) -> Self {
+        Self {
+            filtered: geometry.filtered,
+            segments: geometry.segments,
+            flattened: geometry.flattened,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct TimingAgg {
     count: u64,
@@ -335,7 +345,6 @@ struct ActiveStroke {
     events: u64,
     accepted: u64,
     ignored: u64,
-    last_geometry: GeometryCounts,
     stats: BuildStats,
 }
 
@@ -587,7 +596,6 @@ impl Monitor {
             events: 0,
             accepted: 1,
             ignored: 0,
-            last_geometry: GeometryCounts::default(),
             stats: BuildStats::default(),
         });
     }
@@ -618,7 +626,7 @@ impl Monitor {
         });
     }
 
-    fn stroke_cancel(&mut self, id: u64, raw_points: u64) {
+    fn stroke_cancel(&mut self, id: u64, raw_points: u64, geometry: GeometryCounts) {
         let Some(active) = self.active.take() else {
             return;
         };
@@ -636,7 +644,7 @@ impl Monitor {
             raw: raw_points,
             stats: active.stats,
         };
-        let line = format_stroke_line(&cancelled, active.last_geometry, "cancel");
+        let line = format_stroke_line(&cancelled, geometry, "cancel");
         self.emit_line(&line);
     }
 
@@ -676,15 +684,6 @@ impl Monitor {
             active
                 .stats
                 .add_build(sample.smoothing_ns, sample.flatten_ns, sample.ink_ns);
-            if let Some(geometry) = sample.geometry.iter().find(|g| g.id == active.id) {
-                active.last_geometry = GeometryCounts {
-                    filtered: geometry.filtered,
-                    segments: geometry.segments,
-                    flattened: geometry.flattened,
-                };
-            } else {
-                active.last_geometry = GeometryCounts::default();
-            }
         }
         while let Some(mut pending) = self.pending.pop_front() {
             pending
@@ -831,13 +830,9 @@ impl DrawDiag {
         };
         let monitor = monitor.borrow();
         monitor
-            .active
-            .as_ref()
-            .is_some_and(|active| active.id == stroke_id)
-            || monitor
-                .pending
-                .iter()
-                .any(|pending| pending.id == stroke_id)
+            .pending
+            .iter()
+            .any(|pending| pending.id == stroke_id)
     }
 
     pub(crate) fn note_drag_input(&self) {
@@ -856,8 +851,10 @@ impl DrawDiag {
         self.update(|monitor| monitor.stroke_finish(id, raw_points));
     }
 
-    pub(crate) fn stroke_cancel(&self, id: u64, raw_points: u64) {
-        self.update(|monitor| monitor.stroke_cancel(id, raw_points));
+    pub(crate) fn stroke_cancel(&self, id: u64, raw_points: u64, geometry: StrokeGeometry) {
+        self.update(|monitor| {
+            monitor.stroke_cancel(id, raw_points, GeometryCounts::from(geometry))
+        });
     }
 
     pub(crate) fn pointer_event(&self) {
@@ -964,7 +961,7 @@ mod tests {
         diag.sample_ignored();
         diag.note_drag_input();
         diag.note_poll_drawing_revision();
-        diag.stroke_cancel(1, 1);
+        diag.stroke_cancel(1, 1, StrokeGeometry::default());
         diag.stroke_finish(1, 1);
         diag.finish_view(0, None);
         assert!(!diag.is_enabled());
@@ -1013,14 +1010,14 @@ mod tests {
         assert!(warning.is_none());
         assert!(diag.is_enabled());
         diag.stroke_begin(1);
-        diag.stroke_cancel(1, 1);
+        diag.stroke_cancel(1, 1, StrokeGeometry::default());
         let first = std::fs::read_to_string(&path).expect("log exists and flushed");
         assert!(first.contains("stroke id=1 outcome=cancel"));
 
         let (diag_second, warning_second) = DrawDiag::from_spec(DrawLogSpec::File(path.clone()));
         assert!(warning_second.is_none());
         diag_second.stroke_begin(2);
-        diag_second.stroke_cancel(2, 1);
+        diag_second.stroke_cancel(2, 1, StrokeGeometry::default());
         let appended = std::fs::read_to_string(&path).expect("log appended");
         assert_eq!(appended.matches("outcome=cancel").count(), 2);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1037,13 +1034,13 @@ mod tests {
         );
         let diag = DrawDiag::enabled(monitor);
         diag.stroke_begin(1);
-        diag.stroke_cancel(1, 1);
+        diag.stroke_cancel(1, 1, StrokeGeometry::default());
         assert!(!diag.is_enabled(), "write failure disables monitoring");
         assert_eq!(warnings.borrow().len(), 1);
         assert!(warnings.borrow()[0].starts_with(LOG_PREFIX));
         assert!(warnings.borrow()[0].len() <= MAX_WARNING_BYTES);
         diag.stroke_begin(2);
-        diag.stroke_cancel(2, 1);
+        diag.stroke_cancel(2, 1, StrokeGeometry::default());
         assert_eq!(warnings.borrow().len(), 1);
     }
 
@@ -1059,7 +1056,7 @@ mod tests {
             clock.now_ns_current(),
             Some(sample(true, 0, 1, 0, 0, 5, 5, 5, vec![])),
         );
-        disabled.stroke_cancel(1, 1);
+        disabled.stroke_cancel(1, 1, StrokeGeometry::default());
         assert!(!disabled.is_enabled());
         assert!(sink.lines().is_empty());
         assert_eq!(clock.now_ms(), 0);
@@ -1141,10 +1138,10 @@ mod tests {
                 1_200,
                 2_300,
                 4_000,
-                vec![geometry(cancel_id, 2, 1, 3)],
+                vec![geometry(cancel_id, 99, 99, 99)],
             )),
         );
-        diag.stroke_cancel(cancel_id, 2);
+        diag.stroke_cancel(cancel_id, 2, geometry(cancel_id, 2, 1, 3));
         let lines = sink.lines();
         assert_eq!(lines.len(), 2);
         let cancel = &lines[1];
@@ -1166,7 +1163,7 @@ mod tests {
         let clock = ManualDrawClock::new();
         let (diag, sink) = memory_monitor(&clock);
         diag.stroke_begin(1);
-        diag.stroke_cancel(1, 1);
+        diag.stroke_cancel(1, 1, StrokeGeometry::default());
         assert_eq!(sink.lines().len(), 1);
         assert!(sink.lines()[0].contains("outcome=cancel"));
 
@@ -1197,6 +1194,87 @@ mod tests {
         assert_eq!(field(&lines[1], "flat"), "3");
         assert_eq!(field(&lines[2], "id"), "3");
         assert_eq!(field(&lines[2], "outcome"), "commit");
+    }
+
+    #[test]
+    fn pending_commit_cap_emits_oldest_with_zero_geometry_and_bounds_queue() {
+        let clock = ManualDrawClock::new();
+        let (diag, sink) = memory_monitor(&clock);
+        for id in 1..=MAX_PENDING_COMMITS as u64 {
+            diag.stroke_begin(id);
+            diag.stroke_finish(id, 2);
+        }
+        assert!(sink.lines().is_empty(), "queue not full yet");
+        {
+            let monitor = diag.monitor.as_ref().expect("monitor").borrow();
+            assert_eq!(monitor.pending.len(), MAX_PENDING_COMMITS);
+        }
+
+        // 17th commit overflows the bounded queue: oldest (id=1) is emitted immediately with
+        // zero geometry, and the queue still holds MAX_PENDING_COMMITS entries (ids 2..=17).
+        diag.stroke_begin(17);
+        diag.stroke_finish(17, 2);
+        {
+            let monitor = diag.monitor.as_ref().expect("monitor").borrow();
+            assert_eq!(monitor.pending.len(), MAX_PENDING_COMMITS);
+        }
+        {
+            let lines = sink.lines();
+            assert_eq!(lines.len(), 1);
+            assert_eq!(field(&lines[0], "id"), "1");
+            assert_eq!(field(&lines[0], "outcome"), "commit");
+            assert_eq!(field(&lines[0], "raw"), "2");
+            assert_eq!(field(&lines[0], "filtered"), "0");
+            assert_eq!(field(&lines[0], "segments"), "0");
+            assert_eq!(field(&lines[0], "flat"), "0");
+            assert_eq!(field(&lines[0], "builds"), "0");
+        }
+
+        // The next ink build drains the remaining 16 in deterministic id order with provided
+        // geometry and one observed build each.
+        let geometry: Vec<StrokeGeometry> = (2..=17)
+            .map(|id| geometry(id, 10 + id, 1, 20 + id))
+            .collect();
+        diag.finish_view(
+            clock.now_ns_current(),
+            Some(sample(
+                false,
+                2,
+                4,
+                geometry.iter().map(|g| g.filtered).sum(),
+                geometry.iter().map(|g| g.flattened).sum(),
+                100,
+                100,
+                300,
+                geometry,
+            )),
+        );
+        let lines = sink.lines();
+        assert_eq!(lines.len(), 17);
+        for (index, line) in lines.iter().enumerate().skip(1) {
+            let expected_id = index as u64 + 1;
+            assert_eq!(field(line, "id"), expected_id.to_string());
+            assert_eq!(field(line, "outcome"), "commit");
+            assert_eq!(field(line, "filtered"), (10 + expected_id).to_string());
+            assert_eq!(field(line, "flat"), (20 + expected_id).to_string());
+            assert_eq!(field(line, "builds"), "1");
+        }
+        {
+            let monitor = diag.monitor.as_ref().expect("monitor").borrow();
+            assert!(monitor.pending.is_empty());
+        }
+        // No extra stroke lines on a later build with no pending commits.
+        diag.finish_view(
+            clock.now_ns_current(),
+            Some(sample(false, 0, 0, 0, 0, 0, 0, 0, vec![])),
+        );
+        assert_eq!(
+            sink.lines()
+                .iter()
+                .filter(|line| line.contains(" stroke "))
+                .count(),
+            17
+        );
     }
 
     #[test]

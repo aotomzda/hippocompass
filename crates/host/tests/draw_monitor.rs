@@ -6,8 +6,11 @@ use common::TempDir;
 use hippocompass_host::draw_diag::{
     DrawDiag, DrawLogSpec, DrawMemorySink, ManualDrawClock, memory_monitor, parse_draw_log,
 };
-use hippocompass_host::drawing::smoothed_centerline;
+use hippocompass_host::drawing::{
+    CenterlineSegment, DrawingDocument, StrokeStyle, smoothed_centerline,
+};
 use hippocompass_host::view::{BACKGROUND_KEY, GRID_KEY, INK_KEY, VIEWPORT_KEY, ink_shape};
+use hippocompass_host::viewport::ViewTransform;
 use hippocompass_host::{State, poll, view};
 use rune::shape::Op;
 use rune::{Env, PointerButton, PointerKind, Runtime};
@@ -90,6 +93,32 @@ fn stroke_shape_points(state: &State) -> Vec<[f32; 2]> {
         panic!("expected stroke op");
     };
     points.clone()
+}
+
+fn expected_geometry(
+    points: &[[f32; 2]],
+    style: StrokeStyle,
+    transform: &ViewTransform,
+) -> (u64, u64, u64) {
+    let mut doc = DrawingDocument::new();
+    assert!(doc.begin(points[0], style));
+    for &point in &points[1..] {
+        assert!(doc.extend(point));
+    }
+    doc.finish().expect("finished stroke");
+    let curve = smoothed_centerline(&doc.strokes()[0].points, style.width).expect("centerline");
+    let quads = curve
+        .segments
+        .iter()
+        .filter(|segment| matches!(segment, CenterlineSegment::Quad { .. }))
+        .count() as u64;
+    let filtered = quads + 2;
+    let segments = curve.segments.len() as u64;
+    let shape = ink_shape(&doc, transform).expect("ink shape");
+    let Op::Stroke { points, .. } = &shape.ops[0] else {
+        panic!("expected stroke op");
+    };
+    (filtered, segments, points.len() as u64)
 }
 
 #[test]
@@ -346,6 +375,148 @@ fn cancel_summary_emits_immediately_without_a_following_ink_build() {
     assert_eq!(field(second, "accepted"), "1");
     assert_eq!(field(second, "ignored"), "1");
     assert_eq!(field(second, "raw"), "1");
+}
+
+#[test]
+fn cancel_before_build_reports_final_geometry_counts() {
+    let (_temp, mut rt, sink, _clock) = memory_rt("draw-monitor-cancel-geometry");
+    sink.clear();
+
+    assert!(drag(
+        &mut rt.state,
+        PointerButton::Primary,
+        rune::Phase::Down,
+        480.0,
+        320.0,
+        0.0,
+        0.0,
+        false
+    ));
+    assert!(drag(
+        &mut rt.state,
+        PointerButton::Primary,
+        rune::Phase::Move,
+        520.0,
+        360.0,
+        40.0,
+        40.0,
+        false
+    ));
+    assert!(drag(
+        &mut rt.state,
+        PointerButton::Primary,
+        rune::Phase::Move,
+        560.0,
+        440.0,
+        80.0,
+        120.0,
+        false
+    ));
+    let active = rt.state.drawing.active_stroke().expect("active stroke");
+    let points = active.points.clone();
+    let style = active.style;
+    let transform = rt.state.camera.view_transform();
+
+    assert!(drag(
+        &mut rt.state,
+        PointerButton::Primary,
+        rune::Phase::Up,
+        560.0,
+        440.0,
+        80.0,
+        120.0,
+        true
+    ));
+    let lines = sink.lines();
+    assert_eq!(lines.len(), 1, "lines: {lines:?}");
+    let line = &lines[0];
+    assert_eq!(field(line, "id"), "1");
+    assert_eq!(field(line, "outcome"), "cancel");
+    assert_eq!(field(line, "raw"), "3");
+    assert_eq!(field(line, "builds"), "0");
+    let (filtered, segments, flat) = expected_geometry(&points, style, &transform);
+    assert!(filtered > 0 && segments > 0 && flat > 0);
+    assert_eq!(field(line, "filtered"), filtered.to_string());
+    assert_eq!(field(line, "segments"), segments.to_string());
+    assert_eq!(field(line, "flat"), flat.to_string());
+}
+
+#[test]
+fn cancel_after_build_with_appended_samples_reports_final_not_stale_geometry() {
+    let (_temp, mut rt, sink, _clock) = memory_rt("draw-monitor-cancel-final");
+    sink.clear();
+
+    assert!(drag(
+        &mut rt.state,
+        PointerButton::Primary,
+        rune::Phase::Down,
+        480.0,
+        320.0,
+        0.0,
+        0.0,
+        false
+    ));
+    assert!(drag(
+        &mut rt.state,
+        PointerButton::Primary,
+        rune::Phase::Move,
+        520.0,
+        360.0,
+        40.0,
+        40.0,
+        false
+    ));
+    rt.frame(0.0);
+    let active = rt.state.drawing.active_stroke().expect("active stroke");
+    let old_points = active.points.clone();
+    let style = active.style;
+    let transform = rt.state.camera.view_transform();
+    let old_geometry = expected_geometry(&old_points, style, &transform);
+
+    // Append a curved final sample after the last ink build; cancel before another build.
+    assert!(drag(
+        &mut rt.state,
+        PointerButton::Primary,
+        rune::Phase::Move,
+        560.0,
+        440.0,
+        80.0,
+        120.0,
+        false
+    ));
+    let points = rt
+        .state
+        .drawing
+        .active_stroke()
+        .expect("active stroke")
+        .points
+        .clone();
+    assert_eq!(points.len(), 3);
+    assert!(drag(
+        &mut rt.state,
+        PointerButton::Primary,
+        rune::Phase::Up,
+        560.0,
+        440.0,
+        80.0,
+        120.0,
+        true
+    ));
+
+    let lines = sink.lines();
+    assert_eq!(lines.len(), 1, "lines: {lines:?}");
+    let line = &lines[0];
+    assert_eq!(field(line, "outcome"), "cancel");
+    assert_eq!(field(line, "raw"), "3");
+    assert_eq!(field(line, "builds"), "1");
+    let final_geometry = expected_geometry(&points, style, &transform);
+    assert_eq!(field(line, "filtered"), final_geometry.0.to_string());
+    assert_eq!(field(line, "segments"), final_geometry.1.to_string());
+    assert_eq!(field(line, "flat"), final_geometry.2.to_string());
+    assert_ne!(
+        final_geometry, old_geometry,
+        "test geometry must differ from the stale 2-point build geometry"
+    );
 }
 
 #[test]
