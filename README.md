@@ -180,6 +180,20 @@ Content scenarios mount no hooks and cover baseline rendering of both 16-Element
 
 Design rationale and evidence for the harness are recorded in the [isolated prebuilt-host headless harness note](.agents/notes/implemented/testing/2026-12-22-isolated-prebuilt-headless-harness.md).
 
+## Bootstrap a project's OpenCode workflow (contributors)
+
+Contributors can install the portable OpenCode workflow assets into another project checkout with:
+
+```bash
+scripts/bootstrap-project.sh <target-dir>
+```
+
+The script requires one explicit existing target directory (it never defaults to the current directory). Its source is the dormant `templates/project/` tree, whose mapped source names are never auto-loaded while developing hippocompass. It maps `AGENTS.src.md` to `<target>/AGENTS.md` (a generic project-instructions skeleton), installs `.opencode/opencode.jsonc` (portable `default_agent: "primary"`, sudo-deny/pkexec-allow permissions, and Code Mode/subagent flags only; no providers, model pins, MCP/LSP paths, warming, or plugins), and merges `.opencode/agents/` (`primary`, `planner`, `executor`, `builder`, `reviewer` with role workflows, modes, colors, and permissions preserved and no `model` pins, so agents inherit the contributor's model) plus `.opencode/skills/agent-notes/` and `.opencode/skills/repo-checks/` (with bundled scripts/templates; repo-checks examples use repo-relative paths). No `hex` skill, command files, `/adopt-principles` command, or fabricated notes are shipped; the script replaces that command's role. The script creates `<target>/.agents/notes/` if missing but does not create status/category placeholder directories or starter notes.
+
+Before overwriting `AGENTS.md`, `.opencode/opencode.jsonc`, or matching agent/skill files, the script backs up every existing mapped item it replaces to sibling `<target>.backup-<timestamp>/` preserving relative paths (created only when something is replaced; collision-safe suffix). Unrelated target files, unrelated skills/agents, and existing target notes are preserved. Generated live files stay local/untracked unless the contributor chooses to commit them; the script performs no git operations and writes only inside the target and its sibling backup.
+
+OpenCode combines global and project `AGENTS.md` instructions rather than overriding the global file, so the generated project `AGENTS.md` states that project rules take precedence on conflict as guidance only, not as a technical override of a contributor's global instructions. Project `.opencode` configuration and same-ID skills use project precedence where OpenCode defines it.
+
 ## Documentation
 
 - [Documentation map](docs/index.md)
