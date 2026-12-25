@@ -52,7 +52,7 @@ pub mod view;
 pub mod viewport;
 pub mod world;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -67,6 +67,7 @@ use crate::config::{ConfigChange, ConfigStore, LogBuffer, new_log_buffer};
 use crate::content::ContentUnit;
 use crate::draw_diag::DrawDiag;
 use crate::drawing::{DrawingDocument, StrokeStyle};
+use crate::grid::GridShapeCache;
 use crate::input_hooks::InputPipeline;
 use crate::paths::Paths;
 use crate::scene::{CONTENT_NODE_KEY, ContentState, NodeId, NodeSpec, NodeState, SceneHandle};
@@ -114,6 +115,10 @@ pub struct State {
     pub drawing: DrawingDocument,
     /// Opt-in host-only drawing performance monitor (disabled by default; observational only).
     pub(crate) draw_diag: DrawDiag,
+    /// Cached grid `Shape` keyed by transform, viewport size, and resolved grid colors.
+    pub(crate) grid_cache: GridShapeCache,
+    /// Scene-revision-keyed cached render-node plan for repeated view builds.
+    pub(crate) render_plan: RefCell<crate::view::RenderPlanCache>,
     /// Mouse button that began the active host drawing gesture, if any. Kept as host gesture
     /// state (not `EditorSession.capture`) so the view can keep accepting that button's drag
     /// through release even when live binding changes drop it.
@@ -128,6 +133,7 @@ pub struct State {
     last_scene_revision: Cell<u64>,
     last_tool_revision: Cell<u64>,
     last_drawing_revision: Cell<u64>,
+    last_watch_scan: Cell<f64>,
     host_now: Cell<f64>,
     dirty: Cell<bool>,
 }
@@ -246,6 +252,8 @@ impl State {
             input,
             drawing,
             draw_diag,
+            grid_cache: GridShapeCache::default(),
+            render_plan: RefCell::new(crate::view::RenderPlanCache::default()),
             draw_gesture_button: None,
             config,
             bindings,
@@ -256,6 +264,7 @@ impl State {
             last_scene_revision,
             last_tool_revision,
             last_drawing_revision,
+            last_watch_scan: Cell::new(0.0),
             host_now: Cell::new(0.0),
             dirty: Cell::new(false),
         }
@@ -386,6 +395,7 @@ impl State {
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         self.host_now.set(now);
         let mut changed = self.dirty.replace(false);
+        let watch_scan_due = self.watch_scan_due(now);
 
         // 1. Host-managed node runtime tick: resolve Element visibility/timeouts/effective
         // pause state, synchronize scripted node VMs, and poll awake node VMs with frozen
@@ -418,10 +428,10 @@ impl State {
             changed = true;
         }
 
-        // 4. Generic config scan: valid change updates the snapshot and fires the signal into
-        // mounted content and hook scripts with a `config.changed` listener (no listener = no VM
-        // entry).
-        if let ConfigChange::Valid(value) = self.config.scan() {
+        // 4. Generic config scan on the watch cadence: valid change updates the snapshot and
+        // fires the signal into mounted content and hook scripts with a `config.changed`
+        // listener (no listener = no VM entry).
+        if watch_scan_due && let ConfigChange::Valid(value) = self.config.scan() {
             self.bindings.apply_config(&value, &self.logs);
             if let Some(content) = self.content() {
                 content.fire_config_changed(&value);
@@ -431,18 +441,22 @@ impl State {
             changed = true;
         }
 
-        // 5. Host-owned script source watcher for mounted content (reload only when Sources
-        // actually changed). A successful reload may detach owned controllers and rerun
-        // enter/ready; a failed reload leaves the last-good VM and controllers alive.
-        if let Some(content) = self.content()
-            && content.poll_sources()
-        {
-            changed = true;
+        // 5. Reconcile framework reloads/error-card state every poll without touching disk;
+        // scan the mounted content source directory for hot reloads only on the watch cadence.
+        // A successful reload may detach owned controllers and rerun enter/ready; a failed
+        // reload leaves the last-good VM and controllers alive.
+        if let Some(content) = self.content() {
+            if content.poll_reconcile() {
+                changed = true;
+            }
+            if watch_scan_due && content.poll_source_scan() {
+                changed = true;
+            }
         }
 
-        // 6. Host-owned hooks root and unit source watcher (no scanning when `paths.hooks` is
-        // `None`).
-        if self.input.poll_sources() {
+        // 6. Host-owned hooks root and unit source watcher on the watch cadence (no scanning
+        // when `paths.hooks` is `None`).
+        if watch_scan_due && self.input.poll_sources() {
             changed = true;
         }
 
@@ -506,6 +520,20 @@ impl State {
         // frames, never a view commit; poll still returns false when nothing changed.
         tx.wake_after(crate::content::WATCH_INTERVAL);
         changed
+    }
+
+    /// Whether the host-frame-clock watch cadence allows disk config/source scans now.
+    fn watch_scan_due(&self, now: f64) -> bool {
+        if !now.is_finite() {
+            return true;
+        }
+        let last = self.last_watch_scan.get();
+        if now < last || now - last >= crate::content::WATCH_INTERVAL.as_secs_f64() {
+            self.last_watch_scan.set(now);
+            true
+        } else {
+            false
+        }
     }
 }
 

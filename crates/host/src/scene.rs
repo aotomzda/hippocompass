@@ -732,6 +732,27 @@ impl NodeStateSnapshot {
     }
 }
 
+/// Compact copyable node metadata for host runtime passes (no snapshot cloning).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NodeMeta {
+    pub id: NodeId,
+    pub parent_index: Option<usize>,
+    pub is_element: bool,
+    pub owner_content: Option<NodeId>,
+    pub bounds: Option<Rect>,
+    pub pause: ElementPause,
+    pub runtime: ElementRuntimeState,
+    pub scripted: bool,
+}
+
+/// Narrow borrowed Element state probe for runtime/event/render checks.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ElementProbe {
+    pub scripted: bool,
+    pub runtime: ElementRuntimeState,
+    pub lifecycle: Lifecycle,
+}
+
 /// Plain snapshot of one node envelope (id, kind, key, parent, ordered children, bounds,
 /// lifecycle, state).
 #[derive(Clone, Debug, PartialEq)]
@@ -887,6 +908,31 @@ struct Node {
 impl Node {
     fn kind(&self) -> NodeKind {
         self.state.kind()
+    }
+
+    fn meta(&self, parent_index: Option<usize>) -> NodeMeta {
+        match &self.state {
+            NodeState::Element(state) => NodeMeta {
+                id: self.id,
+                parent_index,
+                is_element: true,
+                owner_content: Some(state.owner_content),
+                bounds: self.bounds,
+                pause: state.pause,
+                runtime: state.runtime,
+                scripted: state.script.is_some(),
+            },
+            _ => NodeMeta {
+                id: self.id,
+                parent_index,
+                is_element: false,
+                owner_content: None,
+                bounds: self.bounds,
+                pause: ElementPause::default(),
+                runtime: ElementRuntimeState::default(),
+                scripted: false,
+            },
+        }
     }
 
     fn snapshot(&self) -> NodeSnapshot {
@@ -1160,6 +1206,60 @@ impl RootScene {
     /// Pre-order node ids (parents before children, siblings in order).
     pub fn order(&self) -> Vec<NodeId> {
         self.preorder_all()
+    }
+
+    /// Pre-order compact node metadata (no snapshot cloning) with parent indices.
+    pub(crate) fn node_meta_preorder(&self) -> Vec<NodeMeta> {
+        let mut out = Vec::with_capacity(self.nodes.len());
+        let mut stack: Vec<(NodeId, Option<usize>)> = vec![(self.root_id, None)];
+        while let Some((id, parent_index)) = stack.pop() {
+            let Some(node) = self.nodes.get(&id) else {
+                continue;
+            };
+            let index = out.len();
+            out.push(node.meta(parent_index));
+            for child in node.children.iter().rev() {
+                stack.push((*child, Some(index)));
+            }
+        }
+        out
+    }
+
+    /// Pre-order ids and script paths of scripted Elements owned by `owner`.
+    pub(crate) fn owned_scripted_elements(&self, owner: NodeId) -> Vec<(NodeId, String)> {
+        let mut out = Vec::new();
+        let mut stack = vec![self.root_id];
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.nodes.get(&id) else {
+                continue;
+            };
+            if let NodeState::Element(state) = &node.state
+                && state.owner_content == owner
+                && let Some(script) = &state.script
+            {
+                out.push((id, script.clone()));
+            }
+            for child in node.children.iter().rev() {
+                stack.push(*child);
+            }
+        }
+        out
+    }
+
+    /// Narrow Element runtime/lifecycle probe for an Element owned by `owner`.
+    pub(crate) fn element_probe(&self, id: NodeId, owner: NodeId) -> Option<ElementProbe> {
+        let node = self.nodes.get(&id)?;
+        let NodeState::Element(state) = &node.state else {
+            return None;
+        };
+        if state.owner_content != owner {
+            return None;
+        }
+        Some(ElementProbe {
+            scripted: state.script.is_some(),
+            runtime: state.runtime,
+            lifecycle: node.lifecycle,
+        })
     }
 
     pub fn children(&self, id: NodeId) -> Option<Vec<NodeId>> {
@@ -1440,6 +1540,8 @@ impl RootScene {
     /// render-culled Elements together with their entire subtrees.
     pub fn render_nodes(&self) -> Vec<RenderNode> {
         let mut out = Vec::new();
+        let content_id = self.content_id;
+        let content_unit = self.content_unit();
         let mut stack: Vec<(NodeId, Option<NodeId>)> = vec![(self.root_id, None)];
         while let Some((id, script_ancestor)) = stack.pop() {
             let Some(node) = self.nodes.get(&id) else {
@@ -1477,13 +1579,11 @@ impl RootScene {
                     if own_script {
                         child_script = Some(id);
                     }
-                    let unit = self
-                        .nodes
-                        .get(&state.owner_content)
-                        .and_then(|owner| match &owner.state {
-                            NodeState::Content(content) => Some(Rc::clone(&content.unit)),
-                            _ => None,
-                        });
+                    let unit = if Some(state.owner_content) == content_id {
+                        content_unit.clone()
+                    } else {
+                        None
+                    };
                     out.push(RenderNode::Element {
                         id,
                         key: node.key.clone(),
@@ -1786,6 +1886,18 @@ impl SceneHandle {
 
     pub fn order(&self) -> Vec<NodeId> {
         self.borrow().order()
+    }
+
+    pub(crate) fn node_meta_preorder(&self) -> Vec<NodeMeta> {
+        self.borrow().node_meta_preorder()
+    }
+
+    pub(crate) fn owned_scripted_elements(&self, owner: NodeId) -> Vec<(NodeId, String)> {
+        self.borrow().owned_scripted_elements(owner)
+    }
+
+    pub(crate) fn element_probe(&self, id: NodeId, owner: NodeId) -> Option<ElementProbe> {
+        self.borrow().element_probe(id, owner)
     }
 
     pub fn children(&self, id: NodeId) -> Option<Vec<NodeId>> {

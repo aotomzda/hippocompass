@@ -239,7 +239,7 @@ fn top_level_same_name_registration_replaces_old_generation_with_candidate_view(
 
     write_content(&tool, SAME_NAME_V2);
     let mut tx = rune::Tx::default();
-    assert!(poll(&mut state, 0.0, &mut tx));
+    assert!(poll(&mut state, 0.25, &mut tx));
     assert_eq!(state.content().unwrap().reload_count(), 1);
     let v2 = query_json(&state, "info");
     let top = &v2["topView"];
@@ -448,7 +448,7 @@ fn failed_reload_rolls_back_candidate_mutations_and_preserves_last_good() {
 
     write_content(&tool, FAILED_RELOAD_V2);
     let mut tx = rune::Tx::default();
-    let _ = poll(&mut state, 0.1, &mut tx);
+    let _ = poll(&mut state, 0.25, &mut tx);
     assert!(
         state
             .logs()
@@ -609,7 +609,7 @@ fn initial_runtime_error_rolls_back_top_level_mutations_and_recovers() {
     rt.frame(0.0);
     assert!(rt.presented("js-reload").is_some());
     write_config(&paths.config, "{\"allow\":true}\n");
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     let (x, y) = rt.find("js-reload").expect("reload button");
     rt.pointer_move(x, y);
     rt.pointer_down(x, y);
@@ -819,7 +819,7 @@ fn render_and_save_hot_state_extensions_are_removed_on_successful_reload() {
     assert!(rt.state.tools.tool(old_tool).is_some());
 
     write_content(&tool, SAVE_HOT_V2);
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.content().unwrap().reload_count(), 1);
     let save = log_json(&rt.state, "save-hot:");
@@ -984,7 +984,7 @@ fn element_generation_visibility_reload_cleanup_rollback_and_unmount() {
         .replace("__OLD_RENDER__", &old_render.0.to_string());
     write_content(&tool, &v2_source);
     scene.clear_lifecycle_trace();
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     rt.frame(2.0 / 60.0);
     assert_eq!(rt.state.content().unwrap().reload_count(), 1);
     let v2_top = log_json(&rt.state, "v2-top:");
@@ -1061,7 +1061,7 @@ fn element_generation_visibility_reload_cleanup_rollback_and_unmount() {
         .replace("__V2_TOP__", &v2_top_id.0.to_string())
         .replace("__V2_ENTER__", &v2_enter_id.0.to_string());
     write_content(&tool, &v3_source);
-    rt.frame(3.0 / 60.0);
+    rt.frame(0.25);
     rt.frame(4.0 / 60.0);
     assert_eq!(rt.state.content().unwrap().reload_count(), 1);
     assert!(
@@ -1154,7 +1154,7 @@ fn failed_error_card_candidate_top_level_rolls_back_and_recovers() {
 
     // A failing error-card reload candidate mutates extensions/scene/camera/session then throws.
     write_config(&paths.config, "{\"allow\":false}\n");
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     let (x, y) = rt.find("js-reload").expect("reload button");
     rt.pointer_move(x, y);
     rt.pointer_down(x, y);
@@ -1192,7 +1192,7 @@ fn failed_error_card_candidate_top_level_rolls_back_and_recovers() {
 
     // Fixing the config and reloading from the card succeeds and cleans up the old generation.
     write_config(&paths.config, "{\"allow\":true}\n");
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     let (x, y) = rt.find("js-reload").expect("reload button");
     rt.pointer_move(x, y);
     rt.pointer_down(x, y);
@@ -1347,7 +1347,7 @@ fn node_runtime_reload_rollback_and_unmount_cleanup() {
     write_content(&tool, GEN_NODE_V2);
     write_tool_file(&tool, "node_timer.js", GEN_NODE_TIMER_SOURCE);
     let _ = fs::remove_file(tool.join("node_card.js"));
-    rt.frame(2.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(rt.state.content().unwrap().reload_count(), 1);
     assert!(
         scene.node(old_card).is_none(),
@@ -1365,7 +1365,7 @@ fn node_runtime_reload_rollback_and_unmount_cleanup() {
     // New node VM uses the new sources: timer JS module loaded in its node VM.
     let timer_renders = gen_log_count(&rt.state, "node-timer-render");
     assert!(timer_renders >= 1);
-    rt.frame(3.0 / 60.0);
+    rt.frame(1.0 / 120.0);
     assert_eq!(gen_log_count(&rt.state, "node-timer-render"), timer_renders);
 
     // Failed reload keeps the last-good Element, node VM, pause/groups, and rendered state;
@@ -1385,7 +1385,7 @@ fn node_runtime_reload_rollback_and_unmount_cleanup() {
     assert_eq!(timer_state["pause"]["timeoutMs"], json!(500.0));
     write_content(&tool, GEN_NODE_V3_FAIL);
     write_tool_file(&tool, "node_scope.js", GEN_NODE_SCOPE_SOURCE);
-    rt.frame(4.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(rt.state.content().unwrap().reload_count(), 1);
     assert!(
         rt.state
@@ -1767,7 +1767,7 @@ fn signals_reload_commit_rollback_hidden_generation_and_node_vm_lockstep() {
     // the old ids into V2 loadHotState, where candidate hidden-generation probes run before
     // commit while old elements still exist in the scene but are hidden from the candidate.
     write_content(&tool, SIGNALS_GEN_V2);
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(rt.state.content().unwrap().reload_count(), 1);
     assert!(scene.node(old_src).is_none());
     assert!(scene.node(old_dst).is_none());
@@ -1844,7 +1844,7 @@ fn signals_reload_commit_rollback_hidden_generation_and_node_vm_lockstep() {
     assert_eq!(gen_log_count(&rt.state, "sig-v2-tick"), 0);
     assert_eq!(gen_log_count(&rt.state, "node-signal-ping"), 0);
     write_content(&tool, SIGNALS_GEN_V3_FAIL);
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(rt.state.content().unwrap().reload_count(), 1);
     assert!(
         rt.state
@@ -1979,13 +1979,13 @@ fn signals_failed_initial_start_leaves_no_live_signal_state_and_recovers() {
     assert_eq!(gen_log_count(&rt.state, "sig-init-fail-handler"), 0);
     let mut tx = rune::Tx::default();
     let _ = poll(&mut rt.state, 0.1, &mut tx);
-    let _ = poll(&mut rt.state, 0.2, &mut tx);
+    let _ = poll(&mut rt.state, 0.15, &mut tx);
     assert_eq!(gen_log_count(&rt.state, "sig-init-fail-handler"), 0);
 
     // Fixing the initial source reloads cleanly: the failed candidate's declarations,
     // connections, and queued delivery never deliver or leak into the new generation.
     write_content(&tool, SIGNALS_GEN_RECOVERED);
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(rt.state.content().unwrap().reload_count(), 1);
     assert_eq!(gen_log_count(&rt.state, "sig-init-fail-handler"), 0);
     let setup = log_json(&rt.state, "sig-recovered-setup:");
@@ -1994,7 +1994,7 @@ fn signals_failed_initial_start_leaves_no_live_signal_state_and_recovers() {
     assert_eq!(setup["connections"].as_array().unwrap().len(), 1);
     assert_eq!(gen_log_count(&rt.state, "sig-recovered-handler"), 1);
     assert_eq!(gen_element_nodes(&rt.state).len(), 2);
-    let _ = poll(&mut rt.state, 0.3, &mut tx);
+    let _ = poll(&mut rt.state, 0.55, &mut tx);
     assert_eq!(gen_log_count(&rt.state, "sig-init-fail-handler"), 0);
     assert_eq!(gen_log_count(&rt.state, "sig-recovered-handler"), 1);
     assert!(scene.content_id().is_some());

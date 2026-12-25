@@ -838,7 +838,7 @@ fn content_reload_and_unmount_cleanup_hygiene() {
 
     write_content(&tool, RELOAD_V2);
     let mut tx = rune::Tx::default();
-    assert!(poll(&mut state, 0.0, &mut tx));
+    assert!(poll(&mut state, 0.25, &mut tx));
     assert_eq!(state.content().unwrap().reload_count(), 1);
     let v2 = query_json(&state, "info");
     assert_eq!(v2["info"]["version"], json!(2));
@@ -904,7 +904,7 @@ fn content_reload_and_unmount_cleanup_hygiene() {
         "module.exports = { render() { const = ; } };",
     )
     .unwrap();
-    let _ = poll(&mut state, 0.1, &mut tx);
+    let _ = poll(&mut state, 0.50, &mut tx);
     assert!(
         state
             .logs()
@@ -931,7 +931,7 @@ fn content_reload_and_unmount_cleanup_hygiene() {
         .as_array()
         .unwrap()
         .len();
-    let _ = poll(&mut state, 0.2, &mut tx);
+    let _ = poll(&mut state, 0.60, &mut tx);
     assert!(
         query_json(&state, "info")["events"]
             .as_array()
@@ -942,7 +942,7 @@ fn content_reload_and_unmount_cleanup_hygiene() {
     );
 
     write_content(&tool, RELOAD_V3);
-    assert!(poll(&mut state, 0.3, &mut tx));
+    assert!(poll(&mut state, 0.85, &mut tx));
     let v3 = query_json(&state, "info");
     assert_eq!(v3["version"], json!(3));
     let v3_ctrl = NodeId(v3["ids"]["ctrl"].as_u64().unwrap());
@@ -971,7 +971,7 @@ fn content_reload_and_unmount_cleanup_hygiene() {
     assert!(state.unmount_content());
     let calls_after_unmount = stale_unit.vm_calls();
     let mut tx = rune::Tx::default();
-    let _ = poll(&mut state, 0.4, &mut tx);
+    let _ = poll(&mut state, 0.90, &mut tx);
     assert_eq!(
         stale_unit.vm_calls(),
         calls_after_unmount,
@@ -3084,7 +3084,7 @@ fn scripted_node_vm_render_child_dispatch_lifecycle_config_and_boot_failure() {
     // entry until it is awake again with the current config snapshot.
     let config_path = paths.config.clone();
     fs::write(&config_path, "{\"value\":1}\n").unwrap();
-    rt.frame(5.0 / 60.0);
+    rt.frame(0.25);
     assert!(
         rt.state
             .logs()
@@ -3117,7 +3117,7 @@ fn scripted_node_vm_render_child_dispatch_lifecycle_config_and_boot_failure() {
     assert!(query_json(&rt.state, "resumeCard") == json!(true));
     // Now awake again; a new config change is delivered with the current value.
     fs::write(&config_path, "{\"value\":3}\n").unwrap();
-    rt.frame(8.0 / 60.0);
+    rt.frame(0.25);
     assert!(
         rt.state
             .logs()
@@ -4307,7 +4307,13 @@ fn node_vm_authoritative_clock_survives_content_reload_and_new_vm_creation() {
         Some("node_clock_card.js"),
         Some(CLOCK_CARD_SOURCE),
     );
-    poll_wall(&mut rt, &wall, &mut tx);
+    run_wall_frames(
+        &mut rt,
+        &wall,
+        &mut tx,
+        Duration::from_millis(220),
+        Duration::from_millis(8),
+    );
     assert_eq!(rt.state.content().unwrap().reload_count(), 1);
     assert!(rt.state.root_scene.node(first_original).is_none());
     assert!(rt.state.root_scene.node(first_copy).is_none());
@@ -6007,7 +6013,7 @@ fn signals_wake_foreground_background_manual_render_and_requiesce() {
         line.contains("node-signal-enter:") && line.contains(&format!("\"id\":{}", unrelated.0))
     }));
     fs::write(&config_path, "{\"signalPhase\":1}\n").unwrap();
-    let _ = poll(&mut rt.state, 0.51, &mut tx);
+    let _ = poll(&mut rt.state, 0.76, &mut tx);
     assert!(
         rt.state
             .logs()
@@ -6560,7 +6566,7 @@ fn signals_drain_at_enter_tool_and_config_host_boundaries() {
     )
     .unwrap();
     let mut tx = rune::Tx::default();
-    let _ = poll(&mut state, 0.1, &mut tx);
+    let _ = poll(&mut state, 0.25, &mut tx);
     assert_eq!(
         log_json(&state, "content-signal-config-handler:"),
         json!({"at": "config"})

@@ -253,6 +253,11 @@ impl ContentUnit {
         Rc::clone(&self.node_runtime)
     }
 
+    /// Borrowed per-content host node runtime for view-time Element rendering.
+    pub(crate) fn node_runtime_ref(&self) -> &NodeRuntime {
+        &self.node_runtime
+    }
+
     /// Shared content generation/transaction state.
     pub(crate) fn content_runtime(&self) -> ContentRuntime {
         self.runtime.clone()
@@ -400,6 +405,16 @@ impl ContentUnit {
         self.script.sources()
     }
 
+    /// Deliver one controller event JSON payload to the content VM's `@app/nodes` `events`
+    /// signal. `Script::fire` returns false without entering the VM when no listener is
+    /// connected, so the JSON-to-Data conversion is deferred until a listener consumes it.
+    pub fn fire_node_event(&self, event: &serde_json::Value) -> bool {
+        self.script.fire(
+            NODE_EVENT_SIGNAL,
+            std::iter::once_with(|| Data::from_json(event)),
+        )
+    }
+
     /// Invoke a script export synchronously (test/helper access). Any controller events queued
     /// by capability calls made in the script run are delivered after the call returns.
     pub fn query(
@@ -448,14 +463,6 @@ impl ContentUnit {
         self.drain_node_events();
         let _ = self.drain_signals();
         result
-    }
-
-    /// Deliver one controller event JSON payload to the content VM's `@app/nodes` `events`
-    /// signal. `Script::fire` returns false without entering the VM when no listener is
-    /// connected.
-    pub fn fire_node_event(&self, event: &serde_json::Value) -> bool {
-        self.script
-            .fire(NODE_EVENT_SIGNAL, [Data::from_json(event)])
     }
 
     /// Render the entry module's `render(view)` surface, returning Rune's built-in error
@@ -637,12 +644,13 @@ impl ContentUnit {
         let script_version = self.script.version();
         let memo_id = format!("element-{}", node.0);
         let version = element_memo_version(vm_id_value, script_version, state_version);
-        let args = [Data::from_json(props)];
         let outer_capture = self.log_capture.borrow_mut().take();
         *self.log_capture.borrow_mut() = Some(Vec::new());
         let result = self
             .script
-            .render_fn::<S>(&memo_id, version, dark, &function, &args);
+            .render_fn_with::<S>(&memo_id, version, dark, &function, |ctx| {
+                vec![Data::from_json(props).to_val(ctx)]
+            });
         let captured = self.log_capture.borrow_mut().take().unwrap_or_default();
         *self.log_capture.borrow_mut() = outer_capture;
         let mut filtered = captured;
@@ -741,9 +749,10 @@ impl ContentUnit {
     /// listener may register tools/attach controllers, so queued controller events are
     /// delivered after the signal returns.
     pub fn fire_config_changed(&self, value: &serde_json::Value) -> bool {
-        let fired = self
-            .script
-            .fire(CONFIG_CHANGED_SIGNAL, [Data::from_json(value)]);
+        let fired = self.script.fire(
+            CONFIG_CHANGED_SIGNAL,
+            std::iter::once_with(|| Data::from_json(value)),
+        );
         self.drain_node_events();
         let _ = self.drain_signals();
         fired
@@ -791,14 +800,27 @@ impl ContentUnit {
             .map_err(|error| error.summary().to_owned())
     }
 
+    /// Reconcile framework-initiated (error-card) reloads and pending candidate state without
+    /// touching disk; always safe to run every poll.
+    pub(crate) fn poll_reconcile(&self) -> bool {
+        self.settle_candidate_if_failed();
+        self.reconcile_script_reloads()
+    }
+
     /// Re-read the script directory once. When its files differ from the last attempted
     /// snapshot, attempt a hot reload (which carries hot state and disposes the old VM).
     /// Returns true only when a reload succeeded and the rendered content may change.
     pub fn poll_sources(&self) -> bool {
-        self.settle_candidate_if_failed();
-        let changed = self.reconcile_script_reloads();
+        let changed = self.poll_reconcile();
+        let scanned = self.poll_source_scan();
+        changed || scanned
+    }
+
+    /// Disk source scan half of [`Self::poll_sources`] (scheduled on the host watch cadence).
+    /// Returns true when a reload succeeded or failure-drained signals are pending.
+    pub(crate) fn poll_source_scan(&self) -> bool {
         let Some(sources) = self.scan_sources() else {
-            return changed;
+            return false;
         };
         // Record the attempted snapshot before reloading so a failing snapshot is not
         // retried every poll; the next distinct file change can recover. Candidate boot
@@ -832,8 +854,7 @@ impl ContentUnit {
                     error.summary()
                 );
                 self.push_error(message);
-                let drained = self.drain_signals();
-                changed || drained
+                self.drain_signals()
             }
         }
     }

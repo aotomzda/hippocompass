@@ -1130,7 +1130,7 @@ fn content_node_mount_hot_reload_cleanup_unmount_and_remount() {
     // Successful hot reload keeps RootScene/native/content node ids and removes owned
     // controllers (bottom-up exit) before rerunning content enter/ready.
     write_tool_script(&tool, "v2");
-    assert!(poll(&mut state, 0.0, &mut tx));
+    assert!(poll(&mut state, 0.25, &mut tx));
     assert_eq!(scene.root_id(), root);
     assert_eq!(scene.camera_id(), camera);
     assert_eq!(scene.background_id(), background);
@@ -1190,7 +1190,7 @@ fn content_node_mount_hot_reload_cleanup_unmount_and_remount() {
         "module.exports = { render() { const = ; } };",
     )
     .unwrap();
-    let _ = poll(&mut state, 0.1, &mut tx);
+    let _ = poll(&mut state, 0.50, &mut tx);
     assert!(
         state
             .logs()
@@ -1214,7 +1214,7 @@ fn content_node_mount_hot_reload_cleanup_unmount_and_remount() {
     assert_eq!(scene.content_id(), Some(content_id));
 
     write_tool_script(&tool, "v3");
-    assert!(poll(&mut state, 0.2, &mut tx));
+    assert!(poll(&mut state, 0.75, &mut tx));
     assert!(scene.node(owned_after).is_none());
     assert!(scene.node(failed_content_child).is_none());
     assert_eq!(state.content().unwrap().reload_count(), 2);
@@ -1391,7 +1391,7 @@ module.exports = {
     assert_eq!(log_count(&rt.state, "card:enter"), 0);
 
     write_config(&paths.config, "{\"allow\":true}\n");
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     let (x, y) = rt.find("js-reload").expect("reload button");
     rt.pointer_move(x, y);
     rt.pointer_down(x, y);

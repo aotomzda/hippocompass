@@ -1232,7 +1232,7 @@ fn drawing_survives_content_mount_reload_and_unmount_and_writes_no_persistence()
     );
     fs::write(tool.join("init.js"), changed).unwrap();
     let mut rt = runtime(state);
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     rt.frame(1.0 / 60.0);
     assert_eq!(
         rt.state.drawing.strokes(),
@@ -1460,7 +1460,7 @@ fn live_drag_binding_changes_apply_to_next_gesture_not_active_stroke() {
         "primary": {"click": "select", "drag": "none"},
     }}});
     write_config(&config_path, &none.to_string());
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(
         rt.state.drag_bindings().action(BindingButton::Primary),
         DragAction::None
@@ -1494,7 +1494,7 @@ fn live_drag_binding_changes_apply_to_next_gesture_not_active_stroke() {
 
     // Removing input.bindings restores defaults: primary drag draws again.
     write_config(&config_path, "{}\n");
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(
         rt.state.drag_bindings().action(BindingButton::Primary),
         DragAction::Draw
@@ -1510,7 +1510,7 @@ fn live_drag_binding_changes_apply_to_next_gesture_not_active_stroke() {
     // A valid click-only replacement restores primary click selection and drops primary draw.
     let click_only = json!({"input": {"bindings": {"primary": {"click": "select"}}}});
     write_config(&config_path, &click_only.to_string());
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(
         rt.state.drag_bindings().action(BindingButton::Primary),
         DragAction::None
@@ -1529,7 +1529,7 @@ fn live_drag_binding_changes_apply_to_next_gesture_not_active_stroke() {
         "primary": {"click": "select", "drag": "select"},
     }}});
     write_config(&config_path, &invalid.to_string());
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(
         rt.state.drag_bindings().action(BindingButton::Primary),
         DragAction::None,
@@ -1624,7 +1624,7 @@ fn secondary_drag_unbound_does_not_draw_and_bound_draw_works() {
         &rt.state.paths.config.clone(),
         r#"{"input":{"bindings":{"secondary":{"drag":"draw"}}}}"#,
     );
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(
         rt.state.drag_bindings().action(BindingButton::Secondary),
         DragAction::Draw
@@ -1678,7 +1678,7 @@ fn middle_drag_default_pans_without_draw_bound_draw_overrides_pan_and_none_resto
         &rt.state.paths.config.clone(),
         r#"{"input":{"bindings":{"primary":{"click":"select","drag":"draw"},"middle":{"drag":"draw"}}}}"#,
     );
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     let before_middle_draw = rt.state.camera.view_transform();
     let baseline = fs::read_to_string(&rt.state.paths.state).unwrap();
     rt.pointer_move(480.0, 320.0);
@@ -1715,7 +1715,7 @@ fn middle_drag_default_pans_without_draw_bound_draw_overrides_pan_and_none_resto
         &rt.state.paths.config.clone(),
         r#"{"input":{"bindings":{"primary":{"click":"select","drag":"draw"},"middle":{"drag":"none"}}}}"#,
     );
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     rt.pointer_move(480.0, 320.0);
     rt.button_down(480.0, 320.0, PointerButton::Middle);
     rt.pointer_move(520.0, 350.0);
@@ -1731,7 +1731,7 @@ fn middle_drag_default_pans_without_draw_bound_draw_overrides_pan_and_none_resto
 
     // Removing input.bindings restores defaults (middle drag still pans, primary draws).
     write_config(&rt.state.paths.config.clone(), "{}\n");
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     let before_default_restore = rt.state.camera.view_transform();
     rt.pointer_move(480.0, 320.0);
     rt.button_down(480.0, 320.0, PointerButton::Middle);
@@ -1869,7 +1869,7 @@ fn live_binding_drop_does_not_cancel_active_secondary_drag_stroke() {
         // viewport must keep accepting secondary drag for the active gesture so Rune does not
         // synthesize a cancelled Up that would discard the in-progress stroke.
         write_config(&config_path, &replacement.to_string());
-        rt.frame(1.0 / 60.0);
+        rt.frame(0.25);
         rt.frame(1.0 / 60.0);
         assert_eq!(
             rt.state.drag_bindings().action(BindingButton::Secondary),
@@ -1972,7 +1972,7 @@ fn live_binding_drop_does_not_cancel_active_middle_draw_stroke_and_restores_pan(
     );
 
     write_config(&config_path, "{}\n");
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     rt.frame(1.0 / 60.0);
     assert_eq!(
         rt.state.drag_bindings().action(BindingButton::Middle),

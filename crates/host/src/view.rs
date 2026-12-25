@@ -74,7 +74,7 @@
 //! Handlers invalidate the render with `tx.instant()` when camera/menu/selection/drawing state
 //! changes and flush coalesced view state on gesture end or drag Up.
 
-use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::Duration;
 
 use rune::tok;
@@ -88,8 +88,7 @@ use crate::bindings::{BindingButton, ClickAction, DragAction};
 use crate::content::bounded_element_diagnostic;
 use crate::draw_diag::{DrawDiag, InkBuildSample, StrokeGeometry};
 use crate::drawing::{CenterlineSegment, DrawingDocument, Stroke, smoothed_centerline};
-use crate::grid::grid_shape;
-use crate::scene::{GridState, NodeId, RenderNode};
+use crate::scene::{GridState, NodeId, RenderNode, SceneHandle};
 use crate::selection;
 use crate::tools::{MENU_CONTAINER_LABEL, MENU_ITEM_LABELS, MenuScreenLayout, NativeTool};
 pub use crate::tools::{MENU_ITEM1_KEY, MENU_ITEM2_KEY, MENU_KEY};
@@ -116,6 +115,26 @@ pub const SELECTION_OUTLINE_WIDTH: f32 = 2.0;
 pub const LONG_PRESS_DELAY_MS: u64 = 350;
 /// Movement slop (points) before a stationary hold cancels and becomes an ordinary drag.
 pub const LONG_PRESS_CLICK_SLOP: f32 = 6.0;
+
+/// Scene-revision-keyed cache of the render-node plan (tree order, keys, payloads, content
+/// units). Repeated view builds for the same scene revision avoid re-traversing the tree and
+/// re-cloning node payloads; any scene mutation bumps the revision and rebuilds the plan.
+#[derive(Default)]
+pub(crate) struct RenderPlanCache {
+    revision: Option<u64>,
+    nodes: Option<Rc<Vec<RenderNode>>>,
+}
+
+impl RenderPlanCache {
+    pub(crate) fn nodes_for(&mut self, scene: &SceneHandle) -> Rc<Vec<RenderNode>> {
+        let revision = scene.revision();
+        if self.revision != Some(revision) || self.nodes.is_none() {
+            self.nodes = Some(Rc::new(scene.render_nodes()));
+            self.revision = Some(revision);
+        }
+        Rc::clone(self.nodes.as_ref().expect("render plan built above"))
+    }
+}
 
 /// Resolve grid line colors against the current theme (node overrides take precedence).
 pub fn grid_colors(state: &GridState, theme: &tok::Theme) -> (Color, Color) {
@@ -144,6 +163,8 @@ fn view_build(state: &State, cx: &mut Cx<State>, draw_view_start_ns: Option<u64>
     state.viewport.set_size(width, height);
     let transform = state.camera.view_transform();
     let viewport_size = transform.viewport_size();
+    let layer_transform = transform.layer_transform();
+    let render_nodes = { state.render_plan.borrow_mut().nodes_for(&state.root_scene) };
     // Cache the environment's dark-mode flag for theme-derived stroke colors captured at
     // stroke start; the view's own output still depends only on state and this env value.
     let system_dark = cx.env().system_dark;
@@ -199,19 +220,19 @@ fn view_build(state: &State, cx: &mut Cx<State>, draw_view_start_ns: Option<u64>
     // surfaces are evaluated before any Element that precedes them in tree order so the
     // owning content's current error-card/error status is applied to Elements on the same
     // frame; the computed surface is then emitted at the Content node's own tree position.
-    let mut content_rendered: HashSet<NodeId> = HashSet::new();
-    let mut content_previews: HashMap<NodeId, El> = HashMap::new();
-    for node in state.root_scene.render_nodes() {
+    let mut content_rendered: Option<NodeId> = None;
+    let mut content_preview: Option<(NodeId, El)> = None;
+    for node in render_nodes.iter() {
         match node {
             RenderNode::Background { key, color, .. } => {
                 let background = el()
-                    .key(key)
+                    .key(key.as_str())
                     .role("none")
                     .absolute(0.0, 0.0)
                     .size(viewport_size[0], viewport_size[1])
                     .transition(Transition::none())
                     .motion(Spring::NONE)
-                    .fill(color.unwrap_or(theme.bg));
+                    .fill((*color).unwrap_or(theme.bg));
                 viewport = viewport.child(background);
             }
             RenderNode::Grid {
@@ -225,13 +246,14 @@ fn view_build(state: &State, cx: &mut Cx<State>, draw_view_start_ns: Option<u64>
                     continue;
                 }
                 let grid_state = GridState {
-                    visible,
-                    minor_color,
-                    major_color,
+                    visible: *visible,
+                    minor_color: *minor_color,
+                    major_color: *major_color,
                 };
                 let (minor, major) = grid_colors(&grid_state, &theme);
-                let grid = canvas(grid_shape(&transform, minor, major))
-                    .key(key)
+                let shape = state.grid_cache.shape(&transform, minor, major);
+                let grid = canvas(shape)
+                    .key(key.as_str())
                     .role("none")
                     .absolute(0.0, 0.0)
                     .size(viewport_size[0], viewport_size[1])
@@ -240,19 +262,19 @@ fn view_build(state: &State, cx: &mut Cx<State>, draw_view_start_ns: Option<u64>
                 viewport = viewport.child(grid);
             }
             RenderNode::Content { id, key, unit } => {
-                let surface = content_previews
-                    .remove(&id)
-                    .unwrap_or_else(|| unit.view(&*cx));
-                content_rendered.insert(id);
+                let surface = match content_preview.take() {
+                    Some((owner, preview)) if owner == *id => preview,
+                    _ => unit.view(&*cx),
+                };
+                content_rendered = Some(*id);
                 let error_surface = unit.surface_is_error() || unit.error().is_some();
                 let mut layer = el()
-                    .key(key)
+                    .key(key.as_str())
                     .role("none")
                     .absolute(0.0, 0.0)
                     .size(viewport_size[0], viewport_size[1])
                     .transition(Transition::none());
                 if !error_surface {
-                    let layer_transform = transform.layer_transform();
                     layer = layer
                         .origin(0.0, 0.0)
                         .scale(layer_transform.scale)
@@ -276,23 +298,23 @@ fn view_build(state: &State, cx: &mut Cx<State>, draw_view_start_ns: Option<u64>
                 let surface = match unit {
                     Some(unit) => {
                         let owner = unit.owner_node_id();
-                        if !content_rendered.contains(&owner)
-                            && !content_previews.contains_key(&owner)
+                        if content_rendered != Some(owner)
+                            && content_preview.as_ref().is_none_or(|(id, _)| *id != owner)
                         {
                             let preview = unit.view(&*cx);
-                            content_previews.insert(owner, preview);
+                            content_preview = Some((owner, preview));
                         }
                         match node_vm {
-                            Some(vm_node) => unit.node_runtime().render_element(
+                            Some(vm_node) => unit.node_runtime_ref().render_element(
                                 &*cx,
-                                vm_node,
-                                id,
+                                *vm_node,
+                                *id,
                                 &export,
                                 &props,
-                                state_version,
-                                own_script,
+                                *state_version,
+                                *own_script,
                             ),
-                            None => unit.render_element(&*cx, id, &export, &props, state_version),
+                            None => unit.render_element(&*cx, *id, &export, &props, *state_version),
                         }
                     }
                     None => {
@@ -302,16 +324,15 @@ fn view_build(state: &State, cx: &mut Cx<State>, draw_view_start_ns: Option<u64>
                         ));
                         if state
                             .root_scene
-                            .note_element_diagnostic(id, state_version, &message)
+                            .note_element_diagnostic(*id, *state_version, &message)
                         {
                             state.log_buffer().borrow_mut().push(message);
                         }
                         None
                     }
                 };
-                let layer_transform = transform.layer_transform();
                 let layer = el()
-                    .key(key)
+                    .key(key.as_str())
                     .role("none")
                     .absolute(0.0, 0.0)
                     .size(viewport_size[0], viewport_size[1])
@@ -341,7 +362,7 @@ fn view_build(state: &State, cx: &mut Cx<State>, draw_view_start_ns: Option<u64>
     }
 
     // Host editor UI is topmost, above every scene-node child (UI/menus first precedence).
-    if let Some(menu) = menu_view(state, &theme) {
+    if let Some(menu) = menu_view(state, &transform, &theme) {
         viewport = viewport.child(menu);
     }
 
@@ -593,10 +614,9 @@ fn selection_outline(state: &State, transform: &ViewTransform, theme: &tok::Them
     )
 }
 
-fn menu_view(state: &State, theme: &tok::Theme) -> Option<El> {
+fn menu_view(state: &State, transform: &ViewTransform, theme: &tok::Theme) -> Option<El> {
     let menu = state.tools.menu()?;
-    let transform = state.camera.view_transform();
-    let layout = menu.screen_layout(&transform);
+    let layout = menu.screen_layout(transform);
     let rect = layout.rect;
     let item_rect = |index: usize| {
         let item = layout.items[index];
@@ -816,5 +836,40 @@ mod tests {
         assert_eq!(geometry.filtered, measure.filtered_points);
         assert_eq!(geometry.segments, 3);
         assert_eq!(geometry.flattened, measure.flattened_points);
+    }
+
+    #[test]
+    fn render_plan_cache_reuses_unchanged_revision_and_rebuilds_on_scene_change() {
+        let scene = SceneHandle::new(crate::world::World::empty().id());
+        let mut cache = RenderPlanCache::default();
+        let first = cache.nodes_for(&scene);
+        let second = cache.nodes_for(&scene);
+        assert!(
+            Rc::ptr_eq(&first, &second),
+            "unchanged revision reuses plan"
+        );
+        assert_eq!(
+            format!("{:?}", *first),
+            format!("{:?}", scene.render_nodes()),
+            "cached plan matches a fresh render-node traversal"
+        );
+
+        assert!(
+            scene
+                .set_bounds(
+                    scene.grid_id(),
+                    Some(crate::viewport::Rect::new(1.0, 2.0, 3.0, 4.0))
+                )
+                .is_ok()
+        );
+        let third = cache.nodes_for(&scene);
+        assert!(
+            !Rc::ptr_eq(&first, &third),
+            "scene revision change rebuilds the plan"
+        );
+        assert_eq!(
+            format!("{:?}", *third),
+            format!("{:?}", scene.render_nodes())
+        );
     }
 }

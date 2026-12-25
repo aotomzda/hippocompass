@@ -31,7 +31,7 @@ use crate::config::{ConfigStore, LogBuffer};
 use crate::content::bounded_element_diagnostic;
 use crate::content_runtime::ContentRuntime;
 use crate::scene::{
-    ElementRuntimeState, ManualPause, NodeId, NodeSnapshot, NodeStateSnapshot, PauseMode,
+    ElementProbe, ElementRuntimeState, ManualPause, NodeId, NodeMeta, NodeStateSnapshot, PauseMode,
     SceneHandle, WeakScene,
 };
 use crate::viewport::Rect;
@@ -123,6 +123,8 @@ struct NodeVm {
     /// host time plus accumulated paused duration).
     clock_offset: Cell<f64>,
     paused_at: Cell<Option<f64>>,
+    /// Last virtual frame time synced authoritatively to Rune (skips redundant syncs).
+    synced_clock: Cell<Option<f64>>,
     vm_entered: Cell<bool>,
     vm_ready: Cell<bool>,
     boot_failed: Cell<bool>,
@@ -162,9 +164,18 @@ impl NodeVm {
 
     /// Make the node VM's virtual frame time authoritative in Rune's scheduler without
     /// entering script callbacks. Paused VMs sync their frozen virtual time; lifecycle,
-    /// poll, signal, config, and render entries sync the current virtual time first.
+    /// poll, signal, config, and render entries sync the current virtual time first. Repeated
+    /// syncs at the same virtual time are no-ops because the scheduler clock only changes
+    /// through this sync (or `poll` at the same virtual time).
     fn sync_frame_clock(&self, now: f64) {
-        self.script.set_frame_clock(self.virtual_now(now));
+        let virtual_now = self.virtual_now(now);
+        if virtual_now.is_finite() && self.synced_clock.get() == Some(virtual_now) {
+            return;
+        }
+        self.script.set_frame_clock(virtual_now);
+        if virtual_now.is_finite() {
+            self.synced_clock.set(Some(virtual_now));
+        }
     }
 
     fn healthy(&self) -> bool {
@@ -282,7 +293,6 @@ pub(crate) struct NodeRuntime {
     pause: RefCell<HashMap<NodeId, PauseRuntime>>,
     vms: RefCell<HashMap<NodeId, Rc<NodeVm>>>,
     creating: RefCell<HashSet<NodeId>>,
-    last_preorder: RefCell<Vec<NodeId>>,
     tick_awake: RefCell<HashSet<NodeId>>,
     signals: RefCell<SignalState>,
     signal_diagnostics: RefCell<HashSet<String>>,
@@ -310,7 +320,6 @@ impl NodeRuntime {
             pause: RefCell::new(HashMap::new()),
             vms: RefCell::new(HashMap::new()),
             creating: RefCell::new(HashSet::new()),
-            last_preorder: RefCell::new(Vec::new()),
             tick_awake: RefCell::new(HashSet::new()),
             signals: RefCell::new(SignalState::default()),
             signal_diagnostics: RefCell::new(HashSet::new()),
@@ -329,54 +338,34 @@ impl NodeRuntime {
     /// Remove VM/pause state for nodes that no longer exist in the scene (used after failed
     /// initial starts where the owner Content node was not attached yet).
     pub(crate) fn prune_missing_vms(&self, scene: &SceneHandle) {
-        let owned_elements: HashSet<NodeId> = scene
-            .nodes()
-            .into_iter()
-            .filter(|node| {
-                matches!(
-                    &node.state,
-                    NodeStateSnapshot::Element { owner_content, .. }
-                        if *owner_content == self.owner
-                )
-            })
-            .map(|node| node.id)
-            .collect();
-        let scripted: HashSet<NodeId> = scene
-            .nodes()
-            .into_iter()
-            .filter(|node| {
-                matches!(
-                    &node.state,
-                    NodeStateSnapshot::Element { owner_content, script: Some(_), .. }
-                        if *owner_content == self.owner
-                )
-            })
-            .map(|node| node.id)
-            .collect();
-        let preorder = self.last_preorder.borrow().clone();
-        let positions: HashMap<NodeId, usize> = preorder
-            .iter()
-            .enumerate()
-            .map(|(index, id)| (*id, index))
-            .collect();
-        let mut stale: Vec<(NodeId, Rc<NodeVm>)> = self
+        let meta = scene.node_meta_preorder();
+        self.prune_missing_vms_meta(&meta);
+    }
+
+    fn prune_missing_vms_meta(&self, meta: &[NodeMeta]) {
+        let owned = |node: &NodeMeta| node.is_element && node.owner_content == Some(self.owner);
+        let scripted = |node: &NodeMeta| owned(node) && node.scripted;
+        let mut stale: Vec<(NodeId, Rc<NodeVm>, Option<usize>)> = self
             .vms
             .borrow()
             .iter()
-            .filter(|(id, _)| !scripted.contains(id))
-            .map(|(id, vm)| (*id, Rc::clone(vm)))
+            .filter(|(id, _)| !meta.iter().any(|node| node.id == **id && scripted(node)))
+            .map(|(id, vm)| {
+                let position = meta.iter().position(|node| node.id == *id);
+                (*id, Rc::clone(vm), position)
+            })
             .collect();
         // Deterministic bottom-up (reverse pre-order) cleanup order; fall back to descending
-        // node ids for entries absent from the last known tree snapshot.
-        stale.sort_by(|(left_id, _), (right_id, _)| {
-            match (positions.get(left_id), positions.get(right_id)) {
+        // node ids for entries absent from the known tree.
+        stale.sort_by(|(left_id, _, left_pos), (right_id, _, right_pos)| {
+            match (left_pos, right_pos) {
                 (Some(left), Some(right)) => right.cmp(left),
                 (Some(_), None) => std::cmp::Ordering::Less,
                 (None, Some(_)) => std::cmp::Ordering::Greater,
                 (None, None) => right_id.cmp(left_id),
             }
         });
-        for (id, vm) in stale {
+        for (id, vm, _) in stale {
             let paused = self
                 .pause
                 .borrow()
@@ -390,10 +379,12 @@ impl NodeRuntime {
                 vm.call_optional("exit");
             }
         }
-        self.vms.borrow_mut().retain(|id, _| scripted.contains(id));
+        self.vms
+            .borrow_mut()
+            .retain(|id, _| meta.iter().any(|node| node.id == *id && scripted(node)));
         self.pause
             .borrow_mut()
-            .retain(|id, _| owned_elements.contains(id));
+            .retain(|id, _| meta.iter().any(|node| node.id == *id && owned(node)));
     }
 
     /// Drop all VM, pause, and signal runtime state (unmount/shutdown/cleanup).
@@ -1058,16 +1049,6 @@ impl NodeRuntime {
         SceneHandle::from_weak(&self.weak_scene)
     }
 
-    fn snapshot_for_owner(&self, scene: &SceneHandle, id: NodeId) -> Option<NodeSnapshot> {
-        let snapshot = scene.node(id)?;
-        match &snapshot.state {
-            NodeStateSnapshot::Element { owner_content, .. } if *owner_content == self.owner => {
-                Some(snapshot)
-            }
-            _ => None,
-        }
-    }
-
     fn vm_for(&self, id: NodeId) -> Option<Rc<NodeVm>> {
         self.vms.borrow().get(&id).cloned()
     }
@@ -1075,159 +1056,131 @@ impl NodeRuntime {
     /// Resolve visibility/timeout/effective pause for every owned Element and publish derived
     /// runtime status into the scene (single revision bump when anything changed).
     fn resolve_runtimes(&self, scene: &SceneHandle, now: f64) -> bool {
-        let snapshots = scene.nodes();
-        if snapshots.is_empty() {
+        let mut meta = scene.node_meta_preorder();
+        self.resolve_runtimes_meta(scene, now, &mut meta)
+    }
+
+    fn resolve_runtimes_meta(&self, scene: &SceneHandle, now: f64, meta: &mut [NodeMeta]) -> bool {
+        if meta.is_empty() {
             return false;
         }
-        *self.last_preorder.borrow_mut() = snapshots.iter().map(|node| node.id).collect();
-        let index: HashMap<NodeId, usize> = snapshots
-            .iter()
-            .enumerate()
-            .map(|(i, node)| (node.id, i))
-            .collect();
         let visible_rect = self.camera.view_transform().visible_world_rect(0.0);
         // Known subtree visibility: only Elements with known bounds that intersect the
         // visible world rect contribute known-visible to ancestors. An unbounded Element is
         // unknown (it disables its own auto-pause) and never pins ancestors visible.
-        let mut subtree_visible = vec![false; snapshots.len()];
-        for (i, node) in snapshots.iter().enumerate() {
-            if matches!(node.state, NodeStateSnapshot::Element { .. }) {
+        let mut subtree_visible = vec![false; meta.len()];
+        for (i, node) in meta.iter().enumerate() {
+            if node.is_element {
                 let own_visible = node
                     .bounds
                     .is_some_and(|bounds| rects_intersect_positive(bounds, visible_rect));
                 subtree_visible[i] = own_visible;
             }
         }
-        for i in (0..snapshots.len()).rev() {
+        for i in (0..meta.len()).rev() {
             if subtree_visible[i]
-                && let Some(parent) = snapshots[i].parent
-                && let Some(&parent_index) = index.get(&parent)
+                && let Some(parent) = meta[i].parent_index
             {
-                subtree_visible[parent_index] = true;
+                subtree_visible[parent] = true;
             }
         }
 
-        let mut eff_pause: HashMap<NodeId, PauseMode> = HashMap::new();
-        let mut eff_bg: HashMap<NodeId, bool> = HashMap::new();
-        let mut manual_hold: HashMap<NodeId, bool> = HashMap::new();
+        let mut eff_pause = vec![PauseMode::Off; meta.len()];
+        let mut eff_bg = vec![false; meta.len()];
+        let mut manual_hold = vec![false; meta.len()];
         let mut updates: Vec<(NodeId, ElementRuntimeState)> = Vec::new();
         let mut pause = self.pause.borrow_mut();
-        for (i, node) in snapshots.iter().enumerate() {
-            let parent_eff = node
-                .parent
-                .and_then(|parent| eff_pause.get(&parent).copied())
-                .unwrap_or(PauseMode::Off);
-            let parent_bg = node
-                .parent
-                .and_then(|parent| eff_bg.get(&parent).copied())
-                .unwrap_or(false);
-            let parent_manual = node
-                .parent
-                .and_then(|parent| manual_hold.get(&parent).copied())
-                .unwrap_or(false);
-            match &node.state {
-                NodeStateSnapshot::Element {
-                    owner_content,
-                    pause: config,
-                    runtime: existing,
-                    ..
-                } if *owner_content == self.owner => {
-                    let visible = subtree_visible[i];
-                    let pr = pause.entry(node.id).or_default();
-                    if node.bounds.is_none() {
-                        // Unknown visibility: never auto-paused on its own.
-                        pr.offscreen_since = None;
-                        pr.auto_pause = PauseMode::Off;
-                    } else if visible {
-                        pr.offscreen_since = None;
-                        pr.auto_pause = PauseMode::Off;
-                    } else {
-                        let since = *pr.offscreen_since.get_or_insert(now);
-                        let elapsed_ms = ((now - since).max(0.0)) * 1000.0;
-                        pr.auto_pause = match config.mode {
-                            PauseMode::Off => PauseMode::Off,
-                            PauseMode::Render if elapsed_ms >= config.timeout_ms => {
-                                PauseMode::Render
-                            }
-                            PauseMode::Full if elapsed_ms >= config.timeout_ms => PauseMode::Full,
-                            _ => PauseMode::Off,
-                        };
-                    }
-                    let manual = config.manual.to_pause_mode();
-                    let local = manual.strongest(pr.auto_pause);
-                    if pr.foreground_wake
-                        && (!visible || parent_manual || config.manual != ManualPause::None)
-                    {
-                        pr.foreground_wake = false;
-                    }
-                    let effective = if pr.foreground_wake {
-                        PauseMode::Off
-                    } else {
-                        parent_eff.strongest(local)
+        for (i, node) in meta.iter_mut().enumerate() {
+            let parent = node.parent_index;
+            let parent_eff = parent.map(|p| eff_pause[p]).unwrap_or(PauseMode::Off);
+            let parent_bg = parent.map(|p| eff_bg[p]).unwrap_or(false);
+            let parent_manual = parent.map(|p| manual_hold[p]).unwrap_or(false);
+            if node.is_element && node.owner_content == Some(self.owner) {
+                let visible = subtree_visible[i];
+                let config = node.pause;
+                let existing = node.runtime;
+                let pr = pause.entry(node.id).or_default();
+                if node.bounds.is_none() {
+                    // Unknown visibility: never auto-paused on its own.
+                    pr.offscreen_since = None;
+                    pr.auto_pause = PauseMode::Off;
+                } else if visible {
+                    pr.offscreen_since = None;
+                    pr.auto_pause = PauseMode::Off;
+                } else {
+                    let since = *pr.offscreen_since.get_or_insert(now);
+                    let elapsed_ms = ((now - since).max(0.0)) * 1000.0;
+                    pr.auto_pause = match config.mode {
+                        PauseMode::Off => PauseMode::Off,
+                        PauseMode::Render if elapsed_ms >= config.timeout_ms => PauseMode::Render,
+                        PauseMode::Full if elapsed_ms >= config.timeout_ms => PauseMode::Full,
+                        _ => PauseMode::Off,
                     };
-                    let raw_wake = (pr.background_wake || parent_bg) && !pr.wake_suppressed;
-                    let mut background_wake = false;
-                    if effective != PauseMode::Full {
-                        pr.background_wake = false;
-                        pr.wake_suppressed = false;
-                        pr.effective_wake_since = None;
-                        pr.wake_poll_served = false;
-                    } else if raw_wake {
-                        background_wake = true;
-                        if pr.effective_wake_since.is_none() {
-                            pr.effective_wake_since = Some(now);
-                            pr.wake_poll_served = false;
-                        }
-                    } else {
-                        pr.effective_wake_since = None;
+                }
+                let manual = config.manual.to_pause_mode();
+                let local = manual.strongest(pr.auto_pause);
+                if pr.foreground_wake
+                    && (!visible || parent_manual || config.manual != ManualPause::None)
+                {
+                    pr.foreground_wake = false;
+                }
+                let effective = if pr.foreground_wake {
+                    PauseMode::Off
+                } else {
+                    parent_eff.strongest(local)
+                };
+                let raw_wake = (pr.background_wake || parent_bg) && !pr.wake_suppressed;
+                let mut background_wake = false;
+                if effective != PauseMode::Full {
+                    pr.background_wake = false;
+                    pr.wake_suppressed = false;
+                    pr.effective_wake_since = None;
+                    pr.wake_poll_served = false;
+                } else if raw_wake {
+                    background_wake = true;
+                    if pr.effective_wake_since.is_none() {
+                        pr.effective_wake_since = Some(now);
                         pr.wake_poll_served = false;
                     }
-                    let logic_paused = effective == PauseMode::Full && !background_wake;
-                    pr.last_logic_paused = logic_paused;
-                    let runtime = ElementRuntimeState {
-                        visible,
-                        render_culled: effective != PauseMode::Off,
-                        logic_paused,
-                        background_wake,
-                        effective_mode: effective,
-                    };
-                    eff_pause.insert(node.id, effective);
-                    eff_bg.insert(node.id, background_wake);
-                    manual_hold
-                        .insert(node.id, parent_manual || config.manual != ManualPause::None);
-                    if runtime != *existing {
-                        updates.push((node.id, runtime));
-                    }
+                } else {
+                    pr.effective_wake_since = None;
+                    pr.wake_poll_served = false;
                 }
-                NodeStateSnapshot::Element {
-                    runtime: existing, ..
-                } => {
-                    let effective = parent_eff.strongest(existing.effective_mode);
-                    eff_pause.insert(node.id, effective);
-                    let background_wake =
-                        effective == PauseMode::Full && (parent_bg || existing.background_wake);
-                    eff_bg.insert(node.id, background_wake);
-                    manual_hold.insert(node.id, parent_manual);
+                let logic_paused = effective == PauseMode::Full && !background_wake;
+                pr.last_logic_paused = logic_paused;
+                let runtime = ElementRuntimeState {
+                    visible,
+                    render_culled: effective != PauseMode::Off,
+                    logic_paused,
+                    background_wake,
+                    effective_mode: effective,
+                };
+                eff_pause[i] = effective;
+                eff_bg[i] = background_wake;
+                manual_hold[i] = parent_manual || config.manual != ManualPause::None;
+                node.runtime = runtime;
+                if runtime != existing {
+                    updates.push((node.id, runtime));
                 }
-                _ => {
-                    eff_pause.insert(node.id, parent_eff);
-                    eff_bg.insert(node.id, parent_bg && parent_eff == PauseMode::Full);
-                    manual_hold.insert(node.id, parent_manual);
-                }
+            } else if node.is_element {
+                let existing = node.runtime;
+                let effective = parent_eff.strongest(existing.effective_mode);
+                eff_pause[i] = effective;
+                let background_wake =
+                    effective == PauseMode::Full && (parent_bg || existing.background_wake);
+                eff_bg[i] = background_wake;
+                manual_hold[i] = parent_manual;
+            } else {
+                eff_pause[i] = parent_eff;
+                eff_bg[i] = parent_bg && parent_eff == PauseMode::Full;
+                manual_hold[i] = parent_manual;
             }
         }
-        let owned_ids: HashSet<NodeId> = snapshots
-            .iter()
-            .filter_map(|node| match &node.state {
-                NodeStateSnapshot::Element { owner_content, .. }
-                    if *owner_content == self.owner =>
-                {
-                    Some(node.id)
-                }
-                _ => None,
+        pause.retain(|id, _| {
+            meta.iter().any(|node| {
+                node.is_element && node.owner_content == Some(self.owner) && node.id == *id
             })
-            .collect();
-        pause.retain(|id, _| owned_ids.contains(id));
+        });
         drop(pause);
         if updates.is_empty() {
             false
@@ -1239,54 +1192,43 @@ impl NodeRuntime {
     /// Ensure scripted node VMs exist, prune removed nodes, synchronize lifecycle exports and
     /// per-node clocks against the resolved runtime state.
     fn sync_vms(self: &Rc<Self>, scene: &SceneHandle, cr: &ContentRuntime) -> bool {
-        self.prune_missing_vms(scene);
+        let meta = scene.node_meta_preorder();
+        self.sync_vms_meta(scene, cr, &meta)
+    }
+
+    fn sync_vms_meta(
+        self: &Rc<Self>,
+        scene: &SceneHandle,
+        cr: &ContentRuntime,
+        meta: &[NodeMeta],
+    ) -> bool {
+        self.prune_missing_vms_meta(meta);
         let now = self.now.get();
-        let snapshots = scene.nodes();
         let mut ran_lifecycle = false;
-        for snapshot in snapshots {
-            let NodeStateSnapshot::Element {
-                owner_content,
-                script: Some(script_path),
-                ..
-            } = &snapshot.state
-            else {
-                continue;
-            };
-            if *owner_content != self.owner {
-                continue;
-            }
+        for (id, script_path) in scene.owned_scripted_elements(self.owner) {
             let generation = cr
-                .element_generation(snapshot.id)
+                .element_generation(id)
                 .unwrap_or_else(|| cr.active_generation());
-            let Some(vm) = self.ensure_vm(scene, cr, snapshot.id, script_path, generation) else {
+            let Some(vm) = self.ensure_vm(scene, cr, id, &script_path, generation) else {
                 continue;
             };
-            let Some(fresh) = self.snapshot_for_owner(scene, snapshot.id) else {
+            let Some(probe) = scene.element_probe(id, self.owner) else {
                 continue;
             };
-            if self.sync_single_vm(scene, &fresh, &vm, now) {
+            if self.sync_single_vm(probe, &vm, now) {
                 ran_lifecycle = true;
             }
         }
         ran_lifecycle
     }
 
-    fn sync_single_vm(
-        &self,
-        _scene: &SceneHandle,
-        snapshot: &NodeSnapshot,
-        vm: &Rc<NodeVm>,
-        now: f64,
-    ) -> bool {
-        let NodeStateSnapshot::Element { runtime, .. } = &snapshot.state else {
-            return false;
-        };
-        let paused = runtime.logic_paused;
+    fn sync_single_vm(&self, probe: ElementProbe, vm: &Rc<NodeVm>, now: f64) -> bool {
+        let paused = probe.runtime.logic_paused;
         vm.update_clock(paused, now);
         vm.sync_frame_clock(now);
         let healthy = vm.healthy();
-        let host_entered = snapshot.lifecycle.entered;
-        let host_ready = snapshot.lifecycle.ready;
+        let host_entered = probe.lifecycle.entered;
+        let host_ready = probe.lifecycle.ready;
         let mut ran = false;
         if !host_entered {
             if vm.vm_entered.get() {
@@ -1402,6 +1344,7 @@ impl NodeRuntime {
             script,
             clock_offset: Cell::new(clock_offset),
             paused_at: Cell::new(None),
+            synced_clock: Cell::new(None),
             vm_entered: Cell::new(false),
             vm_ready: Cell::new(false),
             boot_failed: Cell::new(boot_failed),
@@ -1424,9 +1367,11 @@ impl NodeRuntime {
         cr: &ContentRuntime,
     ) -> bool {
         let now = self.now.get();
-        let runtime_changed = self.resolve_runtimes(scene, now);
-        let lifecycle_ran = self.sync_vms(scene, cr);
-        let runtime_changed_after = self.resolve_runtimes(scene, now);
+        let mut meta = scene.node_meta_preorder();
+        let runtime_changed = self.resolve_runtimes_meta(scene, now, &mut meta);
+        let lifecycle_ran = self.sync_vms_meta(scene, cr, &meta);
+        let mut meta_after = scene.node_meta_preorder();
+        let runtime_changed_after = self.resolve_runtimes_meta(scene, now, &mut meta_after);
         runtime_changed || lifecycle_ran || runtime_changed_after
     }
 
@@ -1439,13 +1384,15 @@ impl NodeRuntime {
     ) -> bool {
         self.now.set(now);
         let mut changed = false;
-        if self.resolve_runtimes(scene, now) {
+        let mut meta = scene.node_meta_preorder();
+        if self.resolve_runtimes_meta(scene, now, &mut meta) {
             changed = true;
         }
-        if self.sync_vms(scene, cr) {
+        if self.sync_vms_meta(scene, cr, &meta) {
             changed = true;
         }
-        if self.resolve_runtimes(scene, now) {
+        let mut meta = scene.node_meta_preorder();
+        if self.resolve_runtimes_meta(scene, now, &mut meta) {
             changed = true;
         }
 
@@ -1455,42 +1402,33 @@ impl NodeRuntime {
         {
             let mut tick_awake = self.tick_awake.borrow_mut();
             tick_awake.clear();
-            for node in scene.nodes() {
-                let NodeStateSnapshot::Element {
-                    owner_content,
-                    runtime,
-                    ..
-                } = &node.state
-                else {
-                    continue;
-                };
-                if *owner_content == self.owner
-                    && runtime.effective_mode == PauseMode::Full
-                    && runtime.background_wake
-                    && !runtime.logic_paused
+            for node in &meta {
+                if node.is_element
+                    && node.owner_content == Some(self.owner)
+                    && node.runtime.effective_mode == PauseMode::Full
+                    && node.runtime.background_wake
+                    && !node.runtime.logic_paused
                 {
                     tick_awake.insert(node.id);
                 }
             }
         }
 
-        let order = scene.order();
-        for id in order {
-            let Some(snapshot) = self.snapshot_for_owner(scene, id) else {
+        for node in &meta {
+            if !(node.is_element && node.owner_content == Some(self.owner) && node.scripted) {
+                continue;
+            }
+            let id = node.id;
+            let Some(probe) = scene.element_probe(id, self.owner) else {
                 continue;
             };
-            let NodeStateSnapshot::Element {
-                script: Some(_),
-                runtime,
-                ..
-            } = &snapshot.state
-            else {
+            if !probe.scripted {
                 continue;
-            };
+            }
             let Some(vm) = self.vm_for(id) else {
                 continue;
             };
-            let paused = runtime.logic_paused;
+            let paused = probe.runtime.logic_paused;
             vm.update_clock(paused, now);
             vm.sync_frame_clock(now);
             if paused || !vm.healthy() {
@@ -1516,15 +1454,10 @@ impl NodeRuntime {
         now: f64,
     ) -> bool {
         self.now.set(now);
-        let snapshots = scene.nodes();
-        if snapshots.is_empty() {
+        let meta = scene.node_meta_preorder();
+        if meta.is_empty() {
             return false;
         }
-        let index: HashMap<NodeId, usize> = snapshots
-            .iter()
-            .enumerate()
-            .map(|(i, node)| (node.id, i))
-            .collect();
 
         // Wake origins that were logic-awake when this frame's tree-order poll ran have now
         // had their poll opportunity (non-scripted Elements queued/drained their poll event;
@@ -1532,20 +1465,13 @@ impl NodeRuntime {
         {
             let tick_awake = self.tick_awake.borrow();
             let mut pause = self.pause.borrow_mut();
-            for node in &snapshots {
-                let NodeStateSnapshot::Element {
-                    owner_content,
-                    runtime,
-                    ..
-                } = &node.state
-                else {
-                    continue;
-                };
-                if *owner_content != self.owner
-                    || runtime.effective_mode != PauseMode::Full
-                    || !runtime.background_wake
-                    || runtime.logic_paused
-                    || !tick_awake.contains(&node.id)
+            for node in &meta {
+                if !(node.is_element
+                    && node.owner_content == Some(self.owner)
+                    && node.runtime.effective_mode == PauseMode::Full
+                    && node.runtime.background_wake
+                    && !node.runtime.logic_paused
+                    && tick_awake.contains(&node.id))
                 {
                     continue;
                 }
@@ -1560,43 +1486,41 @@ impl NodeRuntime {
         // Bottom-up accounting of pending scripted node-VM work among woken Elements,
         // including queued active-generation signal deliveries targeting a node or subtree so
         // a signal-woken background node is not re-quiesced before its due handlers run.
-        let mut subtree_pending = vec![false; snapshots.len()];
+        let mut subtree_pending = vec![false; meta.len()];
         {
             let active_generation = cr.active_generation();
             let signals = self.signals.borrow();
-            for delivery in signals.queue.iter() {
-                if delivery.generation != active_generation {
-                    continue;
-                }
-                if let Some(&target_index) = index.get(&delivery.target) {
-                    subtree_pending[target_index] = true;
+            if !signals.queue.is_empty() {
+                let index: HashMap<NodeId, usize> = meta
+                    .iter()
+                    .enumerate()
+                    .map(|(index, node)| (node.id, index))
+                    .collect();
+                for delivery in signals.queue.iter() {
+                    if delivery.generation != active_generation {
+                        continue;
+                    }
+                    if let Some(&target_index) = index.get(&delivery.target) {
+                        subtree_pending[target_index] = true;
+                    }
                 }
             }
         }
-        for i in (0..snapshots.len()).rev() {
+        for i in (0..meta.len()).rev() {
             if subtree_pending[i]
-                && let Some(parent) = snapshots[i].parent
-                && let Some(&parent_index) = index.get(&parent)
+                && let Some(parent) = meta[i].parent_index
             {
-                subtree_pending[parent_index] = true;
+                subtree_pending[parent] = true;
             }
         }
-        let mut timer_pending = vec![false; snapshots.len()];
-        for (i, node) in snapshots.iter().enumerate() {
-            let NodeStateSnapshot::Element {
-                owner_content,
-                script,
-                runtime,
-                ..
-            } = &node.state
-            else {
-                continue;
-            };
-            if *owner_content != self.owner
-                || script.is_none()
-                || runtime.effective_mode != PauseMode::Full
-                || !runtime.background_wake
-                || runtime.logic_paused
+        let mut timer_pending = vec![false; meta.len()];
+        for (i, node) in meta.iter().enumerate() {
+            if !(node.is_element
+                && node.owner_content == Some(self.owner)
+                && node.scripted
+                && node.runtime.effective_mode == PauseMode::Full
+                && node.runtime.background_wake
+                && !node.runtime.logic_paused)
             {
                 continue;
             }
@@ -1607,12 +1531,11 @@ impl NodeRuntime {
                 timer_pending[i] = true;
             }
         }
-        for i in (0..snapshots.len()).rev() {
+        for i in (0..meta.len()).rev() {
             if timer_pending[i]
-                && let Some(parent) = snapshots[i].parent
-                && let Some(&parent_index) = index.get(&parent)
+                && let Some(parent) = meta[i].parent_index
             {
-                timer_pending[parent_index] = true;
+                timer_pending[parent] = true;
             }
         }
         for (pending, timer) in subtree_pending.iter_mut().zip(timer_pending) {
@@ -1622,21 +1545,12 @@ impl NodeRuntime {
         let mut requiesce: Vec<NodeId> = Vec::new();
         {
             let pause_map = self.pause.borrow();
-            for (i, node) in snapshots.iter().enumerate() {
-                let NodeStateSnapshot::Element {
-                    owner_content,
-                    pause: config,
-                    script,
-                    runtime,
-                    ..
-                } = &node.state
-                else {
-                    continue;
-                };
-                if *owner_content != self.owner
-                    || runtime.effective_mode != PauseMode::Full
-                    || !runtime.background_wake
-                    || runtime.logic_paused
+            for (i, node) in meta.iter().enumerate() {
+                if !(node.is_element
+                    && node.owner_content == Some(self.owner)
+                    && node.runtime.effective_mode == PauseMode::Full
+                    && node.runtime.background_wake
+                    && !node.runtime.logic_paused)
                 {
                     continue;
                 }
@@ -1648,15 +1562,16 @@ impl NodeRuntime {
                     continue;
                 }
                 let wake_since = pr.effective_wake_since.unwrap_or(now);
-                let has_window = config.mode != PauseMode::Off || config.timeout_ms > 0.0;
-                let window_elapsed = has_window && now >= wake_since + config.timeout_ms / 1000.0;
+                let has_window = node.pause.mode != PauseMode::Off || node.pause.timeout_ms > 0.0;
+                let window_elapsed =
+                    has_window && now >= wake_since + node.pause.timeout_ms / 1000.0;
                 let pending = subtree_pending[i];
                 let keep_wake = if !pr.wake_poll_served {
                     // Give the wake one tick/poll opportunity before quiescing.
                     true
                 } else if window_elapsed {
                     false
-                } else if script.is_some() {
+                } else if node.scripted {
                     pending
                 } else if has_window {
                     true
@@ -1887,20 +1802,16 @@ impl NodeRuntime {
             return false;
         };
         let mut fired = false;
-        let order = scene.order();
-        for id in order {
-            let Some(snapshot) = self.snapshot_for_owner(&scene, id) else {
+        let meta = scene.node_meta_preorder();
+        for node in &meta {
+            if !node.is_element {
+                continue;
+            }
+            let id = node.id;
+            let Some(probe) = scene.element_probe(id, self.owner) else {
                 continue;
             };
-            let NodeStateSnapshot::Element {
-                script: Some(_),
-                runtime,
-                ..
-            } = &snapshot.state
-            else {
-                continue;
-            };
-            if runtime.logic_paused {
+            if !probe.scripted || probe.runtime.logic_paused {
                 continue;
             }
             let Some(vm) = self.vm_for(id) else {
@@ -1910,10 +1821,10 @@ impl NodeRuntime {
                 continue;
             }
             vm.sync_frame_clock(self.now.get());
-            if vm
-                .script
-                .fire(CONFIG_CHANGED_SIGNAL, [Data::from_json(value)])
-            {
+            if vm.script.fire(
+                CONFIG_CHANGED_SIGNAL,
+                std::iter::once_with(|| Data::from_json(value)),
+            ) {
                 fired = true;
             }
         }
@@ -1932,11 +1843,11 @@ impl NodeRuntime {
         state_version: u64,
         own_script: bool,
     ) -> Option<El> {
-        let scene = self.scene();
-        if let Some(scene) = &scene
-            && let Some(snapshot) = scene.node(vm_node)
-            && let NodeStateSnapshot::Element { runtime, .. } = &snapshot.state
-            && runtime.logic_paused
+        if self
+            .pause
+            .borrow()
+            .get(&vm_node)
+            .is_some_and(|pr| pr.last_logic_paused)
         {
             return None;
         }
@@ -2024,13 +1935,14 @@ impl NodeRuntime {
         let script_version = vm.script.version();
         let memo_id = format!("element-{}", target_id.0);
         let version = node_memo_version(vm_id_value, script_version, state_version);
-        let args = [Data::from_json(props)];
         vm.sync_frame_clock(self.now.get());
         let outer_capture = vm.log_capture.borrow_mut().take();
         *vm.log_capture.borrow_mut() = Some(Vec::new());
         let result = vm
             .script
-            .render_fn::<S>(&memo_id, version, dark, &function, &args);
+            .render_fn_with::<S>(&memo_id, version, dark, &function, |ctx| {
+                vec![Data::from_json(props).to_val(ctx)]
+            });
         let captured = vm.log_capture.borrow_mut().take().unwrap_or_default();
         let mut filtered = captured;
         if let Err(error) = &result

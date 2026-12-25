@@ -7,6 +7,8 @@
 //! (for the camera's zoom clamp of 0.1..8 it is in [24, 48) px), bounding the line count.
 //! Every line has constant screen thickness `LINE_WIDTH` logical points, independent of zoom.
 
+use std::cell::RefCell;
+
 use rune::{Color, LineCap, Shape};
 
 use crate::camera::sanitize_zoom;
@@ -178,4 +180,119 @@ pub fn grid_shape(view: &ViewTransform, minor: Color, major: Color) -> Shape {
         );
     }
     shape
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GridShapeKey {
+    viewport_width: f32,
+    viewport_height: f32,
+    center: [f32; 2],
+    zoom: f32,
+    minor: Color,
+    major: Color,
+}
+
+impl GridShapeKey {
+    fn new(transform: &ViewTransform, minor: Color, major: Color) -> Self {
+        let viewport = transform.viewport_size();
+        Self {
+            viewport_width: viewport[0],
+            viewport_height: viewport[1],
+            center: transform.center(),
+            zoom: transform.zoom(),
+            minor,
+            major,
+        }
+    }
+}
+
+/// Single-entry cache of the grid `Shape` keyed by transform, viewport size, and resolved
+/// minor/major colors. Any key change rebuilds the shape; repeated commits reuse it.
+#[derive(Default)]
+pub struct GridShapeCache {
+    entry: RefCell<Option<(GridShapeKey, Shape)>>,
+    #[cfg(test)]
+    rebuilds: std::cell::Cell<u64>,
+}
+
+impl GridShapeCache {
+    /// Return the cached shape when the key matches, otherwise rebuild and cache it.
+    pub fn shape(&self, transform: &ViewTransform, minor: Color, major: Color) -> Shape {
+        let key = GridShapeKey::new(transform, minor, major);
+        if let Some((cached_key, shape)) = self.entry.borrow().as_ref()
+            && *cached_key == key
+        {
+            return shape.clone();
+        }
+        let shape = grid_shape(transform, minor, major);
+        *self.entry.borrow_mut() = Some((key, shape.clone()));
+        #[cfg(test)]
+        self.rebuilds.set(self.rebuilds.get().saturating_add(1));
+        shape
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn color(r: f32, g: f32, b: f32, a: f32) -> Color {
+        Color { r, g, b, a }
+    }
+
+    #[test]
+    fn grid_shape_cache_matches_fresh_geometry_and_invalidates_on_every_key_part() {
+        let cache = GridShapeCache::default();
+        let minor = color(0.20, 0.25, 0.30, 1.0);
+        let major = color(0.80, 0.82, 0.85, 1.0);
+        let base = ViewTransform::new([960.0, 640.0], [0.0, 0.0], 1.0);
+
+        let first = cache.shape(&base, minor, major);
+        assert_eq!(first, grid_shape(&base, minor, major));
+        assert_eq!(cache.rebuilds.get(), 1);
+
+        let hit = cache.shape(&base, minor, major);
+        assert_eq!(hit, first);
+        assert_eq!(cache.rebuilds.get(), 1, "unchanged key reuses cached shape");
+
+        let changes = [
+            (
+                "center",
+                ViewTransform::new([960.0, 640.0], [32.0, -16.0], 1.0),
+                minor,
+                major,
+            ),
+            (
+                "zoom",
+                ViewTransform::new([960.0, 640.0], [0.0, 0.0], 1.5),
+                minor,
+                major,
+            ),
+            (
+                "viewport width",
+                ViewTransform::new([1000.0, 640.0], [0.0, 0.0], 1.0),
+                minor,
+                major,
+            ),
+            (
+                "viewport height",
+                ViewTransform::new([960.0, 700.0], [0.0, 0.0], 1.0),
+                minor,
+                major,
+            ),
+            ("minor color", base, color(0.21, 0.25, 0.30, 1.0), major),
+            ("major color", base, minor, color(0.81, 0.82, 0.85, 1.0)),
+        ];
+        let mut rebuilds = 1;
+        for (label, transform, next_minor, next_major) in changes {
+            let shaped = cache.shape(&transform, next_minor, next_major);
+            assert_eq!(
+                shaped,
+                grid_shape(&transform, next_minor, next_major),
+                "{label} shape matches fresh geometry"
+            );
+            rebuilds += 1;
+            assert_eq!(cache.rebuilds.get(), rebuilds, "{label} invalidates cache");
+        }
+    }
 }

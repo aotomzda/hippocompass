@@ -36,7 +36,7 @@ Input follows the native host rules: plain vertical wheel zooms at the cursor, t
 
 #### Mounted content (`scripts/proof`)
 
-Edit `scripts/proof/init.js` or `scripts/proof/card.js` while the host is running. The host polls the tool source directory each frame (with a 200 ms periodic wake in a real window) and reloads when its source snapshot changes (script files and `.json` files under the directory, excluding `.d.ts`).
+Edit `scripts/proof/init.js` or `scripts/proof/card.js` while the host is running. The host scans the tool source directory on the 200 ms watch cadence (`content::WATCH_INTERVAL`, at most once per interval of host frame-clock time, shared with config and hook source scans) and reloads when its source snapshot changes (script files and `.json` files under the directory, excluding `.d.ts`). Intervening frames do not read files; a real window wakes periodically through `Tx::wake_after`, and headless frame time advancement drives the scans.
 
 - The mounted content is a real `Content` node; `ContentUnit::load` does not auto-run `enter`/`ready`. Node lifecycle drives script `enter`/`ready` on attach and `exit` on unmount/detach (never on reload). Unmount/detach removes the content-owned Elements and disposes the card node VMs before content `exit`. `RootScene`, default nodes, and the `Content` node keep their ids across reloads.
 - The new VM runs top-level code, then `loadHotState(saved)` if the old VM exported `saveHotState`. A successful reload commits the new generation (removing old-generation controllers, elements, node VMs, scripted tools, and stale queued controller/element events, then rerunning `enter`/`ready`). `exit` is not called on reload. The proof's two card root Elements, their fourteen child Elements, the two card node VMs (whose `exit` clears timers), and `time-sync`/`time-stop` declarations/connections are removed with the old generation; the next `enter()` attaches new-generation card roots/children and fresh signal declarations/connections with the carried press counts, stopwatch elapsed times, background-logic flags, and stopped flags (new node ids/keys), and the new node VMs initialize local counts/elapsed/modes/stopped from the root props. `saveHotState()` reads the current counts from the old card root props and stopwatch `elapsedMs`/toggle `enabled`/stop `stopped` from the card subtree props and returns `{ presses, copyPresses, stopwatchMs, copyStopwatchMs, backgroundLogic, copyBackgroundLogic, stopped, copyStopped }`; hot state and camera state survive successful reloads, while legacy/missing fields (for example a `{ presses }` hot state or missing `stopped`/`copyStopped`) preserve present fields and default the absent ones to 0/false. Restored stopped cards attach without a running interval.
@@ -76,7 +76,7 @@ On wheel input, active scripted tools run first, then active hooks in ascending 
 
 ### Live config changes
 
-Edit `config.json` at the repository root (outside the script directory) while running. The host treats it as generic JSON and scans it live; proof-specific keys are read only by `scripts/proof/init.js`:
+Edit `config.json` at the repository root (outside the script directory) while running. The host treats it as generic JSON and scans it live on the 200 ms watch cadence (shared with content and hook source scans); proof-specific keys are read only by `scripts/proof/init.js`:
 
 - `proof.label`: non-empty string (truncated to 80 characters), default `"Hippocompass"`;
 - `proof.accent`: `#RRGGBB` or `#RRGGBBAA`, default `"#4ade80"`;

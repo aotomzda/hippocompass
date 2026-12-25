@@ -554,10 +554,12 @@ impl InputPipeline {
         if units.is_empty() {
             return false;
         }
-        let data = Data::from_json(value);
         let mut fired = false;
         for unit in units {
-            if unit.script.fire(CONFIG_CHANGED_SIGNAL, [data.clone()]) {
+            if unit.script.fire(
+                CONFIG_CHANGED_SIGNAL,
+                std::iter::once_with(|| Data::from_json(value)),
+            ) {
                 fired = true;
             }
         }

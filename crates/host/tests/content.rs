@@ -375,7 +375,7 @@ fn empty_workspace_without_tool_has_no_content_vm_or_ui() {
 
     // File changes with no tool mounted never mount content; config snapshot stays live.
     write_config(&paths.config, &probe_config_text("Ignored", "#ffffff", 1.0));
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(rt.elements().len(), 3);
     assert!(rt.state.content().is_none());
     assert_eq!(rt.state.config()["probe"]["label"], "Ignored");
@@ -384,7 +384,7 @@ fn empty_workspace_without_tool_has_no_content_vm_or_ui() {
         "no-content runtime should keep the periodic file-watch wake armed"
     );
     write_config(&paths.config, "{bad");
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(rt.elements().len(), 3);
     assert_eq!(log_count(&rt, "invalid config"), 1);
     assert_eq!(
@@ -1056,7 +1056,7 @@ module.exports = {
 
     // Valid change: updates snapshot, fires signal with the new config, rerenders, no reload.
     write_config(&paths.config, "{\"probe\":{\"label\":\"Beta\"},\"n\":2}\n");
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(element_text(&rt, "probe.cfg"), "Beta");
     let fires = rt.state.content().unwrap().query("fires", []).unwrap();
     assert_eq!(fires.as_i64(), Some(1));
@@ -1080,7 +1080,7 @@ module.exports = {
 
     // Invalid JSON keeps last-good, logs once per bad text, does not fire or reload.
     write_config(&paths.config, "{ invalid");
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(element_text(&rt, "probe.cfg"), "Beta");
     assert_eq!(rt.state.config(), json!({"probe":{"label":"Beta"},"n":2}));
     assert_eq!(
@@ -1102,14 +1102,14 @@ module.exports = {
 
     // Missing file keeps last-good and logs unreadable once; reappearing valid file recovers.
     fs::remove_file(&paths.config).unwrap();
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(element_text(&rt, "probe.cfg"), "Beta");
     assert_eq!(log_count(&rt, "config unreadable"), 1);
     rt.frame(1.0 / 60.0);
     assert_eq!(log_count(&rt, "config unreadable"), 1);
 
     write_config(&paths.config, "{\"probe\":{\"label\":\"Gamma\"}}\n");
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(element_text(&rt, "probe.cfg"), "Gamma");
     assert_eq!(
         rt.state
@@ -1156,7 +1156,7 @@ fn content_config_changes_props_and_loop_without_reload() {
 
     // Valid config change updates label, accent, and loop period with no script reload.
     write_config(&paths.config, &probe_config_text("Second", "#f97316", 2.0));
-    rt.frame(0.0);
+    rt.frame(0.25);
     let label = element_text(&rt, "probe.label");
     assert_eq!(label, "Second [1]", "label after config: {label}");
     assert_eq!(element(&rt, "probe.spinner").fill, color_hex("#f97316"));
@@ -1205,7 +1205,7 @@ fn content_config_changes_props_and_loop_without_reload() {
     // Invalid JSON keeps last-good rendered output and does not enter the VM or reload.
     write_config(&paths.config, "{ definitely not json");
     let calls_before = rt.state.content().unwrap().vm_calls();
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(element_text(&rt, "probe.label"), label);
     assert_eq!(element(&rt, "probe.spinner").fill, color_hex("#f97316"));
     assert_eq!(log_count(&rt, "invalid config"), 1);
@@ -1219,7 +1219,7 @@ fn content_config_changes_props_and_loop_without_reload() {
         &paths.config,
         &probe_config_text("Recovered", "#a855f7", 1.0),
     );
-    rt.frame(0.0);
+    rt.frame(0.25);
     let label = element_text(&rt, "probe.label");
     assert_eq!(label, "Recovered [1]", "recovered label: {label}");
     assert_eq!(element(&rt, "probe.spinner").fill, color_hex("#a855f7"));
@@ -1257,7 +1257,7 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
     assert_eq!(log_count(&rt, "probe:exit"), 0);
 
     replace_fixture_marker(&tool, "Reloaded", &base_source);
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     let content = rt.state.content().unwrap();
     assert_eq!(content.reload_count(), 1);
     assert_eq!(content.metrics().reloads, 1);
@@ -1309,7 +1309,7 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
         "module.exports = { render() { const = ; } };",
     )
     .unwrap();
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     let content = rt.state.content().unwrap();
     assert_eq!(content.reload_count(), 1, "failed reload is not counted");
     assert_eq!(content.metrics().reloads, 1);
@@ -1348,7 +1348,7 @@ fn hot_reload_preserves_state_and_camera_and_recovers_from_syntax_error() {
 
     // Fixing the file reloads and carries the latest hot state (3 presses).
     replace_fixture_marker(&tool, "Fixed", &base_source);
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     let content = rt.state.content().unwrap();
     assert_eq!(content.reload_count(), 2);
     assert_eq!(content.metrics().reloads, 2);
@@ -1431,7 +1431,7 @@ fn initial_compile_failure_shows_error_card_and_recovers() {
 
     // Fixing init.js recovers on the next poll and then runs enter/ready.
     fs::write(tool.join("init.js"), PROBE_CONTENT_SOURCE).unwrap();
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     let content = rt.state.content().unwrap();
     assert_eq!(content.reload_count(), 1);
     assert!(content.error().is_none());
@@ -1528,7 +1528,7 @@ fn camera_persists_with_content_and_survives_reload() {
 
     // Content reload leaves camera and persisted view untouched.
     replace_fixture_marker(&tool, "Persisted", &base_source);
-    rt2.frame(1.0 / 60.0);
+    rt2.frame(0.25);
     assert_eq!(rt2.state.content().unwrap().reload_count(), 1);
     assert_eq!(rt2.state.camera.view_transform(), transform);
     assert_eq!(fs::read_to_string(&paths.state).unwrap(), saved_text);
@@ -1674,7 +1674,7 @@ module.exports = {
     rt.frame(1.0 / 60.0);
     assert_error_surface_fits(&rt, [0.0, 0.0, 960.0, 640.0], "startup error default");
     write_config(&paths.config, "{\"allow\":true}\n");
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert!(rt.presented("js-reload").is_some());
     click_key(&mut rt, "js-reload");
     rt.frame(1.0 / 60.0);
@@ -1954,7 +1954,7 @@ module.exports = {
     assert_eq!(log_count(&rt, "order:ready"), 0);
 
     write_config(&paths.config, "{\"allow\":true}\n");
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     click_key(&mut rt, "js-reload");
     for _ in 0..3 {
         rt.frame(1.0 / 60.0);

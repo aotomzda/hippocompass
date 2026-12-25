@@ -1205,7 +1205,7 @@ module.exports = {
     // Live config change fires config.changed into the listener (VM entry) and affects behavior.
     let calls_before_config = rt.state.input.hook("sample").unwrap().vm_calls();
     write_config(&paths.config, "{\"factor\":1.4}\n");
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert!(
         rt.state.input.hook("sample").unwrap().vm_calls() > calls_before_config,
         "config.changed listener enters the hook VM"
@@ -1251,7 +1251,7 @@ module.exports = {
 };
 "#;
     fs::write(hook_dir.join("init.js"), reloaded_source).unwrap();
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     {
         let hook = rt.state.input.hook("sample").unwrap();
         assert_eq!(hook.reload_count(), 1);
@@ -1286,7 +1286,7 @@ module.exports = {
         "module.exports = { handleInput(event) { const = ; } };",
     )
     .unwrap();
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     {
         let hook = rt.state.input.hook("sample").unwrap();
         assert_eq!(hook.reload_count(), 1, "failed reload is not counted");
@@ -1347,7 +1347,7 @@ module.exports = {
 };
 "#;
     fs::write(hook_dir.join("init.js"), fixed_source).unwrap();
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     {
         let hook = rt.state.input.hook("sample").unwrap();
         assert_eq!(hook.reload_count(), 2);
@@ -1383,7 +1383,7 @@ module.exports = {
     // Removing the hook directory drops the unit and wheel input falls back to native default.
     assert_eq!(rt.state.input.hook_count(), 1);
     fs::remove_dir_all(&hook_dir).unwrap();
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(rt.state.input.hook_count(), 0);
     assert!(rt.state.input.hook("sample").is_none());
     let zoom_before_removed = rt.state.camera.zoom();
@@ -1463,7 +1463,7 @@ module.exports = {
         r#"{"schema_version":1,"id":"keeper","priority":"high","points":["wheel"]}"#,
     )
     .unwrap();
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(log_count(&rt.state, "input hook manifest error"), 1);
     assert_eq!(rt.state.input.hook_count(), 1);
     {
@@ -1500,7 +1500,7 @@ module.exports = {
         manifest_json("keeper", 7, &["wheel"]),
     )
     .unwrap();
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     {
         let hook = rt.state.input.hook("keeper").unwrap();
         assert_eq!(hook.manifest().priority, 7);
@@ -1631,7 +1631,7 @@ module.exports = {
 };
 "#,
     );
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(rt.state.input.hook_count(), 2);
     assert_eq!(rt.state.input.hook_ids(), vec!["fixed", "good"]);
     assert_eq!(
@@ -1751,7 +1751,7 @@ module.exports = {
 "#,
     )
     .unwrap();
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     {
         let nohandler = rt.state.input.hook("nohandler").unwrap();
         assert_eq!(nohandler.reload_count(), 1);
@@ -1781,7 +1781,7 @@ module.exports = {
 "#,
     )
     .unwrap();
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     {
         let compile = rt.state.input.hook("compile").unwrap();
         assert_eq!(compile.reload_count(), 1);
@@ -1791,7 +1791,7 @@ module.exports = {
     // Remove the nohandler unit so the recovered compile hook gets the event and passes to the
     // native default.
     fs::remove_dir_all(&nohandler_dir).unwrap();
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(rt.state.input.hook_count(), 2);
     assert!(rt.state.camera.focus_point([0.0, 0.0], Some(1.0)));
     rt.frame(1.0 / 60.0);
@@ -1854,7 +1854,7 @@ module.exports = {
 };
 "#,
     );
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(rt.state.input.hook_count(), 1);
     assert!(rt.state.input.hook("late").is_some());
     assert_eq!(
@@ -1877,7 +1877,7 @@ module.exports = {
     // scanning returns without dropping the old unit.
     let backup = temp.path().join("hooks-backup");
     fs::rename(&root, &backup).unwrap();
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(
         log_count(&rt.state, "could not read input hooks directory"),
         2,
@@ -1905,7 +1905,7 @@ module.exports = {
 
     // Restore the root; error clears and the same unit remains mounted.
     fs::rename(&backup, &root).unwrap();
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(rt.state.input.hook_count(), 1);
     assert_eq!(
         log_count(&rt.state, "could not read input hooks directory"),
@@ -1988,7 +1988,7 @@ module.exports = {
 
     // Remove the winner: the skipped directory recovers deterministically and mounts.
     fs::remove_dir_all(root.join("a-dir")).unwrap();
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(rt.state.input.hook_count(), 1);
     assert_eq!(log_count(&rt.state, "duplicate input hook id"), 1);
     assert!(rt.state.camera.focus_point([0.0, 0.0], Some(1.0)));
@@ -2018,7 +2018,7 @@ module.exports = {
 };
 "#,
     );
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(rt.state.input.hook_count(), 1, "existing unit keeps its id");
     assert_eq!(log_count(&rt.state, "duplicate input hook id"), 2);
     assert!(
@@ -2475,7 +2475,7 @@ module.exports = {
 };
 "#,
     );
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(
         rt.state.input.hook_count(),
         1,
@@ -2542,7 +2542,7 @@ module.exports = {
 "#,
     )
     .unwrap();
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(
         rt.state.input.hook_count(),
         2,
@@ -2651,7 +2651,7 @@ module.exports = {
         manifest_json("b", 10, &["wheel"]),
     )
     .unwrap();
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(rt.state.input.hook_count(), 2);
     assert_eq!(rt.state.input.hook_ids(), vec!["a", "b"]);
     assert_eq!(
@@ -2684,7 +2684,7 @@ module.exports = {
 
     // Removing b-dir frees id "b"; the next scan commits a-dir's pending id rotation to "b".
     fs::remove_dir_all(&b_dir).unwrap();
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(rt.state.input.hook_count(), 1);
     assert_eq!(rt.state.input.hook_ids(), vec!["b"]);
     assert!(rt.state.input.hook("a").is_none());

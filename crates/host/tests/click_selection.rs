@@ -812,7 +812,7 @@ fn live_config_poll_applies_valid_bindings_retains_on_invalid_and_delivers_raw()
         "middle": {"click": "select"},
     }}});
     write_config(&config_path, &both.to_string());
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(
         rt.state.click_bindings().action(BindingButton::Primary),
         ClickAction::Select
@@ -841,7 +841,7 @@ fn live_config_poll_applies_valid_bindings_retains_on_invalid_and_delivers_raw()
     // Empty map unbinds all clicks.
     let empty = json!({"input": {"bindings": {}}});
     write_config(&config_path, &empty.to_string());
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(rt.state.click_bindings(), ClickBindings::all_none());
     click_world_primary(&mut rt, [60.0, 0.0]);
     assert_eq!(selected(&rt), Some(a));
@@ -851,7 +851,7 @@ fn live_config_poll_applies_valid_bindings_retains_on_invalid_and_delivers_raw()
     // Secondary-only replacement: omitted primary/middle are unbound.
     let secondary = json!({"input": {"bindings": {"secondary": {"click": "select"}}}});
     write_config(&config_path, &secondary.to_string());
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(
         rt.state.click_bindings().action(BindingButton::Secondary),
         ClickAction::Select
@@ -876,7 +876,7 @@ fn live_config_poll_applies_valid_bindings_retains_on_invalid_and_delivers_raw()
         .map(Vec::len)
         .unwrap_or(0);
     write_config(&config_path, &invalid.to_string());
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(
         binding_logs(&rt).len(),
         1,
@@ -913,7 +913,7 @@ fn live_config_poll_applies_valid_bindings_retains_on_invalid_and_delivers_raw()
     // Same serialized config snapshot with only whitespace text change: no new diagnostic.
     let reformatted = serde_json::to_string_pretty(&invalid).unwrap();
     write_config(&config_path, &format!("{reformatted}\n"));
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(binding_logs(&rt).len(), 1, "same snapshot logs once");
 
     // Distinct invalid snapshot logs once more.
@@ -922,7 +922,7 @@ fn live_config_poll_applies_valid_bindings_retains_on_invalid_and_delivers_raw()
         "middle": {"drag": "select"},
     }}});
     write_config(&config_path, &invalid2.to_string());
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(
         binding_logs(&rt).len(),
         2,
@@ -933,7 +933,7 @@ fn live_config_poll_applies_valid_bindings_retains_on_invalid_and_delivers_raw()
     let huge =
         json!({"input": {"bindings": {format!("x{}", "y".repeat(600)): {"click": "select"}}}});
     write_config(&config_path, &huge.to_string());
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     let logs = binding_logs(&rt);
     assert_eq!(logs.len(), 3);
     assert!(
@@ -945,7 +945,7 @@ fn live_config_poll_applies_valid_bindings_retains_on_invalid_and_delivers_raw()
 
     // Whole config file invalid JSON keeps last good config and bindings unchanged.
     write_config(&config_path, "{ definitely not json");
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(
         rt.state.config(),
         huge,
@@ -966,7 +966,7 @@ fn live_config_poll_applies_valid_bindings_retains_on_invalid_and_delivers_raw()
 
     // Removing input.bindings restores built-in defaults.
     write_config(&config_path, "{}\n");
-    rt.frame(1.0 / 60.0);
+    rt.frame(0.25);
     assert_eq!(rt.state.config(), json!({}));
     assert_eq!(rt.state.click_bindings(), ClickBindings::default());
     click_world_primary(&mut rt, [60.0, 0.0]);
