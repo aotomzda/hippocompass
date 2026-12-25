@@ -12,6 +12,7 @@ Documentation map for Hippocompass (native Blood host with embedded pure-Blood P
 - [Roadmap](roadmap.md): current status, explicitly deferred/next ideas, and unrecorded-rationale open questions.
 - [Open problems](problems.md): current known problems with area, impact, evidence, mitigations, and next investigations (distinct from roadmap deferrals and decision notes).
 - [Promotion process](promotion.md): current implementation tier/promotion process and applied native wheel policy status.
+- [Upstream updates](upstream-updates.md): current Blood and PsychoScript pins, update checks, upgrade steps, minimal `vendor/psychoscript/` patch surface, and verification gate.
 - [Rendering pipeline explainer](reports/render-pipeline.html): static single-page visual walkthrough of the implemented host/Rune rendering pipeline (Milestones 1–2); explanatory, with contracts owned by [Architecture](architecture.md) and [Scripting](scripting.md).
 
 ## History and changes

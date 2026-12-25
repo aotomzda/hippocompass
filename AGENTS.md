@@ -48,6 +48,7 @@ Run from repo root; config/state/tool/hooks env keys: `HIPPOCOMPASS_CONFIG`, `HI
 - [docs/roadmap.md](docs/roadmap.md): current status, deferred/next items, and open rationale questions.
 - [docs/problems.md](docs/problems.md): current open problems with evidence, mitigations, and next investigations.
 - [docs/promotion.md](docs/promotion.md): current process/tier status (default PsychoScript tier, deliberate native promotion, retire/archive).
+- [docs/upstream-updates.md](docs/upstream-updates.md): current Blood and PsychoScript pins, update checks, upgrade steps, minimal `vendor/psychoscript/` patches, and verification gate.
 - [docs/history.md](docs/history.md): completed M1/M2 history; [docs/changelog.md](docs/changelog.md): forward changelog.
 - [docs/AGENTS.md](docs/AGENTS.md): docs editing rules.
 - Decision notes: `.agents/notes/<status>/<category>/yyyy-mm-dd-topic.md`; use the `agent-notes` skill; no global index.
