@@ -7,11 +7,14 @@ use hippocompass_host::bindings::{
     BindingButton, ClickAction, ClickBindings, parse_click_bindings,
 };
 use hippocompass_host::paths::Paths;
-use hippocompass_host::scene::{NodeId, NodeKind, NodeSpec, NodeState};
-use hippocompass_host::view::{BACKGROUND_KEY, GRID_KEY, MENU_KEY, SELECTION_KEY, VIEWPORT_KEY};
+use hippocompass_host::scene::{NodeId, NodeKind, NodeSpec, NodeState, NodeStateSnapshot};
+use hippocompass_host::selection::{bounds_contain_point, selectable_element_bounds};
+use hippocompass_host::view::{
+    BACKGROUND_KEY, GRID_KEY, MENU_ITEM1_KEY, MENU_KEY, SELECTION_KEY, VIEWPORT_KEY,
+};
 use hippocompass_host::viewport::{Rect, ViewTransform};
 use hippocompass_host::{State, poll, view};
-use rune::{Env, PointerButton, PointerKind, Runtime};
+use rune::{Env, Key, KeyEvent, Mods, PointerButton, PointerKind, Runtime};
 use rune_psychoscript::Data;
 use serde_json::{Value, json};
 
@@ -1037,4 +1040,179 @@ fn untouched_empty_workspace_still_emits_exact_native_view_and_click_is_noop() {
     assert_eq!(keys(&rt), vec![VIEWPORT_KEY, BACKGROUND_KEY, GRID_KEY]);
     assert_eq!(selected(&rt), None);
     assert!(rt.state.logs().is_empty());
+}
+
+#[test]
+fn keyboard_context_menu_and_host_menu_block_secondary_selection() {
+    let (_temp, mut rt) = setup(
+        "selection-secondary-blockers",
+        "{\"input\":{\"bindings\":{\"secondary\":{\"click\":\"select\"}}}}\n",
+    );
+    let content = content_id(&rt);
+    let covering = attach(
+        &rt,
+        content,
+        "renderBox",
+        json!({"tag": "cover"}),
+        Some(Rect::new(-400.0, -300.0, 800.0, 600.0)),
+    );
+    attach(
+        &rt,
+        content,
+        "renderClickable",
+        json!({"bx": -20.0, "by": 100.0, "bw": 80.0, "bh": 40.0, "px": -100.0, "py": 100.0}),
+        Some(Rect::new(-120.0, 80.0, 220.0, 100.0)),
+    );
+    rt.frame(1.0 / 60.0);
+
+    // Focus a focusable Rune control by clicking it; primary click is unbound in this config.
+    let (bx, by) = rt.find("click.button").expect("focusable control");
+    click_screen_primary(&mut rt, bx, by);
+    assert_eq!(query_json(&rt.state, "pressCount", Vec::new()), json!(1));
+    assert_eq!(selected(&rt), None);
+
+    // Keyboard Menu and Shift+F10 context-menu activation must not run click selection.
+    rt.key(KeyEvent {
+        key: Key::ContextMenu,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(selected(&rt), None, "Menu key must not select");
+    rt.key(KeyEvent {
+        key: Key::Function(10),
+        mods: Mods::SHIFT,
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(selected(&rt), None, "Shift+F10 must not select");
+    assert!(!has_key(&rt, SELECTION_KEY));
+
+    // Open the host menu over the covering Element and secondary-click menu padding and item:
+    // host menu UI blocks click selection underneath it.
+    assert!(
+        rt.state
+            .handle_long_press([300.0, 200.0], PointerKind::Mouse)
+    );
+    rt.frame(1.0 / 60.0);
+    assert!(has_key(&rt, MENU_KEY));
+    let menu_rect = rt.presented(MENU_KEY).expect("menu rect").0;
+    let (item_x, item_y) = rt.find(MENU_ITEM1_KEY).expect("menu item");
+    for (x, y, label) in [
+        (menu_rect[0] + 2.0, menu_rect[1] + 2.0, "menu padding"),
+        (item_x, item_y, "menu item"),
+    ] {
+        rt.pointer_move(x, y);
+        rt.button_down(x, y, PointerButton::Secondary);
+        rt.button_up(x, y, PointerButton::Secondary);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            selected(&rt),
+            None,
+            "secondary click on {label} must not select"
+        );
+        assert!(!has_key(&rt, SELECTION_KEY));
+    }
+
+    // Close the menu, then verify a normal mouse secondary click still selects.
+    let _ = rt
+        .state
+        .handle_any_press(PointerButton::Primary, PointerKind::Mouse, [10.0, 10.0]);
+    rt.frame(1.0 / 60.0);
+    click_world_button(&mut rt, PointerButton::Secondary, [-300.0, -200.0]);
+    assert_eq!(
+        selected(&rt),
+        Some(covering),
+        "normal secondary mouse click still selects"
+    );
+}
+
+#[test]
+fn zero_extent_elements_with_visible_children_are_not_selectable_or_outlined() {
+    let (_temp, mut rt) = setup("selection-zero-extent", "{}\n");
+    let content = content_id(&rt);
+    let zero_width = attach(
+        &rt,
+        content,
+        "renderBox",
+        json!({"tag": "zw"}),
+        Some(Rect::new(250.0, -50.0, 0.0, 100.0)),
+    );
+    let child = attach(
+        &rt,
+        zero_width,
+        "renderBox",
+        json!({"tag": "zwchild"}),
+        Some(Rect::new(300.0, -20.0, 40.0, 40.0)),
+    );
+    let zero_height = attach(
+        &rt,
+        content,
+        "renderBox",
+        json!({"tag": "zh"}),
+        Some(Rect::new(-400.0, 250.0, 100.0, 0.0)),
+    );
+    attach(
+        &rt,
+        zero_height,
+        "renderBox",
+        json!({"tag": "zhchild"}),
+        Some(Rect::new(-390.0, 280.0, 20.0, 20.0)),
+    );
+    rt.frame(1.0 / 60.0);
+
+    assert!(!bounds_contain_point(
+        Rect::new(0.0, 0.0, 0.0, 10.0),
+        [0.0, 5.0]
+    ));
+    assert!(!bounds_contain_point(
+        Rect::new(0.0, 0.0, 10.0, 0.0),
+        [5.0, 0.0]
+    ));
+    assert!(bounds_contain_point(
+        Rect::new(0.0, 0.0, 1.0, 1.0),
+        [0.5, 0.5]
+    ));
+
+    for (id, label) in [(zero_width, "zero-width"), (zero_height, "zero-height")] {
+        let snapshot = rt.state.root_scene.node(id).expect("zero-extent node");
+        let NodeStateSnapshot::Element { runtime, .. } = &snapshot.state else {
+            panic!("{label} must be an Element");
+        };
+        assert!(
+            runtime.visible,
+            "{label} parent is visible via its visible child"
+        );
+        assert!(!runtime.render_culled);
+        assert!(
+            selectable_element_bounds(&rt.state.root_scene, id).is_none(),
+            "{label} bounds must be excluded from selection"
+        );
+    }
+
+    // Clicking on degenerate zero-width/zero-height edges must miss and preserve selection.
+    rt.state.select_node(Some(child)).unwrap();
+    assert!(
+        !rt.state.select_at([250.0, 0.0]),
+        "zero-width edge must miss"
+    );
+    assert_eq!(selected(&rt), Some(child));
+    assert!(
+        !rt.state.select_at([-350.0, 250.0]),
+        "zero-height edge must miss"
+    );
+    assert_eq!(selected(&rt), Some(child));
+
+    // Selecting a zero-extent parent explicitly still produces no outline.
+    rt.state.select_node(Some(zero_width)).unwrap();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(selected(&rt), Some(zero_width));
+    assert!(
+        !has_key(&rt, SELECTION_KEY),
+        "zero-extent selection must have no outline"
+    );
+
+    // Sanity: the visible child remains selectable.
+    rt.state.select_node(None).unwrap();
+    rt.frame(1.0 / 60.0);
+    click_world_primary(&mut rt, [320.0, 0.0]);
+    assert_eq!(selected(&rt), Some(child));
 }

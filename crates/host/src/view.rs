@@ -46,7 +46,9 @@
 //! (`on_background_press` for primary/middle clicks and `on_secondary_press_local` for
 //! secondary clicks when `input.bindings` binds them to `select`); Rune resolves clickable content controls first, so
 //! only unclaimed viewport clicks reach `State::handle_click` and run click selection. The
-//! viewport routes wheel/magnify through the active navigation tool (optional direct input hook
+//! secondary handler requires a real pointer press (`press_clicks > 0`) so keyboard/a11y
+//! context-menu activation never selects, and the host menu claims secondary presses so menu
+//! UI blocks selection beneath it. The viewport routes wheel/magnify through the active navigation tool (optional direct input hook
 //! units first, native default only when no hook consumes), middle drag through the middle-pan
 //! tool/captured-tool dispatch, long mouse hold through the hold-menu tool, and a passive
 //! `on_any_press` observer closes the open menu on a primary mouse press outside it without
@@ -361,6 +363,9 @@ fn menu_view(state: &State, theme: &tok::Theme) -> Option<El> {
             .on_long_press(menu_long_press)
             .long_press_pointer_kinds(std::iter::empty::<PointerKind>())
             .on_press(menu_padding_press)
+            // Host menu UI claims secondary presses so they never bubble to the viewport's
+            // bound click selection (UI/menus-first precedence).
+            .on_secondary_press_local(menu_secondary_press)
             .child(item1)
             .child(item2),
     )
@@ -403,6 +408,8 @@ fn menu_item(
 }
 
 fn menu_padding_press(_state: &mut State, _tx: &mut Tx) {}
+
+fn menu_secondary_press(_state: &mut State, _event: PointerEvent, _tx: &mut Tx) {}
 
 fn menu_long_press(_state: &mut State, _event: PointerEvent, _tx: &mut Tx) {}
 
@@ -456,6 +463,12 @@ fn on_click_press(state: &mut State, tx: &mut Tx) {
 }
 
 fn on_secondary_click(state: &mut State, event: PointerEvent, tx: &mut Tx) {
+    // Rune resolves keyboard Menu/Shift+F10 context-menu activation and accessibility secondary
+    // actions to `on_secondary_press` with a synthetic mouse PointerEvent; `press_clicks` is 0
+    // outside real pointer presses, so only an actual mouse click reaches selection.
+    if tx.press_clicks() == 0 || event.pointer_kind() != PointerKind::Mouse {
+        return;
+    }
     if state.handle_click(
         PointerButton::Secondary,
         event.pointer_kind(),

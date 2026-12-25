@@ -31,6 +31,7 @@ module.exports = {
           key: "click.button",
           role: "button",
           label: "Clickable",
+          focusable: true,
           pin: { left: props.bx, top: props.by },
           w: props.bw,
           h: props.bh,
