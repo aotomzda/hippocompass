@@ -115,7 +115,7 @@ Caveats: the wrapper needs a working Cargo/Rust toolchain and expects the checko
 cargo test -p hippocompass-host
 ```
 
-The in-process suite currently has 121 tests: integration tests across `camera`, `content`, `extensions`, `extensions_tools`, `extensions_generation`, `input_default`, `input_gestures`, `input_hooks`, `nodes`, `tools`, and `workspace`, plus the camera unit test.
+The in-process suite currently has 186 tests: integration tests across `camera`, `content`, `extensions`, `extensions_tools`, `extensions_generation`, `input_default`, `input_gestures`, `input_hooks`, `nodes`, `tools`, and `workspace`, plus the camera unit test.
 
 Rune's headless tooling flags work with the host; combine them with `--tool scripts/proof` (or `HIPPOCOMPASS_TOOL`) for proof content:
 
@@ -173,3 +173,22 @@ Design rationale and evidence for the harness are recorded in the [isolated preb
 - [Agent guide](AGENTS.md)
 - [Docs editing rules](docs/AGENTS.md)
 - Decision notes: `.agents/notes/<status>/<category>/yyyy-mm-dd-topic.md` (no global index; frontmatter `scope` is the index).
+
+## Credits
+
+### Dependencies and tools
+
+- [Rune](https://github.com/anomalyco/rune): GPU-rendered native Rust UI framework with a retained element tree, layout, animation, and headless tooling. `rune` and `rune-psychoscript` are pinned in lockstep to the temporary fork [aotomzda/rune](https://github.com/aotomzda/rune) at rev `e245bf978c86a4fd49fdd334ac92cc0a690d16c1` (`fix/node-vm-frame-clock`); see the [Rune fork lockstep note](.agents/notes/implemented/bug-fix/2026-12-25-rune-fork-authoritative-frame-clock.md).
+- [PsychoScript](https://github.com/anomalyco/psychoscript): pure-Rust JavaScript/TypeScript runtime and sandboxed bytecode VM, used through the `rune-psychoscript` crate from the same Rune fork pin.
+- [serde_json](https://github.com/serde-rs/json): JSON parsing and serialization for host config/state, node snapshots, and script payloads.
+- [Rust](https://www.rust-lang.org/) and [Cargo](https://doc.rust-lang.org/cargo/): host language and build/test toolchain.
+- [Python 3](https://www.python.org/) standard library: the isolated prebuilt-host check harness (`scripts/dev/fast-content-check.py`).
+
+### References
+
+Design and agent-workflow references (project references in `.opencode/opencode.jsonc`); none are runtime dependencies.
+
+- [Godot Engine documentation](https://github.com/godotengine/godot-docs): node/scene-tree, instancing, tag-style groups, and subtree pause semantics behind the Element scene model; see [host-managed node runtime](.agents/notes/implemented/architecture/2026-12-24-host-managed-node-runtime.md) and [proof card element scene](.agents/notes/implemented/architecture/2026-12-24-proof-card-element-scene.md).
+- [Excalidraw](https://github.com/excalidraw/excalidraw): freehand stroke data model (raw samples and pressures, style, atomic stroke commit) behind host drawing; see [host draw operations](.agents/notes/implemented/architecture/2026-12-25-host-draw-operations.md).
+- [Hex](https://github.com/anomalyco/hex): screen annotation and freehand drawing reference (Rune-implemented ink smoothing/annotation).
+- [Code Mode](https://anoma.ly/notes/codemode): agent tool-execution reference (local copy at [`.opencode/references/codemode/README.md`](.opencode/references/codemode/README.md)).
