@@ -1,13 +1,11 @@
 ---
-status: proposed
+status: implemented
 category: architecture
 topic: host click selection and bindings
 scope:
   - "crates/host/src/bindings.rs"
   - "crates/host/src/selection.rs"
-  - "crates/host/src/input.rs"
   - "crates/host/src/lib.rs"
-  - "crates/host/src/scene.rs"
   - "crates/host/src/view.rs"
   - "crates/host/tests/**"
   - "docs/architecture.md"
@@ -24,7 +22,7 @@ superseded_by: []
 
 ## Problem
 
-The user wants clicking a non-clickable scene node to select it, with a visible host highlight, before coding-agent wiring. Clicks on the grid or background do nothing and leave selection unchanged. Selection must not be hardcoded to the left button: the user must be able to change which mouse-button click selects through `config.json` now, including the middle button. Freehand hold-and-move drawing is a separate scope pending [Excalidraw drawing research](2026-12-25-host-draw-operations.md) and is not part of this decision.
+The user wants clicking a non-clickable scene node to select it, with a visible host highlight, before coding-agent wiring. Clicks on the grid or background do nothing and leave selection unchanged. Selection must not be hardcoded to the left button: the user must be able to change which mouse-button click selects through `config.json` now, including the middle button. Freehand hold-and-move drawing is a separate scope pending [Excalidraw drawing research](../../proposed/architecture/2026-12-25-host-draw-operations.md) and is not part of this decision.
 
 Constraints: the host never inspects a Rune `El`, so node hit-testing uses content-supplied Element `bounds` ([generic Element scene node](../../implemented/architecture/2026-12-24-generic-element-node.md)); Rune UI controls must keep their clicks; middle drag remains the only native pan ([middle-button-only pan](../../implemented/architecture/2026-12-22-middle-button-only-pan.md)); and general selection/focus auto-pruning on host node detach stays deferred. This decision amends only the "host does not interpret config keys" clause of [thin native host boundary](../../implemented/architecture/2026-12-22-thin-native-host-boundary.md); its other boundaries remain.
 
@@ -72,4 +70,4 @@ Constraints: the host never inspects a Rune `El`, so node hit-testing uses conte
 
 - **Benefit:** click selection and visible feedback work immediately, including in an empty workspace with no content VM; no new NodeKinds/capabilities are added; users can move selection to right or middle click through `config.json` without code changes; middle-drag pan and all existing input paths remain intact.
 - **Cost / trade-off:** the host now interprets the reserved `input.bindings` click namespace and owns its schema/validation, so docs and the thin-host invariant clause must be amended. Selection is only as accurate as content-supplied Element bounds. Clickable Rune controls cannot be selected, and stale selected ids on general host removal retain existing behavior. Drawing, drag bindings, and future Excalidraw-style features are not delivered here.
-- **Validation and docs:** host app-development tests cover click hit priority/bounds/visibility/overlay, Rune control precedence, primary/secondary/middle click bindings, middle click versus middle-drag pan, config defaults/replacement/invalid-section retention/live updates, unchanged empty-workspace output, and unchanged wheel/magnify/tool behavior. Update `docs/architecture.md`, `docs/scripting.md`, `docs/changelog.md`, `docs/roadmap.md`, and `AGENTS.md`; no proof-content changes are expected.
+- **Validation and docs:** authoritative target `cargo fmt --all -- --check`, `cargo build -p hippocompass-host`, and `cargo test -p hippocompass-host` pass 166 tests (11 click_selection tests) with `git diff --check` clean; host app-development tests cover click hit priority/bounds/visibility/overlay, Rune control precedence, primary/secondary/middle click bindings, middle click versus middle-drag pan, config defaults/replacement/invalid-section retention/live updates, unchanged empty-workspace output, and unchanged wheel/magnify/tool behavior. `docs/architecture.md`, `docs/scripting.md`, `docs/changelog.md`, `docs/roadmap.md`, and `AGENTS.md` are updated; proof content is unchanged; no drawing/drag bindings or Excalidraw features are implemented.
