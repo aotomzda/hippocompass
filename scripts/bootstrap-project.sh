@@ -17,6 +17,10 @@ After install, .gitignore is updated with /.opencode/ and /AGENTS.md patterns
 (creating it if absent) to ignore generated live config; .agents/notes/ stays
 trackable, and an existing .gitignore that is modified is backed up first.
 
+Existing symlinks anywhere under mapped destination trees (.opencode/agents/
+and .opencode/skills/) are rejected before writing, so installation never
+follows links outside the target.
+
 Options:
   --no-gitignore  Do not modify .gitignore (keep generated live files trackable).
   -h, --help      Show this help and exit.
@@ -130,6 +134,18 @@ check_gitignore_path() {
   fi
 }
 
+check_no_symlinks_under() {
+  local rel="$1"
+  local path="${target_abs}/${rel}"
+  if [ -d "$path" ]; then
+    local link
+    link="$(find "$path" -type l -print -quit)"
+    if [ -n "$link" ]; then
+      die "target destination contains a symlink (refusing to write through it): ${link}"
+    fi
+  fi
+}
+
 check_dir_path .opencode
 check_dir_path .opencode/agents
 check_dir_path .opencode/skills
@@ -139,6 +155,8 @@ check_dir_path .agents
 check_dir_path .agents/notes
 check_file_path AGENTS.md
 check_file_path .opencode/opencode.jsonc
+check_no_symlinks_under .opencode/agents
+check_no_symlinks_under .opencode/skills
 
 # Decide which .gitignore patterns are missing before backup/install so an
 # existing .gitignore is backed up only when it will actually be modified.
