@@ -4,7 +4,7 @@ use std::fs;
 
 use common::{TempDir, assert_rect_close};
 use hippocompass_host::bindings::{
-    BindingButton, ClickAction, ClickBindings, parse_click_bindings,
+    BindingButton, ClickAction, ClickBindings, DragAction, InputBindings, parse_input_bindings,
 };
 use hippocompass_host::paths::Paths;
 use hippocompass_host::scene::{NodeId, NodeKind, NodeSpec, NodeState, NodeStateSnapshot};
@@ -582,11 +582,30 @@ fn clickable_rune_control_keeps_click_and_does_not_select() {
 }
 
 #[test]
-fn click_binding_schema_defaults_replacement_and_rejections() {
-    let default = ClickBindings::default();
-    assert_eq!(default.action(BindingButton::Primary), ClickAction::Select);
-    assert_eq!(default.action(BindingButton::Secondary), ClickAction::None);
-    assert_eq!(default.action(BindingButton::Middle), ClickAction::None);
+fn input_binding_schema_defaults_replacement_and_rejections() {
+    let default = InputBindings::defaults();
+    assert_eq!(
+        default.click_action(BindingButton::Primary),
+        ClickAction::Select
+    );
+    assert_eq!(
+        default.click_action(BindingButton::Secondary),
+        ClickAction::None
+    );
+    assert_eq!(
+        default.click_action(BindingButton::Middle),
+        ClickAction::None
+    );
+    assert_eq!(
+        default.drag_action(BindingButton::Primary),
+        DragAction::Draw
+    );
+    assert_eq!(
+        default.drag_action(BindingButton::Secondary),
+        DragAction::None
+    );
+    assert_eq!(default.drag_action(BindingButton::Middle), DragAction::None);
+    assert_eq!(InputBindings::default(), default);
 
     for config in [
         json!({}),
@@ -595,72 +614,119 @@ fn click_binding_schema_defaults_replacement_and_rejections() {
         json!({"opaque": {"input": {"bindings": {"primary": {"click": "none"}}}}}),
     ] {
         assert_eq!(
-            parse_click_bindings(&config).unwrap(),
+            parse_input_bindings(&config).unwrap(),
             default,
             "absent input.bindings uses built-in defaults for {config}"
         );
     }
 
-    let all_none = ClickBindings::all_none();
+    let all_none = InputBindings::all_none();
     for config in [
         json!({"input": {"bindings": {}}}),
         json!({"input": {"bindings": {"primary": {}}}}),
-        json!({"input": {"bindings": {"primary": {"click": "none"}}}}),
+        json!({"input": {"bindings": {"primary": {"click": "none", "drag": "none"}}}}),
     ] {
         assert_eq!(
-            parse_click_bindings(&config).unwrap(),
+            parse_input_bindings(&config).unwrap(),
             all_none,
             "present map replaces defaults in full for {config}"
         );
     }
 
-    let middle_only =
-        parse_click_bindings(&json!({"input": {"bindings": {"middle": {"click": "select"}}}}))
-            .unwrap();
+    // Click-only replacement drops the default primary drag draw.
+    let click_only = parse_input_bindings(&json!({"input": {"bindings": {
+        "middle": {"click": "select"},
+    }}}))
+    .unwrap();
     assert_eq!(
-        middle_only.action(BindingButton::Primary),
+        click_only.click_action(BindingButton::Primary),
         ClickAction::None
     );
     assert_eq!(
-        middle_only.action(BindingButton::Secondary),
+        click_only.click_action(BindingButton::Secondary),
         ClickAction::None
     );
     assert_eq!(
-        middle_only.action(BindingButton::Middle),
+        click_only.click_action(BindingButton::Middle),
         ClickAction::Select
     );
+    assert_eq!(
+        click_only.drag_action(BindingButton::Primary),
+        DragAction::None
+    );
+    assert_eq!(
+        click_only.drag_action(BindingButton::Middle),
+        DragAction::None
+    );
 
-    let multi = parse_click_bindings(&json!({
+    // Drag-only replacement drops all click bindings.
+    let drag_only = parse_input_bindings(&json!({"input": {"bindings": {
+        "primary": {"drag": "draw"},
+        "secondary": {"drag": "draw"},
+        "middle": {"drag": "draw"},
+    }}}))
+    .unwrap();
+    for button in BindingButton::ALL {
+        assert_eq!(drag_only.click_action(button), ClickAction::None);
+        assert_eq!(drag_only.drag_action(button), DragAction::Draw);
+    }
+
+    let multi = parse_input_bindings(&json!({
         "input": {"bindings": {
-            "primary": {"click": "select"},
-            "secondary": {"click": "select"},
-            "middle": {"click": "select"},
+            "primary": {"click": "select", "drag": "draw"},
+            "secondary": {"click": "select", "drag": "draw"},
+            "middle": {"click": "select", "drag": "draw"},
         }}
     }))
     .unwrap();
     for button in BindingButton::ALL {
-        assert_eq!(multi.action(button), ClickAction::Select);
+        assert_eq!(multi.click_action(button), ClickAction::Select);
+        assert_eq!(multi.drag_action(button), DragAction::Draw);
     }
-    let non_bindable =
-        parse_click_bindings(&json!({"input": {"bindings": {"primary": {"click": "select"}}}}))
-            .unwrap();
-    assert_eq!(non_bindable.action_for_pointer(PointerButton::Back), None);
+    let non_bindable = parse_input_bindings(&json!({"input": {"bindings": {
+        "primary": {"click": "select", "drag": "draw"},
+    }}}))
+    .unwrap();
     assert_eq!(
-        non_bindable.action_for_pointer(PointerButton::Forward),
+        non_bindable.click().action_for_pointer(PointerButton::Back),
         None
     );
+    assert_eq!(
+        non_bindable.drag().action_for_pointer(PointerButton::Back),
+        None
+    );
+    assert_eq!(
+        non_bindable
+            .click()
+            .action_for_pointer(PointerButton::Forward),
+        None
+    );
+    assert_eq!(
+        non_bindable
+            .drag()
+            .action_for_pointer(PointerButton::Forward),
+        None
+    );
+    assert!(non_bindable.selects_on_click(PointerButton::Primary));
+    assert!(!non_bindable.selects_on_click(PointerButton::Middle));
+    assert!(non_bindable.draws_on_drag(PointerButton::Primary));
+    assert!(!non_bindable.draws_on_drag(PointerButton::Middle));
 
-    let opaque_other = parse_click_bindings(&json!({
+    let opaque_other = parse_input_bindings(&json!({
         "input": {
-            "bindings": {"primary": {"click": "select"}},
+            "bindings": {"primary": {"click": "select", "drag": "draw"}},
             "other": true,
         },
         "extra": [1, 2, 3],
     }))
     .unwrap();
     assert_eq!(
-        opaque_other.action(BindingButton::Primary),
+        opaque_other.click_action(BindingButton::Primary),
         ClickAction::Select
+    );
+    assert_eq!(
+        opaque_other.drag_action(BindingButton::Primary),
+        DragAction::Draw
     );
 
     let invalid = [
@@ -669,16 +735,16 @@ fn click_binding_schema_defaults_replacement_and_rejections() {
         json!({"input": {"bindings": null}}),
         json!({"input": {"bindings": {"primary": "select"}}}),
         json!({"input": {"bindings": {"back": {"click": "select"}}}}),
-        json!({"input": {"bindings": {"primary": "select"}}}),
         json!({"input": {"bindings": {"primary": {"click": true}}}}),
+        json!({"input": {"bindings": {"primary": {"drag": true}}}}),
         json!({"input": {"bindings": {"primary": {"click": "draw"}}}}),
-        json!({"input": {"bindings": {"primary": {"click": "select", "drag": "select"}}}}),
         json!({"input": {"bindings": {"primary": {"drag": "select"}}}}),
         json!({"input": {"bindings": {"primary": {"click": "select", "extra": 1}}}}),
+        json!({"input": {"bindings": {"primary": {"click": "select", "drag": "draw", "wheel": "draw"}}}}),
     ];
     for config in invalid {
         assert!(
-            parse_click_bindings(&config).is_err(),
+            parse_input_bindings(&config).is_err(),
             "invalid section must be rejected: {config}"
         );
     }
@@ -708,7 +774,7 @@ fn initial_invalid_binding_section_keeps_defaults_logs_and_preserves_raw_config(
         1,
         "one diagnostic for the invalid section"
     );
-    assert!(binding_logs[0].contains("unsupported binding key"));
+    assert!(binding_logs[0].contains("unknown drag operation"));
 
     let mut rt = runtime(state);
     rt.frame(0.0);

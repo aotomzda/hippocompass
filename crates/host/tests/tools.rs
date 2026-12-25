@@ -388,9 +388,8 @@ fn middle_pan_capture_lifecycle_and_tool_dispatch() {
     assert_eq!(state.camera.center(), frozen);
     assert_eq!(state.session().capture, None);
 
-    // Non-middle buttons, touch and pen never start a capture or pan.
+    // Non-middle, non-drawing buttons and touch/pen never start a capture or pan.
     let cases = [
-        (PointerButton::Primary, false, PointerKind::Mouse),
         (PointerButton::Secondary, false, PointerKind::Mouse),
         (PointerButton::Back, false, PointerKind::Mouse),
         (PointerButton::Forward, false, PointerKind::Mouse),
@@ -414,6 +413,52 @@ fn middle_pan_capture_lifecycle_and_tool_dispatch() {
             "{button:?}/{touch}/{kind:?} must not pan"
         );
     }
+
+    // Default primary mouse drag starts a drawing gesture (no capture, no pan) and a moved
+    // drag commits one stroke; no new capture kind is used.
+    let before_primary = state.camera.view_transform();
+    let strokes_before = state.drawing.strokes().len();
+    assert!(state.handle_drag_event(
+        PointerButton::Primary,
+        false,
+        PointerKind::Mouse,
+        Phase::Down,
+        480.0,
+        320.0,
+        0.0,
+        0.0,
+        false,
+    ));
+    assert_eq!(state.session().capture, None);
+    assert!(state.handle_drag_event(
+        PointerButton::Primary,
+        false,
+        PointerKind::Mouse,
+        Phase::Move,
+        520.0,
+        360.0,
+        40.0,
+        40.0,
+        false,
+    ));
+    assert!(state.handle_drag_event(
+        PointerButton::Primary,
+        false,
+        PointerKind::Mouse,
+        Phase::Up,
+        520.0,
+        360.0,
+        40.0,
+        40.0,
+        false,
+    ));
+    assert_eq!(state.session().capture, None);
+    assert_eq!(state.camera.view_transform(), before_primary);
+    assert_eq!(
+        state.drawing.strokes().len(),
+        strokes_before + 1,
+        "a moved primary drag commits one stroke"
+    );
 
     // Deactivating the middle-pan tool before Down disables panning.
     state.deactivate_tool(MIDDLE_PAN_TOOL).unwrap();

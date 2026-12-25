@@ -23,54 +23,66 @@
 //!   the same canonical layer transform as healthy content) containing the owning content's
 //!   memoized export surface or an empty element when the export is unavailable/failing.
 //!
-//! After all scene-node children, the host-drawn selection outline `editor.selection` (role
-//! `none`, non-interactive, non-focusable, no handlers) surrounds the selected Element's current
-//! world `bounds` transformed through the canonical `ViewTransform` when the selected target is
-//! a currently selectable Element (exists, Element, visible, non-render-culled, positive-area
-//! finite bounds with width and height > 0).
-//! It is omitted when nothing qualifies, so the untouched empty workspace stays exactly
-//! viewport/background/grid. Above it, the host editor menu is rendered topmost when open
-//! (UI/menus first precedence): `editor.menu` (role `menu`) with
-//! `editor.menu.item1`/`editor.menu.item2` (role `menuitem`), laid out in screen space from the
-//! tool layer's world-space menu rect and the current camera so it stays world-anchored across
-//! pan/zoom. The menu is host editor UI, not a scene node. With no menu open and no content node
-//! mounted, the view emits only the viewport plus the default background and grid elements (no
-//! content VM, placeholder, text, panels, toolbars, HUD, overlays, menus, or controls).
+//! Above all scene-node children, the host-drawn ink overlay `editor.ink` (role `none`,
+//! non-interactive, non-focusable, no handlers) renders completed and active strokes as
+//! constant-width viewport polyline geometry derived at render time from the stored raw world
+//! samples via the canonical `ViewTransform` (width scales with zoom; stored color/opacity
+//! applied; round caps/joins). It is omitted when there are no completed or active strokes.
+//! Above the ink overlay, the host-drawn selection outline `editor.selection` (role `none`,
+//! non-interactive, non-focusable, no handlers) surrounds the selected Element's current world
+//! `bounds` transformed through the canonical `ViewTransform` when the selected target is a
+//! currently selectable Element (exists, Element, visible, non-render-culled, positive-area
+//! finite bounds with width and height > 0). It is omitted when nothing qualifies, so the
+//! untouched empty workspace stays exactly viewport/background/grid. Above it, the host editor
+//! menu is rendered topmost when open (UI/menus first precedence): `editor.menu` (role `menu`)
+//! with `editor.menu.item1`/`editor.menu.item2` (role `menuitem`), laid out in screen space
+//! from the tool layer's world-space menu rect and the current camera so it stays world-anchored
+//! across pan/zoom. The menu is host editor UI, not a scene node. With no strokes, no menu open,
+//! and no content node mounted, the view emits only the viewport plus the default background and
+//! grid elements (no content VM, placeholder, text, panels, toolbars, HUD, overlays, menus, or
+//! controls).
 //!
 //! The viewport surface geometry (`Rc<Viewport>`) is set from the window size on every view
 //! build; the camera service supplies a canonical `ViewTransform` over that viewport, which
-//! grid generation, visible bounds, input, menu placement, and content placement all share.
+//! grid generation, visible bounds, ink, input, menu placement, and content placement all share.
+//! The view also caches `cx.env().system_dark` in host state so `State::draw_begin` can capture
+//! the concrete theme-derived default stroke color at stroke start without recomputing it later.
 //!
 //! Input precedence: UI/menus first (Rune hit testing puts the host menu above the scene), then
 //! the host tool layer, then content/local node handlers if the event passes through. The
-//! viewport registers click handlers for the currently bound mouse buttons
-//! (`on_background_press` for primary/middle clicks and `on_secondary_press_local` for
-//! secondary clicks when `input.bindings` binds them to `select`); Rune resolves clickable content controls first, so
+//! viewport registers click handlers for currently bound mouse clicks (`on_background_press` for
+//! primary/middle clicks and `on_secondary_press_local` for secondary clicks when
+//! `input.bindings` binds them to `select`); Rune resolves clickable content controls first, so
 //! only unclaimed viewport clicks reach `State::handle_click` and run click selection. The
-//! secondary handler requires a real pointer press (`press_clicks > 0`) so keyboard/a11y
-//! context-menu activation never selects, and the host menu claims secondary presses so menu
-//! UI blocks selection beneath it. The viewport routes wheel/magnify through the active navigation tool (optional direct input hook
-//! units first, native default only when no hook consumes), middle drag through the middle-pan
-//! tool/captured-tool dispatch, long mouse hold through the hold-menu tool, and a passive
-//! `on_any_press` observer closes the open menu on a primary mouse press outside it without
-//! consuming the press. A bound middle click selects only when Rune resolves a click without
-//! drag; native middle drag keeps panning. A stationary primary mouse hold (350 ms, 6 pt click
-//! slop) is captured by the viewport and drops the held press. Handlers invalidate the render
-//! with `tx.instant()` when camera/menu/selection state changes and flush coalesced view state on
-//! gesture end or drag Up.
+//! secondary click handler requires a real pointer press (`press_clicks > 0`) so keyboard/a11y
+//! context-menu activation never selects, and the host menu claims secondary presses so menu UI
+//! blocks selection beneath it. The viewport always opts into middle drag and opts into
+//! secondary drag only when secondary drag is bound to `draw`; `on_drag` routes through
+//! `State::handle_drag_event`, where an active drawing gesture owns Move/Up/cancel, otherwise
+//! scripted tools and bound mouse drag drawing run before the native middle-pan fallback (so
+//! `middle.drag = draw` preempts pan and default `none` keeps pan). The viewport also routes
+//! wheel/magnify through the active navigation tool (optional direct input hook units first,
+//! native default only when no hook consumes), long mouse hold through the hold-menu tool, and
+//! a passive `on_any_press` observer closes the open menu on a primary mouse press outside it
+//! without consuming the press. A bound middle click selects only when Rune resolves a click
+//! without drag; native middle drag keeps panning unless bound to draw. A stationary primary
+//! mouse hold (350 ms, 6 pt click slop) is captured by the viewport and drops the held press.
+//! Handlers invalidate the render with `tx.instant()` when camera/menu/selection/drawing state
+//! changes and flush coalesced view state on gesture end or drag Up.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use rune::tok;
 use rune::{
-    Anim, Color, Cx, Drag, El, MagnifyEvent, PointerButton, PointerEvent, PointerKind, Spring,
-    TextStyle, Transition, Tx, WheelEvent, canvas, col, el, text,
+    Anim, Color, Cx, Drag, El, MagnifyEvent, PointerButton, PointerEvent, PointerKind, Shape,
+    Spring, TextStyle, Transition, Tx, WheelEvent, canvas, col, el, text,
 };
 
 use crate::State;
-use crate::bindings::{BindingButton, ClickAction};
+use crate::bindings::{BindingButton, ClickAction, DragAction};
 use crate::content::bounded_element_diagnostic;
+use crate::drawing::DrawingDocument;
 use crate::grid::grid_shape;
 use crate::scene::{GridState, NodeId, RenderNode};
 use crate::selection;
@@ -86,6 +98,9 @@ pub const BACKGROUND_KEY: &str = crate::scene::BACKGROUND_NODE_KEY;
 pub const GRID_KEY: &str = crate::scene::GRID_NODE_KEY;
 /// Stable key of the mounted camera-transformed content wrapper.
 pub const CONTENT_KEY: &str = crate::scene::CONTENT_NODE_KEY;
+/// Stable key of the host-drawn ink overlay (present only while completed or in-progress
+/// strokes have points).
+pub const INK_KEY: &str = "editor.ink";
 /// Stable key of the host-drawn selection highlight outline (present only while the selected
 /// target is a currently selectable Element).
 pub const SELECTION_KEY: &str = "editor.selection";
@@ -111,20 +126,32 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     state.viewport.set_size(width, height);
     let transform = state.camera.view_transform();
     let viewport_size = transform.viewport_size();
-    let theme = tok::theme(cx.env().system_dark);
+    // Cache the environment's dark-mode flag for theme-derived stroke colors captured at
+    // stroke start; the view's own output still depends only on state and this env value.
+    let system_dark = cx.env().system_dark;
+    state.system_dark.set(system_dark);
+    let theme = tok::theme(system_dark);
+    let bindings = state.input_bindings();
+    let click_bindings = bindings.click();
+    let drag_bindings = bindings.drag();
+    // The viewport opts into middle drag always (native pan/bound drawing) and secondary drag
+    // only when secondary drag is bound to draw so unbound secondary drags keep existing behavior.
+    let mut pointer_buttons = vec![PointerButton::Middle];
+    if drag_bindings.action(BindingButton::Secondary) == DragAction::Draw {
+        pointer_buttons.push(PointerButton::Secondary);
+    }
     let mut viewport = col()
         .key(VIEWPORT_KEY)
         .w_full()
         .h_full()
         .clip_rounded(0.0)
-        .pointer_buttons([PointerButton::Middle])
+        .pointer_buttons(pointer_buttons)
         .on_any_press(on_any_press)
         .on_drag(on_drag)
         .on_wheel(on_wheel)
         .on_magnify(on_magnify);
     // Register click handlers only for the currently bound mouse buttons. Rune resolves
     // clickable content controls first; unclaimed viewport clicks reach the host selection path.
-    let click_bindings = state.click_bindings();
     let press_binds_select = click_bindings.action(BindingButton::Primary) == ClickAction::Select
         || click_bindings.action(BindingButton::Middle) == ClickAction::Select;
     if press_binds_select {
@@ -279,7 +306,13 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         }
     }
 
-    // Host-drawn selection outline sits above every scene-node child and below host menu UI.
+    // Host-drawn ink overlay sits above every scene-node child and below the selection outline
+    // and host menu UI. It has no handlers and is omitted when there are no strokes.
+    if let Some(ink) = ink_overlay(state, &transform) {
+        viewport = viewport.child(ink);
+    }
+
+    // Host-drawn selection outline sits above ink and scene-node children and below host menu UI.
     if let Some(outline) = selection_outline(state, &transform, &theme) {
         viewport = viewport.child(outline);
     }
@@ -294,6 +327,55 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     // the middle-pan tool / `CameraHandle`.
     state.camera.flush_frame();
     viewport
+}
+
+/// Build the constant-width world-space ink shape for all completed strokes plus the active
+/// in-progress stroke. Returns `None` when there is no completed or active stroke; each stroke
+/// is one open polyline in viewport points transformed by the canonical `ViewTransform`, with
+/// its stored concrete color/opacity and world-unit width scaled by the current zoom.
+pub fn ink_shape(drawing: &DrawingDocument, transform: &ViewTransform) -> Option<Shape> {
+    if !drawing.has_ink() {
+        return None;
+    }
+    let zoom = transform.zoom();
+    let mut shape = Shape::new();
+    for stroke in drawing
+        .strokes()
+        .iter()
+        .chain(drawing.active_stroke().into_iter())
+    {
+        if stroke.points.len() < 2 {
+            continue;
+        }
+        let points = stroke
+            .points
+            .iter()
+            .map(|point| transform.world_to_viewport(*point))
+            .collect::<Vec<_>>();
+        let color = Color {
+            r: stroke.style.color.r,
+            g: stroke.style.color.g,
+            b: stroke.style.color.b,
+            a: stroke.style.color.a * stroke.style.opacity,
+        };
+        shape = shape.stroke(points, stroke.style.width * zoom, color);
+    }
+    Some(shape)
+}
+
+fn ink_overlay(state: &State, transform: &ViewTransform) -> Option<El> {
+    let shape = ink_shape(&state.drawing, transform)?;
+    let viewport_size = transform.viewport_size();
+    Some(
+        canvas(shape)
+            .key(INK_KEY)
+            .role("none")
+            .absolute(0.0, 0.0)
+            .size(viewport_size[0], viewport_size[1])
+            .transition(Transition::none())
+            .motion(Spring::NONE)
+            .focusable(false),
+    )
 }
 
 fn selection_outline(state: &State, transform: &ViewTransform, theme: &tok::Theme) -> Option<El> {

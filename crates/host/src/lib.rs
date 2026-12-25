@@ -6,15 +6,16 @@
 //! record referenced by the always-present `RootScene` (`world`, `scene`), path resolution
 //! (`paths`), native default wheel policy and zoom-factor math plus drag facades (`input`),
 //! adaptive world-aligned grid geometry (`grid`), a generic JSON config store with live file
-//! watching (`config`), reserved click bindings parsed from `input.bindings` (`bindings`),
-//! bounds-based Element click selection and highlight bounds (`selection`), narrow host
+//! watching (`config`), reserved click/drag bindings parsed from `input.bindings` (`bindings`),
+//! bounds-based Element click selection and highlight bounds (`selection`), a host-owned
+//! session-only world-space freehand drawing document (`drawing`), narrow host
 //! capabilities (`capabilities`), an optional mounted
 //! PsychoScript content unit with hot reload and the M1 lifecycle subset (`content`), an
 //! optional direct input hook pipeline (`input_hooks`) with invisible hook VMs that run before
 //! the native wheel default, a host-owned input/tool layer with editor session state and the
 //! built-in native tools plus host placeholder menu (`tools`), and a Rune view (`view`) that
-//! renders viewport children in `RootScene` tree order followed by the host menu when open,
-//! and routes input through the tool layer.
+//! renders viewport children in `RootScene` tree order followed by the host ink overlay, the
+//! selection outline, and the host menu when open, and routes input through the tool layer.
 //!
 //! Ownership boundaries: the viewport owns runtime surface geometry, the camera service
 //! contributes only a view transform and editor commands, the `RootScene` always exists with
@@ -23,7 +24,8 @@
 //! (not a node) owning editor session state and the host menu, and mounted content is a
 //! `Content` node in the tree. With no tool mounted (`Paths::tool == None`) there is no
 //! content node/VM and the view emits only viewport/background/grid elements (plus the host
-//! menu while open). With no hooks root (`Paths::hooks == None`) no hook unit or hook VM
+//! ink overlay when strokes exist, the selection outline when an Element is selected, and the
+//! host menu while open). With no hooks root (`Paths::hooks == None`) no hook unit or hook VM
 //! exists and no hook directory is scanned. With neither tool nor hooks no script VM exists at
 //! all, and native wheel input drives the camera directly through the navigation tool.
 
@@ -35,6 +37,7 @@ pub mod capabilities;
 pub mod config;
 pub mod content;
 pub mod content_runtime;
+pub mod drawing;
 pub mod editor_api;
 pub mod grid;
 pub mod input;
@@ -57,10 +60,11 @@ use rune::{
     WheelEvent,
 };
 
-use crate::bindings::{ClickBindings, ClickBindingsState};
+use crate::bindings::{ClickBindings, DragBindings, InputBindings, InputBindingsState};
 use crate::camera::{CameraHandle, ViewState, ViewStore};
 use crate::config::{ConfigChange, ConfigStore, LogBuffer, new_log_buffer};
 use crate::content::ContentUnit;
+use crate::drawing::{DrawingDocument, StrokeStyle};
 use crate::input_hooks::InputPipeline;
 use crate::paths::Paths;
 use crate::scene::{CONTENT_NODE_KEY, ContentState, NodeId, NodeSpec, NodeState, SceneHandle};
@@ -103,13 +107,19 @@ pub struct State {
     pub tools: ToolLayer,
     /// Direct input hook pipeline (invisible hook VMs before the native default policy).
     pub input: InputPipeline,
+    /// Session-only host-owned world-space freehand drawing document (independent of content
+    /// reload/unmount; persists in memory until process/session exit).
+    pub drawing: DrawingDocument,
     config: Rc<ConfigStore>,
-    bindings: ClickBindingsState,
+    bindings: InputBindingsState,
+    /// Cached environment dark-mode flag from the view for theme-derived stroke color capture.
+    pub(crate) system_dark: Cell<bool>,
     logs: LogBuffer,
     waker: Option<Waker>,
     last_camera: Cell<[f32; 3]>,
     last_scene_revision: Cell<u64>,
     last_tool_revision: Cell<u64>,
+    last_drawing_revision: Cell<u64>,
     host_now: Cell<f64>,
     dirty: Cell<bool>,
 }
@@ -179,7 +189,7 @@ impl State {
     ) -> Self {
         let logs = new_log_buffer();
         let config = ConfigStore::load(paths.config.clone(), Rc::clone(&logs));
-        let mut bindings = ClickBindingsState::new();
+        let mut bindings = InputBindingsState::new();
         bindings.apply_config(&config.get(), &logs);
         let store = ViewStore::new(paths.state.clone());
         let viewport = Rc::new(Viewport::new(viewport_width, viewport_height));
@@ -199,6 +209,8 @@ impl State {
         let last_camera = Cell::new(camera_pose(&camera));
         let last_scene_revision = Cell::new(root_scene.revision());
         let last_tool_revision = Cell::new(tools.revision());
+        let drawing = DrawingDocument::new();
+        let last_drawing_revision = Cell::new(drawing.revision());
         Self {
             paths,
             viewport,
@@ -207,13 +219,16 @@ impl State {
             root_scene,
             tools,
             input,
+            drawing,
             config,
             bindings,
+            system_dark: Cell::new(false),
             logs,
             waker: None,
             last_camera,
             last_scene_revision,
             last_tool_revision,
+            last_drawing_revision,
             host_now: Cell::new(0.0),
             dirty: Cell::new(false),
         }
@@ -441,6 +456,14 @@ impl State {
             changed = true;
         }
 
+        // 8b. Drawing document revision: stroke begin/extend/finish/cancel changes invalidate
+        // the ink overlay even when camera/scene/tool revisions do not change.
+        let drawing_revision = self.drawing.revision();
+        if drawing_revision != self.last_drawing_revision.get() {
+            self.last_drawing_revision.set(drawing_revision);
+            changed = true;
+        }
+
         // Light periodic wake so a real window notices file edits while idle. This schedules
         // frames, never a view commit; poll still returns false when nothing changed.
         tx.wake_after(crate::content::WATCH_INTERVAL);
@@ -482,7 +505,43 @@ impl State {
     /// Last accepted click bindings from the reserved `input.bindings` config section
     /// (built-in defaults until an accepted config arrives).
     pub fn click_bindings(&self) -> ClickBindings {
+        self.bindings.current().click()
+    }
+
+    /// Last accepted drag bindings from the reserved `input.bindings` config section
+    /// (built-in defaults until an accepted config arrives).
+    pub fn drag_bindings(&self) -> DragBindings {
+        self.bindings.current().drag()
+    }
+
+    /// Last accepted click and drag bindings from the reserved `input.bindings` config section.
+    pub fn input_bindings(&self) -> InputBindings {
         self.bindings.current()
+    }
+
+    /// Start an in-progress freehand stroke at a finite world point with the first-increment
+    /// default style: the concrete theme-derived color for the currently cached environment
+    /// dark-mode flag captured now, width 2.0 world units, opacity 1.0, constant variability,
+    /// streamline 0.5. Non-finite points and a second begin while a stroke is active are ignored.
+    pub fn draw_begin(&mut self, world_point: [f32; 2]) -> bool {
+        let style = StrokeStyle::theme_default(self.system_dark.get());
+        self.drawing.begin(world_point, style)
+    }
+
+    /// Append a finite raw world sample to the in-progress stroke (ignoring non-finite points
+    /// and points identical to the current last sample).
+    pub fn draw_extend(&mut self, world_point: [f32; 2]) -> bool {
+        self.drawing.extend(world_point)
+    }
+
+    /// Atomically commit the in-progress stroke as one completed record and return its id.
+    pub fn draw_finish(&mut self) -> Option<u64> {
+        self.drawing.finish()
+    }
+
+    /// Discard the in-progress stroke without adding it.
+    pub fn draw_cancel(&mut self) -> bool {
+        self.drawing.cancel()
     }
 
     /// Click-selection operation: hit-test `RootScene` Elements in paint/pre-order at the world
@@ -632,15 +691,24 @@ impl State {
         )
     }
 
-    /// Tool-layer drag dispatch. On Down, active scripted tools handle first; the first
+    /// Tool-layer drag dispatch. An active host drawing gesture owns Move/Up/cancel through
+    /// release regardless of newly active tools or bindings: Move appends the world sample,
+    /// normal Up appends a distinct final point and commits the stroke (a stationary press with
+    /// no distinct sample cancels the in-progress stroke so clicks stay click-only), and a
+    /// cancelled Up discards it; drawing never sets `session.capture`. Otherwise existing
+    /// capture kinds route first. On Down, active scripted tools handle first; the first
     /// consuming tool sets `session.capture = ToolDrag(tool_id)` and consumes the event. While
     /// capture is `ToolDrag`, Move/Up route only to the capturing tool (even if inactive) and
     /// are consumed until Up releases the capture and flushes pending camera state. If no
-    /// scripted tool consumes Down, the native middle-pan tool starts only for mouse
-    /// middle-button non-touch drags and stores the start camera center in `session.capture`;
-    /// Move/Up route to the captured pan even if tool state changes, Up releases the capture,
-    /// restores the start center when cancelled, and flushes persistence. Primary/right/other
-    /// buttons and touch/stylus/pen drags do not pan. Returns whether redraw is needed.
+    /// scripted tool consumes Down, a mouse non-touch drag whose button is bound to `draw` in
+    /// `input.bindings` starts a stroke at the Down world point and returns redraw true before
+    /// the native middle-pan fallback (so `middle.drag = draw` preempts pan while default
+    /// `middle.drag = none` keeps pan). Otherwise the native middle-pan tool starts only for
+    /// mouse middle-button non-touch drags and stores the start camera center in
+    /// `session.capture`; Move/Up route to the captured pan even if tool state changes, Up
+    /// releases the capture, restores the start center when cancelled, and flushes persistence.
+    /// Unbound buttons and touch/stylus/pen drags do not draw or pan. Returns whether redraw is
+    /// needed.
     #[allow(clippy::too_many_arguments)]
     pub fn handle_drag_event(
         &mut self,
@@ -655,6 +723,42 @@ impl State {
         cancelled: bool,
     ) -> bool {
         self.settle_content_boundary();
+
+        // An active drawing gesture owns Move/Up/cancel through release regardless of newly
+        // active tools or bindings; it never sets EditorSession.capture.
+        if self.drawing.active_stroke().is_some() {
+            match phase {
+                Phase::Down => return false,
+                Phase::Move => {
+                    if x.is_finite() && y.is_finite() {
+                        let world = self.camera.viewport_to_world([x, y]);
+                        self.draw_extend(world);
+                    }
+                    return true;
+                }
+                Phase::Up => {
+                    if cancelled {
+                        self.draw_cancel();
+                    } else {
+                        if x.is_finite() && y.is_finite() {
+                            let world = self.camera.viewport_to_world([x, y]);
+                            self.draw_extend(world);
+                        }
+                        let has_segment = self
+                            .drawing
+                            .active_stroke()
+                            .is_some_and(|stroke| stroke.points.len() >= 2);
+                        if has_segment {
+                            self.draw_finish();
+                        } else {
+                            self.draw_cancel();
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+
         let before_camera = self.camera.view_state();
         let before_scene = self.root_scene.revision();
         let before_tools = self.tools.revision();
@@ -734,6 +838,23 @@ impl State {
         // Changes made by passing scripted handlers (camera/scene/tool state), measured before
         // native pan capture bookkeeping bumps the tool revision.
         let mut changed = self.changed_since(before_camera, before_scene, before_tools);
+        // Bound mouse-button drag drawing runs after scripted tools pass and before the native
+        // middle-pan fallback, so `middle.drag = draw` opts into drawing instead of panning.
+        if pointer_kind == PointerKind::Mouse
+            && !touch
+            && x.is_finite()
+            && y.is_finite()
+            && self.bindings.current().draws_on_drag(button)
+        {
+            let world = self.camera.viewport_to_world([x, y]);
+            if self.draw_begin(world) {
+                // A passing scripted handler may have issued deferred camera commands on Down;
+                // persist them when no drag capture will flush later.
+                self.camera.flush();
+                self.drain_controller_events();
+                return true;
+            }
+        }
         if button == PointerButton::Middle
             && !touch
             && pointer_kind == PointerKind::Mouse
