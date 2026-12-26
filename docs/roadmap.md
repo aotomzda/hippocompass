@@ -55,3 +55,6 @@ Unchecked items are explicitly deferred or next-idea candidates, not commitments
 ### Polish
 
 - [ ] Documentation and test polish.
+
+
+Phase 1 (in progress): native command registry, unified keymap schema/state machine, and host dispatch scaffolding landed; see changelog.

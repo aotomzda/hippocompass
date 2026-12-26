@@ -717,3 +717,15 @@ pub fn HostState.runtime_context(state: HostState, key: str) -> Option<str> {
 pub fn HostState.leader_prefix(state: HostState) -> str {
     state.input_state.leader_prefix.clone()
 }
+
+test "host command execution context and leader helpers" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    assert state.execute_command("camera.reset", CommandCtx {}) == true
+    assert state.execute_command("unknown.cmd", CommandCtx {}) == false
+
+    state.set_runtime_context("mode", "eraser")
+    assert state.runtime_context("mode") is .Some(v) && v == "eraser"
+
+    let _ = state.dispatch_keymap("space", 0u64)
+    assert state.leader_prefix() == "space"
+}
