@@ -29,6 +29,106 @@ test "incremental ActiveStrokeFilter matches reference smoothed_centerline bit-f
     }
 }
 
+priv fn assert_no_sharp_quads(cl: SmoothedCenterline, label: str) needs { std.test.Asserts } {
+    let cur = cl.start
+    for seg in cl.segments {
+        match seg {
+            .Line { to } => {
+                cur = to
+            }
+            .Quad { control, to } => {
+                let ux = control.x.to_f64() - cur.x.to_f64()
+                let uy = control.y.to_f64() - cur.y.to_f64()
+                let vx = to.x.to_f64() - control.x.to_f64()
+                let vy = to.y.to_f64() - control.y.to_f64()
+                let lu = std.f64.hypot(ux, uy)
+                let lv = std.f64.hypot(vx, vy)
+                if lu > 1.0e-6 && lv > 1.0e-6 {
+                    std.test.assert_msg(
+                        (ux * vx + uy * vy) >= 0.49 * lu * lv,
+                        "$label: emitted sharp quad turning across (${control.x},${control.y})",
+                    )
+                }
+                cur = to
+            }
+        }
+    }
+}
+
+test "sharp corners and hairpins preserve exact apex, ActiveStrokeFilter parity, and emit no sharp quads" {
+    let style = StrokeStyle.theme_default(true)
+    let hairpin_pts: [Vec2] = [
+        Vec2.new(0.0, 0.0),
+        Vec2.new(30.0, 0.0),
+        Vec2.new(60.0, 0.0),
+        Vec2.new(90.0, 0.0),
+        Vec2.new(120.0, 0.0),
+        Vec2.new(150.0, 0.0),
+        Vec2.new(180.0, 0.0),
+        Vec2.new(150.0, 2.0),
+        Vec2.new(120.0, 4.0),
+        Vec2.new(90.0, 6.0),
+        Vec2.new(60.0, 8.0),
+        Vec2.new(30.0, 10.0),
+        Vec2.new(0.0, 12.0),
+    ]
+    let stroke = Stroke { id: 2u64, points: [], style }
+    let filter = ActiveStrokeFilter.new()
+    for p in hairpin_pts {
+        stroke.points.push(p)
+        let (inc, _, _) = filter.centerline_with_stats(stroke)
+        let ref_cl = smoothed_centerline(stroke.points, stroke.style.width)
+        assert inc == ref_cl
+    }
+    let .Some(final_cl) = smoothed_centerline(hairpin_pts, style.width) else {
+        assert false
+        return
+    }
+    let reached_apex = false
+    for seg in final_cl.segments {
+        let ep = match seg {
+            .Line { to } => to
+            .Quad { to, .. } => to
+        }
+        if ep == Vec2.new(180.0, 0.0) {
+            reached_apex = true
+        }
+    }
+    std.test.assert_msg(reached_apex, "sharp hairpin shortened away from exact apex (180.0, 0.0)")
+    assert_no_sharp_quads(final_cl, "hairpin-raw")
+
+    // Also test a mixed path: 90-degree corner, V-turn, and exact 180-degree overlap reversal.
+    let mixed_pts: [Vec2] = [
+        Vec2.new(0.0, 0.0),
+        Vec2.new(40.0, 0.0),
+        Vec2.new(80.0, 0.0),
+        Vec2.new(80.0, 40.0),
+        Vec2.new(80.0, 80.0),
+        Vec2.new(40.0, 20.0),
+        Vec2.new(40.0, 90.0),
+        Vec2.new(40.0, 20.0),
+        Vec2.new(10.0, 20.0),
+    ]
+    let mixed = Stroke { id: 3u64, points: [], style }
+    let mixed_filter = ActiveStrokeFilter.new()
+    for p in mixed_pts {
+        mixed.points.push(p)
+        let (inc, _, _) = mixed_filter.centerline_with_stats(mixed)
+        let ref_cl = smoothed_centerline(mixed.points, mixed.style.width)
+        assert inc == ref_cl
+    }
+    for lod in [InkLod.Fine, InkLod.Medium, InkLod.Coarse] {
+        let (hp_opt, _, _) = stroke_centerline_lod_stats(hairpin_pts, style.width, lod)
+        if hp_opt is .Some(cl) {
+            assert_no_sharp_quads(cl, "hairpin-${lod.tag()}")
+        }
+        let (mx_opt, _, _) = stroke_centerline_lod_stats(mixed_pts, style.width, lod)
+        if mx_opt is .Some(cl) {
+            assert_no_sharp_quads(cl, "mixed-${lod.tag()}")
+        }
+    }
+}
+
 test "ink prim cache, grid prim cache, and render plan cache reuse work on static and active frames" {
     let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
     let style = StrokeStyle.theme_default(true)

@@ -10,6 +10,8 @@ pub const DEFAULT_STROKE_WIDTH: f32 = 2.0
 pub const DEFAULT_STROKE_OPACITY: f32 = 1.0
 pub const DEFAULT_STREAMLINE: f32 = 0.5
 pub const STREAMLINE_ALPHA: f32 = 0.45
+priv const CORNER_DEFLECT_COS: f64 = 0.5
+priv const CORNER_MIN_LAG_PX: f64 = 2.0
 priv const MICRO_MOVE_MIN_PX: f32 = 0.5
 priv const MICRO_MOVE_BASE_WIDTH_PX: f32 = 4.5
 pub const INK_BOUNDS_EXTRA_MARGIN: f32 = 1.25
@@ -117,9 +119,41 @@ priv fn micro_move_threshold(width: f32) -> f64 {
     }
 }
 
+priv fn is_sharp_corner(prev: Vec2, cur: Vec2, next: Vec2) -> bool {
+    let ux = cur.x.to_f64() - prev.x.to_f64()
+    let uy = cur.y.to_f64() - prev.y.to_f64()
+    let vx = next.x.to_f64() - cur.x.to_f64()
+    let vy = next.y.to_f64() - cur.y.to_f64()
+    let lu = std.f64.hypot(ux, uy)
+    let lv = std.f64.hypot(vx, vy)
+    if lu <= 1.0e-6 || lv <= 1.0e-6 {
+        return true
+    }
+    (ux * vx + uy * vy) < CORNER_DEFLECT_COS * lu * lv
+}
+
+priv fn filter_step_point(prev: Vec2, cur: Vec2, next_raw: Vec2, width: f32, threshold: f64) -> Vec2 {
+    let ux = cur.x.to_f64() - prev.x.to_f64()
+    let uy = cur.y.to_f64() - prev.y.to_f64()
+    let vx = next_raw.x.to_f64() - cur.x.to_f64()
+    let vy = next_raw.y.to_f64() - cur.y.to_f64()
+    let lu = std.f64.hypot(ux, uy)
+    let lv = std.f64.hypot(vx, vy)
+    let min_lag = if is_finite_f32(width) && width.to_f64() > CORNER_MIN_LAG_PX {
+        width.to_f64()
+    } else {
+        CORNER_MIN_LAG_PX
+    }
+    if lu >= min_lag && lv >= threshold && (ux * vx + uy * vy) < CORNER_DEFLECT_COS * lu * lv {
+        cur
+    } else {
+        point_lerp(prev, cur, STREAMLINE_ALPHA)
+    }
+}
+
 /// Stage 1 of constant-width ink smoothing: Hex-style exponential streamline low-pass filter
-/// in world coordinates with fixed alpha `0.45`, exact first/last finite anchors, and
-/// width-relative micro-move dropping.
+/// in world coordinates with fixed alpha `0.45`, exact first/last finite anchors, sharp corner
+/// apex preservation, and width-relative micro-move dropping.
 pub fn filter_centerline(points: [Vec2], width: f32) -> Vec<Vec2> {
     let finite: Vec<Vec2> = []
     for p in points {
@@ -135,7 +169,7 @@ pub fn filter_centerline(points: [Vec2], width: f32) -> Vec<Vec2> {
     let mid_end = finite.len() - 1u64
     for i in 1u64..mid_end {
         let prev = filtered[filtered.len() - 1u64]
-        let next = point_lerp(prev, finite[i], STREAMLINE_ALPHA)
+        let next = filter_step_point(prev, finite[i], finite[i + 1u64], width, threshold)
         if next == prev || !next.is_finite() { continue }
         if point_dist(prev, next) >= threshold {
             filtered.push(next)
@@ -293,9 +327,16 @@ pub fn centerline_from_filtered(pts: [Vec2]) -> Option<SmoothedCenterline> {
     let first_mid = point_mid(pts[0u64], pts[1u64])
     segments.push(.Line { to: first_mid })
     for i in 1u64..last {
+        let prev = pts[i - 1u64]
         let control = pts[i]
-        let next_mid = point_mid(pts[i], pts[i + 1u64])
-        segments.push(.Quad { control, to: next_mid })
+        let next = pts[i + 1u64]
+        let next_mid = point_mid(control, next)
+        if is_sharp_corner(prev, control, next) {
+            segments.push(.Line { to: control })
+            segments.push(.Line { to: next_mid })
+        } else {
+            segments.push(.Quad { control, to: next_mid })
+        }
     }
     segments.push(.Line { to: pts[last] })
     .Some(SmoothedCenterline { start, segments: move segments })
@@ -512,7 +553,7 @@ pub fn ActiveStrokeFilter.centerline_with_stats(mut f: ActiveStrokeFilter, strok
             f.prefix.push(p)
         } else if f.pending_last is .Some(prev_last) {
             let prev = f.prefix[f.prefix.len() - 1u64]
-            let next = point_lerp(prev, prev_last, STREAMLINE_ALPHA)
+            let next = filter_step_point(prev, prev_last, p, f.width, f.threshold)
             if next != prev && next.is_finite() && point_dist(prev, next) >= f.threshold {
                 f.prefix.push(next)
             }
@@ -558,9 +599,16 @@ pub fn ActiveStrokeFilter.centerline_with_stats(mut f: ActiveStrokeFilter, strok
     let p1 = if replace_last && 1u64 == last_idx { last } else { f.prefix[1u64] }
     segments.push(.Line { to: point_mid(start, p1) })
     for i in 1u64..last_idx {
+        let pi = f.prefix[i - 1u64]
         let ci = if replace_last && i == last_idx { last } else { f.prefix[i] }
         let ni = if (push_last || replace_last) && (i + 1u64) == last_idx { last } else { f.prefix[i + 1u64] }
-        segments.push(.Quad { control: ci, to: point_mid(ci, ni) })
+        let next_mid = point_mid(ci, ni)
+        if is_sharp_corner(pi, ci, ni) {
+            segments.push(.Line { to: ci })
+            segments.push(.Line { to: next_mid })
+        } else {
+            segments.push(.Quad { control: ci, to: next_mid })
+        }
     }
     let end_pt = if push_last || replace_last { last } else { f.prefix[last_idx] }
     segments.push(.Line { to: end_pt })
