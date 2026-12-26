@@ -306,14 +306,16 @@ pub fn parse_keymap(config: std.json.Value) -> Keymap fails { KeymapParseError }
     if input.get_view("leaderTimeoutMs") is .Some(tval) {
         match tval {
             std.json.Value.Number { value } => {
-                // best-effort: use integer part
-                timeout = LEADER_TIMEOUT_MS_DEFAULT
+                timeout = std.num.parse_u64(value.text) catch {
+                    std.Malformed { .. } => fail KeymapParseError { message: "leaderTimeoutMs must be a non-negative integer" }
+                    std.Overflow { .. } => fail KeymapParseError { message: "leaderTimeoutMs out of range" }
+                }
             }
             _ => fail KeymapParseError { message: "leaderTimeoutMs must be a number" }
         }
     }
     let .Some(keymap_val) = input.get_view(KEYMAP_CONFIG_KEY) else {
-        return Keymap.defaults()
+        return Keymap { leader_timeout_ms: timeout, entries: Keymap.defaults().entries }
     }
     match keymap_val {
         std.json.Value.List { items } => {
@@ -385,20 +387,31 @@ test "keymap defaults, override, and invalid rejection" {
     assert state.current.entries.len() == 4u64
     assert state.current.leader_timeout_ms == LEADER_TIMEOUT_MS_DEFAULT
 
-    let cfg = std.json.Value.parse("{\"input\":{\"keymap\":[{\"trigger\":\"space c r\",\"when\":\"canvas\",\"command\":\"camera.reset\"}]}}")?
+    let cfg = std.json.Value.parse("{\"input\":{\"leaderTimeoutMs\":1234,\"keymap\":[{\"trigger\":\"space c r\",\"when\":\"canvas\",\"command\":\"camera.reset\"}]}}")?
     let logs: Vec<str> = []
     assert state.apply_config(cfg, mut logs)
     assert state.current.entries.len() == 1u64
     assert state.current.entries[0].trigger == "space c r"
+    assert state.current.leader_timeout_ms == 1234u64
+
+    // timeout-only config propagates timeout with default entries
+    let tcfg = std.json.Value.parse("{\"input\":{\"leaderTimeoutMs\":999}}")?
+    assert state.apply_config(tcfg, mut logs)
+    assert state.current.entries.len() == 4u64
+    assert state.current.leader_timeout_ms == 999u64
+
+    // non-numeric timeout rejected
+    let badt = std.json.Value.parse("{\"input\":{\"leaderTimeoutMs\":\"x\"}}")?
+    assert !state.apply_config(badt, mut logs)
 
     let bad = std.json.Value.parse("{\"input\":{\"keymap\":\"nope\"}}")?
     assert !state.apply_config(bad, mut logs)
-    assert logs.len() == 1u64
-    assert state.current.entries.len() == 1u64
+    assert logs.len() == 2u64
+    assert state.current.entries.len() == 4u64
 
     // duplicate invalid snapshot does not log again
     assert !state.apply_config(bad, mut logs)
-    assert logs.len() == 1u64
+    assert logs.len() == 2u64
 
     let back = std.json.Value.parse("{}")?
     assert state.apply_config(back, mut logs)
