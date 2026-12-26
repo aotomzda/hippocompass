@@ -30,6 +30,9 @@ pub struct HostState {
     pub tools: ToolLayer
     pub config: ConfigStore
     pub bindings: InputBindingsState
+    pub keymap: KeymapState = KeymapState.new()
+    pub input_state: InputStateMachine = InputStateMachine.new()
+    pub commands: CommandRegistry = CommandRegistry.new()
     pub drawing: DrawingDocument
     pub draw_diag: DrawDiag = DrawDiag.disabled()
     pub grid_cache: GridCache
@@ -79,6 +82,8 @@ pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs 
     let config = ConfigStore.load(paths.config, mut logs)
     let bindings = InputBindingsState.new()
     let _ = bindings.apply_config(config.value, mut logs)
+    let keymap = KeymapState.new()
+    let _ = keymap.apply_config(config.value, mut logs)
     let camera = if parse_seed_strokes(paths.seed_strokes) is .Some(_) {
         CameraController.new(Camera.new(), .None)
     } else {
@@ -91,6 +96,7 @@ pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs 
     state.camera = move camera
     state.config = move config
     state.bindings = move bindings
+    state.keymap = move keymap
     state.logs = move logs
     if tool_opt is .Some(dir) {
         let (sources, fp) = scan_source_dir(dir)
@@ -637,4 +643,18 @@ test "host state click selection, draw precedence, middle pan, and hold menu" {
     assert state.handle_menu_item(1u8)
     assert state.tools.menu is .None
     assert state.logs.len() == 1u64 && state.logs[0u64] == MENU_ITEM1_ACTION
+}
+
+/// Dispatch a normalized trigger string through the unified keymap/state machine (Phase 1).
+/// Returns the resolved command ID, if any; does not execute commands yet.
+pub fn HostState.dispatch_keymap(mut state: HostState, trigger: str, now_ms: u64) -> Option<str> {
+    InputStateMachine.dispatch(mut state.input_state, state.keymap.current, trigger, now_ms)
+}
+
+test "host default keymap dispatches primary click to selection.select" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    let cmd = state.dispatch_keymap("primary.click", 0u64)
+    assert cmd is .Some(c) && c == "selection.select"
+    let cmd2 = state.dispatch_keymap("primary.drag", 0u64)
+    assert cmd2 is .Some(c2) && c2 == "ink.draw"
 }

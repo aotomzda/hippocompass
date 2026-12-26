@@ -1006,6 +1006,12 @@ pub fn host_on(mut s: HostState, move msg: HostMsg, mut cmds: ui.Cmds<HostMsg>) 
             if s.handle_pointer_down(btn, Vec2.new(x, y)) is .Some(token) {
                 cmds.after(std.time.millis(LONG_PRESS_DELAY_MS.to_i64()), .HoldTimer { token })
             }
+            let trigger = match btn {
+                BindingButton.Primary => "primary.click"
+                BindingButton.Secondary => "secondary.click"
+                BindingButton.Middle => "middle.click"
+            }
+            let _ = s.dispatch_keymap(trigger, 0u64)
         }
         .PointerMove { x, y, vw, vh } => {
             if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
@@ -1024,9 +1030,11 @@ pub fn host_on(mut s: HostState, move msg: HostMsg, mut cmds: ui.Cmds<HostMsg>) 
         .Wheel { x, y, dx, dy, precise, shift, alt, vw, vh } => {
             if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
             let _ = s.handle_wheel(WheelInput { x, y, dx, dy, precise, shift, alt })
+            let _ = s.dispatch_keymap("wheel", 0u64)
         }
-        .KeyDown { vw, vh, .. } => {
+        .KeyDown { key, vw, vh, .. } => {
             if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
+            let _ = s.dispatch_keymap("key.${key}", 0u64)
         }
         .KeyUp { vw, vh, .. } => {
             if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
