@@ -649,12 +649,12 @@ test "host state click selection, draw precedence, middle pan, and hold menu" {
 }
 
 /// Dispatch a normalized trigger string through the unified keymap/state machine (Phase 1).
-/// Returns the resolved command ID, if any; does not execute commands yet.
+/// Returns the resolved command ID, if any; executes the resolved built-in command.
 pub fn HostState.dispatch_keymap(mut state: HostState, trigger: str, now_ms: u64) -> Option<str> {
     state.input_state.leader_timeout_ms = state.keymap.current.leader_timeout_ms
     let resolved = InputStateMachine.dispatch(mut state.input_state, state.keymap.current, trigger, now_ms)
     if resolved is .Some(id) {
-        let _ = state.execute_command(id.clone(), CommandCtx {})
+        let _ = state.execute_command(id, CommandCtx {})
     }
     resolved
 }
