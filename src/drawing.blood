@@ -209,13 +209,18 @@ pub struct SmoothedCenterline {
 /// Discrete zoom-level LOD bucket for completed ink simplification.
 @derive(Copy, Eq, Show)
 pub enum InkLod {
+    Detail
     Fine
     Medium
     Coarse
 }
 
 pub fn InkLod.for_zoom(zoom: f32) -> InkLod {
-    if !is_finite_f32(zoom) || zoom >= 0.75 {
+    if !is_finite_f32(zoom) {
+        .Fine
+    } else if zoom >= 1.5 {
+        .Detail
+    } else if zoom >= 0.75 {
         .Fine
     } else if zoom >= 0.25 {
         .Medium
@@ -231,14 +236,16 @@ pub fn InkLod.tolerance(lod: InkLod, width: f32) -> f64 {
         DEFAULT_STROKE_WIDTH.to_f64()
     }
     match lod {
-        .Fine => w * 0.18
-        .Medium => w * 0.50
-        .Coarse => w * 1.50
+        .Detail => 0.0
+        .Fine => w * 0.06
+        .Medium => w * 0.30
+        .Coarse => w * 1.25
     }
 }
 
 pub fn InkLod.tag(lod: InkLod) -> str {
     match lod {
+        .Detail => "detail"
         .Fine => "fine"
         .Medium => "med"
         .Coarse => "coarse"
@@ -342,11 +349,81 @@ pub fn centerline_from_filtered(pts: [Vec2]) -> Option<SmoothedCenterline> {
     .Some(SmoothedCenterline { start, segments: move segments })
 }
 
-/// Simplify cached Stage-1 filtered points for `lod` and build Stage-2 smoothed segments.
+priv fn flatten_quad_into(p0: Vec2, ctrl: Vec2, p1: Vec2, flat_tol: f64, mut out: Vec<Vec2>) {
+    let stack: Vec<(Vec2, Vec2, Vec2, u8)> = [(p0, ctrl, p1, 0u8)]
+    while !stack.is_empty() {
+        let .Some((a, c, b, depth)) = (try stack.pop()).ok() else { break }
+        let mx = (a.x.to_f64() + b.x.to_f64()) * 0.5
+        let my = (a.y.to_f64() + b.y.to_f64()) * 0.5
+        let sag = 0.5 * std.f64.hypot(c.x.to_f64() - mx, c.y.to_f64() - my)
+        if sag <= flat_tol || depth >= 6u8 {
+            if out.is_empty() || out[out.len() - 1u64] != b {
+                out.push(b)
+            }
+        } else {
+            let q0 = point_mid(a, c)
+            let q1 = point_mid(c, b)
+            let r = point_mid(q0, q1)
+            stack.push((r, q1, b, depth + 1u8))
+            stack.push((a, q0, r, depth + 1u8))
+        }
+    }
+}
+
+priv fn flatten_centerline(cl: SmoothedCenterline, flat_tol: f64) -> Vec<Vec2> {
+    let out: Vec<Vec2> = [cl.start]
+    let cur = cl.start
+    for seg in cl.segments {
+        match seg {
+            .Line { to } => {
+                if out[out.len() - 1u64] != to {
+                    out.push(to)
+                }
+                cur = to
+            }
+            .Quad { control, to } => {
+                flatten_quad_into(cur, control, to, flat_tol, mut out)
+                cur = to
+            }
+        }
+    }
+    out
+}
+
+priv fn polyline_centerline(pts: [Vec2]) -> Option<SmoothedCenterline> {
+    let n = pts.len()
+    if n < 2u64 { return .None }
+    let segments: Vec<CenterlineSegment> = Vec.with_capacity(n - 1u64)
+    for i in 1u64..n {
+        segments.push(.Line { to: pts[i] })
+    }
+    .Some(SmoothedCenterline { start: pts[0u64], segments: move segments })
+}
+
+/// Simplify an already-smoothed Stage-2 centerline for `lod` by flattening quadratic Béziers
+/// before running iterative RDP, avoiding midpoint-Bézier corner cutting across uneven spans.
+pub fn simplify_centerline_lod(base: SmoothedCenterline, width: f32, lod: InkLod) -> Option<SmoothedCenterline> {
+    let tol = lod.tolerance(width)
+    if tol <= 0.0 || base.segments.len() <= 1u64 {
+        let copy: Vec<CenterlineSegment> = Vec.with_capacity(base.segments.len())
+        for seg in base.segments { copy.push(seg) }
+        return .Some(SmoothedCenterline { start: base.start, segments: move copy })
+    }
+    let flat = flatten_centerline(base, tol * 0.2)
+    let simp = simplify_centerline_rdp(flat, tol * 0.8)
+    polyline_centerline(simp)
+}
+
+/// Build Stage-2 smoothed segments from Stage-1 filtered points and simplify for `lod`.
 pub fn simplify_filtered_lod(filtered: [Vec2], width: f32, lod: InkLod) -> Option<SmoothedCenterline> {
-    if filtered.len() < 2u64 { return .None }
-    let simplified = simplify_centerline_rdp(filtered, lod.tolerance(width))
-    centerline_from_filtered(simplified)
+    let .Some(base) = centerline_from_filtered(filtered) else { return .None }
+    let tol = lod.tolerance(width)
+    if tol <= 0.0 || base.segments.len() <= 1u64 {
+        return .Some(move base)
+    }
+    let flat = flatten_centerline(base, tol * 0.2)
+    let simp = simplify_centerline_rdp(flat, tol * 0.8)
+    polyline_centerline(simp)
 }
 
 /// Stages 1 and 2 of constant-width ink smoothing returning `(centerline, filtered_points, segments)`.
@@ -502,7 +579,7 @@ pub fn DrawingDocument.to_json(doc: DrawingDocument) -> str {
     buf.to_str() catch { std.Malformed { .. } => "{\"strokes\":[]}" }
 }
 
-/// Per-completed-stroke world-space cache entry (lazy filtered points, Fine centerline, and bounds).
+/// Per-completed-stroke world-space cache entry (lazy filtered points, unsimplified centerline, and bounds).
 pub struct CachedStrokeWorld {
     pub stroke_id: u64
     pub bounds: Option<Rect>
@@ -684,7 +761,7 @@ pub fn InkWorldCache.sync_visible(mut cache: InkWorldCache, doc: DrawingDocument
         if !b.intersects(visible) { continue }
         let st = doc.strokes[i]
         let filt = filter_centerline(st.points, st.style.width)
-        let cl = simplify_filtered_lod(filt, st.style.width, .Fine)
+        let cl = centerline_from_filtered(filt)
         cache.entries[i].filtered = move filt
         cache.entries[i].centerline = move cl
         cache.entries[i].computed = true

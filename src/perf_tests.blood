@@ -117,10 +117,23 @@ test "sharp corners and hairpins preserve exact apex, ActiveStrokeFilter parity,
         let ref_cl = smoothed_centerline(mixed.points, mixed.style.width)
         assert inc == ref_cl
     }
-    for lod in [InkLod.Fine, InkLod.Medium, InkLod.Coarse] {
+    for lod in [InkLod.Detail, InkLod.Fine, InkLod.Medium, InkLod.Coarse] {
         let (hp_opt, _, _) = stroke_centerline_lod_stats(hairpin_pts, style.width, lod)
         if hp_opt is .Some(cl) {
             assert_no_sharp_quads(cl, "hairpin-${lod.tag()}")
+            let lod_reached_apex = false
+            for seg in cl.segments {
+                let ep = match seg {
+                    .Line { to } => to
+                    .Quad { to, .. } => to
+                }
+                if ep == Vec2.new(180.0, 0.0) {
+                    lod_reached_apex = true
+                }
+            }
+            std.test.assert_msg(lod_reached_apex, "lod=${lod.tag()} hairpin lost exact apex (180.0, 0.0)")
+        } else {
+            std.test.fail_msg("lod=${lod.tag()} hairpin produced no centerline")
         }
         let (mx_opt, _, _) = stroke_centerline_lod_stats(mixed_pts, style.width, lod)
         if mx_opt is .Some(cl) {
@@ -186,7 +199,7 @@ test "ink prim cache, grid prim cache, and render plan cache reuse work on stati
     assert state.ink_cache.smoothed_count == 200u64
     assert state.grid_prim_cache.misses == grid_misses_after_build + 1u64
 
-    assert state.camera.zoom_at_screen(state.viewport, Vec2.new(480.0, 320.0), 2.5)
+    assert state.camera.zoom_at_screen(state.viewport, Vec2.new(480.0, 320.0), 1.25)
     state.sync_caches()
     assert state.ink_prim_cache.completed_misses == misses_after_build
     assert state.ink_prim_cache.completed_smoothed_appends == 200u64
@@ -396,6 +409,9 @@ priv fn max_polyline_error(orig: [Vec2], simp: [Vec2]) -> f64 {
 }
 
 test "RDP simplification preserves anchors, bounds error, and reduces segments across zoom LODs" {
+    assert InkLod.for_zoom(8.0) == .Detail
+    assert InkLod.for_zoom(1.5) == .Detail
+    assert InkLod.for_zoom(1.49) == .Fine
     assert InkLod.for_zoom(1.0) == .Fine
     assert InkLod.for_zoom(0.75) == .Fine
     assert InkLod.for_zoom(0.5) == .Medium
@@ -415,10 +431,14 @@ test "RDP simplification preserves anchors, bounds error, and reduces segments a
         i += 1u64
     }
     let width: f32 = 2.0
-    let filtered = filter_centerline(raw, width)
-    let (_, _, raw_segs) = stroke_centerline_stats(raw, width)
+    assert InkLod.Detail.tolerance(width) == 0.0
+    let (raw_cl_opt, _, raw_segs) = stroke_centerline_stats(raw, width)
+    let (detail_cl_opt, _, detail_segs) = stroke_centerline_lod_stats(raw, width, .Detail)
+    assert detail_cl_opt == raw_cl_opt
+    assert detail_segs == raw_segs
 
-    for lod in [InkLod.Fine, InkLod.Medium, InkLod.Coarse] {
+    let filtered = filter_centerline(raw, width)
+    for lod in [InkLod.Detail, InkLod.Fine, InkLod.Medium, InkLod.Coarse] {
         let tol = lod.tolerance(width)
         let simp = simplify_centerline_rdp(filtered, tol)
         assert simp.len() >= 2u64
@@ -431,7 +451,7 @@ test "RDP simplification preserves anchors, bounds error, and reduces segments a
     let (_, _, fine_segs) = stroke_centerline_lod_stats(raw, width, .Fine)
     let (_, _, med_segs) = stroke_centerline_lod_stats(raw, width, .Medium)
     let (_, _, coarse_segs) = stroke_centerline_lod_stats(raw, width, .Coarse)
-    assert fine_segs < raw_segs
+    assert fine_segs < detail_segs
     assert med_segs <= fine_segs
     assert coarse_segs <= med_segs
     assert coarse_segs < fine_segs
@@ -458,6 +478,7 @@ test "world-space ink tiles isolate commit invalidation, cull off-screen tiles, 
 
     state.sync_caches()
     assert state.ink_prim_cache.active_lod == .Fine
+    assert state.ink_prim_cache.detail.tiles.is_empty()
     assert state.ink_prim_cache.fine.tiles.len() == 3u64
     assert state.ink_prim_cache.medium.tiles.is_empty()
     assert state.ink_prim_cache.coarse.tiles.is_empty()
@@ -517,9 +538,15 @@ test "world-space ink tiles isolate commit invalidation, cull off-screen tiles, 
         }
     }
 
-    // Zooming 1.0 -> 0.5 -> 0.2 builds Medium and Coarse lazily with fewer prims; returning to 1.0 hits Fine.
+    // Zooming 1.0 -> 4.0 -> 0.5 -> 0.2 builds Detail, Medium, and Coarse lazily; returning to 1.0 hits Fine.
     let fine_prims = lod_prim_count(state.ink_prim_cache.fine)
     let misses_at_fine = state.ink_prim_cache.completed_misses
+
+    state.camera.camera = Camera { center: Vec2.zero(), zoom: 4.0 }
+    state.sync_caches()
+    assert state.ink_prim_cache.active_lod == .Detail
+    let detail_prims = lod_prim_count(state.ink_prim_cache.detail)
+    assert detail_prims >= fine_prims
 
     state.camera.camera = Camera { center: Vec2.zero(), zoom: 0.5 }
     state.sync_caches()
@@ -539,6 +566,154 @@ test "world-space ink tiles isolate commit invalidation, cull off-screen tiles, 
     assert state.ink_prim_cache.active_lod == .Fine
     assert state.ink_prim_cache.completed_misses == misses_before_return
     assert misses_at_fine < misses_before_return
+}
+
+priv fn prim_stroke_style_eq(a: ui.canvas.StrokeStyle, b: ui.canvas.StrokeStyle) -> bool {
+    a.width.to_bits() == b.width.to_bits()
+        && a.ink == b.ink
+        && a.caps == b.caps
+}
+
+priv fn prim_pt_eq(a: ui.canvas.Pt, b: ui.canvas.Pt) -> bool {
+    a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits()
+}
+
+priv fn prim_eq(a: CanvasPrim, b: CanvasPrim) -> bool {
+    match a {
+        .Line { a: aa, b: ab, style: ast } => match b {
+            .Line { a: ba, b: bb, style: bst } => prim_pt_eq(aa, ba) && prim_pt_eq(ab, bb) && prim_stroke_style_eq(ast, bst)
+            .Quad { .. } => false
+        }
+        .Quad { p0: ap0, ctrl: ac, p1: ap1, style: ast } => match b {
+            .Line { .. } => false
+            .Quad { p0: bp0, ctrl: bc, p1: bp1, style: bst } => {
+                prim_pt_eq(ap0, bp0) && prim_pt_eq(ac, bc) && prim_pt_eq(ap1, bp1) && prim_stroke_style_eq(ast, bst)
+            }
+        }
+    }
+}
+
+priv fn sample_centerline_dense(cl: SmoothedCenterline, steps_per_quad: u64) -> Vec<Vec2> {
+    let out: Vec<Vec2> = [cl.start]
+    let cur = cl.start
+    for seg in cl.segments {
+        match seg {
+            .Line { to } => {
+                let steps = 8u64
+                for k in 1u64..=steps {
+                    let t = k.to_f64() / steps.to_f64()
+                    out.push(Vec2 {
+                        x: (cur.x.to_f64() + (to.x.to_f64() - cur.x.to_f64()) * t).to_f32()
+                        y: (cur.y.to_f64() + (to.y.to_f64() - cur.y.to_f64()) * t).to_f32()
+                    })
+                }
+                cur = to
+            }
+            .Quad { control, to } => {
+                for k in 1u64..=steps_per_quad {
+                    let t = k.to_f64() / steps_per_quad.to_f64()
+                    let u = 1.0 - t
+                    let x = u * u * cur.x.to_f64() + 2.0 * u * t * control.x.to_f64() + t * t * to.x.to_f64()
+                    let y = u * u * cur.y.to_f64() + 2.0 * u * t * control.y.to_f64() + t * t * to.y.to_f64()
+                    out.push(Vec2.new(x.to_f32(), y.to_f32()))
+                }
+                cur = to
+            }
+        }
+    }
+    out
+}
+
+priv fn centerline_vertices(cl: SmoothedCenterline) -> Vec<Vec2> {
+    let out: Vec<Vec2> = [cl.start]
+    for seg in cl.segments {
+        match seg {
+            .Line { to } => out.push(to)
+            .Quad { to, .. } => out.push(to)
+        }
+    }
+    out
+}
+
+priv fn assert_curve_error_bounded(pts: [Vec2], width: f32, label: str) needs { std.test.Asserts } {
+    let (base_opt, _, _) = stroke_centerline_stats(pts, width)
+    let .Some(base_cl) = base_opt else {
+        std.test.fail_msg("$label: expected base centerline")
+        return
+    }
+    let true_samples = sample_centerline_dense(base_cl, 16u64)
+    for lod in [InkLod.Fine, InkLod.Medium, InkLod.Coarse] {
+        let tol = lod.tolerance(width)
+        let (lod_opt, _, _) = stroke_centerline_lod_stats(pts, width, lod)
+        let .Some(lod_cl) = lod_opt else {
+            std.test.fail_msg("$label/${lod.tag()}: expected LOD centerline")
+            return
+        }
+        let lod_verts = centerline_vertices(lod_cl)
+        assert lod_verts.len() >= 2u64
+        assert lod_verts[0u64] == base_cl.start
+        assert lod_verts[lod_verts.len() - 1u64] == true_samples[true_samples.len() - 1u64]
+        for seg in lod_cl.segments {
+            if seg is .Quad { .. } {
+                std.test.fail_msg("$label/${lod.tag()}: expected flattened Line segments")
+                return
+            }
+        }
+        let fwd_err = max_polyline_error(true_samples, lod_verts)
+        let rev_err = max_polyline_error(lod_verts, true_samples)
+        std.test.assert_msg(fwd_err <= tol + 1.0e-4, "$label/${lod.tag()} fwd_err=$fwd_err tol=$tol")
+        std.test.assert_msg(rev_err <= tol + 1.0e-4, "$label/${lod.tag()} rev_err=$rev_err tol=$tol")
+    }
+}
+
+test "finishing strokes matches active centerline exactly at zoomed-in Detail LOD and bounds curve error across LODs" {
+    // Case 1: zoomed all the way in (zoom = 8.0), active and completed primitives match bit-for-bit.
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    state.camera.camera = Camera { center: Vec2.new(200.0, 200.0), zoom: 8.0 }
+    let style = StrokeStyle.theme_default(true)
+    let tau: f64 = 6.283185307179586
+    assert state.drawing.begin(Vec2.new(205.0, 200.0), style)
+    for i in 1u64..48u64 {
+        let ang = tau * i.to_f64() / 47.0
+        let px = 200.0 + (5.0 * std.f64.cos(ang)).to_f32()
+        let py = 200.0 + (5.0 * std.f64.sin(ang)).to_f32()
+        let _ = state.drawing.extend(Vec2.new(px, py))
+    }
+    state.sync_caches()
+    assert state.ink_prim_cache.active_lod == .Detail
+    let active_snapshot: Vec<CanvasPrim> = []
+    for p in state.ink_prim_cache.active_prims {
+        active_snapshot.push(p)
+    }
+    assert !active_snapshot.is_empty()
+
+    assert state.drawing.finish() is .Some(_)
+    state.sync_caches()
+    assert state.ink_prim_cache.active_lod == .Detail
+    assert state.ink_prim_cache.detail.tiles.len() == 1u64
+    let tile_prims = state.ink_prim_cache.detail.tiles[0u64].prims.view_of()
+    assert tile_prims.len() == active_snapshot.len()
+    for i in 0u64..active_snapshot.len() {
+        std.test.assert_msg(prim_eq(active_snapshot[i], tile_prims[i]), "detail prim mismatch at index $i")
+    }
+
+    // Case 2: midpoint-Bezier corner-cutting regression (45-deg straight-leg bend) and 64-pt S-curve.
+    let bend_pts: Vec<Vec2> = []
+    for i in 0u64..20u64 {
+        bend_pts.push(Vec2.new(i.to_f32() * 2.0, 0.0))
+    }
+    for i in 1u64..15u64 {
+        let fi = i.to_f32()
+        bend_pts.push(Vec2.new(38.0 + fi * 2.0, fi * 2.0))
+    }
+    assert_curve_error_bounded(bend_pts, 2.0, "bend-45")
+
+    let scurve_pts: Vec<Vec2> = []
+    for i in 0u64..64u64 {
+        let fi = i.to_f32()
+        scurve_pts.push(Vec2.new(fi * 3.0, std.f32.sin(fi * 0.16) * 20.0))
+    }
+    assert_curve_error_bounded(scurve_pts, 2.0, "scurve-64")
 }
 
 test "HIPPOCOMPASS_SEED_STROKES overrides persisted camera to (0, 0) @ 1.0 without touching state file" {
@@ -799,7 +974,7 @@ test "perf probe: proof cards with scaling ink" {
             }
         }
 
-        for z in [1.0f32, 0.5, 0.2] {
+        for z in [2.0f32, 1.0, 0.5, 0.2] {
             state.camera.camera = Camera { center: Vec2.zero(), zoom: z }
             state.sync_caches()
             sc.pending = .Rebuild(.Msg)

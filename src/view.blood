@@ -291,17 +291,17 @@ priv fn sync_lod_layer(
         let seg_count: u64 = 0u64
         if reused && !collect_diag {
             filtered_pts = world_cache.entries[i].filtered.len()
-            match lod {
-                .Fine => {
-                    if world_cache.entries[i].centerline is .Some(cl) {
-                        seg_count = cl.segments.len()
-                        append_centerline_to_tiles(mut layer, cl, st.style, doc.completed_revision)
+            if world_cache.entries[i].centerline is .Some(base_cl) {
+                match lod {
+                    .Detail => {
+                        seg_count = base_cl.segments.len()
+                        append_centerline_to_tiles(mut layer, base_cl, st.style, doc.completed_revision)
                     }
-                }
-                _ => {
-                    if simplify_filtered_lod(world_cache.entries[i].filtered, st.style.width, lod) is .Some(cl) {
-                        seg_count = cl.segments.len()
-                        append_centerline_to_tiles(mut layer, cl, st.style, doc.completed_revision)
+                    _ => {
+                        if simplify_centerline_lod(base_cl, st.style.width, lod) is .Some(cl) {
+                            seg_count = cl.segments.len()
+                            append_centerline_to_tiles(mut layer, cl, st.style, doc.completed_revision)
+                        }
                     }
                 }
             }
@@ -330,10 +330,11 @@ priv fn sync_lod_layer(
     (false, appends, committed_geom)
 }
 
-/// World-space completed/active ink primitive cache with 3 lazy zoom-LOD tiled layers.
+/// World-space completed/active ink primitive cache with 4 lazy zoom-LOD tiled layers.
 /// Pan, zoom within an LOD, and viewport resize never rebuild completed or active ink primitives;
 /// committing a stroke appends only to the touched tile(s) and bumps only their `rev`.
 pub struct InkPrimCache {
+    pub detail: InkLodLayer = InkLodLayer.new()
     pub fine: InkLodLayer = InkLodLayer.new()
     pub medium: InkLodLayer = InkLodLayer.new()
     pub coarse: InkLodLayer = InkLodLayer.new()
@@ -358,6 +359,7 @@ pub fn InkPrimCache.new() -> InkPrimCache { InkPrimCache {} }
 
 pub fn InkPrimCache.active_layer(cache: InkPrimCache) -> view InkLodLayer {
     match cache.active_lod {
+        .Detail => cache.detail
         .Fine => cache.fine
         .Medium => cache.medium
         .Coarse => cache.coarse
@@ -373,6 +375,7 @@ pub fn InkPrimCache.sync_with_diag(
 ) -> (bool, bool, Vec<DrawStrokeGeom>) {
     let committed_geom: Vec<DrawStrokeGeom> = []
     if !doc.has_ink() {
+        cache.detail.clear()
         cache.fine.clear()
         cache.medium.clear()
         cache.coarse.clear()
@@ -391,6 +394,7 @@ pub fn InkPrimCache.sync_with_diag(
     let lod = InkLod.for_zoom(zoom)
     cache.active_lod = lod
     let (completed_hit, appends, geom_out) = match lod {
+        .Detail => sync_lod_layer(mut cache.detail, doc, world_cache, lod, collect_diag)
         .Fine => sync_lod_layer(mut cache.fine, doc, world_cache, lod, collect_diag)
         .Medium => sync_lod_layer(mut cache.medium, doc, world_cache, lod, collect_diag)
         .Coarse => sync_lod_layer(mut cache.coarse, doc, world_cache, lod, collect_diag)
@@ -403,6 +407,11 @@ pub fn InkPrimCache.sync_with_diag(
         committed_geom = move geom_out
     }
     match lod {
+        .Detail => {
+            cache.completed_raw_points = cache.detail.raw_points
+            cache.completed_filtered_points = cache.detail.filtered_points
+            cache.completed_segments = cache.detail.segments
+        }
         .Fine => {
             cache.completed_raw_points = cache.fine.raw_points
             cache.completed_filtered_points = cache.fine.filtered_points
