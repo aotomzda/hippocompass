@@ -5,7 +5,7 @@ Guide for checking, upgrading, and verifying the two fast-moving upstream depend
 ## Current upstream pins
 
 - **Blood (`anomalyco/blood`):** compiler `v0.0.23` (`blood 0.0.23`, `#304e45c1`, store vintage `#ce5d0f30`). All `source: .Blood` dependencies in [`package.blood`](../package.blood) (`ui`, `ui.app`, `ui.tokens`) and [`vendor/psychoscript/package.blood`](../vendor/psychoscript/package.blood) (`regex`) are locked together in [`package.lock`](../package.lock) to `refs/tags/v0.0.23` (`f3fc22cb0beab5bef698feaf274a7d472deb61af`).
-- **PsychoScript (`anomalyco/psychoscript`):** `vendor/psychoscript/` is vendored from `blood/psychoscript` plus `LICENSE` at commit `336a8a58be83523a3045b5095ba48cc81cdfa249` (MIT, `caps: []`, zero FFI) and wired into the root [`workspace.blood`](../workspace.blood) (`members: [".", "vendor/psychoscript"]`).
+- **PsychoScript (`anomalyco/psychoscript`):** `vendor/psychoscript/` is vendored from `blood/psychoscript` plus `LICENSE` at commit `a3de80e8f9aaf2bb175ae9dda288ba17108228ab` (MIT, `caps: []`, zero FFI) and wired into the root [`workspace.blood`](../workspace.blood) (`members: [".", "vendor/psychoscript"]`).
 
 ## Checking for updates
 

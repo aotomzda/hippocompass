@@ -106,7 +106,7 @@ Legacy Rust/Rune host scripts, desktop launcher, and headless `--tree`/`--snap`/
 ### Dependencies and tools
 
 - [Blood](https://github.com/anomalyco/blood) (`v0.0.23`): native host language, compiler, `pkg/ui`, `pkg/ui/app`, `ui.tokens`, and `regex` packages.
-- [PsychoScript](https://github.com/anomalyco/psychoscript): pure-Blood ECMAScript bytecode VM, GC, and compiler vendored from `blood/psychoscript` (`336a8a58be83523a3045b5095ba48cc81cdfa249`, MIT, `caps: []`, zero FFI).
+- [PsychoScript](https://github.com/anomalyco/psychoscript): pure-Blood ECMAScript bytecode VM, GC, and compiler vendored from `blood/psychoscript` (`a3de80e8f9aaf2bb175ae9dda288ba17108228ab`, MIT, `caps: []`, zero FFI).
 - Clang 16+: native backend compiler toolchain used by Blood.
 
 ### References
