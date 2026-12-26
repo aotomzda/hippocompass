@@ -14,15 +14,16 @@ pub const INK_ACTIVE_KEY: str = "editor.ink.active"
 pub const SELECTION_KEY: str = "editor.selection"
 
 /// Messages emitted by the `pkg/ui` view into the host update loop.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum HostMsg {
     PointerDown { button: ui.Button, x: f32, y: f32, vw: f32, vh: f32 }
     PointerMove { x: f32, y: f32, vw: f32, vh: f32 }
     PointerUp { button: ui.Button, x: f32, y: f32, vw: f32, vh: f32 }
     PointerCancel
     Wheel { x: f32, y: f32, dx: f32, dy: f32, precise: bool, shift: bool, alt: bool, vw: f32, vh: f32 }
-    KeyDown { key: str, ctrl: bool, shift: bool, alt: bool, time_ms: u64, vw: f32, vh: f32 }
-    KeyUp { key: str, ctrl: bool, shift: bool, alt: bool, vw: f32, vh: f32 }
+    KeyDown { key: ui.KeyIn, ctrl: bool, shift: bool, alt: bool, time_ms: u64, vw: f32, vh: f32 }
+    KeyUp { key: ui.KeyIn, ctrl: bool, shift: bool, alt: bool, vw: f32, vh: f32 }
+    Focus { vw: f32, vh: f32 }
     Blur
     HoldTimer { token: u64 }
     MenuItem { index: u8 }
@@ -637,10 +638,7 @@ priv fn draw_grid_node(
         }
         return
     }
-    match s.grid_cache.geometry_view() {
-        .Some(g) => draw_grid_geom(mut v, key, g, minor, major, vt, size)
-        .None => draw_grid_geom(mut v, key, grid_geometry(vt), minor, major, vt, size)
-    }
+    draw_grid_geom(mut v, key, grid_geometry(vt), minor, major, vt, size)
 }
 
 priv fn draw_surface_node(
@@ -933,7 +931,14 @@ priv fn draw_content_error_card(mut v: ui.View<HostMsg>, msg: str, dark: bool) {
 
 /// Top-level `pkg/ui` view builder for Hippocompass.
 pub fn host_draw(s: HostState, mut v: ui.View<HostMsg>) {
-    let vt = s.view_transform()
+    let live_w = v.width()
+    let live_h = v.height()
+    let live_vp = if live_w > 0.0 && live_h > 0.0 {
+        Viewport.new(live_w, live_h)
+    } else {
+        s.viewport
+    }
+    let vt = s.camera.view_transform(live_vp)
     let lt = vt.layer_transform()
     let size = ui.Size { w: vt.viewport_width, h: vt.viewport_height }
 
@@ -993,29 +998,24 @@ pub fn host_draw(s: HostState, mut v: ui.View<HostMsg>) {
                 vw
                 vh
             })
-            .Key { key, .. } => match key_in_name(key) {
-                .Some(name) => .Send(.KeyDown {
-                    key: name
-                    ctrl: ev.mods.ctrl
-                    shift: ev.mods.shift
-                    alt: ev.mods.opt
-                    time_ms: ev.time_ns / 1_000_000u64
-                    vw
-                    vh
-                })
-                .None => .Pass
-            }
-            .KeyUp { key } => match key_in_name(key) {
-                .Some(name) => .Send(.KeyUp {
-                    key: name
-                    ctrl: ev.mods.ctrl
-                    shift: ev.mods.shift
-                    alt: ev.mods.opt
-                    vw
-                    vh
-                })
-                .None => .Pass
-            }
+            .Key { key, .. } => .Send(.KeyDown {
+                key
+                ctrl: ev.mods.ctrl
+                shift: ev.mods.shift
+                alt: ev.mods.opt
+                time_ms: ev.time_ns / 1_000_000u64
+                vw
+                vh
+            })
+            .KeyUp { key } => .Send(.KeyUp {
+                key
+                ctrl: ev.mods.ctrl
+                shift: ev.mods.shift
+                alt: ev.mods.opt
+                vw
+                vh
+            })
+            .Focus => .Send(.Focus { vw, vh })
             .Blur => .Send(.Blur)
             _ => .Pass
         }
@@ -1091,10 +1091,15 @@ pub fn host_on(mut s: HostState, move msg: HostMsg, mut cmds: ui.Cmds<HostMsg>) 
         }
         .KeyDown { key, ctrl, shift, alt, time_ms, vw, vh } => {
             if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
-            let trigger = format_key_trigger(key, KeyMods { ctrl, shift, alt })
-            let _ = s.dispatch_keymap(trigger, time_ms)
+            if key_in_name(key) is .Some(name) {
+                let trigger = format_key_trigger(name, KeyMods { ctrl, shift, alt })
+                let _ = s.dispatch_keymap(trigger, time_ms)
+            }
         }
         .KeyUp { vw, vh, .. } => {
+            if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
+        }
+        .Focus { vw, vh } => {
             if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
         }
         .Blur => {
@@ -1232,23 +1237,23 @@ test "host_on routes keyboard chords, multi-step leaders with real timestamps, a
     assert state.camera.camera != Camera.new()
 
     let cmds = ui.Cmds<HostMsg>.new()
-    host_on(mut state, .KeyDown { key: "space", ctrl: false, shift: false, alt: false, time_ms: 100u64, vw: 960.0, vh: 640.0 }, mut cmds)
+    host_on(mut state, .KeyDown { key: .Space, ctrl: false, shift: false, alt: false, time_ms: 100u64, vw: 960.0, vh: 640.0 }, mut cmds)
     assert state.input_state.leader_prefix == "space"
     // Timeout expires when advancing time_ms past deadline (600ms).
-    host_on(mut state, .KeyDown { key: "c", ctrl: false, shift: false, alt: false, time_ms: 700u64, vw: 960.0, vh: 640.0 }, mut cmds)
+    host_on(mut state, .KeyDown { key: .Char { ch: 99u32 }, ctrl: false, shift: false, alt: false, time_ms: 700u64, vw: 960.0, vh: 640.0 }, mut cmds)
     assert state.input_state.leader_prefix == ""
     assert state.camera.camera != Camera.new()
 
     // Full 3-step leader sequence within timeout resets camera.
-    host_on(mut state, .KeyDown { key: "space", ctrl: false, shift: false, alt: false, time_ms: 800u64, vw: 960.0, vh: 640.0 }, mut cmds)
-    host_on(mut state, .KeyDown { key: "c", ctrl: false, shift: false, alt: false, time_ms: 900u64, vw: 960.0, vh: 640.0 }, mut cmds)
+    host_on(mut state, .KeyDown { key: .Space, ctrl: false, shift: false, alt: false, time_ms: 800u64, vw: 960.0, vh: 640.0 }, mut cmds)
+    host_on(mut state, .KeyDown { key: .Char { ch: 99u32 }, ctrl: false, shift: false, alt: false, time_ms: 900u64, vw: 960.0, vh: 640.0 }, mut cmds)
     assert state.input_state.leader_prefix == "space c"
-    host_on(mut state, .KeyDown { key: "r", ctrl: false, shift: false, alt: false, time_ms: 1000u64, vw: 960.0, vh: 640.0 }, mut cmds)
+    host_on(mut state, .KeyDown { key: .Char { ch: 114u32 }, ctrl: false, shift: false, alt: false, time_ms: 1000u64, vw: 960.0, vh: 640.0 }, mut cmds)
     assert state.input_state.leader_prefix == ""
     assert state.camera.camera == Camera.new()
 
     // Blur cancels active leader.
-    host_on(mut state, .KeyDown { key: "space", ctrl: false, shift: false, alt: false, time_ms: 1100u64, vw: 960.0, vh: 640.0 }, mut cmds)
+    host_on(mut state, .KeyDown { key: .Space, ctrl: false, shift: false, alt: false, time_ms: 1100u64, vw: 960.0, vh: 640.0 }, mut cmds)
     assert state.input_state.leader_prefix == "space"
     host_on(mut state, .Blur, mut cmds)
     assert state.input_state.leader_prefix == ""
