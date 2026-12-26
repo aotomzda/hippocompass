@@ -9,6 +9,8 @@ namespace hippocompass
 pub const DEFAULT_STROKE_WIDTH: f32 = 2.0
 pub const MIN_PEN_WIDTH: f32 = 0.5
 pub const MAX_PEN_WIDTH: f32 = 64.0
+pub const DEFAULT_ERASE_RADIUS: f32 = 10.0
+pub const MAX_INK_HISTORY: u64 = 128u64
 pub const DEFAULT_STROKE_OPACITY: f32 = 1.0
 pub const DEFAULT_STREAMLINE: f32 = 0.5
 pub const STREAMLINE_ALPHA: f32 = 0.45
@@ -496,58 +498,246 @@ pub fn stroke_padded_bounds(stroke: Stroke) -> Option<Rect> {
 }
 
 /// Session-only world-space drawing document held in host state.
+/// One reversible session-only ink history operation for undo/redo.
+@derive(Eq)
+pub enum InkHistoryOp {
+    CommitStroke { stroke: Stroke }
+    RemoveStroke { index: u64, stroke: Stroke }
+    TranslateStroke { id: u64, dx: f32, dy: f32 }
+    RestyleStroke { id: u64, before: StrokeStyle, after: StrokeStyle }
+    ClearStrokes { strokes: Vec<Stroke> }
+}
+
+priv fn clone_stroke(s: Stroke) -> Stroke {
+    let pts: Vec<Vec2> = []
+    for p in s.points { pts.push(p) }
+    let prs: Vec<f32> = []
+    for pr in s.pressures { prs.push(pr) }
+    Stroke {
+        id: s.id
+        points: move pts
+        pressures: move prs
+        simulate_pressure: s.simulate_pressure
+        style: s.style
+    }
+}
+
+priv fn clone_history_op(op: InkHistoryOp) -> InkHistoryOp {
+    match op {
+        .CommitStroke { stroke } => .CommitStroke { stroke: clone_stroke(stroke) }
+        .RemoveStroke { index, stroke } => .RemoveStroke { index, stroke: clone_stroke(stroke) }
+        .TranslateStroke { id, dx, dy } => .TranslateStroke { id, dx, dy }
+        .RestyleStroke { id, before, after } => .RestyleStroke { id, before, after }
+        .ClearStrokes { strokes } => {
+            let out: Vec<Stroke> = []
+            for s in strokes { out.push(clone_stroke(s)) }
+            .ClearStrokes { strokes: move out }
+        }
+    }
+}
+
 pub struct DrawingDocument {
     priv next_id: u64 = 1u64
     pub revision: u64 = 0u64
     pub completed_revision: u64 = 0u64
+    pub mutated_revision: u64 = 0u64
     pub default_width: f32 = DEFAULT_STROKE_WIDTH
     pub default_color: Option<ui.Color> = .None
+    pub selected_stroke: Option<u64> = .None
     pub strokes: Vec<Stroke> = []
     pub active: Option<Stroke> = .None
+    priv undo_stack: Vec<InkHistoryOp> = []
+    priv redo_stack: Vec<InkHistoryOp> = []
 }
 
 pub fn DrawingDocument.new() -> DrawingDocument { DrawingDocument {} }
 
 pub fn DrawingDocument.clone_document(src: DrawingDocument) -> DrawingDocument {
     let strokes: Vec<Stroke> = []
-    for s in src.strokes {
-        let pts: Vec<Vec2> = []
-        for p in s.points { pts.push(p) }
-        let prs: Vec<f32> = []
-        for pr in s.pressures { prs.push(pr) }
-        strokes.push(Stroke {
-            id: s.id
-            points: move pts
-            pressures: move prs
-            simulate_pressure: s.simulate_pressure
-            style: s.style
-        })
-    }
+    for s in src.strokes { strokes.push(clone_stroke(s)) }
     let active: Option<Stroke> = match src.active {
-        .Some(a) => {
-            let pts: Vec<Vec2> = []
-            for p in a.points { pts.push(p) }
-            let prs: Vec<f32> = []
-            for pr in a.pressures { prs.push(pr) }
-            .Some(Stroke {
-                id: a.id
-                points: move pts
-                pressures: move prs
-                simulate_pressure: a.simulate_pressure
-                style: a.style
-            })
-        }
+        .Some(a) => .Some(clone_stroke(a))
         .None => .None
     }
+    let undo_stack: Vec<InkHistoryOp> = []
+    for op in src.undo_stack { undo_stack.push(clone_history_op(op)) }
+    let redo_stack: Vec<InkHistoryOp> = []
+    for op in src.redo_stack { redo_stack.push(clone_history_op(op)) }
     DrawingDocument {
         next_id: src.next_id
         revision: src.revision
         completed_revision: src.completed_revision
+        mutated_revision: src.mutated_revision
         default_width: src.default_width
         default_color: src.default_color
+        selected_stroke: src.selected_stroke
         strokes: move strokes
         active: move active
+        undo_stack: move undo_stack
+        redo_stack: move redo_stack
     }
+}
+
+priv fn DrawingDocument.push_history(mut doc: DrawingDocument, move op: InkHistoryOp) {
+    doc.redo_stack.clear()
+    if doc.undo_stack.len() >= MAX_INK_HISTORY {
+        let trimmed: Vec<InkHistoryOp> = []
+        let skip = doc.undo_stack.len() - MAX_INK_HISTORY + 1u64
+        for i in skip..doc.undo_stack.len() {
+            trimmed.push(clone_history_op(doc.undo_stack[i]))
+        }
+        doc.undo_stack = move trimmed
+    }
+    doc.undo_stack.push(move op)
+}
+
+/// Select (or clear) a completed stroke by ID. Returns true if selection changed.
+pub fn DrawingDocument.select_stroke(mut doc: DrawingDocument, id: Option<u64>) -> bool {
+    let next: Option<u64> = match id {
+        .Some(target) => {
+            let exists = for s in doc.strokes {
+                if s.id == target { break true }
+            } else { false }
+            if exists { .Some(target) } else { .None }
+        }
+        .None => .None
+    }
+    if doc.selected_stroke == next { return false }
+    doc.selected_stroke = next
+    true
+}
+
+/// Padded world bounds of the currently selected stroke, if any.
+pub fn DrawingDocument.selected_stroke_bounds(doc: DrawingDocument) -> Option<Rect> {
+    let .Some(sid) = doc.selected_stroke else { return .None }
+    for s in doc.strokes {
+        if s.id == sid { return stroke_padded_bounds(s) }
+    }
+    .None
+}
+
+/// Translate a completed stroke's points by `(dx, dy)` in-place without pushing history (for live drag).
+pub fn DrawingDocument.translate_stroke_raw(mut doc: DrawingDocument, id: u64, dx: f32, dy: f32) -> bool {
+    if !is_finite_f32(dx) || !is_finite_f32(dy) { return false }
+    if dx == 0.0 && dy == 0.0 { return false }
+    let found = for i in 0u64..doc.strokes.len() {
+        if doc.strokes[i].id == id {
+            let n = doc.strokes[i].points.len()
+            for j in 0u64..n {
+                let p = doc.strokes[i].points[j]
+                let nx = p.x + dx
+                let ny = p.y + dy
+                if is_finite_f32(nx) && is_finite_f32(ny) {
+                    doc.strokes[i].points[j] = Vec2.new(nx, ny)
+                }
+            }
+            break true
+        }
+    } else { false }
+    if found {
+        doc.revision += 1u64
+        doc.completed_revision += 1u64
+        doc.mutated_revision += 1u64
+    }
+    found
+}
+
+/// Record a coalesced `TranslateStroke` entry in undo history after a live move gesture finishes.
+pub fn DrawingDocument.commit_translate_history(mut doc: DrawingDocument, id: u64, dx: f32, dy: f32) {
+    if !is_finite_f32(dx) || !is_finite_f32(dy) || (dx == 0.0 && dy == 0.0) { return }
+    doc.push_history(.TranslateStroke { id, dx, dy })
+}
+
+/// Translate a completed stroke by `(dx, dy)` and record one undo entry (`@app/ink.translateStroke`).
+pub fn DrawingDocument.translate_stroke(mut doc: DrawingDocument, id: u64, dx: f32, dy: f32) -> bool {
+    if !doc.translate_stroke_raw(id, dx, dy) { return false }
+    doc.push_history(.TranslateStroke { id, dx, dy })
+    true
+}
+
+priv fn DrawingDocument.apply_stroke_style_raw(mut doc: DrawingDocument, id: u64, style: StrokeStyle) -> bool {
+    for i in 0u64..doc.strokes.len() {
+        if doc.strokes[i].id == id {
+            doc.strokes[i].style = style
+            doc.revision += 1u64
+            doc.completed_revision += 1u64
+            doc.mutated_revision += 1u64
+            return true
+        }
+    }
+    false
+}
+
+/// Restyle a completed stroke's width and/or color and record one undo entry (`@app/ink.restyleStroke`).
+pub fn DrawingDocument.restyle_stroke(mut doc: DrawingDocument, id: u64, width: Option<f32>, color: Option<ui.Color>) -> bool {
+    let before_opt: Option<StrokeStyle> = .None
+    for s in doc.strokes {
+        if s.id == id {
+            before_opt = .Some(s.style)
+            break
+        }
+    }
+    let .Some(before) = before_opt else { return false }
+    let next_w = match width {
+        .Some(w) if is_finite_f32(w) && w > 0.0 => clamp_f32(w, MIN_PEN_WIDTH, MAX_PEN_WIDTH)
+        _ => before.width
+    }
+    let next_c = color ?? before.color
+    let after = StrokeStyle { color: next_c, width: next_w, ..before }
+    if after == before { return false }
+    if !doc.apply_stroke_style_raw(id, after) { return false }
+    doc.push_history(.RestyleStroke { id, before, after })
+    true
+}
+
+pub fn DrawingDocument.can_undo(doc: DrawingDocument) -> bool { !doc.undo_stack.is_empty() }
+pub fn DrawingDocument.can_redo(doc: DrawingDocument) -> bool { !doc.redo_stack.is_empty() }
+
+priv fn DrawingDocument.insert_stroke_at(mut doc: DrawingDocument, index: u64, move stroke: Stroke) {
+    let clamped = if index > doc.strokes.len() { doc.strokes.len() } else { index }
+    let next: Vec<Stroke> = []
+    let pending: Option<Stroke> = .Some(move stroke)
+    let i = 0u64
+    for s in move std.mem.take(mut doc.strokes) {
+        if i == clamped {
+            if std.mem.take(mut pending) is .Some(st) {
+                next.push(move st)
+            }
+        }
+        next.push(move s)
+        i += 1u64
+    }
+    if std.mem.take(mut pending) is .Some(st) {
+        next.push(move st)
+    }
+    doc.strokes = move next
+    doc.revision += 1u64
+    doc.completed_revision += 1u64
+    doc.mutated_revision += 1u64
+}
+
+priv fn DrawingDocument.remove_stroke_raw(mut doc: DrawingDocument, id: u64) -> Option<(u64, Stroke)> {
+    let removed: Option<(u64, Stroke)> = .None
+    let kept: Vec<Stroke> = []
+    let idx = 0u64
+    for s in move std.mem.take(mut doc.strokes) {
+        if removed is .None && s.id == id {
+            removed = .Some((idx, move s))
+        } else {
+            kept.push(move s)
+        }
+        idx += 1u64
+    }
+    doc.strokes = move kept
+    if removed is .Some(_) {
+        if doc.selected_stroke == .Some(id) {
+            doc.selected_stroke = .None
+        }
+        doc.revision += 1u64
+        doc.completed_revision += 1u64
+        doc.mutated_revision += 1u64
+    }
+    removed
 }
 
 /// Active pen style for new `ink.draw` strokes (falls back to theme default color).
@@ -583,44 +773,86 @@ pub fn DrawingDocument.style_json(doc: DrawingDocument, system_dark: bool) -> st
     "{\"width\":${st.width},\"color\":{\"r\":${st.color.r},\"g\":${st.color.g},\"b\":${st.color.b},\"a\":${st.color.a}},\"customColor\":$custom_s}"
 }
 
-/// Remove a completed stroke by ID (`@app/ink.removeStroke`), bumping revisions for cache invalidation.
+/// Remove a completed stroke by ID (`@app/ink.removeStroke`), recording one undo entry.
 pub fn DrawingDocument.remove_stroke(mut doc: DrawingDocument, id: u64) -> bool {
-    let found = false
-    let kept: Vec<Stroke> = []
-    for s in move std.mem.take(mut doc.strokes) {
-        if s.id == id {
-            found = true
-        } else {
-            kept.push(move s)
+    let .Some((idx, st)) = doc.remove_stroke_raw(id) else { return false }
+    doc.push_history(.RemoveStroke { index: idx, stroke: move st })
+    true
+}
+
+/// Undo the most recent ink operation (`@app/ink.undo` / `ink.undo`). Returns true if undone.
+pub fn DrawingDocument.undo(mut doc: DrawingDocument) -> bool {
+    let op = doc.undo_stack.pop() catch { NotFound {} => return false }
+    let redo_copy = clone_history_op(op)
+    match move op {
+        .CommitStroke { stroke } => {
+            let _ = doc.remove_stroke_raw(stroke.id)
+        }
+        .RemoveStroke { index, stroke } => {
+            doc.insert_stroke_at(index, move stroke)
+        }
+        .TranslateStroke { id, dx, dy } => {
+            let _ = doc.translate_stroke_raw(id, -dx, -dy)
+        }
+        .RestyleStroke { id, before, .. } => {
+            let _ = doc.apply_stroke_style_raw(id, before)
+        }
+        .ClearStrokes { strokes } => {
+            doc.strokes = move strokes
+            doc.revision += 1u64
+            doc.completed_revision += 1u64
+            doc.mutated_revision += 1u64
         }
     }
-    doc.strokes = move kept
-    if found {
-        doc.revision += 1u64
-        doc.completed_revision += 1u64
+    doc.redo_stack.push(move redo_copy)
+    true
+}
+
+/// Redo the most recently undone ink operation (`@app/ink.redo` / `ink.redo`). Returns true if redone.
+pub fn DrawingDocument.redo(mut doc: DrawingDocument) -> bool {
+    let op = doc.redo_stack.pop() catch { NotFound {} => return false }
+    let undo_copy = clone_history_op(op)
+    match move op {
+        .CommitStroke { stroke } => {
+            doc.strokes.push(move stroke)
+            doc.revision += 1u64
+            doc.completed_revision += 1u64
+            doc.mutated_revision += 1u64
+        }
+        .RemoveStroke { stroke, .. } => {
+            let _ = doc.remove_stroke_raw(stroke.id)
+        }
+        .TranslateStroke { id, dx, dy } => {
+            let _ = doc.translate_stroke_raw(id, dx, dy)
+        }
+        .RestyleStroke { id, after, .. } => {
+            let _ = doc.apply_stroke_style_raw(id, after)
+        }
+        .ClearStrokes { .. } => {
+            doc.strokes.clear()
+            doc.selected_stroke = .None
+            doc.revision += 1u64
+            doc.completed_revision += 1u64
+            doc.mutated_revision += 1u64
+        }
     }
-    found
+    doc.undo_stack.push(move undo_copy)
+    true
 }
 
-/// Pop and remove the most recently committed stroke (`@app/ink.undo`).
-pub fn DrawingDocument.undo(mut doc: DrawingDocument) -> Option<u64> {
-    if doc.strokes.is_empty() { return .None }
-    let popped = doc.strokes.pop() catch { NotFound {} => return .None }
-    doc.revision += 1u64
-    doc.completed_revision += 1u64
-    .Some(popped.id)
-}
-
-/// Clear all completed and active strokes (`@app/ink.clear`), returning the count cleared.
+/// Clear all completed and active strokes (`@app/ink.clear`), recording undo history when non-empty.
 pub fn DrawingDocument.clear(mut doc: DrawingDocument) -> u64 {
     let n = doc.strokes.len()
     let had_active = doc.active is .Some(_)
     if n == 0u64 && !had_active { return 0u64 }
-    doc.strokes.clear()
+    let prev = std.mem.take(mut doc.strokes)
     doc.active = .None
+    doc.selected_stroke = .None
     doc.revision += 1u64
     if n > 0u64 {
         doc.completed_revision += 1u64
+        doc.mutated_revision += 1u64
+        doc.push_history(.ClearStrokes { strokes: move prev })
     }
     n
 }
@@ -742,9 +974,11 @@ pub fn DrawingDocument.extend(mut doc: DrawingDocument, world_point: Vec2) -> bo
 pub fn DrawingDocument.finish(mut doc: DrawingDocument) -> Option<u64> {
     let .Some(stroke) = std.mem.take(mut doc.active) else { return .None }
     let id = stroke.id
+    let snap = clone_stroke(stroke)
     doc.strokes.push(move stroke)
     doc.revision += 1u64
     doc.completed_revision += 1u64
+    doc.push_history(.CommitStroke { stroke: move snap })
     .Some(id)
 }
 
@@ -889,6 +1123,7 @@ pub fn ActiveStrokeFilter.centerline_with_stats(mut f: ActiveStrokeFilter, strok
 /// Completed strokes are append-only after commit, so active strokes never re-smooth completed ones.
 pub struct InkWorldCache {
     pub synced_completed_revision: u64 = 0u64
+    pub synced_mutated_revision: u64 = 0u64
     pub entries: Vec<CachedStrokeWorld> = []
     pub smoothed_count: u64 = 0u64
     priv last_visible: Option<Rect> = .None
@@ -898,24 +1133,27 @@ pub struct InkWorldCache {
 pub fn InkWorldCache.new() -> InkWorldCache { InkWorldCache {} }
 
 /// Synchronize metadata entries with `doc.strokes` and lazily smooth only strokes intersecting `visible`.
-/// Early-returns in O(1) when `completed_revision` is unchanged and either all strokes are already
-/// smoothed or `visible` matches the last sync rect.
+/// Early-returns in O(1) when `completed_revision` and `mutated_revision` are unchanged and either
+/// all strokes are already smoothed or `visible` matches the last sync rect.
 pub fn InkWorldCache.sync_visible(mut cache: InkWorldCache, doc: DrawingDocument, visible: Rect) {
     if !doc.has_ink() {
         if !cache.entries.is_empty() {
             cache.entries.clear()
         }
         cache.synced_completed_revision = doc.completed_revision
+        cache.synced_mutated_revision = doc.mutated_revision
         cache.last_visible = .Some(visible)
         cache.uncomputed_count = 0u64
         return
     }
     if cache.synced_completed_revision == doc.completed_revision
+        && cache.synced_mutated_revision == doc.mutated_revision
         && (cache.uncomputed_count == 0u64 || cache.last_visible == .Some(visible))
     {
         return
     }
-    let prefix_ok = cache.entries.len() <= doc.strokes.len()
+    let prefix_ok = cache.synced_mutated_revision == doc.mutated_revision
+        && cache.entries.len() <= doc.strokes.len()
         && cache.synced_completed_revision <= doc.completed_revision
     if prefix_ok {
         for i in 0..cache.entries.len() {
@@ -942,6 +1180,7 @@ pub fn InkWorldCache.sync_visible(mut cache: InkWorldCache, doc: DrawingDocument
         cache.uncomputed_count += 1u64
     }
     cache.synced_completed_revision = doc.completed_revision
+    cache.synced_mutated_revision = doc.mutated_revision
 
     for i in 0..cache.entries.len() {
         if cache.entries[i].computed { continue }
@@ -1139,16 +1378,45 @@ test "drawing document pen style, hit_test, remove_stroke, undo, clear, and list
     assert doc.list_json().contains("\"id\":$id1")
 
     let rev_before = doc.completed_revision
-    assert doc.undo() == .Some(id2)
+    assert doc.undo()
     assert doc.completed_revision > rev_before
     assert doc.strokes.len() == 1u64
+    assert doc.can_redo()
+    assert doc.redo()
+    assert doc.strokes.len() == 2u64
 
+    // Select, translate, restyle, and undo/redo in-place edits + cache invalidation.
+    assert doc.select_stroke(.Some(id1))
+    assert doc.selected_stroke_bounds() is .Some(_)
+    assert doc.translate_stroke(id1, 15.0, -5.0)
+    assert doc.strokes[0].points[0] == Vec2.new(15.0, -5.0)
+    let blue = ui.Color.srgb(59u8, 130u8, 246u8, 1.0)
+    assert doc.restyle_stroke(id1, .Some(10.0), .Some(blue))
+    assert doc.strokes[0].style.width == 10.0 && doc.strokes[0].style.color == blue
+
+    // InkWorldCache invalidates on mutated_revision.
+    let wc = InkWorldCache.new()
+    wc.sync_visible(doc, Rect.new(-200.0, -200.0, 400.0, 400.0))
+    assert wc.entries.len() == 2u64 && wc.entries[0].style.width == 10.0
+    assert doc.undo()
+    assert doc.strokes[0].style.width == 6.0
+    wc.sync_visible(doc, Rect.new(-200.0, -200.0, 400.0, 400.0))
+    assert wc.entries[0].style.width == 6.0
+
+    // Undo translate restores original position.
+    assert doc.undo()
+    assert doc.strokes[0].points[0] == Vec2.new(0.0, 0.0)
+
+    // Remove and undo restores stroke at original index.
     assert doc.remove_stroke(id1)
-    assert doc.strokes.is_empty()
+    assert doc.selected_stroke is .None
+    assert doc.strokes.len() == 1u64
+    assert doc.undo()
+    assert doc.strokes.len() == 2u64 && doc.strokes[0].id == id1
 
-    assert doc.begin(Vec2.new(1.0, 1.0), st)
-    assert doc.extend(Vec2.new(10.0, 10.0))
-    let _ = doc.finish()
-    assert doc.clear() == 1u64
+    // Clear and undo restores all strokes.
+    assert doc.clear() == 2u64
     assert doc.is_empty()
+    assert doc.undo()
+    assert doc.strokes.len() == 2u64
 }

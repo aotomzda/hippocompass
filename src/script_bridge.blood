@@ -1341,11 +1341,57 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         return .Value { value: ps.str(if removed { "true" } else { "false" }) }
     }
     if op == "ink.undo" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let ok = b.drawing.undo()
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "ink.redo" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let ok = b.drawing.redo()
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "ink.canUndo" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        return .Value { value: ps.str(if b.drawing.can_undo() { "true" } else { "false" }) }
+    }
+    if op == "ink.canRedo" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        return .Value { value: ps.str(if b.drawing.can_redo() { "true" } else { "false" }) }
+    }
+    if op == "ink.selected" {
         if !is_content_vm { return .Value { value: ps.str("null") } }
-        match b.drawing.undo() {
+        match b.drawing.selected_stroke {
             .Some(sid) => return .Value { value: ps.str("$sid") }
             .None => return .Value { value: ps.str("null") }
         }
+    }
+    if op == "ink.select" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let id_opt: Option<u64> = match payload.get_view("id") {
+            .Some(iv) if !iv.is_null() => iv.as_u64()
+            _ => .None
+        }
+        let changed = b.drawing.select_stroke(id_opt)
+        return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+    }
+    if op == "ink.translateStroke" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let .Some(sid) = json_u64(payload, "id") else { return .Value { value: ps.str("false") } }
+        let .Some(dx) = json_num(payload, "dx") else { return .Value { value: ps.str("false") } }
+        let .Some(dy) = json_num(payload, "dy") else { return .Value { value: ps.str("false") } }
+        let ok = b.drawing.translate_stroke(sid, dx, dy)
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "ink.restyleStroke" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let .Some(sid) = json_u64(payload, "id") else { return .Value { value: ps.str("false") } }
+        let w_opt = json_num(payload, "width")
+        let c_opt: Option<ui.Color> = match json_str(payload, "color") {
+            .Some(cs) => parse_hex_color(cs)
+            .None => .None
+        }
+        let ok = b.drawing.restyle_stroke(sid, w_opt, c_opt)
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
     }
     if op == "ink.clear" {
         if !is_content_vm { return .Value { value: ps.str("0") } }
@@ -1760,6 +1806,13 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     hitTest(worldX, worldY, radius) { return __hc("ink.hitTest", { worldX, worldY, radius }); },
     removeStroke(id) { return __hc("ink.removeStroke", { id }); },
     undo() { return __hc("ink.undo"); },
+    redo() { return __hc("ink.redo"); },
+    canUndo() { return __hc("ink.canUndo"); },
+    canRedo() { return __hc("ink.canRedo"); },
+    selected() { return __hc("ink.selected"); },
+    select(id) { return __hc("ink.select", { id: id === undefined ? null : id }); },
+    translateStroke(id, dx, dy) { return __hc("ink.translateStroke", { id, dx, dy }); },
+    restyleStroke(id, opts) { return __hc("ink.restyleStroke", Object.assign({ id }, opts || {})); },
     clear() { return __hc("ink.clear"); },
   };
   const __selectionMod = {

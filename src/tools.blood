@@ -486,6 +486,14 @@ pub const CMD_CAMERA_PAN: str = "camera.pan"
 pub const CMD_CAMERA_ZOOM: str = "camera.zoom"
 pub const CMD_CAMERA_RESET: str = "camera.reset"
 pub const CMD_INK_DRAW: str = "ink.draw"
+pub const CMD_INK_SELECT: str = "ink.select"
+pub const CMD_INK_MOVE: str = "ink.move"
+pub const CMD_INK_ERASE: str = "ink.erase"
+pub const CMD_INK_DELETE: str = "ink.delete"
+pub const CMD_INK_RESTYLE: str = "ink.restyle"
+pub const CMD_INK_UNDO: str = "ink.undo"
+pub const CMD_INK_REDO: str = "ink.redo"
+pub const CMD_INK_CLEAR: str = "ink.clear"
 pub const CMD_SELECTION_SELECT: str = "selection.select"
 pub const CMD_MENU_OPEN: str = "menu.open"
 
@@ -528,6 +536,14 @@ pub fn CommandRegistry.new() -> CommandRegistry {
     let _ = reg.register(CMD_CAMERA_ZOOM, .Gesture, 0u64, .None)
     let _ = reg.register(CMD_CAMERA_RESET, .Instant, 0u64, .None)
     let _ = reg.register(CMD_INK_DRAW, .Gesture, 0u64, .None)
+    let _ = reg.register(CMD_INK_SELECT, .Instant, 0u64, .None)
+    let _ = reg.register(CMD_INK_MOVE, .Gesture, 0u64, .None)
+    let _ = reg.register(CMD_INK_ERASE, .Gesture, 0u64, .None)
+    let _ = reg.register(CMD_INK_DELETE, .Instant, 0u64, .None)
+    let _ = reg.register(CMD_INK_RESTYLE, .Instant, 0u64, .None)
+    let _ = reg.register(CMD_INK_UNDO, .Instant, 0u64, .None)
+    let _ = reg.register(CMD_INK_REDO, .Instant, 0u64, .None)
+    let _ = reg.register(CMD_INK_CLEAR, .Instant, 0u64, .None)
     let _ = reg.register(CMD_SELECTION_SELECT, .Instant, 0u64, .None)
     let _ = reg.register(CMD_MENU_OPEN, .Instant, 0u64, .None)
     reg

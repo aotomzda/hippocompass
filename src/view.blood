@@ -173,6 +173,7 @@ pub fn InkTile.append_prim(mut t: InkTile, prim: CanvasPrim, min_x: f32, min_y: 
 /// One lazily built zoom-LOD completed-ink layer partitioned into sorted world-space tiles.
 pub struct InkLodLayer {
     pub completed_rev: Option<u64> = .None
+    pub mutated_rev: u64 = 0u64
     pub stroke_ids: Vec<u64> = []
     pub tiles: Vec<InkTile> = []
     pub raw_points: u64 = 0u64
@@ -184,6 +185,7 @@ pub fn InkLodLayer.new() -> InkLodLayer { InkLodLayer {} }
 
 pub fn InkLodLayer.clear(mut layer: InkLodLayer) {
     layer.completed_rev = .None
+    layer.mutated_rev = 0u64
     layer.stroke_ids.clear()
     layer.tiles.clear()
     layer.raw_points = 0u64
@@ -270,10 +272,10 @@ priv fn sync_lod_layer(
     collect_diag: bool,
 ) -> (bool, u64, Vec<DrawStrokeGeom>) {
     let committed_geom: Vec<DrawStrokeGeom> = []
-    if layer.completed_rev == .Some(doc.completed_revision) {
+    if layer.completed_rev == .Some(doc.completed_revision) && layer.mutated_rev == doc.mutated_revision {
         return (true, 0u64, committed_geom)
     }
-    let prefix_ok = layer.stroke_ids.len() <= doc.strokes.len()
+    let prefix_ok = layer.mutated_rev == doc.mutated_revision && layer.stroke_ids.len() <= doc.strokes.len()
     if prefix_ok {
         for i in 0..layer.stroke_ids.len() {
             if layer.stroke_ids[i] != doc.strokes[i].id {
@@ -332,6 +334,7 @@ priv fn sync_lod_layer(
         }
     }
     layer.completed_rev = .Some(doc.completed_revision)
+    layer.mutated_rev = doc.mutated_revision
     (false, appends, committed_geom)
 }
 
@@ -956,7 +959,11 @@ priv fn draw_ink_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransfor
 }
 
 priv fn draw_selection_outline(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransform, size: ui.Size) {
-    let .Some(world_b) = selection_outline_bounds(s.root_scene, s.tools.session.selected_node) else {
+    let world_opt: Option<Rect> = match selection_outline_bounds(s.root_scene, s.tools.session.selected_node) {
+        .Some(b) => .Some(b)
+        .None => s.drawing.selected_stroke_bounds()
+    }
+    let .Some(world_b) = world_opt else {
         return
     }
     let tl = vt.world_to_viewport(Vec2.new(world_b.x, world_b.y))

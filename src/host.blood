@@ -17,6 +17,10 @@ pub struct PointerGesture {
     pub drew_distinct_sample: bool = false
     pub draw_active: bool = false
     pub pan_active: bool = false
+    pub erase_active: bool = false
+    pub move_stroke_id: Option<u64> = .None
+    pub move_total_dx: f32 = 0.0
+    pub move_total_dy: f32 = 0.0
     pub hold_token: u64 = 0u64
 }
 
@@ -384,6 +388,8 @@ pub fn HostState.handle_pointer_down_at(mut state: HostState, button: BindingBut
     let world_point = vt.viewport_to_world(screen_point)
     let draw_active = false
     let pan_active = false
+    let erase_active = false
+    let move_stroke_id: Option<u64> = .None
     state.sync_input_contexts()
 
     let drag_trigger = button_trigger(button, "drag")
@@ -392,7 +398,7 @@ pub fn HostState.handle_pointer_down_at(mut state: HostState, button: BindingBut
         _ => .None
     }
 
-    // Bound mouse drag drawing takes precedence over native pan.
+    // Bound mouse drag drawing takes precedence over native pan, move, and erase.
     if drag_cmd == .Some(CMD_INK_DRAW) {
         let style = state.drawing.effective_style(state.system_dark)
         if state.drawing.begin(world_point, style) {
@@ -405,6 +411,27 @@ pub fn HostState.handle_pointer_down_at(mut state: HostState, button: BindingBut
                 }
             }
             state.sync_if_unmonitored()
+        }
+    } else if drag_cmd == .Some(CMD_INK_MOVE) {
+        let hit_r = DEFAULT_ERASE_RADIUS / vt.zoom
+        let target: Option<u64> = match state.drawing.hit_test(world_point.x, world_point.y, hit_r) {
+            .Some(sid) => .Some(sid)
+            .None => state.drawing.selected_stroke
+        }
+        if target is .Some(sid) {
+            let _ = state.drawing.select_stroke(.Some(sid))
+            let _ = state.tools.select_node(state.root_scene, .None)
+            move_stroke_id = .Some(sid)
+            state.input_state.begin_gesture(drag_trigger, CMD_INK_MOVE, now_ns / 1_000_000u64)
+        }
+    } else if drag_cmd == .Some(CMD_INK_ERASE) {
+        erase_active = true
+        state.input_state.begin_gesture(drag_trigger, CMD_INK_ERASE, now_ns / 1_000_000u64)
+        let erase_r = DEFAULT_ERASE_RADIUS / vt.zoom
+        if state.drawing.hit_test(world_point.x, world_point.y, erase_r) is .Some(sid) {
+            if state.drawing.remove_stroke(sid) {
+                state.sync_caches()
+            }
         }
     } else if drag_cmd == .Some(CMD_CAMERA_PAN) && state.tools.is_active(MIDDLE_PAN_TOOL) {
         let start_center = state.camera.begin_drag()
@@ -434,6 +461,8 @@ pub fn HostState.handle_pointer_down_at(mut state: HostState, button: BindingBut
         drew_distinct_sample: false
         draw_active
         pan_active
+        erase_active
+        move_stroke_id
         hold_token
     })
     arm_hold
@@ -454,6 +483,9 @@ pub fn HostState.handle_pointer_move_at(mut state: HostState, screen_point: Vec2
     let drew_distinct = g.drew_distinct_sample
     let changed = false
 
+    let move_total_dx = g.move_total_dx
+    let move_total_dy = g.move_total_dy
+
     if g.draw_active {
         if state.draw_diag.enabled { state.draw_diag.note_pointer_event() }
         let world_point = state.view_transform().viewport_to_world(screen_point)
@@ -468,6 +500,28 @@ pub fn HostState.handle_pointer_move_at(mut state: HostState, screen_point: Vec2
         } else if state.draw_diag.enabled {
             state.draw_diag.note_ignored()
         }
+    } else if g.move_stroke_id is .Some(sid) {
+        let vt = state.view_transform()
+        let prev_w = vt.viewport_to_world(g.last_screen)
+        let cur_w = vt.viewport_to_world(screen_point)
+        let wdx = cur_w.x - prev_w.x
+        let wdy = cur_w.y - prev_w.y
+        if state.drawing.translate_stroke_raw(sid, wdx, wdy) {
+            move_total_dx += wdx
+            move_total_dy += wdy
+            changed = true
+            state.sync_caches()
+        }
+    } else if g.erase_active {
+        let vt = state.view_transform()
+        let world_point = vt.viewport_to_world(screen_point)
+        let erase_r = DEFAULT_ERASE_RADIUS / vt.zoom
+        if state.drawing.hit_test(world_point.x, world_point.y, erase_r) is .Some(sid) {
+            if state.drawing.remove_stroke(sid) {
+                changed = true
+                state.sync_caches()
+            }
+        }
     } else if g.pan_active {
         if state.camera.drag_to(state.viewport, dx, dy) {
             changed = true
@@ -479,6 +533,8 @@ pub fn HostState.handle_pointer_move_at(mut state: HostState, screen_point: Vec2
         last_screen: screen_point
         moved_past_slop
         drew_distinct_sample: drew_distinct
+        move_total_dx
+        move_total_dy
         ..g
     })
     changed
@@ -552,6 +608,15 @@ pub fn HostState.handle_pointer_up_at(mut state: HostState, button: BindingButto
             }
         }
         state.sync_if_unmonitored()
+    } else if g.move_stroke_id is .Some(sid) {
+        if cancelled {
+            if state.drawing.translate_stroke_raw(sid, -g.move_total_dx, -g.move_total_dy) {
+                changed = true
+                state.sync_caches()
+            }
+        } else {
+            state.drawing.commit_translate_history(sid, g.move_total_dx, g.move_total_dy)
+        }
     } else if g.pan_active {
         if state.tools.clear_capture() is .Some(cap) {
             if state.camera.end_drag(state.viewport, cap.start_center, dx, dy, cancelled) {
@@ -730,12 +795,14 @@ test "host state click selection, draw precedence, middle pan, and hold menu" {
     assert state.logs.len() == 1u64 && state.logs[0u64] == MENU_ITEM1_ACTION
 }
 
-/// Sync built-in dynamic contexts (`overlay`, `selection`) from live host state into `input_state`.
+/// Sync built-in dynamic contexts (`overlay`, `selection`, `inkSelection`) from live host state into `input_state`.
 priv fn HostState.sync_input_contexts(mut state: HostState) {
     let has_overlay = if state.tools.menu is .Some(_) || state.overlays.has_active() { "true" } else { "false" }
     let has_selection = if state.tools.session.selected_node is .Some(_) { "true" } else { "false" }
+    let has_ink_sel = if state.drawing.selected_stroke is .Some(_) { "true" } else { "false" }
     state.set_runtime_context("overlay", has_overlay)
     state.set_runtime_context("selection", has_selection)
+    state.set_runtime_context("inkSelection", has_ink_sel)
 }
 
 /// Sync read-only `active_leader` snapshot and bump `leader_revision` on change (`input.leader`).
@@ -898,6 +965,55 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
             if state.drawing.cancel() {
                 state.sync_caches()
             }
+        }
+        return true
+    } else if id == CMD_INK_SELECT {
+        let vt = state.view_transform()
+        let wp = if ctx.world_x != 0.0 || ctx.world_y != 0.0 {
+            Vec2.new(ctx.world_x, ctx.world_y)
+        } else {
+            vt.viewport_to_world(Vec2.new(ctx.x, ctx.y))
+        }
+        let hit = state.drawing.hit_test(wp.x, wp.y, DEFAULT_ERASE_RADIUS / vt.zoom)
+        let _ = state.drawing.select_stroke(hit)
+        if hit is .Some(_) {
+            let _ = state.tools.select_node(state.root_scene, .None)
+        }
+        return true
+    } else if id == CMD_INK_DELETE {
+        if state.drawing.selected_stroke is .Some(sid) {
+            if state.drawing.remove_stroke(sid) {
+                state.sync_caches()
+            }
+        }
+        return true
+    } else if id == CMD_INK_RESTYLE {
+        if state.drawing.selected_stroke is .Some(sid) {
+            if (try std.json.Value.parse(ctx.args)) is .Ok(av) {
+                let w_opt = json_num(av, "width")
+                let c_opt: Option<ui.Color> = match json_str(av, "color") {
+                    .Some(cs) => parse_hex_color(cs)
+                    .None => .None
+                }
+                if state.drawing.restyle_stroke(sid, w_opt, c_opt) {
+                    state.sync_caches()
+                }
+            }
+        }
+        return true
+    } else if id == CMD_INK_UNDO {
+        if state.drawing.undo() {
+            state.sync_caches()
+        }
+        return true
+    } else if id == CMD_INK_REDO {
+        if state.drawing.redo() {
+            state.sync_caches()
+        }
+        return true
+    } else if id == CMD_INK_CLEAR {
+        if state.drawing.clear() > 0u64 {
+            state.sync_caches()
         }
         return true
     }

@@ -140,7 +140,7 @@ pub struct ScriptContextOwner {
 
 /// Returns true for host-managed built-in context keys that scripts may not overwrite.
 pub fn is_reserved_context_key(key: str) -> bool {
-    key == "canvas" || key == "overlay" || key == "selection" || key == "text" || key == "global"
+    key == "canvas" || key == "overlay" || key == "selection" || key == "inkSelection" || key == "text" || key == "global"
 }
 
 /// Unified input state machine (Phase 1 sub-task 3): leader prefix, capture, contexts.
@@ -404,7 +404,7 @@ priv fn eval_clause(sm: InputStateMachine, clause: str) -> bool {
     if c == "canvas" {
         return !is_context_true(sm, "overlay") && !is_context_true(sm, "text")
     }
-    if c == "overlay" || c == "selection" || c == "text" {
+    if c == "overlay" || c == "selection" || c == "inkSelection" || c == "text" {
         return is_context_true(sm, c)
     }
     if c.contains("==") {
