@@ -732,13 +732,16 @@ pub fn parse_seed_strokes(raw: Option<str>) -> Option<(u64, SeedLayout)> {
     .Some((clamped, layout))
 }
 
-/// Append `count` deterministic 64-point sinusoidal strokes for perf probing / GUI stress testing.
+/// Append `count` deterministic 64-point sinusoidal strokes centered at `origin` for perf probing / GUI stress testing.
 pub fn seed_probe_strokes(
     mut doc: DrawingDocument,
     count: u64,
     layout: SeedLayout,
     style: StrokeStyle,
+    origin: Vec2,
 ) {
+    let ox = if origin.is_finite() { origin.x } else { 0.0 }
+    let oy = if origin.is_finite() { origin.y } else { 0.0 }
     let tile_xs: [f32; 4] = [0.0f32, 1024.0, -1024.0, 2048.0]
     let tile_ys: [f32; 4] = [0.0f32, -1024.0, 1024.0, -2048.0]
     let s: u64 = 0u64
@@ -747,14 +750,14 @@ pub fn seed_probe_strokes(
             .Dense => {
                 let col = (s % 40u64).to_f32()
                 let row = ((s / 40u64) % 25u64).to_f32()
-                (col * 27.0 - 540.0, row * 25.0 - 300.0)
+                (ox + col * 27.0 - 540.0, oy + row * 25.0 - 300.0)
             }
             .Tiled => {
                 let tx = tile_xs[s % 4u64]
                 let ty = tile_ys[(s / 4u64) % 4u64]
                 let lx = 40.0 + ((s / 16u64) % 16u64).to_f32() * 55.0
                 let ly = 40.0 + ((s / 256u64) % 12u64).to_f32() * 70.0
-                (tx + lx, ty + ly)
+                (ox + tx + lx, oy + ty + ly)
             }
         }
         let _ = doc.begin(Vec2.new(bx, by), style)
@@ -782,12 +785,18 @@ test "parse_seed_strokes and seed_probe_strokes" {
 
     let style = StrokeStyle.theme_default(true)
     let doc_d = DrawingDocument.new()
-    seed_probe_strokes(mut doc_d, 8u64, .Dense, style)
+    seed_probe_strokes(mut doc_d, 8u64, .Dense, style, Vec2.zero())
     assert doc_d.strokes.len() == 8u64
     assert doc_d.strokes[0u64].points.len() == 64u64
 
     let doc_t = DrawingDocument.new()
-    seed_probe_strokes(mut doc_t, 16u64, .Tiled, style)
+    seed_probe_strokes(mut doc_t, 16u64, .Tiled, style, Vec2.zero())
     assert doc_t.strokes.len() == 16u64
     assert doc_t.strokes[0u64].points.len() == 64u64
+
+    let offset = Vec2.new(2000.0, -1500.0)
+    let doc_off = DrawingDocument.new()
+    seed_probe_strokes(mut doc_off, 8u64, .Dense, style, offset)
+    assert doc_off.strokes[0u64].points[0u64].x == doc_d.strokes[0u64].points[0u64].x + offset.x
+    assert doc_off.strokes[0u64].points[0u64].y == doc_d.strokes[0u64].points[0u64].y + offset.y
 }

@@ -189,6 +189,42 @@ test "world-space ink layer GPU stroke coordinates match canonical transform acr
         }
     }
     assert found_back
+
+    // Under default MotionPref.Full, shift/zoom containers snap immediately with no animation lag.
+    let sc_full = ui.Scene.open<HostMsg>(256, 960.0, 640.0)
+    let sh_full = ui.Window.headless(.Dark)
+    state.camera.camera = Camera { center: Vec2.new(0.0, 0.0), zoom: 1.0 }
+    state.sync_caches()
+    sc_full.input_with(mut state, .Tick { now_ns: 1_000_000u64 }, host_draw, host_on_scene)
+    let _ = sc_full.step_with(state, mut sh_full, ui.OutlineText {}, host_draw)
+
+    state.camera.camera = Camera { center: Vec2.new(150.0, 100.0), zoom: 2.5 }
+    state.sync_caches()
+    let vt_snap = state.view_transform()
+    let s0 = vt_snap.world_to_viewport(Vec2.new(10.0, 20.0))
+    let s1 = vt_snap.world_to_viewport(Vec2.new(110.0, 80.0))
+    let snap_hw = style.width * 2.5 * 0.5
+    sc_full.input_with(mut state, .Tick { now_ns: 17_000_000u64 }, host_draw, host_on_scene)
+    sc_full.pending = .Rebuild(.Msg)
+    let _ = sc_full.step_with(state, mut sh_full, ui.OutlineText {}, host_draw)
+    let found_snap = false
+    for st in sh_full.core.fb.strokes {
+        let c = std.simd.f32x4.to_array(st.ctrl)
+        let e = std.simd.f32x4.to_array(st.end_w)
+        if approx_eq_f32(c[0u64], s0.x, 0.05)
+            && approx_eq_f32(c[1u64], s0.y, 0.05)
+            && approx_eq_f32(e[0u64], s1.x, 0.05)
+            && approx_eq_f32(e[1u64], s1.y, 0.05)
+            && approx_eq_f32(e[2u64], snap_hw, 0.05)
+        {
+            found_snap = true
+            break
+        }
+    }
+    std.test.assert_msg(
+        found_snap,
+        "MotionPref.Full expected snapped stroke (${s0.x},${s0.y})->(${s1.x},${s1.y}) hw=$snap_hw",
+    )
 }
 
 test "proof stopwatch tick re-renders only dirty stopwatch Elements and idle poll is a no-op" {
@@ -368,6 +404,19 @@ test "world-space ink tiles isolate commit invalidation, cull off-screen tiles, 
     assert saw_border
     assert !saw_far
 
+    // Render centered at (512, 120) @ 1.0: visible x = [32, 992] shows BOTH tile (0, 0) and tile (1, 0);
+    // verify zero duplicate ui.Id entries across simultaneously visible tile canvases.
+    state.camera.camera = Camera { center: Vec2.new(512.0, 120.0), zoom: 1.0 }
+    state.sync_caches()
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let ids = sc.slab.v.decl.id
+    for a in 0u64..ids.len() {
+        for b in (a + 1u64)..ids.len() {
+            assert ids[a] != ids[b]
+        }
+    }
+
     // Zooming 1.0 -> 0.5 -> 0.2 builds Medium and Coarse lazily with fewer prims; returning to 1.0 hits Fine.
     let fine_prims = lod_prim_count(state.ink_prim_cache.fine)
     let misses_at_fine = state.ink_prim_cache.completed_misses
@@ -390,6 +439,40 @@ test "world-space ink tiles isolate commit invalidation, cull off-screen tiles, 
     assert state.ink_prim_cache.active_lod == .Fine
     assert state.ink_prim_cache.completed_misses == misses_before_return
     assert misses_at_fine < misses_before_return
+}
+
+test "HIPPOCOMPASS_SEED_STROKES overrides persisted camera to (0, 0) @ 1.0 without touching state file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("state")?
+        let saved = "{\"schema_version\":1,\"center\":[5000,-4000],\"zoom\":0.25}\n"
+        std.sys.write_text("state/workspace-view.json", saved)?
+
+        let seeded_paths = Paths {
+            config: "config.json"
+            state: "state/workspace-view.json"
+            tool: .None
+            hooks: .None
+            seed_strokes: .Some("10:dense")
+        }
+        let seeded_state = HostState.load(move seeded_paths, Viewport.new(960.0, 640.0))
+        assert seeded_state.camera.camera.center == Vec2.zero()
+        assert seeded_state.camera.camera.zoom == 1.0
+        let _ = seeded_state.camera.pan_by_screen_delta(seeded_state.viewport, 120.0, -80.0)
+        seeded_state.flush_camera(true)
+        let after_seeded = std.sys.Fs.read_text("state/workspace-view.json")?
+        assert after_seeded == saved
+
+        let normal_paths = Paths {
+            config: "config.json"
+            state: "state/workspace-view.json"
+            tool: .None
+            hooks: .None
+            seed_strokes: .None
+        }
+        let normal_state = HostState.load(move normal_paths, Viewport.new(960.0, 640.0))
+        assert normal_state.camera.camera.center == Vec2.new(5000.0, -4000.0)
+        assert normal_state.camera.camera.zoom == 0.25
+    }
 }
 
 priv fn probe_now_ns() -> u64 needs { std.sys.Clock } {
@@ -640,7 +723,7 @@ test "perf probe: proof cards with scaling ink" {
         }
 
         let tstate = HostState.new_in_memory(Viewport.new(1280.0, 800.0))
-        seed_probe_strokes(mut tstate.drawing, 2001u64, .Tiled, style)
+        seed_probe_strokes(mut tstate.drawing, 2001u64, .Tiled, style, Vec2.zero())
         tstate.camera.camera = Camera { center: Vec2.new(512.0, 512.0), zoom: 1.0 }
         tstate.sync_caches()
         sc.pending = .Rebuild(.Msg)

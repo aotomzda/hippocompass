@@ -742,8 +742,8 @@ priv fn emit_world_ink_layer(
     let pos_y = if ty >= 0.0 { ty } else { 0.0 }
     let neg_y = if ty < 0.0 { 0.0 - ty } else { 0.0 }
     let pad = ui.Insets { left: pos_x, top: pos_y, right: 0.0, bottom: 0.0, specified: true }
-    let shift_st = v.style(ui.Style { scale: 2.0, anchor_x: 1.0, anchor_y: 1.0 })
-    let zoom_st = v.style(ui.Style { scale: vt.zoom * 0.5, anchor_x: 0.0, anchor_y: 0.0 })
+    let shift_st = v.style(ui.Style { scale: 2.0, anchor_x: 1.0, anchor_y: 1.0, transition: .Snap })
+    let zoom_st = v.style(ui.Style { scale: vt.zoom * 0.5, anchor_x: 0.0, anchor_y: 0.0, transition: .Snap })
     let unit = ui.Size { w: 1.0, h: 1.0 }
     v.stack(layer_key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
         v.stack("shift", ui.Box { w: .Fixed(neg_x), h: .Fixed(neg_y), style: shift_st }) { mut v =>
@@ -780,8 +780,8 @@ priv fn emit_world_ink_tiles(
     let pos_y = if ty >= 0.0 { ty } else { 0.0 }
     let neg_y = if ty < 0.0 { 0.0 - ty } else { 0.0 }
     let pad = ui.Insets { left: pos_x, top: pos_y, right: 0.0, bottom: 0.0, specified: true }
-    let shift_st = v.style(ui.Style { scale: 2.0, anchor_x: 1.0, anchor_y: 1.0 })
-    let zoom_st = v.style(ui.Style { scale: vt.zoom * 0.5, anchor_x: 0.0, anchor_y: 0.0 })
+    let shift_st = v.style(ui.Style { scale: 2.0, anchor_x: 1.0, anchor_y: 1.0, transition: .Snap })
+    let zoom_st = v.style(ui.Style { scale: vt.zoom * 0.5, anchor_x: 0.0, anchor_y: 0.0, transition: .Snap })
     let unit = ui.Size { w: 1.0, h: 1.0 }
     let lod_tag = lod.tag()
     v.stack(layer_key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
@@ -793,7 +793,7 @@ priv fn emit_world_ink_tiles(
                     }
                     let tkey = "t_${lod_tag}_${tile.tx}_${tile.ty}"
                     if v.begin_memo(tkey, tile.rev) is .Some(m) {
-                        emit_chunked_canvas(mut v, "c", unit, tile.prims)
+                        emit_chunked_canvas(mut v, tkey, unit, tile.prims)
                         v.end_memo(move m)
                     }
                 }

@@ -79,8 +79,12 @@ pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs 
     let config = ConfigStore.load(paths.config, mut logs)
     let bindings = InputBindingsState.new()
     let _ = bindings.apply_config(config.value, mut logs)
-    let store = ViewStore.new(paths.state)
-    let camera = CameraController.from_store(.Some(move store), mut logs)
+    let camera = if parse_seed_strokes(paths.seed_strokes) is .Some(_) {
+        CameraController.new(Camera.new(), .None)
+    } else {
+        let store = ViewStore.new(paths.state)
+        CameraController.from_store(.Some(move store), mut logs)
+    }
     let tool_opt = paths.tool.clone()
     let hooks_opt = paths.hooks.clone()
     state.paths = move paths
