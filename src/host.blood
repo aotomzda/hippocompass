@@ -685,3 +685,35 @@ test "host poll_watch_at applies keymap config" {
         assert state.keymap.current.entries[0].command == "ink.draw"
     }
 }
+
+/// Execute a built-in command ID (Phase 1). Returns true if handled.
+pub fn HostState.execute_command(mut state: HostState, id: str, ctx: CommandCtx) -> bool {
+    if id == CMD_CAMERA_PAN {
+        return true
+    } else if id == CMD_CAMERA_ZOOM {
+        return true
+    } else if id == CMD_CAMERA_RESET {
+        state.camera.camera = Camera.new()
+        state.sync_caches()
+        return true
+    } else if id == CMD_SELECTION_SELECT {
+        return true
+    } else if id == CMD_MENU_OPEN {
+        return true
+    } else if id == CMD_INK_DRAW {
+        return true
+    }
+    false
+}
+
+pub fn HostState.set_runtime_context(mut state: HostState, key: str, value: str) {
+    state.input_state.set_context(key, value)
+}
+
+pub fn HostState.runtime_context(state: HostState, key: str) -> Option<str> {
+    state.input_state.context_value(key)
+}
+
+pub fn HostState.leader_prefix(state: HostState) -> str {
+    state.input_state.leader_prefix.clone()
+}
