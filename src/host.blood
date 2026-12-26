@@ -652,7 +652,11 @@ test "host state click selection, draw precedence, middle pan, and hold menu" {
 /// Returns the resolved command ID, if any; does not execute commands yet.
 pub fn HostState.dispatch_keymap(mut state: HostState, trigger: str, now_ms: u64) -> Option<str> {
     state.input_state.leader_timeout_ms = state.keymap.current.leader_timeout_ms
-    InputStateMachine.dispatch(mut state.input_state, state.keymap.current, trigger, now_ms)
+    let resolved = InputStateMachine.dispatch(mut state.input_state, state.keymap.current, trigger, now_ms)
+    if resolved is .Some(id) {
+        let _ = state.execute_command(id.clone(), CommandCtx {})
+    }
+    resolved
 }
 
 test "host default keymap dispatches primary click to selection.select" {
@@ -728,4 +732,17 @@ test "host command execution context and leader helpers" {
 
     let _ = state.dispatch_keymap("space", 0u64)
     assert state.leader_prefix() == "space"
+}
+
+test "host built-in command execution and dispatch" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    assert state.execute_command("camera.pan", CommandCtx {}) == true
+    assert state.execute_command("camera.zoom", CommandCtx {}) == true
+    assert state.execute_command("camera.reset", CommandCtx {}) == true
+    assert state.execute_command("ink.draw", CommandCtx {}) == true
+    assert state.execute_command("selection.select", CommandCtx {}) == true
+    assert state.execute_command("menu.open", CommandCtx {}) == true
+
+    let d = state.dispatch_keymap("primary.click", 0u64)
+    assert d is .Some(c) && c == "selection.select"
 }
