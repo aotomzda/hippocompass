@@ -41,17 +41,17 @@ Keep the Blood host as a thin, fast native microkernel owning heavy state, hot p
 
 - Every action—built-in host actions (`camera.pan`, `camera.zoom`, `camera.reset`, `ink.draw`, `selection.select`, `menu.open`, etc.) and script-registered actions—shares one string command ID namespace.
 - Commands declare one of two shapes:
-  - **Instant command:** runs once with optional plain-JSON args (e.g. `{ command: "menu.open", args: { slot: "menu.hold" } }`).
-  - **Continuous gesture command:** `begin` / `update` / `end` / `cancel` lifecycle. Built-in hot paths (`ink.draw`, `camera.pan`, `camera.zoom`) stay 100% compiled Blood with **zero PsychoScript calls per mousemove/frame**.
+  - **Instant command (`run(ctx)`):** runs once with optional plain-JSON args and event context (e.g. `{ command: "menu.open", args: { slot: "menu.hold" } }`). All script-registered `@app/commands.register` commands use this single instant handler shape, keeping the scripting API simple and zero-overhead on mousemove.
+  - **Continuous gesture command (native Blood only):** `begin` / `update` / `end` / `cancel` lifecycle for built-in hot paths (`ink.draw`, `camera.pan`, `camera.zoom`), staying 100% compiled Blood with **zero PsychoScript calls per mousemove/frame**. Open overlay drag/flick interactions (such as the ring-menu hold → drag → release flick) are handled directly by the open overlay's pointer events in Primitive 4.
 - Script-registered commands are generation-tagged and automatically cleaned up on extension reload or failure rollback.
 - Scripts can invoke commands by ID (`commands.run(id, args)`) and list registered metadata (`commands.list()`).
 
 ### 2. Declarative Input State Machine & Keymap (`config.json`)
 
 - One native Blood state machine replaces ad-hoc precedence checks across `bindings.blood`, `tools.blood`, and `host.blood`.
-- Handles mouse clicks, drags, holds (configurable delay/slop), wheel events, keyboard keys, modifier/key chords (e.g. `space+primary.drag`, `ctrl+z`, `shift+wheel`), and multi-step leader sequences (e.g. `space c r`, `space m h`) with configurable `leaderTimeoutMs`.
+- Handles mouse clicks, drags, holds (configurable delay/slop), first-class `wheel` / modifier+`wheel` (e.g. `alt+wheel`, `shift+wheel`) / `pinch` triggers carrying `{ x, y, worldX, worldY, dx, dy, precise, phase }` in `ctx` (fully replacing the separate `--hooks` wheel pipeline in `src/input_hooks.blood`), keyboard keys, modifier/key chords (e.g. `space+primary.drag`, `ctrl+z`), and multi-step leader sequences (e.g. `space c r`, `space m h`) with configurable `leaderTimeoutMs`.
 - Handles `Esc`, window blur, and timeout cancellation cleanly, plus gesture-scoped capture so releasing or canceling a chord/drag never strands host state.
-- Supports `when` context guards (`canvas`, `overlay`, `selection`, `text`, `global`) so canvas bindings never steal typing or overlay navigation.
+- Supports `when` context guards combining built-in contexts (`canvas`, `overlay`, `selection`, `text`, `global`) with script-settable dynamic contexts via `@app/input.setContext(key, value)` (e.g. `mode = "draw" | "select" | "eraser"` matched by `"canvas && mode == 'eraser'"`, generation-cleaned on extension reload/unload) so canvas bindings never steal typing or overlay navigation and extensions can build custom Vim-like modes with zero host edits.
 - Exposes read-only active leader-prefix state and matching completions (`input.leader` change event) so PsychoScript extensions can render `which-key` hints or ring-menu previews without polling.
 - Preserves today's exact empty-workspace defaults when unconfigured (primary click selects, primary drag draws, primary hold opens menu, middle drag pans, wheel zooms/pans) with `Space` as the default leader/chord key (tap enters leader sequence; hold acts as chord modifier such as `space+primary.drag`). Replaces `input.bindings` directly and retains bounded diagnostics for invalid config snapshots (last accepted keymap remains live).
 
@@ -69,6 +69,8 @@ Example `config.json` snippet:
       { "trigger": "primary.hold", "when": "canvas", "command": "menu.open", "args": { "slot": "menu.hold" } },
       { "trigger": "space c r", "when": "canvas", "command": "camera.reset" },
       { "trigger": "space m h", "when": "canvas", "command": "menu.open", "args": { "slot": "menu.hold" } },
+      { "trigger": "alt+wheel", "when": "canvas", "command": "ink.resizeBrush" },
+      { "trigger": "primary.click", "when": "canvas && mode == 'eraser'", "command": "ink.eraseAt" },
       { "trigger": "escape", "when": "overlay", "command": "overlay.close" }
     ]
   }
@@ -141,3 +143,6 @@ Once the corresponding phases land:
 2. **Leader key default:** default `Space` (tap enters leader sequence; hold acts as chord modifier such as `space+primary.drag`).
 3. **Multi-extension discovery:** load from an extensions directory (`--extensions DIR` / `HIPPOCOMPASS_EXTENSIONS` plus optional `config.json` enable/disable list), migrating `scripts/proof` into this layout in Phase 2.
 4. **Ring menu interaction style (Phase 3):** support both click-to-pick slices and hold → drag toward slice → release (marking-menu flick).
+5. **Script command handler shape:** instant handler `run(ctx)` only for `@app/commands.register` (native Blood owns continuous canvas gestures; overlays own open-overlay drag/flick tracking).
+6. **Wheel/pinch extensibility:** fully replace `--hooks` (`src/input_hooks.blood`) with first-class `wheel` / modifier+`wheel` / `pinch` keymap triggers carrying `{ x, y, worldX, worldY, dx, dy, precise, phase }` in `ctx`.
+7. **Script-owned modes / contexts:** expose `@app/input.setContext(key, value)` for custom `when` predicates in `config.json`.
