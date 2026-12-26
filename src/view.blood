@@ -29,6 +29,7 @@ pub enum HostMsg {
     MenuItem { index: u8 }
     MenuPadding
     ElementAction { node_id: u64, action_id: u64 }
+    OverlayAction { owner_id: u64, action_id: u64 }
     FrameTick
     PollTick
 }
@@ -641,17 +642,108 @@ priv fn draw_grid_node(
     draw_grid_geom(mut v, key, grid_geometry(vt), minor, major, vt, size)
 }
 
-priv fn draw_surface_node(
+priv fn draw_script_canvas(
     mut v: ui.View<HostMsg>,
-    node_id: u64,
+    key: str,
+    surf: UiSurfaceNode,
+    lt: LayerTransform,
+) {
+    if surf.prims.is_empty() || surf.w <= 0.0 || surf.h <= 0.0 { return }
+    let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { lt.offset }
+    let w = surf.w * lt.scale
+    let h = surf.h * lt.scale
+    let sc = lt.scale
+    let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
+    let total = surf.prims.len()
+    let chunk = ui.canvas.CTX_TRIS
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+        let batch_idx: u64 = 0u64
+        let offset: u64 = 0u64
+        while offset < total {
+            let end = offset + chunk
+            if end > total { end = total }
+            let start = offset
+            let stop = end
+            let ckey = if batch_idx == 0u64 { "c" } else { "c.$batch_idx" }
+            v.canvas_static(ckey, ui.Size { w, h }) { mut c =>
+                for i in start..stop {
+                    match surf.prims[i] {
+                        .Line { x1, y1, x2, y2, width, color } => {
+                            c.line(
+                                ui.canvas.Pt.new(x1 * sc, y1 * sc),
+                                ui.canvas.Pt.new(x2 * sc, y2 * sc),
+                                ui.canvas.StrokeStyle { width: width * sc, ink: color, caps: ui.CAP_ROUND },
+                            )
+                        }
+                        .Quad { x0, y0, cx, cy, x1, y1, width, color } => {
+                            c.quad_bezier(
+                                ui.canvas.Pt.new(x0 * sc, y0 * sc),
+                                ui.canvas.Pt.new(cx * sc, cy * sc),
+                                ui.canvas.Pt.new(x1 * sc, y1 * sc),
+                                ui.canvas.StrokeStyle { width: width * sc, ink: color, caps: ui.CAP_ROUND },
+                            )
+                        }
+                        .Cubic { x0, y0, c1x, c1y, c2x, c2y, x1, y1, width, color } => {
+                            c.cubic_bezier(
+                                ui.canvas.Pt.new(x0 * sc, y0 * sc),
+                                ui.canvas.Pt.new(c1x * sc, c1y * sc),
+                                ui.canvas.Pt.new(c2x * sc, c2y * sc),
+                                ui.canvas.Pt.new(x1 * sc, y1 * sc),
+                                ui.canvas.StrokeStyle { width: width * sc, ink: color, caps: ui.CAP_ROUND },
+                            )
+                        }
+                        .Arc { cx, cy, radius, a0, a1, width, color } => {
+                            c.arc(
+                                ui.canvas.Pt.new(cx * sc, cy * sc),
+                                radius * sc,
+                                a0,
+                                a1,
+                                ui.canvas.StrokeStyle { width: width * sc, ink: color, caps: ui.CAP_ROUND },
+                            )
+                        }
+                        .Ring { cx, cy, radius, a0, a1, level, width, color } => {
+                            c.ring(
+                                ui.canvas.Pt.new(cx * sc, cy * sc),
+                                radius * sc,
+                                a0,
+                                a1,
+                                level,
+                                ui.canvas.StrokeStyle { width: width * sc, ink: color, caps: ui.CAP_ROUND },
+                            )
+                        }
+                        .Tri { x0, y0, x1, y1, x2, y2, color } => {
+                            c.tri_solid(
+                                ui.canvas.Pt.new(x0 * sc, y0 * sc),
+                                ui.canvas.Pt.new(x1 * sc, y1 * sc),
+                                ui.canvas.Pt.new(x2 * sc, y2 * sc),
+                                color,
+                                0u32,
+                            )
+                        }
+                    }
+                }
+            }
+            offset = end
+            batch_idx += 1u64
+        }
+    }
+}
+
+priv fn draw_surface_node_impl(
+    mut v: ui.View<HostMsg>,
+    owner_or_node_id: u64,
+    is_overlay: bool,
     surf: UiSurfaceNode,
     lt: LayerTransform,
     idx: u64,
 ) {
     let key = if !surf.key.is_empty() { surf.key.clone() } else { "s$idx" }
     match surf.kind {
+        .Canvas => {
+            draw_script_canvas(mut v, key, surf, lt)
+        }
         .Text => {
-            let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { Vec2.zero() }
+            let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { lt.offset }
             let col = surf.text_color ?? ui.Color.srgb(240u8, 244u8, 248u8, 1.0)
             let st = v.style(ui.Style { color: .Some(col) })
             let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
@@ -662,7 +754,7 @@ priv fn draw_surface_node(
         .Box => {
             let has_visual = surf.fill is .Some(_) || surf.border is .Some(_) || surf.role_button
             if has_visual && surf.w > 0.0 && surf.h > 0.0 {
-                let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { Vec2.zero() }
+                let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { lt.offset }
                 let w = surf.w * lt.scale
                 let h = surf.h * lt.scale
                 let st = v.style(ui.Style {
@@ -682,13 +774,18 @@ priv fn draw_surface_node(
                 v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
                     if surf.role_button {
                         if surf.action_id is .Some(aid) {
+                            let msg: HostMsg = if is_overlay {
+                                .OverlayAction { owner_id: owner_or_node_id, action_id: aid }
+                            } else {
+                                .ElementAction { node_id: owner_or_node_id, action_id: aid }
+                            }
                             v.button_box(
                                 "btn",
                                 text_lbl ?? surf.label,
                                 .Fixed(w),
                                 .Fixed(h),
                                 st,
-                                .ElementAction { node_id, action_id: aid },
+                                msg,
                             )
                         } else {
                             v.rect("box", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
@@ -700,7 +797,41 @@ priv fn draw_surface_node(
             } else {
                 v.stack(key, ui.Box.fill()) { mut v =>
                     for i in 0..surf.children.len() {
-                        draw_surface_node(mut v, node_id, surf.children[i], lt, i)
+                        draw_surface_node_impl(mut v, owner_or_node_id, is_overlay, surf.children[i], lt, i)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_surface_node(
+    mut v: ui.View<HostMsg>,
+    node_id: u64,
+    surf: UiSurfaceNode,
+    lt: LayerTransform,
+    idx: u64,
+) {
+    draw_surface_node_impl(mut v, node_id, false, surf, lt, idx)
+}
+
+priv fn draw_overlays(mut v: ui.View<HostMsg>, s: HostState) {
+    if !s.overlays.has_active() { return }
+    let sorted = s.overlays.sorted_entries()
+    v.stack(OVERLAYS_KEY, ui.Box.fill()) { mut v =>
+        for ov in sorted {
+            if ov.surface is .Some(surf) {
+                let ov_lt = LayerTransform { offset: Vec2.new(ov.anchor_x, ov.anchor_y), scale: 1.0 }
+                v.stack(ov.id, ui.Box.fill()) { mut v =>
+                    draw_surface_node_impl(mut v, ov.owner_content.raw, true, surf, ov_lt, 0u64)
+                }
+                if ov.blocks_input {
+                    v.on_input { move ev =>
+                        match ev.kind {
+                            .Down { .. } => .Take
+                            .Up { .. } => .Take
+                            _ => .Pass
+                        }
                     }
                 }
             }
@@ -977,6 +1108,7 @@ pub fn host_draw(s: HostState, mut v: ui.View<HostMsg>) {
         }
         draw_ink_overlay(mut v, s, vt, size)
         draw_selection_outline(mut v, s, vt, size)
+        draw_overlays(mut v, s)
         draw_host_menu(mut v, s, vt)
     }
     v.on_input { move ev =>
@@ -1113,6 +1245,9 @@ pub fn host_on(mut s: HostState, move msg: HostMsg, mut cmds: ui.Cmds<HostMsg>) 
         }
         .MenuPadding => {}
         .ElementAction { .. } => {}
+        .OverlayAction { owner_id, action_id } => {
+            let _ = invoke_overlay_action(mut s, NodeId.new(owner_id), action_id)
+        }
         .FrameTick => {}
         .PollTick => {}
     }

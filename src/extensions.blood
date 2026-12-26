@@ -209,6 +209,7 @@ priv fn boot_or_reload_extension(
     final_b.tools.remove_owned_except(content_id, .Some(cand_gen))
     let _ = final_b.commands.remove_owned_except(content_id, .Some(cand_gen))
     let _ = final_b.slots.remove_owned_except(content_id, .Some(cand_gen))
+    let _ = final_b.overlays.remove_owned_except(content_id, .Some(cand_gen))
     let _ = final_b.input_state.remove_owned_except(content_id, .Some(cand_gen))
     let _ = final_b.scene.update_content_status(content_id, true, .None)
 
@@ -218,6 +219,7 @@ priv fn boot_or_reload_extension(
     state.tools = move final_b.tools
     state.commands = move final_b.commands
     state.slots = move final_b.slots
+    state.overlays = move final_b.overlays
     state.input_state = move final_b.input_state
     for line in final_b.logs {
         if state.logs.len() < MAX_BRIDGE_LOGS {
@@ -252,6 +254,7 @@ priv fn cleanup_removed_extension(mut state: HostState, move ext: ExtensionUnit)
     state.tools.remove_owned_except(ext.content_id, .None)
     let _ = state.commands.remove_owned_except(ext.content_id, .None)
     let _ = state.slots.remove_owned_except(ext.content_id, .None)
+    let _ = state.overlays.remove_owned_except(ext.content_id, .None)
     let _ = state.input_state.remove_owned_except(ext.content_id, .None)
     if state.root_scene.contains(ext.content_id) {
         match (try state.root_scene.detach_node(ext.content_id)) {
@@ -415,6 +418,12 @@ pub fn dispatch_script_command(
         let _ = state.execute_command_at_depth(pair.0, CommandCtx { id: pair.0.clone(), args: pair.1.clone() }, depth + 1u64)
     }
     ok
+}
+
+/// Invoke an interactive `onPress` action inside a screen-space overlay owned by `owner`.
+pub fn invoke_overlay_action(mut state: HostState, owner: NodeId, action_id: u64) -> bool {
+    let args = "[0,$action_id]"
+    dispatch_script_command(mut state, owner, "__hippo_invoke_action", args, 0u64)
 }
 
 /// Deliver `input.leader` change snapshots to registered generation-tagged listeners at host boundaries.

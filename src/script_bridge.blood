@@ -212,6 +212,7 @@ pub struct ScriptBridge {
     pub tools: ToolLayer
     pub commands: CommandRegistry = CommandRegistry.new()
     pub slots: SlotRegistry = SlotRegistry.new()
+    pub overlays: OverlayRegistry = OverlayRegistry.new()
     pub input_state: InputStateMachine = InputStateMachine.new()
     pub active_leader: LeaderState = LeaderState {}
     pub pending_command_runs: Vec<(str, str)> = []
@@ -244,6 +245,7 @@ pub fn bridge_from_state(state: HostState, scope: ScriptScope, sources: Map<str,
         tools: state.tools.clone_tools()
         commands: state.commands.clone_registry()
         slots: state.slots.clone_registry()
+        overlays: state.overlays.clone_registry()
         input_state: state.input_state.clone_machine()
         active_leader: state.active_leader.clone()
         signals: move sigs
@@ -260,6 +262,7 @@ pub fn bridge_take_from_state(mut state: HostState, scope: ScriptScope) -> Scrip
     let tools = std.mem.replace(mut state.tools, ToolLayer.new())
     let commands = std.mem.replace(mut state.commands, CommandRegistry.new())
     let slots = std.mem.replace(mut state.slots, SlotRegistry.new())
+    let overlays = std.mem.replace(mut state.overlays, OverlayRegistry.new())
     let input_state = std.mem.replace(mut state.input_state, InputStateMachine.new())
     let active_leader = state.active_leader.clone()
     let camera = std.mem.replace(mut state.camera, CameraController.new(Camera.new(), .None))
@@ -281,6 +284,7 @@ pub fn bridge_take_from_state(mut state: HostState, scope: ScriptScope) -> Scrip
         tools: move tools
         commands: move commands
         slots: move slots
+        overlays: move overlays
         input_state: move input_state
         active_leader: move active_leader
         signals: move signals
@@ -295,6 +299,7 @@ pub fn bridge_return_to_state(mut state: HostState, move b: ScriptBridge) {
     state.tools = move b.tools
     state.commands = move b.commands
     state.slots = move b.slots
+    state.overlays = move b.overlays
     state.input_state = move b.input_state
     if std.mem.replace(mut state.content, .None) is .Some(c) {
         c.signals = move b.signals
@@ -1264,6 +1269,56 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         return .Value { value: ps.str(if ok { "true" } else { "false" }) }
     }
 
+    // --- @app/overlays (screen-space overlay layer; Content / Extension VM only) ---
+    if op == "overlays.open" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let .Some(id) = json_str(payload, "id") else { return .Value { value: ps.str("false") } }
+        let anchor_x = json_num(payload, "anchorX") ?? 0.0
+        let anchor_y = json_num(payload, "anchorY") ?? 0.0
+        let modal = json_bool(payload, "modal") ?? false
+        let blocks_input = json_bool(payload, "blocksInput") ?? true
+        let z_order: i64 = match payload.get_view("zOrder") {
+            .Some(v) => match v.as_f64() { .Some(n) => n.to_i64(), .None => 0i64 }
+            .None => 0i64
+        }
+        let surface: Option<UiSurfaceNode> = match payload.get_view("surface") {
+            .Some(sv) if !sv.is_null() => parse_ui_surface_json(sv.encode())
+            _ => .None
+        }
+        let ok = b.overlays.open(OverlayEntry {
+            id
+            owner_content: content_id
+            generation
+            anchor_x
+            anchor_y
+            modal
+            blocks_input
+            z_order
+            surface: move surface
+        })
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "overlays.update" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let .Some(id) = json_str(payload, "id") else { return .Value { value: ps.str("false") } }
+        let surface: Option<UiSurfaceNode> = match payload.get_view("surface") {
+            .Some(sv) if !sv.is_null() => parse_ui_surface_json(sv.encode())
+            _ => .None
+        }
+        let ok = b.overlays.update_surface(id, content_id, surface)
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "overlays.close" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let .Some(id) = json_str(payload, "id") else { return .Value { value: ps.str("false") } }
+        let ok = b.overlays.close_owned(id, content_id)
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "overlays.list" {
+        if !is_content_vm { return .Value { value: ps.str("[]") } }
+        return .Value { value: ps.str(b.overlays.list_json()) }
+    }
+
     // --- Host-managed @app/signals (queued FIFO; never re-enters VM inside call) ---
     if op == "signals.declareSignal" {
         let .Some(id_raw) = json_u64(payload, "nodeId") else { return .Value { value: ps.str("false") } }
@@ -1576,6 +1631,32 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     leader() { return __hc("input.leader"); },
     onLeaderChange(handler) { return __hc("input.onLeaderChange", { handler }); },
   };
+  const __overlaysMod = {
+    open(id, opts) {
+      const o = opts && typeof opts === "object" ? opts : {};
+      let surf = null;
+      if (o.surface) {
+        const bucket = __actionsByNode[0] || (__actionsByNode[0] = {});
+        surf = __serializeUi(o.surface, bucket);
+      }
+      return __hc("overlays.open", {
+        id,
+        anchorX: o.anchorX,
+        anchorY: o.anchorY,
+        modal: o.modal,
+        blocksInput: o.blocksInput,
+        zOrder: o.zOrder,
+        surface: surf,
+      });
+    },
+    update(id, surfaceNode) {
+      const bucket = __actionsByNode[0] || (__actionsByNode[0] = {});
+      const surf = surfaceNode ? __serializeUi(surfaceNode, bucket) : null;
+      return __hc("overlays.update", { id, surface: surf });
+    },
+    close(id) { return __hc("overlays.close", { id }); },
+    list() { return __hc("overlays.list"); },
+  };
   const __signalsMod = {
     declareSignal(nodeId, name) { return __hc("signals.declareSignal", { nodeId, name }); },
     connect(srcNodeId, signalName, dstNodeId, handlerExport) {
@@ -1591,6 +1672,13 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
   const __uiMod = {
     box(props, children) { return { __kind: "box", props: props || {}, children: Array.isArray(children) ? children : [] }; },
     text(value, props) { return { __kind: "text", text: String(value), props: props || {} }; },
+    canvas(props, prims) { return { __kind: "canvas", props: props || {}, prims: Array.isArray(prims) ? prims : [] }; },
+    line(x1, y1, x2, y2, opts) { return Object.assign({ op: "line", x1, y1, x2, y2 }, opts || {}); },
+    quad(x0, y0, cx, cy, x1, y1, opts) { return Object.assign({ op: "quad", x0, y0, cx, cy, x1, y1 }, opts || {}); },
+    cubic(x0, y0, c1x, c1y, c2x, c2y, x1, y1, opts) { return Object.assign({ op: "cubic", x0, y0, c1x, c1y, c2x, c2y, x1, y1 }, opts || {}); },
+    arc(cx, cy, radius, a0, a1, opts) { return Object.assign({ op: "arc", cx, cy, radius, a0, a1 }, opts || {}); },
+    ring(cx, cy, radius, a0, a1, level, opts) { return Object.assign({ op: "ring", cx, cy, radius, a0, a1, level }, opts || {}); },
+    tri(x0, y0, x1, y1, x2, y2, opts) { return Object.assign({ op: "tri", x0, y0, x1, y1, x2, y2 }, opts || {}); },
     hex(s) { return String(s); },
   };
   const __actionsByNode = {};
@@ -1598,8 +1686,9 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
   function __serializeUi(node, bucket) {
     if (!node || typeof node !== "object") return null;
     const p = node.props || {};
-    const out = { kind: node.__kind === "text" ? "text" : "box" };
+    const out = { kind: node.__kind === "text" ? "text" : (node.__kind === "canvas" ? "canvas" : "box") };
     if (node.__kind === "text") out.text = String(node.text === undefined ? "" : node.text);
+    if (node.__kind === "canvas" && Array.isArray(node.prims)) out.prims = node.prims;
     if (typeof p.key === "string") out.key = p.key;
     if (p.pin && typeof p.pin === "object") {
       if (typeof p.pin.left === "number" && isFinite(p.pin.left)) out.pinLeft = p.pin.left;
@@ -1643,10 +1732,11 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
       if (__ALLOW_TOOLS__ && spec === "@app/commands") return __commandsMod;
       if (__ALLOW_TOOLS__ && spec === "@app/slots") return __slotsMod;
       if (__ALLOW_TOOLS__ && spec === "@app/input") return __inputMod;
-      if (!__ALLOW_TOOLS__ && (spec === "@app/tools" || spec === "@app/commands" || spec === "@app/slots" || spec === "@app/input")) {
+      if (__ALLOW_TOOLS__ && spec === "@app/overlays") return __overlaysMod;
+      if (!__ALLOW_TOOLS__ && (spec === "@app/tools" || spec === "@app/commands" || spec === "@app/slots" || spec === "@app/input" || spec === "@app/overlays")) {
         throw new Error("module '" + spec + "' is not available in node VM scope");
       }
-    } else if (spec === "@app/nodes" || spec === "@app/tools" || spec === "@app/commands" || spec === "@app/slots" || spec === "@app/input" || spec === "@app/signals" || spec === "@rune/ui" || spec === "@hippo/ui") {
+    } else if (spec === "@app/nodes" || spec === "@app/tools" || spec === "@app/commands" || spec === "@app/slots" || spec === "@app/input" || spec === "@app/overlays" || spec === "@app/signals" || spec === "@rune/ui" || spec === "@hippo/ui") {
       throw new Error("module '" + spec + "' is not available in hook scope");
     }
     if (Object.prototype.hasOwnProperty.call(__modCache, spec)) return __modCache[spec];

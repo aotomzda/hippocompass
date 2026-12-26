@@ -34,6 +34,7 @@ pub struct HostState {
     pub input_state: InputStateMachine = InputStateMachine.new()
     pub commands: CommandRegistry = CommandRegistry.new()
     pub slots: SlotRegistry = SlotRegistry.new()
+    pub overlays: OverlayRegistry = OverlayRegistry.new()
     pub active_leader: LeaderState = LeaderState {}
     pub leader_revision: u64 = 0u64
     pub drawing: DrawingDocument
@@ -757,7 +758,7 @@ test "host state click selection, draw precedence, middle pan, and hold menu" {
 
 /// Sync built-in dynamic contexts (`overlay`, `selection`) from live host state into `input_state`.
 priv fn HostState.sync_input_contexts(mut state: HostState) {
-    let has_overlay = if state.tools.menu is .Some(_) { "true" } else { "false" }
+    let has_overlay = if state.tools.menu is .Some(_) || state.overlays.has_active() { "true" } else { "false" }
     let has_selection = if state.tools.session.selected_node is .Some(_) { "true" } else { "false" }
     state.set_runtime_context("overlay", has_overlay)
     state.set_runtime_context("selection", has_selection)
@@ -785,6 +786,10 @@ pub fn HostState.handle_blur(mut state: HostState) {
 pub fn HostState.dispatch_keymap_ctx(mut state: HostState, trigger: str, ctx: CommandCtx, now_ms: u64) -> Option<str> {
     if trigger == "escape" {
         state.input_state.clear_capture()
+        if state.input_state.leader_prefix.is_empty() && state.overlays.close_modal_on_escape() {
+            state.sync_input_contexts()
+            return .None
+        }
     }
     state.sync_input_contexts()
     state.input_state.leader_timeout_ms = state.keymap.current.leader_timeout_ms

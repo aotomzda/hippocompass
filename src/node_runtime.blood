@@ -6,15 +6,28 @@ namespace hippocompass
 
 pub const MAX_SURFACE_DEPTH: u32 = 32u32
 pub const MAX_SURFACE_CHILDREN: u64 = 128u64
+pub const MAX_SCRIPT_CANVAS_PRIMS: u64 = 512u64
 
 /// Kind of a parsed `@rune/ui` surface descriptor node.
 @derive(Copy, Eq, Show)
 pub enum UiSurfaceKind {
     Box
     Text
+    Canvas
 }
 
-/// Plain Blood descriptor tree produced by a scripted `Element` or content `render*` export.
+/// One finite-sanitized 2D canvas primitive produced by `@rune/ui` `ui.canvas(props, prims)`.
+@derive(Copy, Eq)
+pub enum UiCanvasPrim {
+    Line { x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: ui.Color }
+    Quad { x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32, width: f32, color: ui.Color }
+    Cubic { x0: f32, y0: f32, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x1: f32, y1: f32, width: f32, color: ui.Color }
+    Arc { cx: f32, cy: f32, radius: f32, a0: f32, a1: f32, width: f32, color: ui.Color }
+    Ring { cx: f32, cy: f32, radius: f32, a0: f32, a1: f32, level: f32, width: f32, color: ui.Color }
+    Tri { x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, color: ui.Color }
+}
+
+/// Plain Blood descriptor tree produced by a scripted `Element`, content `render*`, or `@app/overlays`.
 @derive(Eq)
 pub struct UiSurfaceNode {
     pub kind: UiSurfaceKind = .Box
@@ -34,6 +47,7 @@ pub struct UiSurfaceNode {
     pub action_id: Option<u64> = .None
     pub text_size: f32 = 14.0
     pub text_color: Option<ui.Color> = .None
+    pub prims: Vec<UiCanvasPrim> = []
     pub children: Vec<UiSurfaceNode> = []
 }
 
@@ -44,14 +58,99 @@ priv fn parse_surface_color(v: std.json.Value, key: str) -> Option<ui.Color> {
     }
 }
 
+priv fn parse_canvas_prim(v: std.json.Value) -> Option<UiCanvasPrim> {
+    if !v.is_object() { return .None }
+    let .Some(op) = json_str(v, "op") else { return .None }
+    let col = parse_surface_color(v, "color") ?? ui.Color.srgb(220u8, 226u8, 236u8, 1.0)
+    let raw_w = json_num(v, "width") ?? 1.5
+    let width = if is_finite_f32(raw_w) && raw_w > 0.0 { raw_w } else { 1.5 }
+    if op == "line" {
+        let .Some(x1) = json_num(v, "x1") else { return .None }
+        let .Some(y1) = json_num(v, "y1") else { return .None }
+        let .Some(x2) = json_num(v, "x2") else { return .None }
+        let .Some(y2) = json_num(v, "y2") else { return .None }
+        if !is_finite_f32(x1) || !is_finite_f32(y1) || !is_finite_f32(x2) || !is_finite_f32(y2) { return .None }
+        return .Some(.Line { x1, y1, x2, y2, width, color: col })
+    } else if op == "quad" {
+        let .Some(x0) = json_num(v, "x0") else { return .None }
+        let .Some(y0) = json_num(v, "y0") else { return .None }
+        let .Some(cx) = json_num(v, "cx") else { return .None }
+        let .Some(cy) = json_num(v, "cy") else { return .None }
+        let .Some(x1) = json_num(v, "x1") else { return .None }
+        let .Some(y1) = json_num(v, "y1") else { return .None }
+        if !is_finite_f32(x0) || !is_finite_f32(y0) || !is_finite_f32(cx) || !is_finite_f32(cy) || !is_finite_f32(x1) || !is_finite_f32(y1) { return .None }
+        return .Some(.Quad { x0, y0, cx, cy, x1, y1, width, color: col })
+    } else if op == "cubic" {
+        let .Some(x0) = json_num(v, "x0") else { return .None }
+        let .Some(y0) = json_num(v, "y0") else { return .None }
+        let .Some(c1x) = json_num(v, "c1x") else { return .None }
+        let .Some(c1y) = json_num(v, "c1y") else { return .None }
+        let .Some(c2x) = json_num(v, "c2x") else { return .None }
+        let .Some(c2y) = json_num(v, "c2y") else { return .None }
+        let .Some(x1) = json_num(v, "x1") else { return .None }
+        let .Some(y1) = json_num(v, "y1") else { return .None }
+        if !is_finite_f32(x0) || !is_finite_f32(y0) || !is_finite_f32(c1x) || !is_finite_f32(c1y) || !is_finite_f32(c2x) || !is_finite_f32(c2y) || !is_finite_f32(x1) || !is_finite_f32(y1) { return .None }
+        return .Some(.Cubic { x0, y0, c1x, c1y, c2x, c2y, x1, y1, width, color: col })
+    } else if op == "arc" {
+        let .Some(cx) = json_num(v, "cx") else { return .None }
+        let .Some(cy) = json_num(v, "cy") else { return .None }
+        let .Some(radius) = json_num(v, "radius") else { return .None }
+        let .Some(a0) = json_num(v, "a0") else { return .None }
+        let .Some(a1) = json_num(v, "a1") else { return .None }
+        if !is_finite_f32(cx) || !is_finite_f32(cy) || !is_finite_f32(radius) || radius <= 0.0 || !is_finite_f32(a0) || !is_finite_f32(a1) { return .None }
+        return .Some(.Arc { cx, cy, radius, a0, a1, width, color: col })
+    } else if op == "ring" {
+        let .Some(cx) = json_num(v, "cx") else { return .None }
+        let .Some(cy) = json_num(v, "cy") else { return .None }
+        let .Some(radius) = json_num(v, "radius") else { return .None }
+        let .Some(a0) = json_num(v, "a0") else { return .None }
+        let .Some(a1) = json_num(v, "a1") else { return .None }
+        let level = json_num(v, "level") ?? 1.0
+        if !is_finite_f32(cx) || !is_finite_f32(cy) || !is_finite_f32(radius) || radius <= 0.0 || !is_finite_f32(a0) || !is_finite_f32(a1) || !is_finite_f32(level) { return .None }
+        return .Some(.Ring { cx, cy, radius, a0, a1, level, width, color: col })
+    } else if op == "tri" {
+        let .Some(x0) = json_num(v, "x0") else { return .None }
+        let .Some(y0) = json_num(v, "y0") else { return .None }
+        let .Some(x1) = json_num(v, "x1") else { return .None }
+        let .Some(y1) = json_num(v, "y1") else { return .None }
+        let .Some(x2) = json_num(v, "x2") else { return .None }
+        let .Some(y2) = json_num(v, "y2") else { return .None }
+        if !is_finite_f32(x0) || !is_finite_f32(y0) || !is_finite_f32(x1) || !is_finite_f32(y1) || !is_finite_f32(x2) || !is_finite_f32(y2) { return .None }
+        return .Some(.Tri { x0, y0, x1, y1, x2, y2, color: col })
+    }
+    .None
+}
+
 priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceNode> {
     if depth > MAX_SURFACE_DEPTH || !v.is_object() { return .None }
     let kind_s = json_str(v, "kind") ?? "box"
-    let kind: UiSurfaceKind = if kind_s == "text" { .Text } else { .Box }
+    let kind: UiSurfaceKind = if kind_s == "text" {
+        .Text
+    } else if kind_s == "canvas" {
+        .Canvas
+    } else {
+        .Box
+    }
     let pin_left = json_num(v, "pinLeft") ?? 0.0
     let pin_top = json_num(v, "pinTop") ?? 0.0
     let has_pin = v.get_view("pinLeft") is .Some(_) || v.get_view("pinTop") is .Some(_)
     let role_button = (json_str(v, "role") ?? "") == "button"
+    let prims: Vec<UiCanvasPrim> = []
+    if kind is .Canvas {
+        if v.get_view("prims") is .Some(pv) {
+            if pv.is_array() {
+                let pn = pv.len()
+                if pn > MAX_SCRIPT_CANVAS_PRIMS { pn = MAX_SCRIPT_CANVAS_PRIMS }
+                for pi in 0..pn {
+                    if pv.at_view(pi) is .Some(item) {
+                        if parse_canvas_prim(item) is .Some(prim) {
+                            prims.push(prim)
+                        }
+                    }
+                }
+            }
+        }
+    }
     let children: Vec<UiSurfaceNode> = []
     if v.get_view("children") is .Some(cv) {
         if cv.is_array() {
@@ -84,6 +183,7 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceN
         action_id: json_u64(v, "actionId")
         text_size: json_num(v, "size") ?? 14.0
         text_color: parse_surface_color(v, "color")
+        prims: move prims
         children: move children
     })
 }

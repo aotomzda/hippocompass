@@ -1,0 +1,243 @@
+/// Host-owned screen-space overlay registry (`@app/overlays`, Phase 3).
+///
+/// Overlays are viewport-pinned host UI layers rendered above `editor.ink` and
+/// `editor.selection` in `editor.overlays` (omitted when empty, preserving empty-workspace
+/// invariants). Owned by a `Content` / extension node and generation-cleaned on reload/unmount.
+namespace hippocompass
+
+pub const OVERLAYS_KEY: str = "editor.overlays"
+
+/// One active screen-space overlay owned by a content/extension VM.
+@derive(Eq)
+pub struct OverlayEntry {
+    pub id: str = ""
+    pub owner_content: NodeId
+    pub generation: u64 = 0u64
+    pub anchor_x: f32 = 0.0
+    pub anchor_y: f32 = 0.0
+    pub modal: bool = false
+    pub blocks_input: bool = true
+    pub z_order: i64 = 0i64
+    pub surface: Option<UiSurfaceNode> = .None
+}
+
+/// Host-owned registry of active screen-space overlays.
+pub struct OverlayRegistry {
+    pub entries: Vec<OverlayEntry> = []
+}
+
+pub fn OverlayRegistry.new() -> OverlayRegistry { OverlayRegistry {} }
+
+pub fn OverlayRegistry.clone_registry(src: OverlayRegistry) -> OverlayRegistry {
+    let entries: Vec<OverlayEntry> = []
+    for e in src.entries { entries.push(e.clone()) }
+    OverlayRegistry { entries: move entries }
+}
+
+pub fn OverlayRegistry.has_active(reg: OverlayRegistry) -> bool {
+    !reg.entries.is_empty()
+}
+
+/// Open or update an overlay owned by `entry.owner_content`.
+/// Rejects empty `id` or collisions with a foreign owner's overlay.
+pub fn OverlayRegistry.open(mut reg: OverlayRegistry, entry: OverlayEntry) -> bool {
+    if entry.id.is_empty() { return false }
+    for e in reg.entries {
+        if e.id == entry.id && e.owner_content != entry.owner_content {
+            return false
+        }
+    }
+    let kept: Vec<OverlayEntry> = []
+    let prev_surface: Option<UiSurfaceNode> = .None
+    for e in reg.entries {
+        if e.id == entry.id {
+            prev_surface = e.surface.clone()
+        } else {
+            kept.push(e.clone())
+        }
+    }
+    let next_surf = if entry.surface is .Some(_) { entry.surface.clone() } else { move prev_surface }
+    kept.push(OverlayEntry {
+        id: entry.id.clone()
+        owner_content: entry.owner_content
+        generation: entry.generation
+        anchor_x: finite_or_f32(entry.anchor_x, 0.0)
+        anchor_y: finite_or_f32(entry.anchor_y, 0.0)
+        modal: entry.modal
+        blocks_input: entry.blocks_input
+        z_order: entry.z_order
+        surface: move next_surf
+    })
+    reg.entries = move kept
+    true
+}
+
+/// Update the parsed `@rune/ui` surface tree of an owned overlay.
+pub fn OverlayRegistry.update_surface(mut reg: OverlayRegistry, id: str, owner: NodeId, surface: Option<UiSurfaceNode>) -> bool {
+    let found = false
+    let kept: Vec<OverlayEntry> = []
+    for e in reg.entries {
+        if e.id == id && e.owner_content == owner {
+            found = true
+            kept.push(OverlayEntry {
+                id: e.id.clone()
+                owner_content: e.owner_content
+                generation: e.generation
+                anchor_x: e.anchor_x
+                anchor_y: e.anchor_y
+                modal: e.modal
+                blocks_input: e.blocks_input
+                z_order: e.z_order
+                surface: surface.clone()
+            })
+        } else {
+            kept.push(e.clone())
+        }
+    }
+    if found { reg.entries = move kept }
+    found
+}
+
+/// Close an overlay owned by `owner`. Fails closed on foreign or missing IDs.
+pub fn OverlayRegistry.close_owned(mut reg: OverlayRegistry, id: str, owner: NodeId) -> bool {
+    let found = false
+    let kept: Vec<OverlayEntry> = []
+    for e in reg.entries {
+        if e.id == id && e.owner_content == owner {
+            found = true
+        } else {
+            kept.push(e.clone())
+        }
+    }
+    if found { reg.entries = move kept }
+    found
+}
+
+/// Close the highest-z modal overlay (used on `escape` dismissal). Returns true if one closed.
+pub fn OverlayRegistry.close_modal_on_escape(mut reg: OverlayRegistry) -> bool {
+    let best_id: Option<str> = .None
+    let best_z: i64 = -9_223_372_036_854_775_807i64
+    for e in reg.entries {
+        if e.modal {
+            let better = match best_id {
+                .None => true
+                .Some(bid) => e.z_order > best_z || (e.z_order == best_z && e.id > bid)
+            }
+            if better {
+                best_id = .Some(e.id.clone())
+                best_z = e.z_order
+            }
+        }
+    }
+    let .Some(target) = best_id else { return false }
+    let kept: Vec<OverlayEntry> = []
+    for e in reg.entries {
+        if e.id != target { kept.push(e.clone()) }
+    }
+    reg.entries = move kept
+    true
+}
+
+/// Remove overlays owned by `owner` whose generation does not match `keep_gen`.
+pub fn OverlayRegistry.remove_owned_except(mut reg: OverlayRegistry, owner: NodeId, keep_gen: Option<u64>) -> u64 {
+    let kept: Vec<OverlayEntry> = []
+    let removed = 0u64
+    for e in reg.entries {
+        let drop = if e.owner_content == owner {
+            match keep_gen { .Some(kg) => e.generation != kg, .None => true }
+        } else {
+            false
+        }
+        if drop {
+            removed += 1u64
+        } else {
+            kept.push(e.clone())
+        }
+    }
+    reg.entries = move kept
+    removed
+}
+
+priv fn overlay_entry_less(a: OverlayEntry, b: OverlayEntry) -> bool {
+    if a.z_order != b.z_order {
+        a.z_order < b.z_order
+    } else {
+        a.id < b.id
+    }
+}
+
+/// Return active overlays sorted deterministically by `(z_order, id)`.
+pub fn OverlayRegistry.sorted_entries(reg: OverlayRegistry) -> Vec<OverlayEntry> {
+    let out: Vec<OverlayEntry> = []
+    for e in reg.entries { out.push(e.clone()) }
+    let n = out.len()
+    let i = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && overlay_entry_less(out[j], out[j - 1u64]) {
+            let tmp = out[j].clone()
+            out[j] = out[j - 1u64].clone()
+            out[j - 1u64] = move tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Encode active overlays metadata as plain JSON for `@app/overlays.list()`.
+pub fn OverlayRegistry.list_json(reg: OverlayRegistry) -> str {
+    let sorted = reg.sorted_entries()
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('[')
+    for i in 0u64..sorted.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let e = sorted[i]
+        let modal_s = if e.modal { "true" } else { "false" }
+        let blk_s = if e.blocks_input { "true" } else { "false" }
+        buf.push_str("{\"id\":")
+        buf.push_str(json_quote(e.id))
+        buf.push_str(",\"anchorX\":${e.anchor_x},\"anchorY\":${e.anchor_y},\"modal\":")
+        buf.push_str(modal_s)
+        buf.push_str(",\"blocksInput\":")
+        buf.push_str(blk_s)
+        buf.push_str(",\"zOrder\":${e.z_order}}")
+    }
+    buf.push_byte(']')
+    buf.to_str() catch { std.Malformed { .. } => "[]" }
+}
+
+test "overlay registry open, update, ownership, z-order, escape modal close, and generation cleanup" {
+    let reg = OverlayRegistry.new()
+    let owner_a = NodeId.new(10u64)
+    let owner_b = NodeId.new(20u64)
+
+    assert !reg.has_active()
+    assert reg.open(OverlayEntry { id: "hud", owner_content: owner_a, generation: 1u64, z_order: 10i64, modal: false })
+    assert reg.open(OverlayEntry { id: "menu", owner_content: owner_a, generation: 2u64, anchor_x: 120.0, anchor_y: 80.0, z_order: 20i64, modal: true })
+    assert reg.has_active()
+
+    // Foreign owner cannot overwrite, update, or close owner_a's overlay.
+    assert !reg.open(OverlayEntry { id: "menu", owner_content: owner_b, generation: 1u64 })
+    assert !reg.update_surface("menu", owner_b, .None)
+    assert !reg.close_owned("menu", owner_b)
+
+    // Update surface with canvas primitives.
+    let surf = parse_ui_surface_json("{\"kind\":\"canvas\",\"w\":120,\"h\":80,\"prims\":[{\"op\":\"line\",\"x1\":0,\"y1\":0,\"x2\":10,\"y2\":10},{\"op\":\"arc\",\"cx\":40,\"cy\":40,\"radius\":20,\"a0\":0,\"a1\":3.14},{\"op\":\"tri\",\"x0\":0,\"y0\":0,\"x1\":10,\"y1\":0,\"x2\":5,\"y2\":10}]}")
+    assert surf is .Some(sn) && sn.kind is .Canvas && sn.prims.len() == 3u64
+    assert reg.update_surface("menu", owner_a, surf)
+
+    // Deterministic sort order by (z_order, id) and JSON output.
+    let sorted = reg.sorted_entries()
+    assert sorted.len() == 2u64 && sorted[0].id == "hud" && sorted[1].id == "menu"
+    assert reg.list_json().contains("\"id\":\"menu\"")
+
+    // Escape closes topmost modal ("menu") and leaves non-modal ("hud").
+    assert reg.close_modal_on_escape()
+    assert reg.entries.len() == 1u64 && reg.entries[0].id == "hud"
+    assert !reg.close_modal_on_escape()
+
+    // Generation cleanup removes gen 1 when keeping gen 2.
+    assert reg.remove_owned_except(owner_a, .Some(2u64)) == 1u64
+    assert !reg.has_active()
+}
