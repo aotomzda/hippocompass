@@ -135,25 +135,47 @@ pub fn InputStateMachine.tick(mut sm: InputStateMachine, now_ms: u64) {
 }
 
 // Minimal when-guard evaluation supporting built-in contexts and equality.
-priv fn eval_guard(sm: InputStateMachine, guard: str) -> bool {
-    let g = guard.trim()
-    if g.is_empty() || g == "global" || g == "canvas" { return true }
-    if g == "text" || g == "overlay" { return false }
-    // support a single equality: key == 'value'
-    if g.contains("==") {
-        // naive: assume format "key == 'value'"
-        let left = "mode"
-        // default key
-        let key = left
-        // crude parse: if guard starts with mode
-        if g.starts_with("mode") { key = "mode" }
-        let val = sm.context_value(key.clone())
-        if val is .Some(v) {
-            return g.contains(v.clone())
-        }
-        return false
+priv fn trim_quotes(s: str) -> str {
+    let t = std.text.trim(s)
+    if t.starts_with("'") && t.ends_with("'") && t.len() >= 2u64 {
+        return (t[1..t.len()-1]).clone()
     }
-    false
+    if t.starts_with("\"") && t.ends_with("\"") && t.len() >= 2u64 {
+        return (t[1..t.len()-1]).clone()
+    }
+    t
+}
+
+priv fn eval_clause(sm: InputStateMachine, clause: str) -> bool {
+    let c = std.text.trim(clause)
+    if c.is_empty() { return true }
+    if c == "canvas" || c == "global" || c == "selection" { return true }
+    if c == "text" || c == "overlay" { return false }
+    if c.contains("==") {
+        let pos = std.text.find(c, "==") catch { std.NotFound { .. } => return false }
+        let left = std.text.trim(c[0..pos])
+        let right_raw = std.text.trim(c[pos + 2..c.len()])
+        let right = trim_quotes(right_raw)
+        match sm.context_value(left) {
+            .Some(v) => v == right
+            .None => false
+        }
+    } else {
+        false
+    }
+}
+
+priv fn eval_guard(sm: InputStateMachine, guard: str) -> bool {
+    let g = std.text.trim(guard)
+    if g.is_empty() { return true }
+    if g.contains("&&") {
+        let pos = std.text.find(g, "&&") catch { std.NotFound { .. } => return eval_clause(sm, g) }
+        let left = g[0..pos]
+        let right = g[pos + 2..g.len()]
+        eval_clause(sm, left) && eval_guard(sm, right)
+    } else {
+        eval_clause(sm, g)
+    }
 }
 
 pub fn InputStateMachine.dispatch(mut sm: InputStateMachine, keymap: Keymap, trigger: str, now_ms: u64) -> Option<str> {
@@ -222,4 +244,24 @@ test "input state machine leader, timeout, context, capture" {
     sm.capture = .Some("drag")
     sm.clear_capture()
     assert sm.capture is .None
+}
+
+test "input guard conjunction and arbitrary context key" {
+    let km = Keymap {
+        leader_timeout_ms: 100u64,
+        entries: [
+            KeymapEntry { trigger: "primary.click", when: "canvas && mode == 'eraser' && armed == 'yes'", command: "ink.eraseAt", args: "{}" }
+        ]
+    }
+    let sm = InputStateMachine.new()
+    sm.set_context("mode", "eraser")
+    sm.set_context("armed", "yes")
+    let cmd = InputStateMachine.dispatch(mut sm, km, "primary.click", 0u64)
+    assert cmd is .Some(c) && c == "ink.eraseAt"
+
+    // missing context fails guard
+    let sm2 = InputStateMachine.new()
+    sm2.set_context("mode", "eraser")
+    let cmd2 = InputStateMachine.dispatch(mut sm2, km, "primary.click", 0u64)
+    assert cmd2 is .None
 }
