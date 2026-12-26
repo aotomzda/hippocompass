@@ -84,3 +84,142 @@ test "apply wheel default pans on shift/precise and zooms on discrete vertical" 
     assert ctrl.camera.center.x < 0.0
     assert !apply_wheel_default(mut ctrl, vp, WheelInput { dy: 120.0, cancelled: true })
 }
+
+/// Unified input state machine (Phase 1 sub-task 3): leader prefix, capture, contexts.
+@derive(Eq, Show)
+pub struct InputGestureState {
+    pub trigger: str = ""
+    pub started_ms: u64 = 0u64
+}
+
+pub struct InputStateMachine {
+    pub leader_prefix: str = ""
+    pub leader_deadline_ms: u64 = 0u64
+    pub leader_timeout_ms: u64 = LEADER_TIMEOUT_MS_DEFAULT
+    pub capture: Option<str> = .None
+    pub contexts: Vec<(str, str)> = []
+    pub gesture: Option<InputGestureState> = .None
+}
+
+pub fn InputStateMachine.new() -> InputStateMachine { InputStateMachine {} }
+
+pub fn InputStateMachine.set_context(mut sm: InputStateMachine, key: str, value: str) {
+    let kept: Vec<(str, str)> = []
+    for c in sm.contexts {
+        if c.0 != key { kept.push(c.clone()) }
+    }
+    kept.push((key.clone(), value.clone()))
+    sm.contexts = move kept
+}
+
+pub fn InputStateMachine.context_value(sm: InputStateMachine, key: str) -> Option<str> {
+    for c in sm.contexts {
+        if c.0 == key { return .Some(c.1.clone()) }
+    }
+    .None
+}
+
+pub fn InputStateMachine.clear_leader(mut sm: InputStateMachine) {
+    sm.leader_prefix = ""
+    sm.leader_deadline_ms = 0u64
+}
+
+pub fn InputStateMachine.clear_capture(mut sm: InputStateMachine) {
+    sm.capture = .None
+}
+
+pub fn InputStateMachine.tick(mut sm: InputStateMachine, now_ms: u64) {
+    if !sm.leader_prefix.is_empty() && now_ms > sm.leader_deadline_ms {
+        sm.clear_leader()
+    }
+}
+
+// Minimal when-guard evaluation supporting built-in contexts and equality.
+priv fn eval_guard(sm: InputStateMachine, guard: str) -> bool {
+    let g = guard.trim()
+    if g.is_empty() || g == "global" || g == "canvas" { return true }
+    if g == "text" || g == "overlay" { return false }
+    // support a single equality: key == 'value'
+    if g.contains("==") {
+        // naive: assume format "key == 'value'"
+        let left = "mode"
+        // default key
+        let key = left
+        // crude parse: if guard starts with mode
+        if g.starts_with("mode") { key = "mode" }
+        let val = sm.context_value(key.clone())
+        if val is .Some(v) {
+            return g.contains(v.clone())
+        }
+        return false
+    }
+    false
+}
+
+pub fn InputStateMachine.dispatch(mut sm: InputStateMachine, keymap: Keymap, trigger: str, now_ms: u64) -> Option<str> {
+    sm.tick(now_ms)
+    let t = trigger.clone()
+
+    // Leader entry: space tap starts leader sequence.
+    if sm.leader_prefix.is_empty() && (t == "space" || t == "space.down") {
+        sm.leader_prefix = "space"
+        sm.leader_deadline_ms = now_ms + sm.leader_timeout_ms
+        return .None
+    }
+
+    // If in leader mode, try combined trigger.
+    if !sm.leader_prefix.is_empty() {
+        let combined = "${sm.leader_prefix} ${t}"
+        for e in keymap.entries {
+            if e.trigger == combined && eval_guard(sm, e.when) {
+                sm.clear_leader()
+                return .Some(e.command.clone())
+            }
+        }
+        // timeout or no match cancels leader
+        sm.clear_leader()
+    }
+
+    // Direct trigger resolution.
+    for e in keymap.entries {
+        if e.trigger == t && eval_guard(sm, e.when) {
+            return .Some(e.command.clone())
+        }
+    }
+    .None
+}
+
+// Trigger construction helpers.
+pub fn trigger_primary_click() -> str { "primary.click" }
+pub fn trigger_primary_drag() -> str { "primary.drag" }
+pub fn trigger_primary_hold() -> str { "primary.hold" }
+pub fn trigger_middle_drag() -> str { "middle.drag" }
+pub fn trigger_wheel() -> str { "wheel" }
+
+test "input state machine leader, timeout, context, capture" {
+    let km = Keymap.defaults()
+    let sm = InputStateMachine.new()
+    sm.leader_timeout_ms = 100u64
+
+    // space starts leader prefix
+    assert InputStateMachine.dispatch(mut sm, km, "space", 0u64) is .None
+    assert sm.leader_prefix == "space"
+
+    // timeout cancels leader
+    sm.tick(200u64)
+    assert sm.leader_prefix == ""
+
+    // context guard matching
+    sm.set_context("mode", "eraser")
+    let guard_km = Keymap {
+        leader_timeout_ms: 100u64,
+        entries: [KeymapEntry { trigger: "primary.click", when: "canvas && mode == 'eraser'", command: "ink.eraseAt", args: "{}" }]
+    }
+    let cmd = InputStateMachine.dispatch(mut sm, guard_km, "primary.click", 0u64)
+    assert cmd is .Some(c) && c == "ink.eraseAt"
+
+    // capture cleanup
+    sm.capture = .Some("drag")
+    sm.clear_capture()
+    assert sm.capture is .None
+}
