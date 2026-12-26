@@ -480,3 +480,69 @@ test "tool layer menu world placement, clamping, and screen scaling" {
     assert tools.close_menu()
     assert tools.menu is .None
 }
+
+/// Native command registry (Phase 1 sub-task): string command IDs for built-ins.
+pub const CMD_CAMERA_PAN: str = "camera.pan"
+pub const CMD_CAMERA_ZOOM: str = "camera.zoom"
+pub const CMD_CAMERA_RESET: str = "camera.reset"
+pub const CMD_INK_DRAW: str = "ink.draw"
+pub const CMD_SELECTION_SELECT: str = "selection.select"
+pub const CMD_MENU_OPEN: str = "menu.open"
+
+@derive(Copy, Eq, Show)
+pub enum CommandShape {
+    Instant
+    Gesture
+}
+
+@derive(Eq, Show)
+pub struct CommandCtx {
+    pub id: str = ""
+    pub args: str = "{}"
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub world_x: f32 = 0.0
+    pub world_y: f32 = 0.0
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+    pub precise: bool = false
+    pub phase: str = ""
+}
+
+@derive(Eq, Show)
+pub struct CommandEntry {
+    pub id: str
+    pub shape: CommandShape
+    pub generation: u64 = 0u64
+    pub owner_content: Option<NodeId> = .None
+}
+
+pub struct CommandRegistry {
+    pub entries: Vec<CommandEntry> = []
+}
+
+pub fn CommandRegistry.new() -> CommandRegistry {
+    let reg = CommandRegistry {}
+    let _ = reg.register(CMD_CAMERA_PAN, .Gesture, 0u64, .None)
+    let _ = reg.register(CMD_CAMERA_ZOOM, .Gesture, 0u64, .None)
+    let _ = reg.register(CMD_CAMERA_RESET, .Instant, 0u64, .None)
+    let _ = reg.register(CMD_INK_DRAW, .Gesture, 0u64, .None)
+    let _ = reg.register(CMD_SELECTION_SELECT, .Instant, 0u64, .None)
+    let _ = reg.register(CMD_MENU_OPEN, .Instant, 0u64, .None)
+    reg
+}
+
+pub fn CommandRegistry.register(mut reg: CommandRegistry, id: str, shape: CommandShape, generation: u64, owner: Option<NodeId>) -> bool {
+    for e in reg.entries {
+        if e.id == id { return false }
+    }
+    reg.entries.push(CommandEntry { id: id.clone(), shape, generation, owner_content: owner })
+    true
+}
+
+pub fn CommandRegistry.contains(reg: CommandRegistry, id: str) -> bool {
+    for e in reg.entries {
+        if e.id == id { return true }
+    }
+    false
+}
