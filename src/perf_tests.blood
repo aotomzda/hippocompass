@@ -354,7 +354,7 @@ test "proof stopwatch tick re-renders only dirty stopwatch Elements and idle pol
         std.sys.write_text("proof/card.js", card_src)?
         std.sys.write_text("config.json", "{\"proof\":{\"label\":\"Perf\",\"accent\":\"#4ade80\",\"spinSeconds\":4}}")?
 
-        let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("proof"), hooks: .None }
+        let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("proof") }
         let state = HostState.load(move paths, Viewport.new(960.0, 640.0))
 
         let renders_after_mount = match state.content {
@@ -726,7 +726,6 @@ test "HIPPOCOMPASS_SEED_STROKES overrides persisted camera to (0, 0) @ 1.0 witho
             config: "config.json"
             state: "state/workspace-view.json"
             tool: .None
-            hooks: .None
             seed_strokes: .Some("10:dense")
         }
         let seeded_state = HostState.load(move seeded_paths, Viewport.new(960.0, 640.0))
@@ -741,7 +740,6 @@ test "HIPPOCOMPASS_SEED_STROKES overrides persisted camera to (0, 0) @ 1.0 witho
             config: "config.json"
             state: "state/workspace-view.json"
             tool: .None
-            hooks: .None
             seed_strokes: .None
         }
         let normal_state = HostState.load(move normal_paths, Viewport.new(960.0, 640.0))
@@ -821,7 +819,7 @@ test "perf probe: proof cards with scaling ink" {
         std.sys.write_text("proof/card.js", card_src)?
         std.sys.write_text("config.json", "{\"proof\":{\"label\":\"Probe\",\"accent\":\"#4ade80\",\"spinSeconds\":4}}")?
 
-        let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("proof"), hooks: .None }
+        let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("proof") }
         let state = HostState.load(move paths, Viewport.new(1280.0, 800.0))
         let cid = match state.content {
             .Some(c) => {

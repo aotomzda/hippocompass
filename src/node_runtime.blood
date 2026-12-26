@@ -328,7 +328,7 @@ pub fn boot_scripted_elements(
         let wrapped = script_bootstrap_source(code_owned, .NodeVm)
 
         let prev_scope: ScriptScope = bridge.with_mutex { mut b =>
-            let s = b.scope.clone()
+            let s = b.scope
             b.scope = .NodeVm { content_id, root_element: nid, generation, is_candidate }
             s
         }

@@ -206,16 +206,16 @@ pub fn parse_input_bindings(config: std.json.Value) -> InputBindings fails { Bin
     }
 }
 
-/// Live binding state with bounded per-distinct-invalid-snapshot diagnostics.
-pub struct InputBindingsState {
+/// Live binding state with bounded per-distinct-invalid-snapshot diagnostics (retained for legacy parser tests).
+priv struct InputBindingsState {
     pub current: InputBindings = InputBindings.defaults()
     priv logged_invalid: Set<str> = Set.new()
 }
 
-pub fn InputBindingsState.new() -> InputBindingsState { InputBindingsState {} }
+priv fn InputBindingsState.new() -> InputBindingsState { InputBindingsState {} }
 
 /// Apply a valid config snapshot. Invalid sections keep `current` and log once per distinct snapshot.
-pub fn InputBindingsState.apply_config(mut state: InputBindingsState, config: std.json.Value, mut logs: Vec<str>) -> bool {
+priv fn InputBindingsState.apply_config(mut state: InputBindingsState, config: std.json.Value, mut logs: Vec<str>) -> bool {
     let next = parse_input_bindings(config) catch {
         err => {
             let snap = config.encode()

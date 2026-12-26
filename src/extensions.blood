@@ -221,6 +221,7 @@ priv fn boot_or_reload_extension(
     state.slots = move final_b.slots
     state.overlays = move final_b.overlays
     state.input_state = move final_b.input_state
+    state.drawing = move final_b.drawing
     for line in final_b.logs {
         if state.logs.len() < MAX_BRIDGE_LOGS {
             state.logs.push(line.clone())

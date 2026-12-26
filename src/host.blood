@@ -29,7 +29,6 @@ pub struct HostState {
     pub root_scene: RootScene
     pub tools: ToolLayer
     pub config: ConfigStore
-    pub bindings: InputBindingsState
     pub keymap: KeymapState = KeymapState.new()
     pub input_state: InputStateMachine = InputStateMachine.new()
     pub commands: CommandRegistry = CommandRegistry.new()
@@ -46,7 +45,6 @@ pub struct HostState {
     pub render_plan_cache: RenderPlanCache = RenderPlanCache.new()
     pub content: Option<ContentUnit> = .None
     pub extensions: ExtensionsPipeline = ExtensionsPipeline.empty()
-    pub hooks: InputHooksPipeline = InputHooksPipeline.empty()
     pub system_dark: bool = true
     pub logs: Vec<str> = []
     pub gesture: Option<PointerGesture> = .None
@@ -70,7 +68,6 @@ pub fn HostState.new_in_memory(viewport: Viewport) -> HostState {
             path: "config.json"
             value: std.json.Value.parse("{}") catch { std.json.Bad { .. } => std.json.Value.Null }
         }
-        bindings: InputBindingsState.new()
         drawing: DrawingDocument.new()
         grid_cache: GridCache.new()
         ink_cache: InkWorldCache.new()
@@ -79,14 +76,12 @@ pub fn HostState.new_in_memory(viewport: Viewport) -> HostState {
     state
 }
 
-/// Load host state from `paths`, reading config + `input.bindings`, persisted camera pose,
-/// optional mounted content (`paths.tool`), and optional direct input hooks (`paths.hooks`).
+/// Load host state from `paths`, reading config + `input.keymap`, persisted camera pose,
+/// optional mounted content (`paths.tool`), and optional extensions (`paths.extensions`).
 pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs { std.sys.Fs, std.sys.Clock } {
     let state = HostState.new_in_memory(viewport)
     let logs: Vec<str> = []
     let config = ConfigStore.load(paths.config, mut logs)
-    let bindings = InputBindingsState.new()
-    let _ = bindings.apply_config(config.value, mut logs)
     let keymap = KeymapState.new()
     let _ = keymap.apply_config(config.value, mut logs)
     let camera = if parse_seed_strokes(paths.seed_strokes) is .Some(_) {
@@ -96,12 +91,10 @@ pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs 
         CameraController.from_store(.Some(move store), mut logs)
     }
     let tool_opt = paths.tool.clone()
-    let hooks_opt = paths.hooks.clone()
     let ext_opt = paths.extensions.clone()
     state.paths = move paths
     state.camera = move camera
     state.config = move config
-    state.bindings = move bindings
     state.keymap = move keymap
     state.input_state.leader_timeout_ms = state.keymap.current.leader_timeout_ms
     state.logs = move logs
@@ -112,10 +105,6 @@ pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs 
     if ext_opt is .Some(edir) {
         state.extensions.root_dir = .Some(edir)
         let _ = extensions_load_or_reload(mut state, host_clock_ms())
-    }
-    if hooks_opt is .Some(hdir) {
-        state.hooks.root_dir = .Some(hdir)
-        let _ = hooks_load_or_reload(mut state)
     }
     state.sync_caches()
     state
@@ -345,11 +334,7 @@ pub fn HostState.handle_wheel_full(mut state: HostState, event: WheelInput, now_
             return true
         }
     }
-    let changed = if state.hooks.units.is_empty() {
-        if !nav_active { false } else { state.handle_wheel(event) }
-    } else {
-        hooks_dispatch_wheel(mut state, event, nav_active, now_ms)
-    }
+    let changed = if !nav_active { false } else { state.handle_wheel(event) }
     if changed || state.camera.camera != before_cam {
         state.sync_caches()
         let _ = resolve_element_runtimes(mut state, now_ms)
@@ -357,12 +342,6 @@ pub fn HostState.handle_wheel_full(mut state: HostState, event: WheelInput, now_
         return true
     }
     false
-}
-
-/// Handle wheel input through scripted tools, mounted direct input hooks, then native default once
-/// when `navigation` is active.
-pub fn HostState.handle_wheel_with_hooks(mut state: HostState, event: WheelInput) -> bool needs { std.sys.Clock } {
-    state.handle_wheel_full(event, host_clock_ms())
 }
 
 /// Handle magnify gesture when `navigation` is active.
@@ -415,7 +394,7 @@ pub fn HostState.handle_pointer_down_at(mut state: HostState, button: BindingBut
 
     // Bound mouse drag drawing takes precedence over native pan.
     if drag_cmd == .Some(CMD_INK_DRAW) {
-        let style = StrokeStyle.theme_default(state.system_dark)
+        let style = state.drawing.effective_style(state.system_dark)
         if state.drawing.begin(world_point, style) {
             draw_active = true
             state.input_state.begin_gesture(drag_trigger, CMD_INK_DRAW, now_ns / 1_000_000u64)
@@ -672,12 +651,10 @@ pub fn HostState.poll_watch_at(mut state: HostState, now_ms: u64) -> bool needs 
     let changed = false
     match state.config.scan(mut state.logs) {
         .Valid { value } => {
-            let _ = state.bindings.apply_config(value, mut state.logs)
             let _ = state.keymap.apply_config(value, mut state.logs)
             state.input_state.leader_timeout_ms = state.keymap.current.leader_timeout_ms
             content_fire_config_changed(mut state, now_ms)
             extensions_fire_config_changed(mut state)
-            hooks_fire_config_changed(mut state)
             changed = true
         }
         _ => {}
@@ -686,9 +663,6 @@ pub fn HostState.poll_watch_at(mut state: HostState, now_ms: u64) -> bool needs 
         changed = true
     }
     if extensions_load_or_reload(mut state, now_ms) {
-        changed = true
-    }
-    if hooks_load_or_reload(mut state) {
         changed = true
     }
     if changed {
@@ -909,7 +883,7 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
     } else if id == CMD_INK_DRAW {
         let wp = Vec2.new(ctx.world_x, ctx.world_y)
         if ctx.phase == "begin" {
-            if state.drawing.begin(wp, StrokeStyle.theme_default(state.system_dark)) {
+            if state.drawing.begin(wp, state.drawing.effective_style(state.system_dark)) {
                 state.sync_caches()
             }
         } else if ctx.phase == "update" {

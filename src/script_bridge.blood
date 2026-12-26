@@ -18,11 +18,10 @@ pub const MAX_PENDING_COMMAND_RUNS: u64 = 64u64
 pub const SCRIPT_HOST_FN: str = "__hippo_call"
 
 /// Capability scope bound to a single PsychoScript VM execution.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum ScriptScope {
     Content { content_id: NodeId, generation: u64, is_candidate: bool }
     NodeVm { content_id: NodeId, root_element: NodeId, generation: u64, is_candidate: bool }
-    Hook { hook_id: str }
 }
 
 /// Runtime-only signal declaration on a content-owned `Element`.
@@ -214,6 +213,8 @@ pub struct ScriptBridge {
     pub slots: SlotRegistry = SlotRegistry.new()
     pub overlays: OverlayRegistry = OverlayRegistry.new()
     pub input_state: InputStateMachine = InputStateMachine.new()
+    pub drawing: DrawingDocument = DrawingDocument.new()
+    pub system_dark: bool = true
     pub active_leader: LeaderState = LeaderState {}
     pub pending_command_runs: Vec<(str, str)> = []
     pub signals: SignalGraph
@@ -232,7 +233,7 @@ pub fn bridge_from_state(state: HostState, scope: ScriptScope, sources: Map<str,
         .None => SignalGraph.new()
     }
     ScriptBridge {
-        scope: scope.clone()
+        scope
         viewport: state.viewport
         camera: CameraController {
             camera: state.camera.camera
@@ -247,6 +248,8 @@ pub fn bridge_from_state(state: HostState, scope: ScriptScope, sources: Map<str,
         slots: state.slots.clone_registry()
         overlays: state.overlays.clone_registry()
         input_state: state.input_state.clone_machine()
+        drawing: state.drawing.clone_document()
+        system_dark: state.system_dark
         active_leader: state.active_leader.clone()
         signals: move sigs
         sources: sources.clone()
@@ -264,6 +267,7 @@ pub fn bridge_take_from_state(mut state: HostState, scope: ScriptScope) -> Scrip
     let slots = std.mem.replace(mut state.slots, SlotRegistry.new())
     let overlays = std.mem.replace(mut state.overlays, OverlayRegistry.new())
     let input_state = std.mem.replace(mut state.input_state, InputStateMachine.new())
+    let drawing = std.mem.replace(mut state.drawing, DrawingDocument.new())
     let active_leader = state.active_leader.clone()
     let camera = std.mem.replace(mut state.camera, CameraController.new(Camera.new(), .None))
     let (signals, sources): (SignalGraph, Map<str, str>) = match std.mem.replace(mut state.content, .None) {
@@ -276,7 +280,7 @@ pub fn bridge_take_from_state(mut state: HostState, scope: ScriptScope) -> Scrip
         .None => (SignalGraph.new(), Map.new())
     }
     ScriptBridge {
-        scope: scope.clone()
+        scope
         viewport: state.viewport
         camera: move camera
         config_json: state.config.encoded.clone()
@@ -286,6 +290,8 @@ pub fn bridge_take_from_state(mut state: HostState, scope: ScriptScope) -> Scrip
         slots: move slots
         overlays: move overlays
         input_state: move input_state
+        drawing: move drawing
+        system_dark: state.system_dark
         active_leader: move active_leader
         signals: move signals
         sources: move sources
@@ -301,6 +307,7 @@ pub fn bridge_return_to_state(mut state: HostState, move b: ScriptBridge) {
     state.slots = move b.slots
     state.overlays = move b.overlays
     state.input_state = move b.input_state
+    state.drawing = move b.drawing
     if std.mem.replace(mut state.content, .None) is .Some(c) {
         c.signals = move b.signals
         c.sources = move b.sources
@@ -311,32 +318,6 @@ pub fn bridge_return_to_state(mut state: HostState, move b: ScriptBridge) {
             state.logs.push(line.clone())
         }
     }
-}
-
-/// Lightweight O(1) bridge for direct input hook VMs (moves only `camera` and `sources`).
-pub fn hook_bridge_take(mut state: HostState, hook_id: str, move sources: Map<str, str>) -> ScriptBridge {
-    let camera = std.mem.replace(mut state.camera, CameraController.new(Camera.new(), .None))
-    ScriptBridge {
-        scope: .Hook { hook_id: hook_id.clone() }
-        viewport: state.viewport
-        camera: move camera
-        config_json: state.config.encoded.clone()
-        scene: RootScene.empty_placeholder(state.world.id)
-        tools: ToolLayer.new()
-        signals: SignalGraph.new()
-        sources: move sources
-    }
-}
-
-/// Restore `camera` and `sources` from a finished hook bridge (zero scene/tool/signal work).
-pub fn hook_bridge_return(mut state: HostState, move b: ScriptBridge) -> Map<str, str> {
-    state.camera = move b.camera
-    for line in b.logs {
-        if state.logs.len() < MAX_BRIDGE_LOGS {
-            state.logs.push(line.clone())
-        }
-    }
-    move b.sources
 }
 
 priv fn bridge_push_log(mut b: ScriptBridge, line: str) {
@@ -651,13 +632,10 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         }
     }
 
-    // --- Extract Content / NodeVm scope (Hook fails closed here) ---
+    // --- Extract Content / NodeVm scope ---
     let (content_id, generation, is_candidate, is_content_vm, scope_root): (NodeId, u64, bool, bool, Option<NodeId>) = match b.scope {
         .Content { content_id, generation, is_candidate } => (content_id, generation, is_candidate, true, .None)
         .NodeVm { content_id, root_element, generation, is_candidate } => (content_id, generation, is_candidate, false, .Some(root_element))
-        .Hook { .. } => {
-            return .Fail { failure: ps.failure("PermissionDenied", "operation '$op' is not available in hook scope") }
-        }
     }
     let cand_gen: Option<u64> = if is_candidate { .Some(generation) } else { .None }
 
@@ -1319,6 +1297,125 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         return .Value { value: ps.str(b.overlays.list_json()) }
     }
 
+    // --- @app/ink (session-only DrawingDocument ops; Content / Extension VM only) ---
+    if op == "ink.getStyle" {
+        if !is_content_vm { return .Value { value: ps.str("null") } }
+        return .Value { value: ps.str(b.drawing.style_json(b.system_dark)) }
+    }
+    if op == "ink.setStyle" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let width_opt = json_num(payload, "width")
+        let clear_color = match payload.get_view("color") {
+            .Some(cv) => cv.is_null()
+            .None => false
+        }
+        let color_opt: Option<ui.Color> = match json_str(payload, "color") {
+            .Some(cs) => parse_hex_color(cs)
+            .None => .None
+        }
+        b.drawing.set_style(width_opt, color_opt, clear_color)
+        return .Value { value: ps.str("true") }
+    }
+    if op == "ink.count" {
+        if !is_content_vm { return .Value { value: ps.str("0") } }
+        return .Value { value: ps.str("${b.drawing.strokes.len()}") }
+    }
+    if op == "ink.list" {
+        if !is_content_vm { return .Value { value: ps.str("[]") } }
+        return .Value { value: ps.str(b.drawing.list_json()) }
+    }
+    if op == "ink.hitTest" {
+        if !is_content_vm { return .Value { value: ps.str("null") } }
+        let .Some(wx) = json_num(payload, "worldX") else { return .Value { value: ps.str("null") } }
+        let .Some(wy) = json_num(payload, "worldY") else { return .Value { value: ps.str("null") } }
+        let rad = json_num(payload, "radius") ?? 6.0
+        match b.drawing.hit_test(wx, wy, rad) {
+            .Some(sid) => return .Value { value: ps.str("$sid") }
+            .None => return .Value { value: ps.str("null") }
+        }
+    }
+    if op == "ink.removeStroke" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let .Some(sid) = json_u64(payload, "id") else { return .Value { value: ps.str("false") } }
+        let removed = b.drawing.remove_stroke(sid)
+        return .Value { value: ps.str(if removed { "true" } else { "false" }) }
+    }
+    if op == "ink.undo" {
+        if !is_content_vm { return .Value { value: ps.str("null") } }
+        match b.drawing.undo() {
+            .Some(sid) => return .Value { value: ps.str("$sid") }
+            .None => return .Value { value: ps.str("null") }
+        }
+    }
+    if op == "ink.clear" {
+        if !is_content_vm { return .Value { value: ps.str("0") } }
+        let cleared = b.drawing.clear()
+        return .Value { value: ps.str("$cleared") }
+    }
+
+    // --- @app/selection (EditorSession selection/focus ops; Content / Extension VM only) ---
+    if op == "selection.get" {
+        if !is_content_vm { return .Value { value: ps.str("{\"selected\":null,\"focused\":null}") } }
+        let sel_s = match b.tools.session.selected_node {
+            .Some(nid) if b.scene.is_node_visible_to(nid, content_id, cand_gen, .None) => "${nid.raw}"
+            _ => "null"
+        }
+        let foc_s = match b.tools.session.focused_node {
+            .Some(nid) if b.scene.is_node_visible_to(nid, content_id, cand_gen, .None) => "${nid.raw}"
+            _ => "null"
+        }
+        return .Value { value: ps.str("{\"selected\":$sel_s,\"focused\":$foc_s}") }
+    }
+    if op == "selection.select" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let id_opt: Option<NodeId> = match payload.get_view("id") {
+            .Some(iv) if !iv.is_null() => {
+                let .Some(raw) = iv.as_u64() else { return .Value { value: ps.str("false") } }
+                let nid = NodeId.new(raw)
+                if !b.scene.is_node_visible_to(nid, content_id, cand_gen, .None) {
+                    return .Value { value: ps.str("false") }
+                }
+                .Some(nid)
+            }
+            _ => .None
+        }
+        let changed = b.tools.select_node(b.scene, id_opt)
+        return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+    }
+    if op == "selection.focus" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let id_opt: Option<NodeId> = match payload.get_view("id") {
+            .Some(iv) if !iv.is_null() => {
+                let .Some(raw) = iv.as_u64() else { return .Value { value: ps.str("false") } }
+                let nid = NodeId.new(raw)
+                if !b.scene.is_node_visible_to(nid, content_id, cand_gen, .None) {
+                    return .Value { value: ps.str("false") }
+                }
+                .Some(nid)
+            }
+            _ => .None
+        }
+        let changed = b.tools.focus_node(b.scene, id_opt)
+        return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+    }
+    if op == "selection.selectAt" {
+        if !is_content_vm { return .Value { value: ps.str("null") } }
+        let .Some(wx) = json_num(payload, "worldX") else { return .Value { value: ps.str("null") } }
+        let .Some(wy) = json_num(payload, "worldY") else { return .Value { value: ps.str("null") } }
+        match hit_test_element(b.scene, Vec2.new(wx, wy)) {
+            .Some(hit) => {
+                let _ = b.tools.select_node(b.scene, .Some(hit))
+                return .Value { value: ps.str("${hit.raw}") }
+            }
+            .None => return .Value { value: ps.str("null") }
+        }
+    }
+    if op == "selection.clear" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let changed = b.tools.select_node(b.scene, .None)
+        return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+    }
+
     // --- Host-managed @app/signals (queued FIFO; never re-enters VM inside call) ---
     if op == "signals.declareSignal" {
         let .Some(id_raw) = json_u64(payload, "nodeId") else { return .Value { value: ps.str("false") } }
@@ -1477,18 +1574,16 @@ pub layer HippoPsHost(move bridge: Shared<Mutex<ScriptBridge>>): ps.Host {
 pub enum BootstrapMode {
     Content
     NodeVm
-    Hook
 }
 
 /// Wrap JS/TS entry source in a CommonJS IIFE providing exact `docs/scripting.md` virtual
 /// `@app/*` modules, `@rune/ui`, deterministic virtual-clock timers, console forwarding,
 /// UI action registry, and cached relative `require("./...")` over the source snapshot.
 pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
-    let caps_flag = match mode { .Hook => "false", _ => "true" }
-    let tools_flag = match mode { .Content => "true", _ => "false" }
+    let tools_flag = match mode { .Content => "true", .NodeVm => "false" }
     let header = """
 (function() {
-  const __ALLOW_CONTENT__ = $caps_flag;
+  const __ALLOW_CONTENT__ = true;
   const __ALLOW_TOOLS__ = $tools_flag;
   function __hc(op, payload) {
     const raw = __hippo_call(op, JSON.stringify(payload === undefined ? null : payload));
@@ -1657,6 +1752,23 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     close(id) { return __hc("overlays.close", { id }); },
     list() { return __hc("overlays.list"); },
   };
+  const __inkMod = {
+    getStyle() { return __hc("ink.getStyle"); },
+    setStyle(opts) { return __hc("ink.setStyle", opts || {}); },
+    count() { return __hc("ink.count"); },
+    list() { return __hc("ink.list"); },
+    hitTest(worldX, worldY, radius) { return __hc("ink.hitTest", { worldX, worldY, radius }); },
+    removeStroke(id) { return __hc("ink.removeStroke", { id }); },
+    undo() { return __hc("ink.undo"); },
+    clear() { return __hc("ink.clear"); },
+  };
+  const __selectionMod = {
+    get() { return __hc("selection.get"); },
+    select(id) { return __hc("selection.select", { id: id === undefined ? null : id }); },
+    focus(id) { return __hc("selection.focus", { id: id === undefined ? null : id }); },
+    selectAt(worldX, worldY) { return __hc("selection.selectAt", { worldX, worldY }); },
+    clear() { return __hc("selection.clear"); },
+  };
   const __signalsMod = {
     declareSignal(nodeId, name) { return __hc("signals.declareSignal", { nodeId, name }); },
     connect(srcNodeId, signalName, dstNodeId, handlerExport) {
@@ -1733,11 +1845,11 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
       if (__ALLOW_TOOLS__ && spec === "@app/slots") return __slotsMod;
       if (__ALLOW_TOOLS__ && spec === "@app/input") return __inputMod;
       if (__ALLOW_TOOLS__ && spec === "@app/overlays") return __overlaysMod;
-      if (!__ALLOW_TOOLS__ && (spec === "@app/tools" || spec === "@app/commands" || spec === "@app/slots" || spec === "@app/input" || spec === "@app/overlays")) {
+      if (__ALLOW_TOOLS__ && spec === "@app/ink") return __inkMod;
+      if (__ALLOW_TOOLS__ && spec === "@app/selection") return __selectionMod;
+      if (!__ALLOW_TOOLS__ && (spec === "@app/tools" || spec === "@app/commands" || spec === "@app/slots" || spec === "@app/input" || spec === "@app/overlays" || spec === "@app/ink" || spec === "@app/selection")) {
         throw new Error("module '" + spec + "' is not available in node VM scope");
       }
-    } else if (spec === "@app/nodes" || spec === "@app/tools" || spec === "@app/commands" || spec === "@app/slots" || spec === "@app/input" || spec === "@app/overlays" || spec === "@app/signals" || spec === "@rune/ui" || spec === "@hippo/ui") {
-      throw new Error("module '" + spec + "' is not available in hook scope");
     }
     if (Object.prototype.hasOwnProperty.call(__modCache, spec)) return __modCache[spec];
     const code = __hc("module.read", { spec });

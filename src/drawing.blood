@@ -7,6 +7,8 @@
 namespace hippocompass
 
 pub const DEFAULT_STROKE_WIDTH: f32 = 2.0
+pub const MIN_PEN_WIDTH: f32 = 0.5
+pub const MAX_PEN_WIDTH: f32 = 64.0
 pub const DEFAULT_STROKE_OPACITY: f32 = 1.0
 pub const DEFAULT_STREAMLINE: f32 = 0.5
 pub const STREAMLINE_ALPHA: f32 = 0.45
@@ -498,11 +500,201 @@ pub struct DrawingDocument {
     priv next_id: u64 = 1u64
     pub revision: u64 = 0u64
     pub completed_revision: u64 = 0u64
+    pub default_width: f32 = DEFAULT_STROKE_WIDTH
+    pub default_color: Option<ui.Color> = .None
     pub strokes: Vec<Stroke> = []
     pub active: Option<Stroke> = .None
 }
 
 pub fn DrawingDocument.new() -> DrawingDocument { DrawingDocument {} }
+
+pub fn DrawingDocument.clone_document(src: DrawingDocument) -> DrawingDocument {
+    let strokes: Vec<Stroke> = []
+    for s in src.strokes {
+        let pts: Vec<Vec2> = []
+        for p in s.points { pts.push(p) }
+        let prs: Vec<f32> = []
+        for pr in s.pressures { prs.push(pr) }
+        strokes.push(Stroke {
+            id: s.id
+            points: move pts
+            pressures: move prs
+            simulate_pressure: s.simulate_pressure
+            style: s.style
+        })
+    }
+    let active: Option<Stroke> = match src.active {
+        .Some(a) => {
+            let pts: Vec<Vec2> = []
+            for p in a.points { pts.push(p) }
+            let prs: Vec<f32> = []
+            for pr in a.pressures { prs.push(pr) }
+            .Some(Stroke {
+                id: a.id
+                points: move pts
+                pressures: move prs
+                simulate_pressure: a.simulate_pressure
+                style: a.style
+            })
+        }
+        .None => .None
+    }
+    DrawingDocument {
+        next_id: src.next_id
+        revision: src.revision
+        completed_revision: src.completed_revision
+        default_width: src.default_width
+        default_color: src.default_color
+        strokes: move strokes
+        active: move active
+    }
+}
+
+/// Active pen style for new `ink.draw` strokes (falls back to theme default color).
+pub fn DrawingDocument.effective_style(doc: DrawingDocument, system_dark: bool) -> StrokeStyle {
+    let base = StrokeStyle.theme_default(system_dark)
+    let color = doc.default_color ?? base.color
+    let width = if is_finite_f32(doc.default_width) {
+        clamp_f32(doc.default_width, MIN_PEN_WIDTH, MAX_PEN_WIDTH)
+    } else {
+        DEFAULT_STROKE_WIDTH
+    }
+    StrokeStyle { color, width, ..base }
+}
+
+/// Update active default pen style (`@app/ink.setStyle`).
+pub fn DrawingDocument.set_style(mut doc: DrawingDocument, width: Option<f32>, color: Option<ui.Color>, clear_color: bool) {
+    if width is .Some(w) {
+        if is_finite_f32(w) && w > 0.0 {
+            doc.default_width = clamp_f32(w, MIN_PEN_WIDTH, MAX_PEN_WIDTH)
+        }
+    }
+    if clear_color {
+        doc.default_color = .None
+    } else if color is .Some(c) {
+        doc.default_color = .Some(c)
+    }
+}
+
+/// Plain JSON representation of active default pen style (`@app/ink.getStyle`).
+pub fn DrawingDocument.style_json(doc: DrawingDocument, system_dark: bool) -> str {
+    let st = doc.effective_style(system_dark)
+    let custom_s = if doc.default_color is .Some(_) { "true" } else { "false" }
+    "{\"width\":${st.width},\"color\":{\"r\":${st.color.r},\"g\":${st.color.g},\"b\":${st.color.b},\"a\":${st.color.a}},\"customColor\":$custom_s}"
+}
+
+/// Remove a completed stroke by ID (`@app/ink.removeStroke`), bumping revisions for cache invalidation.
+pub fn DrawingDocument.remove_stroke(mut doc: DrawingDocument, id: u64) -> bool {
+    let found = false
+    let kept: Vec<Stroke> = []
+    for s in move std.mem.take(mut doc.strokes) {
+        if s.id == id {
+            found = true
+        } else {
+            kept.push(move s)
+        }
+    }
+    doc.strokes = move kept
+    if found {
+        doc.revision += 1u64
+        doc.completed_revision += 1u64
+    }
+    found
+}
+
+/// Pop and remove the most recently committed stroke (`@app/ink.undo`).
+pub fn DrawingDocument.undo(mut doc: DrawingDocument) -> Option<u64> {
+    if doc.strokes.is_empty() { return .None }
+    let popped = doc.strokes.pop() catch { NotFound {} => return .None }
+    doc.revision += 1u64
+    doc.completed_revision += 1u64
+    .Some(popped.id)
+}
+
+/// Clear all completed and active strokes (`@app/ink.clear`), returning the count cleared.
+pub fn DrawingDocument.clear(mut doc: DrawingDocument) -> u64 {
+    let n = doc.strokes.len()
+    let had_active = doc.active is .Some(_)
+    if n == 0u64 && !had_active { return 0u64 }
+    doc.strokes.clear()
+    doc.active = .None
+    doc.revision += 1u64
+    if n > 0u64 {
+        doc.completed_revision += 1u64
+    }
+    n
+}
+
+priv fn point_to_seg_dist_sq(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let dx = bx - ax
+    let dy = by - ay
+    let len_sq = dx * dx + dy * dy
+    if len_sq <= 1.0e-12 {
+        let ex = px - ax
+        let ey = py - ay
+        return ex * ex + ey * ey
+    }
+    let t = clamp_f64(((px - ax) * dx + (py - ay) * dy) / len_sq, 0.0, 1.0)
+    let cx = ax + t * dx
+    let cy = ay + t * dy
+    let ex = px - cx
+    let ey = py - cy
+    ex * ex + ey * ey
+}
+
+/// Hit-test completed strokes in reverse draw order (topmost first) within `radius` world units.
+pub fn DrawingDocument.hit_test(doc: DrawingDocument, world_x: f32, world_y: f32, radius: f32) -> Option<u64> {
+    if !is_finite_f32(world_x) || !is_finite_f32(world_y) { return .None }
+    let r = if is_finite_f32(radius) && radius >= 0.0 { radius } else { 6.0 }
+    let px = world_x.to_f64()
+    let py = world_y.to_f64()
+    let n = doc.strokes.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let s = doc.strokes[i]
+        let tol = r.to_f64() + s.style.width.to_f64() * 0.5
+        let tol_sq = tol * tol
+        if stroke_padded_bounds(s) is .Some(b) {
+            if world_x < b.x - r || world_x > b.x + b.width + r || world_y < b.y - r || world_y > b.y + b.height + r {
+                continue
+            }
+        }
+        let pn = s.points.len()
+        if pn == 1u64 {
+            let ex = px - s.points[0].x.to_f64()
+            let ey = py - s.points[0].y.to_f64()
+            if ex * ex + ey * ey <= tol_sq { return .Some(s.id) }
+        } else if pn >= 2u64 {
+            for j in 0u64..(pn - 1u64) {
+                let a = s.points[j]
+                let c = s.points[j + 1u64]
+                if point_to_seg_dist_sq(px, py, a.x.to_f64(), a.y.to_f64(), c.x.to_f64(), c.y.to_f64()) <= tol_sq {
+                    return .Some(s.id)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Plain JSON metadata summary of completed strokes (`@app/ink.list`).
+pub fn DrawingDocument.list_json(doc: DrawingDocument) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('[')
+    for i in 0u64..doc.strokes.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let s = doc.strokes[i]
+        let b = stroke_padded_bounds(s) ?? Rect.new(0.0, 0.0, 0.0, 0.0)
+        buf.push_str("{\"id\":")
+        buf.push_u64(s.id)
+        buf.push_str(",\"points\":")
+        buf.push_u64(s.points.len())
+        buf.push_str(",\"width\":${s.style.width},\"bounds\":{\"x\":${b.x},\"y\":${b.y},\"w\":${b.width},\"h\":${b.height}}}")
+    }
+    buf.push_byte(']')
+    buf.to_str() catch { std.Malformed { .. } => "[]" }
+}
 
 pub fn DrawingDocument.has_ink(doc: DrawingDocument) -> bool {
     if doc.is_empty() { return false }
@@ -924,4 +1116,39 @@ test "parse_seed_strokes and seed_probe_strokes" {
     seed_probe_strokes(mut doc_off, 8u64, .Dense, style, offset)
     assert doc_off.strokes[0u64].points[0u64].x == doc_d.strokes[0u64].points[0u64].x + offset.x
     assert doc_off.strokes[0u64].points[0u64].y == doc_d.strokes[0u64].points[0u64].y + offset.y
+}
+
+test "drawing document pen style, hit_test, remove_stroke, undo, clear, and list_json" {
+    let doc = DrawingDocument.new()
+    doc.set_style(.Some(6.0), .Some(ui.Color.srgb(255u8, 0u8, 0u8, 1.0)), false)
+    let st = doc.effective_style(true)
+    assert st.width == 6.0 && st.color.r == 1.0 && st.color.g == 0.0
+    assert doc.style_json(true).contains("\"customColor\":true")
+
+    assert doc.begin(Vec2.new(0.0, 0.0), st)
+    assert doc.extend(Vec2.new(100.0, 0.0))
+    let .Some(id1) = doc.finish() else { assert false; return }
+
+    assert doc.begin(Vec2.new(0.0, 50.0), st)
+    assert doc.extend(Vec2.new(100.0, 50.0))
+    let .Some(id2) = doc.finish() else { assert false; return }
+
+    assert doc.hit_test(50.0, 2.0, 4.0) == .Some(id1)
+    assert doc.hit_test(50.0, 51.0, 4.0) == .Some(id2)
+    assert doc.hit_test(50.0, 200.0, 4.0) is .None
+    assert doc.list_json().contains("\"id\":$id1")
+
+    let rev_before = doc.completed_revision
+    assert doc.undo() == .Some(id2)
+    assert doc.completed_revision > rev_before
+    assert doc.strokes.len() == 1u64
+
+    assert doc.remove_stroke(id1)
+    assert doc.strokes.is_empty()
+
+    assert doc.begin(Vec2.new(1.0, 1.0), st)
+    assert doc.extend(Vec2.new(10.0, 10.0))
+    let _ = doc.finish()
+    assert doc.clear() == 1u64
+    assert doc.is_empty()
 }

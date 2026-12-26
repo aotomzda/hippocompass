@@ -90,10 +90,10 @@ function info() {
 module.exports = { enter, onTool, saveHotState, loadHotState, info };
 """)?
 
-        let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("tool"), hooks: .None }
+        let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("tool") }
         let state = HostState.load(move paths, Viewport.new(960.0, 640.0))
         assert state.content is .Some(_)
-        assert state.hooks.units.is_empty()
+        assert state.extensions.units.is_empty()
         std.test.assert_msg(state.camera.camera.center == Vec2.new(10.0, 20.0), "cam=${state.camera.camera.center.x},${state.camera.camera.center.y} logs=${std.text.join(state.logs, " | ")}")
         assert state.camera.camera.zoom == 2.0
 
@@ -168,7 +168,7 @@ test "reload generation rollback preserves last-good VM and initial failure show
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("broken")?
         std.sys.write_text("broken/init.js", "function bad( {")?
-        let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("broken"), hooks: .None }
+        let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("broken") }
         let state = HostState.load(move paths, Viewport.new(960.0, 640.0))
         match state.content {
             .Some(c) => {
@@ -260,7 +260,7 @@ function stats() {
 
 module.exports = { enter, onPing, stats };
 """)?
-        let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("sigtool"), hooks: .None }
+        let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("sigtool") }
         let state = HostState.load(move paths, Viewport.new(960.0, 640.0))
         std.test.assert_msg(state.camera.camera.center == Vec2.new(25.0, 0.0), "sig cam=${state.camera.camera.center.x},${state.camera.camera.center.y} logs=${std.text.join(state.logs, " | ")}")
         let st_json = content_query_json(mut state, "stats", "[]", 0u64) ?? ""
@@ -287,7 +287,7 @@ test "real scripts/proof init.js + card.js mounts isolated node VMs, timers, pau
         std.sys.write_text("proof/card.js", card_src)?
         std.sys.write_text("config.json", "{\"proof\":{\"label\":\"LiveProof\",\"accent\":\"#4ade80\",\"spinSeconds\":4}}")?
 
-        let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("proof"), hooks: .None }
+        let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("proof") }
         let state = HostState.load(move paths, Viewport.new(960.0, 640.0))
         let cid = match state.content {
             .Some(c) => {
@@ -420,62 +420,5 @@ test "real scripts/proof init.js + card.js mounts isolated node VMs, timers, pau
         unmount_content(mut state)
         assert state.content is .None
         std.test.assert_msg(state.logs.contains("proof:exit"), "logs=${std.text.join(state.logs, " | ")}")
-    }
-}
-
-test "direct input hooks ordering, exact envelope, consumption, error rate limiting, and sandboxing" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
-        std.sys.Fs.make_dir_all("hooks/h_pass")?
-        std.sys.Fs.make_dir_all("hooks/h_consume")?
-        std.sys.write_text("hooks/h_pass/hook.json", "{\"schema_version\":1,\"id\":\"passer\",\"priority\":1,\"points\":[\"wheel\"]}")?
-        std.sys.write_text("hooks/h_pass/init.js", """
-const camera = require("@app/camera");
-module.exports = {
-  handleInput(env) {
-    if (env.schema === 1 && env.point === "wheel" && env.context && env.context.visibleWorld && typeof env.context.visibleWorld.w === "number") {
-      camera.panBy(10, 0);
-    }
-    return false;
-  },
-};
-""")?
-        std.sys.write_text("hooks/h_consume/hook.json", "{\"schema_version\":1,\"id\":\"consumer\",\"priority\":2,\"points\":[\"wheel\"]}")?
-        std.sys.write_text("hooks/h_consume/init.js", """
-module.exports = {
-  handleInput(env) {
-    return { handled: true };
-  },
-};
-""")?
-        let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .None, hooks: .Some("hooks") }
-        let state = HostState.load(move paths, Viewport.new(960.0, 640.0))
-        assert state.hooks.units.len() == 2u64
-        assert state.hooks.units[0u64].manifest.id == "passer"
-        assert state.hooks.units[1u64].manifest.id == "consumer"
-
-        // passer verifies exact envelope, pans -10 in world x, and returns false; consumer consumes.
-        assert state.handle_wheel_full(WheelInput { x: 480.0, y: 320.0, dy: 120.0 }, 100u64)
-        assert state.camera.camera.center == Vec2.new(-10.0, 0.0)
-        assert state.camera.camera.zoom == 1.0
-
-        // Hook attempting to require @app/nodes fails boot and retains last-good unit.
-        std.sys.write_text("hooks/h_consume/init.js", """
-const nodes = require("@app/nodes");
-module.exports = { handleInput() { return false; } };
-""")?
-        let _ = state.poll_watch_at(300u64)
-        assert state.hooks.units[1u64].live
-
-        // Throwing hook consumes event without native zoom and rate-limits error logs to 1000 ms.
-        std.sys.write_text("hooks/h_consume/init.js", """
-module.exports = { handleInput() { throw new Error("hook boom"); } };
-""")?
-        let _ = state.poll_watch_at(500u64)
-        let before_zoom = state.camera.camera.zoom
-        let logs_before = state.logs.len()
-        let _ = state.handle_wheel_full(WheelInput { x: 480.0, y: 320.0, dy: 120.0 }, 1000u64)
-        let _ = state.handle_wheel_full(WheelInput { x: 480.0, y: 320.0, dy: 120.0 }, 1200u64)
-        assert state.camera.camera.zoom == before_zoom
-        assert state.logs.len() == logs_before + 1u64
     }
 }
