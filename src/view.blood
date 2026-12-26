@@ -14,13 +14,15 @@ pub const INK_ACTIVE_KEY: str = "editor.ink.active"
 pub const SELECTION_KEY: str = "editor.selection"
 
 /// Messages emitted by the `pkg/ui` view into the host update loop.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum HostMsg {
     PointerDown { button: ui.Button, x: f32, y: f32, vw: f32, vh: f32 }
     PointerMove { x: f32, y: f32, vw: f32, vh: f32 }
     PointerUp { button: ui.Button, x: f32, y: f32, vw: f32, vh: f32 }
     PointerCancel
     Wheel { x: f32, y: f32, dx: f32, dy: f32, precise: bool, shift: bool, alt: bool, vw: f32, vh: f32 }
+    KeyDown { key: str, ctrl: bool, shift: bool, alt: bool, vw: f32, vh: f32 }
+    KeyUp { key: str, ctrl: bool, shift: bool, alt: bool, vw: f32, vh: f32 }
     HoldTimer { token: u64 }
     MenuItem { index: u8 }
     MenuPadding
@@ -1022,6 +1024,12 @@ pub fn host_on(mut s: HostState, move msg: HostMsg, mut cmds: ui.Cmds<HostMsg>) 
         .Wheel { x, y, dx, dy, precise, shift, alt, vw, vh } => {
             if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
             let _ = s.handle_wheel(WheelInput { x, y, dx, dy, precise, shift, alt })
+        }
+        .KeyDown { vw, vh, .. } => {
+            if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
+        }
+        .KeyUp { vw, vh, .. } => {
+            if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
         }
         .HoldTimer { token } => {
             let _ = s.handle_hold_timer(token)
