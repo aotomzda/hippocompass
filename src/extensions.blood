@@ -1,0 +1,530 @@
+/// Opt-in multi-extension loader (`--extensions DIR` / `HIPPOCOMPASS_EXTENSIONS`) with
+/// isolated per-extension PsychoScript VMs, `Content` nodes, reload generation transactions,
+/// and host-boundary command + `input.leader` delivery (Phase 2).
+namespace hippocompass
+
+pub const EXTENSION_ENTRY_FILE: str = "init.js"
+pub const MAX_COMMAND_RUN_DEPTH: u64 = 8u64
+
+/// One mounted PsychoScript extension VM backed by its own `Content` node under `RootScene`.
+pub struct ExtensionUnit {
+    pub id: str
+    pub dir: str
+    pub content_id: NodeId
+    pub generation: u64
+    pub fingerprint: str
+    pub sources: Map<str, str>
+    pub runtime: Option<ps.Runtime> = .None
+    pub live: bool = false
+    pub error: Option<str> = .None
+}
+
+/// Collection of opt-in mounted extensions (`root_dir == .None` by default -> zero VMs/scans).
+pub struct ExtensionsPipeline {
+    pub root_dir: Option<str> = .None
+    pub last_fingerprint: str = ""
+    pub units: Vec<ExtensionUnit> = []
+}
+
+pub fn ExtensionsPipeline.empty() -> ExtensionsPipeline { ExtensionsPipeline {} }
+
+priv fn extension_node_key(ext_id: str) -> str {
+    "editor.ext.$ext_id"
+}
+
+/// Boot or reload a single extension unit inside an isolated candidate transaction.
+/// On failure, the candidate bridge is discarded and any previous live unit stays intact.
+priv fn boot_or_reload_extension(
+    mut state: HostState,
+    move ext_id: str,
+    move unit_dir: str,
+    move sources: Map<str, str>,
+    move fingerprint: str,
+    move existing: Option<ExtensionUnit>,
+) -> ExtensionUnit needs { std.sys.Clock } {
+    let entry_code = match sources.get_view(EXTENSION_ENTRY_FILE) {
+        .Some(c) => c.to_owned()
+        .None => {
+            let msg = "extension '$ext_id' missing $EXTENSION_ENTRY_FILE in $unit_dir"
+            state.logs.push("hippocompass: $msg")
+            return match move existing {
+                .Some(prev) => {
+                    prev.fingerprint = fingerprint
+                    prev.error = .Some(msg)
+                    prev
+                }
+                .None => ExtensionUnit {
+                    id: ext_id
+                    dir: unit_dir
+                    content_id: NodeId.new(0u64)
+                    generation: 1u64
+                    fingerprint
+                    sources: move sources
+                    live: false
+                    error: .Some(msg)
+                }
+            }
+        }
+    }
+
+    let (content_id, cand_gen, has_prev_live): (NodeId, u64, bool) = match existing {
+        .Some(prev) if prev.content_id.raw != 0u64 && state.root_scene.contains(prev.content_id) => {
+            (prev.content_id, prev.generation + 1u64, prev.live)
+        }
+        _ => {
+            let cid = match (try state.root_scene.attach_node(state.root_scene.root, NodeSpec {
+                key: .Some(extension_node_key(ext_id))
+                state: .Content { tool_dir: unit_dir.clone(), live: false, error: .None }
+            })) {
+                .Ok(id) => id
+                .Err(err) => {
+                    let msg = "failed to attach extension node '$ext_id': $err"
+                    state.logs.push("hippocompass: $msg")
+                    return ExtensionUnit {
+                        id: ext_id
+                        dir: unit_dir
+                        content_id: NodeId.new(0u64)
+                        generation: 1u64
+                        fingerprint
+                        sources: move sources
+                        live: false
+                        error: .Some(msg)
+                    }
+                }
+            }
+            (cid, 1u64, false)
+        }
+    }
+
+    let cand_bridge = Shared.new_mutex(bridge_from_state(
+        state,
+        .Content { content_id, generation: cand_gen, is_candidate: true },
+        sources,
+    ))
+    let mut_rt = new_sandboxed_runtime()
+    let wrapped = script_bootstrap_source(entry_code, .Content)
+
+    let start_out = provide { HippoPsHost(cand_bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
+        ps.rt_session_start(mut mut_rt, wrapped)
+    }
+    if !start_out.ok {
+        let msg = bound_diag("extension '$ext_id' compile/load failed: ${start_out.error.message}")
+        state.logs.push("hippocompass: $msg")
+        Shared.release_mutex(move cand_bridge)
+        if !has_prev_live {
+            let _ = state.root_scene.update_content_status(content_id, false, .Some(msg.clone()))
+        }
+        return match move existing {
+            .Some(prev) => {
+                prev.fingerprint = fingerprint
+                if !prev.live { prev.error = .Some(msg) }
+                prev
+            }
+            .None => ExtensionUnit {
+                id: ext_id
+                dir: unit_dir
+                content_id
+                generation: cand_gen
+                fingerprint
+                sources: move sources
+                live: false
+                error: .Some(msg)
+            }
+        }
+    }
+
+    let (enter_err, cand_bridge2) = call_required_or_optional_lifecycle(mut mut_rt, "enter", "[]", move cand_bridge)
+    if enter_err is .Some(err_msg) {
+        let msg = bound_diag("extension '$ext_id' enter() failed: $err_msg")
+        state.logs.push("hippocompass: $msg")
+        Shared.release_mutex(move cand_bridge2)
+        if !has_prev_live {
+            let _ = state.root_scene.update_content_status(content_id, false, .Some(msg.clone()))
+        }
+        return match move existing {
+            .Some(prev) => {
+                prev.fingerprint = fingerprint
+                if !prev.live { prev.error = .Some(msg) }
+                prev
+            }
+            .None => ExtensionUnit {
+                id: ext_id
+                dir: unit_dir
+                content_id
+                generation: cand_gen
+                fingerprint
+                sources: move sources
+                live: false
+                error: .Some(msg)
+            }
+        }
+    }
+
+    let (ready_err, cand_bridge3) = call_required_or_optional_lifecycle(mut mut_rt, "ready", "[]", move cand_bridge2)
+    if ready_err is .Some(err_msg) {
+        let msg = bound_diag("extension '$ext_id' ready() failed: $err_msg")
+        state.logs.push("hippocompass: $msg")
+        Shared.release_mutex(move cand_bridge3)
+        if !has_prev_live {
+            let _ = state.root_scene.update_content_status(content_id, false, .Some(msg.clone()))
+        }
+        return match move existing {
+            .Some(prev) => {
+                prev.fingerprint = fingerprint
+                if !prev.live { prev.error = .Some(msg) }
+                prev
+            }
+            .None => ExtensionUnit {
+                id: ext_id
+                dir: unit_dir
+                content_id
+                generation: cand_gen
+                fingerprint
+                sources: move sources
+                live: false
+                error: .Some(msg)
+            }
+        }
+    }
+
+    // COMMIT candidate state and purge previous generation artifacts owned by this extension.
+    let .Some(final_b) = unwrap_bridge(move cand_bridge3) else {
+        state.logs.push("hippocompass: extension '$ext_id' reload failed: bridge unwrap error")
+        return match move existing {
+            .Some(prev) => move prev
+            .None => ExtensionUnit {
+                id: ext_id
+                dir: unit_dir
+                content_id
+                generation: cand_gen
+                fingerprint
+                sources: move sources
+                live: false
+                error: .Some("bridge unwrap error")
+            }
+        }
+    }
+    let _ = final_b.scene.remove_owned_except(content_id, .Some(cand_gen))
+    final_b.scene.purge_events_except(content_id, .Some(cand_gen))
+    final_b.tools.remove_owned_except(content_id, .Some(cand_gen))
+    let _ = final_b.commands.remove_owned_except(content_id, .Some(cand_gen))
+    let _ = final_b.slots.remove_owned_except(content_id, .Some(cand_gen))
+    let _ = final_b.input_state.remove_owned_except(content_id, .Some(cand_gen))
+    let _ = final_b.scene.update_content_status(content_id, true, .None)
+
+    let pending_cmds = std.mem.take(mut final_b.pending_command_runs)
+    state.camera = move final_b.camera
+    state.root_scene = move final_b.scene
+    state.tools = move final_b.tools
+    state.commands = move final_b.commands
+    state.slots = move final_b.slots
+    state.input_state = move final_b.input_state
+    for line in final_b.logs {
+        if state.logs.len() < MAX_BRIDGE_LOGS {
+            state.logs.push(line.clone())
+        }
+    }
+
+    let unit = ExtensionUnit {
+        id: ext_id
+        dir: unit_dir
+        content_id
+        generation: cand_gen
+        fingerprint
+        sources: move sources
+        runtime: .Some(move mut_rt)
+        live: true
+        error: .None
+    }
+    // Drain any queued command runs outside the VM call frame.
+    if !pending_cmds.is_empty() {
+        for pair in pending_cmds {
+            let _ = state.execute_command(pair.0, CommandCtx { id: pair.0.clone(), args: pair.1.clone() })
+        }
+    }
+    unit
+}
+
+priv fn cleanup_removed_extension(mut state: HostState, move ext: ExtensionUnit) {
+    if ext.content_id.raw == 0u64 { return }
+    let _ = state.root_scene.remove_owned_except(ext.content_id, .None)
+    state.root_scene.purge_events_except(ext.content_id, .None)
+    state.tools.remove_owned_except(ext.content_id, .None)
+    let _ = state.commands.remove_owned_except(ext.content_id, .None)
+    let _ = state.slots.remove_owned_except(ext.content_id, .None)
+    let _ = state.input_state.remove_owned_except(ext.content_id, .None)
+    if state.root_scene.contains(ext.content_id) {
+        match (try state.root_scene.detach_node(ext.content_id)) {
+            .Ok(_) => {}
+            .Err(err) => { state.logs.push("hippocompass: detach extension node error: $err") }
+        }
+    }
+}
+
+/// Scan `state.extensions.root_dir` (when configured) and load/reload immediate subdirectories
+/// in deterministic sorted order. Returns true if any extension changed.
+pub fn extensions_load_or_reload(mut state: HostState, _now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(root) = state.extensions.root_dir.clone() else { return false }
+    let exists = std.sys.Fs.exists(root) catch { std.sys.IoError { .. } => false }
+    if !exists { return false }
+    let entries = std.sys.Fs.list(root) catch {
+        std.sys.IoError { .. } => {
+            state.logs.push("hippocompass: extensions root unreadable: $root")
+            return false
+        }
+    }
+    let subdirs: Vec<str> = []
+    for e in entries {
+        if (e.kind is std.sys.FileKind.Dir) && !e.name.starts_with(".") {
+            subdirs.push(e.name.clone())
+        }
+    }
+    subdirs.sort()
+
+    let fp_buf = std.bytes.Bytes.new()
+    let scanned: Vec<(str, str, Map<str, str>, str)> = []
+    for sub in subdirs {
+        let unit_dir = std.path.join(root, sub)
+        let (srcs, ufp) = scan_source_dir(unit_dir)
+        fp_buf.push_str(sub)
+        fp_buf.push_byte('=')
+        fp_buf.push_str(ufp)
+        fp_buf.push_str(";\n")
+        scanned.push((sub.clone(), unit_dir, move srcs, ufp))
+    }
+    let combined_fp = match (try fp_buf.to_str()) {
+        .Ok(s) => s
+        .Err(_) => "invalid-utf8-fingerprint"
+    }
+    if combined_fp == state.extensions.last_fingerprint && !state.extensions.units.is_empty() {
+        return false
+    }
+
+    let old_units = std.mem.take(mut state.extensions.units)
+    let next_units: Vec<ExtensionUnit> = []
+    for item in move scanned {
+        let (sub, unit_dir, srcs, ufp) = move item
+        let matched: Option<ExtensionUnit> = .None
+        let remaining: Vec<ExtensionUnit> = []
+        for ou in move old_units {
+            if matched is .None && ou.id == sub && ou.dir == unit_dir {
+                matched = .Some(move ou)
+            } else {
+                remaining.push(move ou)
+            }
+        }
+        old_units = move remaining
+        match move matched {
+            .Some(prev) if prev.fingerprint == ufp && prev.live => {
+                next_units.push(move prev)
+            }
+            prev_opt => {
+                let updated = boot_or_reload_extension(mut state, move sub, move unit_dir, move srcs, move ufp, move prev_opt)
+                next_units.push(move updated)
+            }
+        }
+    }
+    // Unmount and clean up any removed extension directories.
+    for stale in move old_units {
+        cleanup_removed_extension(mut state, move stale)
+    }
+    state.extensions.units = move next_units
+    state.extensions.last_fingerprint = combined_fp
+    true
+}
+
+/// Invoke a script-registered command export on its owning `Content` or `ExtensionUnit` VM.
+pub fn dispatch_script_command(
+    mut state: HostState,
+    owner: NodeId,
+    handler_export: str,
+    args_json: str,
+    depth: u64,
+) -> bool {
+    if depth >= MAX_COMMAND_RUN_DEPTH {
+        state.logs.push("hippocompass: command re-entrancy depth limit ($MAX_COMMAND_RUN_DEPTH) exceeded")
+        return false
+    }
+    let call_args = if args_json.is_empty() { "[{}]" } else { "[$args_json]" }
+
+    // Check primary mounted ContentUnit first.
+    if state.content is .Some(c) && c.content_id == owner && c.live {
+        let gen = c.generation
+        if content_take_rt(mut state) is .Some(rt) {
+            let bridge = Shared.new_mutex(bridge_take_from_state(
+                mut state,
+                .Content { content_id: owner, generation: gen, is_candidate: false },
+            ))
+            let (err_opt, b_back) = provide { std.sys.Clock.Fixed } {
+                call_required_or_optional_lifecycle(mut rt, handler_export, call_args, move bridge)
+            }
+            let pending: Vec<(str, str)> = []
+            if unwrap_bridge(move b_back) is .Some(b) {
+                pending = std.mem.take(mut b.pending_command_runs)
+                bridge_return_to_state(mut state, move b)
+            }
+            content_put_rt(mut state, move rt)
+            let ok = err_opt is .None
+            if err_opt is .Some(err_msg) {
+                state.logs.push("hippocompass: command export '$handler_export' failed: $err_msg")
+            }
+            for pair in pending {
+                let _ = state.execute_command_at_depth(pair.0, CommandCtx { id: pair.0.clone(), args: pair.1.clone() }, depth + 1u64)
+            }
+            return ok
+        }
+    }
+
+    // Check mounted ExtensionUnits.
+    let units = std.mem.take(mut state.extensions.units)
+    let found = false
+    let ok = false
+    let pending: Vec<(str, str)> = []
+    let out_units: Vec<ExtensionUnit> = []
+    for u in move units {
+        if !found && u.content_id == owner && u.live {
+            found = true
+            let gen = u.generation
+            let srcs = std.mem.replace(mut u.sources, Map.new())
+            if std.mem.replace(mut u.runtime, .None) is .Some(rt) {
+                let b_init = bridge_take_from_state(
+                    mut state,
+                    .Content { content_id: owner, generation: gen, is_candidate: false },
+                )
+                b_init.sources = move srcs
+                let bridge = Shared.new_mutex(move b_init)
+                let (err_opt, b_back) = provide { std.sys.Clock.Fixed } {
+                    call_required_or_optional_lifecycle(mut rt, handler_export, call_args, move bridge)
+                }
+                if unwrap_bridge(move b_back) is .Some(b) {
+                    u.sources = std.mem.replace(mut b.sources, Map.new())
+                    pending = std.mem.take(mut b.pending_command_runs)
+                    bridge_return_to_state(mut state, move b)
+                }
+                u.runtime = .Some(move rt)
+                ok = err_opt is .None
+                if err_opt is .Some(err_msg) {
+                    state.logs.push("hippocompass: extension '${u.id}' command '$handler_export' failed: $err_msg")
+                }
+            }
+        }
+        out_units.push(move u)
+    }
+    state.extensions.units = move out_units
+    for pair in pending {
+        let _ = state.execute_command_at_depth(pair.0, CommandCtx { id: pair.0.clone(), args: pair.1.clone() }, depth + 1u64)
+    }
+    ok
+}
+
+/// Deliver `input.leader` change snapshots to registered generation-tagged listeners at host boundaries.
+pub fn dispatch_leader_change_listeners(mut state: HostState) {
+    if state.input_state.leader_listeners.is_empty() { return }
+    let snapshot_json = state.active_leader.to_json()
+    let listeners: Vec<LeaderListener> = []
+    for l in state.input_state.leader_listeners {
+        listeners.push(l.clone())
+    }
+    for l in listeners {
+        let _ = dispatch_script_command(mut state, l.owner_content, l.handler_export, snapshot_json, 0u64)
+    }
+}
+
+/// Notify all live mounted extensions of a valid `config.json` change.
+pub fn extensions_fire_config_changed(mut state: HostState) needs { std.sys.Clock } {
+    let units = std.mem.take(mut state.extensions.units)
+    let out_units: Vec<ExtensionUnit> = []
+    for u in move units {
+        if u.live {
+            let owner = u.content_id
+            let gen = u.generation
+            let srcs = std.mem.replace(mut u.sources, Map.new())
+            if std.mem.replace(mut u.runtime, .None) is .Some(rt) {
+                let b_init = bridge_take_from_state(
+                    mut state,
+                    .Content { content_id: owner, generation: gen, is_candidate: false },
+                )
+                b_init.sources = move srcs
+                let bridge = Shared.new_mutex(move b_init)
+                let (_, b_back) = call_required_or_optional_lifecycle(mut rt, "__hippo_fire_config_changed", "[${state.config.encoded}]", move bridge)
+                if unwrap_bridge(move b_back) is .Some(b) {
+                    u.sources = std.mem.replace(mut b.sources, Map.new())
+                    bridge_return_to_state(mut state, move b)
+                }
+                u.runtime = .Some(move rt)
+            }
+        }
+        out_units.push(move u)
+    }
+    state.extensions.units = move out_units
+}
+
+test "multi-extension loader isolates VMs, exposes @app/commands/@app/slots/@app/input, and rolls back failed reloads" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("exts/alpha/init.js", """
+const cmds = require("@app/commands");
+const slots = require("@app/slots");
+const input = require("@app/input");
+exports.enter = function() {
+  cmds.register("alpha.ping", "onPing");
+  slots.contribute({ slot: "menu.hold", id: "alpha.item", label: "Alpha Ping", command: "alpha.ping", order: 10 });
+  input.setContext("alpha.mode", "ready");
+  input.onLeaderChange("onLeader");
+};
+exports.onPing = function(args) {
+  input.setContext("alpha.pinged", args && args.tag ? String(args.tag) : "yes");
+};
+exports.onLeader = function(ev) {
+  input.setContext("alpha.leader", ev && ev.prefix ? String(ev.prefix) : "");
+};
+""")?
+        std.sys.write_text("exts/beta/init.js", """
+const cmds = require("@app/commands");
+const slots = require("@app/slots");
+const input = require("@app/input");
+exports.enter = function() {
+  // Foreign overwrite of alpha's command/slot/context fails closed.
+  if (cmds.register("alpha.ping", "hijack")) throw new Error("should reject dup cmd");
+  if (slots.contribute({ slot: "menu.hold", id: "alpha.item", label: "Bad", command: "camera.reset" })) {
+    throw new Error("should reject foreign slot");
+  }
+  if (input.setContext("canvas", "false")) throw new Error("should reject reserved context");
+  cmds.register("beta.run", "onBeta");
+  slots.contribute({ slot: "menu.hold", id: "beta.item", label: "Beta", command: "beta.run", order: 20 });
+};
+exports.onBeta = function() {
+  cmds.run("alpha.ping", { tag: "from-beta" });
+};
+""")?
+
+        let paths = Paths.for_root(".")
+        paths.extensions = .Some("exts")
+        let state = HostState.load(move paths, Viewport.new(960.0, 640.0))
+
+        // Both extensions loaded in sorted order (alpha, beta).
+        assert state.extensions.units.len() == 2u64
+        assert state.extensions.units[0].id == "alpha" && state.extensions.units[0].live
+        assert state.extensions.units[1].id == "beta" && state.extensions.units[1].live
+        assert state.commands.contains("alpha.ping")
+        assert state.commands.contains("beta.run")
+        assert state.slots.entries.len() == 2u64
+        assert state.input_state.context_value("alpha.mode") == .Some("ready")
+
+        // Cross-extension command execution via @app/commands.run queues & drains cleanly.
+        assert state.execute_command("beta.run", CommandCtx {})
+        assert state.input_state.context_value("alpha.pinged") == .Some("from-beta")
+
+        // Leader change listener receives live prefix snapshot.
+        let _ = state.dispatch_keymap("space", 10u64)
+        assert state.input_state.context_value("alpha.leader") == .Some("space")
+        state.handle_blur()
+        assert state.input_state.context_value("alpha.leader") == .Some("")
+
+        // Broken reload of alpha preserves alpha's last-good live state and never disturbs beta.
+        std.sys.write_text("exts/alpha/init.js", "syntax error {{{")?
+        let _ = extensions_load_or_reload(mut state, 50u64)
+        assert state.extensions.units[0].live
+        assert state.commands.contains("alpha.ping")
+        assert state.commands.contains("beta.run")
+    }
+}

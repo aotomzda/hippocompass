@@ -100,6 +100,49 @@ pub struct LeaderState {
     pub completions: Vec<LeaderCompletion> = []
 }
 
+/// Encode `LeaderState` as plain JSON for `@app/input.leader()`.
+pub fn LeaderState.to_json(ls: LeaderState) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"prefix\":")
+    buf.push_str(json_quote(ls.prefix))
+    buf.push_str(",\"completions\":[")
+    for i in 0u64..ls.completions.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let c = ls.completions[i]
+        let pref_s = if c.is_prefix { "true" } else { "false" }
+        buf.push_str("{\"key\":")
+        buf.push_str(json_quote(c.key))
+        buf.push_str(",\"command\":")
+        buf.push_str(json_quote(c.command))
+        buf.push_str(",\"isPrefix\":")
+        buf.push_str(pref_s)
+        buf.push_byte('}')
+    }
+    buf.push_str("]}")
+    buf.to_str() catch { std.Malformed { .. } => "{\"prefix\":\"\",\"completions\":[]}" }
+}
+
+/// Generation-tagged script listener for `input.leader` changes.
+@derive(Eq, Show)
+pub struct LeaderListener {
+    pub owner_content: NodeId
+    pub generation: u64
+    pub handler_export: str
+}
+
+/// Ownership record for a script-set dynamic context key.
+@derive(Eq, Show)
+pub struct ScriptContextOwner {
+    pub key: str
+    pub owner_content: NodeId
+    pub generation: u64
+}
+
+/// Returns true for host-managed built-in context keys that scripts may not overwrite.
+pub fn is_reserved_context_key(key: str) -> bool {
+    key == "canvas" || key == "overlay" || key == "selection" || key == "text" || key == "global"
+}
+
 /// Unified input state machine (Phase 1 sub-task 3): leader prefix, capture, contexts.
 @derive(Eq, Show)
 pub struct InputGestureState {
@@ -113,10 +156,31 @@ pub struct InputStateMachine {
     pub leader_timeout_ms: u64 = LEADER_TIMEOUT_MS_DEFAULT
     pub capture: Option<str> = .None
     pub contexts: Vec<(str, str)> = []
+    pub context_owners: Vec<ScriptContextOwner> = []
+    pub leader_listeners: Vec<LeaderListener> = []
     pub gesture: Option<InputGestureState> = .None
 }
 
 pub fn InputStateMachine.new() -> InputStateMachine { InputStateMachine {} }
+
+pub fn InputStateMachine.clone_machine(src: InputStateMachine) -> InputStateMachine {
+    let contexts: Vec<(str, str)> = []
+    for c in src.contexts { contexts.push(c.clone()) }
+    let context_owners: Vec<ScriptContextOwner> = []
+    for o in src.context_owners { context_owners.push(o.clone()) }
+    let leader_listeners: Vec<LeaderListener> = []
+    for l in src.leader_listeners { leader_listeners.push(l.clone()) }
+    InputStateMachine {
+        leader_prefix: src.leader_prefix.clone()
+        leader_deadline_ms: src.leader_deadline_ms
+        leader_timeout_ms: src.leader_timeout_ms
+        capture: src.capture.clone()
+        contexts: move contexts
+        context_owners: move context_owners
+        leader_listeners: move leader_listeners
+        gesture: src.gesture.clone()
+    }
+}
 
 pub fn InputStateMachine.set_context(mut sm: InputStateMachine, key: str, value: str) {
     let kept: Vec<(str, str)> = []
@@ -125,6 +189,120 @@ pub fn InputStateMachine.set_context(mut sm: InputStateMachine, key: str, value:
     }
     kept.push((key.clone(), value.clone()))
     sm.contexts = move kept
+}
+
+pub fn InputStateMachine.clear_context(mut sm: InputStateMachine, key: str) -> bool {
+    let kept: Vec<(str, str)> = []
+    let removed = false
+    for c in sm.contexts {
+        if c.0 == key {
+            removed = true
+        } else {
+            kept.push(c.clone())
+        }
+    }
+    sm.contexts = move kept
+    removed
+}
+
+/// Set a dynamic context key on behalf of a script owner; rejects reserved host keys or foreign-owned keys.
+pub fn InputStateMachine.set_script_context(
+    mut sm: InputStateMachine,
+    key: str,
+    value: str,
+    owner: NodeId,
+    generation: u64,
+) -> bool {
+    if key.is_empty() || is_reserved_context_key(key) { return false }
+    for o in sm.context_owners {
+        if o.key == key && o.owner_content != owner { return false }
+    }
+    let kept: Vec<ScriptContextOwner> = []
+    for o in sm.context_owners {
+        if o.key != key { kept.push(o.clone()) }
+    }
+    kept.push(ScriptContextOwner { key: key.clone(), owner_content: owner, generation })
+    sm.context_owners = move kept
+    sm.set_context(key, value)
+    true
+}
+
+/// Clear a script-owned dynamic context key; fails closed on reserved or foreign keys.
+pub fn InputStateMachine.clear_script_context(mut sm: InputStateMachine, key: str, owner: NodeId) -> bool {
+    if key.is_empty() || is_reserved_context_key(key) { return false }
+    let owned = false
+    let kept: Vec<ScriptContextOwner> = []
+    for o in sm.context_owners {
+        if o.key == key && o.owner_content == owner {
+            owned = true
+        } else {
+            kept.push(o.clone())
+        }
+    }
+    if !owned { return false }
+    sm.context_owners = move kept
+    let _ = sm.clear_context(key)
+    true
+}
+
+/// Register a generation-tagged `input.leader` change listener for `owner`.
+pub fn InputStateMachine.register_leader_listener(
+    mut sm: InputStateMachine,
+    owner: NodeId,
+    generation: u64,
+    handler_export: str,
+) -> bool {
+    if handler_export.is_empty() { return false }
+    for l in sm.leader_listeners {
+        if l.owner_content == owner && l.generation == generation && l.handler_export == handler_export {
+            return true
+        }
+    }
+    sm.leader_listeners.push(LeaderListener {
+        owner_content: owner
+        generation
+        handler_export: handler_export.clone()
+    })
+    true
+}
+
+/// Remove script-owned contexts and leader listeners for `owner` whose generation does not match `keep_gen`.
+pub fn InputStateMachine.remove_owned_except(mut sm: InputStateMachine, owner: NodeId, keep_gen: Option<u64>) -> u64 {
+    let removed = 0u64
+    let kept_owners: Vec<ScriptContextOwner> = []
+    let drop_keys: Vec<str> = []
+    for o in sm.context_owners {
+        let drop = if o.owner_content == owner {
+            match keep_gen { .Some(kg) => o.generation != kg, .None => true }
+        } else {
+            false
+        }
+        if drop {
+            drop_keys.push(o.key.clone())
+            removed += 1u64
+        } else {
+            kept_owners.push(o.clone())
+        }
+    }
+    sm.context_owners = move kept_owners
+    for k in drop_keys {
+        let _ = sm.clear_context(k)
+    }
+    let kept_lis: Vec<LeaderListener> = []
+    for l in sm.leader_listeners {
+        let drop = if l.owner_content == owner {
+            match keep_gen { .Some(kg) => l.generation != kg, .None => true }
+        } else {
+            false
+        }
+        if drop {
+            removed += 1u64
+        } else {
+            kept_lis.push(l.clone())
+        }
+    }
+    sm.leader_listeners = move kept_lis
+    removed
 }
 
 pub fn InputStateMachine.context_value(sm: InputStateMachine, key: str) -> Option<str> {
@@ -277,6 +455,11 @@ priv fn eval_guard(sm: InputStateMachine, guard: str) -> bool {
         }
         .None => eval_clause(sm, g)
     }
+}
+
+/// Evaluate a declarative `when` guard string against `sm`.
+pub fn InputStateMachine.eval_when(sm: InputStateMachine, guard: str) -> bool {
+    eval_guard(sm, guard)
 }
 
 @derive(Copy, Eq, Show)
@@ -543,4 +726,40 @@ test "input leader_state completions and gesture capture lifecycle" {
     sm.end_gesture()
     assert sm.capture is .None
     assert sm.gesture is .None
+
+    // LeaderState JSON encoding.
+    let j = ls1.to_json()
+    assert j.contains("\"prefix\":\"space\"")
+    assert j.contains("\"key\":\"c\"") && j.contains("\"isPrefix\":true")
+    assert j.contains("\"command\":\"menu.open\"")
+}
+
+test "input script context ownership, reserved keys, and generation cleanup" {
+    let sm = InputStateMachine.new()
+    let owner_a = NodeId.new(10u64)
+    let owner_b = NodeId.new(20u64)
+
+    // Reserved host keys are rejected.
+    assert !sm.set_script_context("canvas", "false", owner_a, 1u64)
+    assert !sm.set_script_context("overlay", "true", owner_a, 1u64)
+    assert !sm.set_script_context("selection", "true", owner_a, 1u64)
+    assert !sm.set_script_context("text", "true", owner_a, 1u64)
+    assert !sm.set_script_context("global", "false", owner_a, 1u64)
+
+    // Owner A sets a dynamic context; owner B cannot overwrite or clear it.
+    assert sm.set_script_context("tool.mode", "pen", owner_a, 1u64)
+    assert sm.context_value("tool.mode") == .Some("pen")
+    assert !sm.set_script_context("tool.mode", "eraser", owner_b, 1u64)
+    assert !sm.clear_script_context("tool.mode", owner_b)
+
+    // Register leader listeners and verify generation cleanup.
+    assert sm.register_leader_listener(owner_a, 1u64, "onLeaderV1")
+    assert sm.register_leader_listener(owner_a, 2u64, "onLeaderV2")
+    assert sm.set_script_context("tool.v2", "ok", owner_a, 2u64)
+    assert sm.remove_owned_except(owner_a, .Some(2u64)) == 2u64
+    assert sm.context_value("tool.mode") is .None
+    assert sm.context_value("tool.v2") == .Some("ok")
+    assert sm.leader_listeners.len() == 1u64 && sm.leader_listeners[0].handler_export == "onLeaderV2"
+    assert sm.clear_script_context("tool.v2", owner_a)
+    assert sm.context_value("tool.v2") is .None
 }

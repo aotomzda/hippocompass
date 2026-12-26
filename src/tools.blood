@@ -513,6 +513,7 @@ pub struct CommandCtx {
 pub struct CommandEntry {
     pub id: str
     pub shape: CommandShape
+    pub handler_export: str = ""
     pub generation: u64 = 0u64
     pub owner_content: Option<NodeId> = .None
 }
@@ -532,7 +533,14 @@ pub fn CommandRegistry.new() -> CommandRegistry {
     reg
 }
 
+pub fn CommandRegistry.clone_registry(src: CommandRegistry) -> CommandRegistry {
+    let entries: Vec<CommandEntry> = []
+    for e in src.entries { entries.push(e.clone()) }
+    CommandRegistry { entries: move entries }
+}
+
 pub fn CommandRegistry.register(mut reg: CommandRegistry, id: str, shape: CommandShape, generation: u64, owner: Option<NodeId>) -> bool {
+    if id.is_empty() { return false }
     for e in reg.entries {
         if e.id == id { return false }
     }
@@ -540,11 +548,79 @@ pub fn CommandRegistry.register(mut reg: CommandRegistry, id: str, shape: Comman
     true
 }
 
+/// Register an instant-only script command owned by `owner` at `generation`.
+/// Rejects empty IDs, empty handler export names, duplicates, and built-in command IDs.
+pub fn CommandRegistry.register_script(
+    mut reg: CommandRegistry,
+    id: str,
+    handler_export: str,
+    generation: u64,
+    owner: NodeId,
+) -> bool {
+    if id.is_empty() || handler_export.is_empty() { return false }
+    for e in reg.entries {
+        if e.id == id { return false }
+    }
+    reg.entries.push(CommandEntry {
+        id: id.clone()
+        shape: .Instant
+        handler_export: handler_export.clone()
+        generation
+        owner_content: .Some(owner)
+    })
+    true
+}
+
+/// Unregister a script command owned by `owner`. Fails closed on built-in or foreign commands.
+pub fn CommandRegistry.unregister_owned(mut reg: CommandRegistry, id: str, owner: NodeId) -> bool {
+    let found = false
+    let kept: Vec<CommandEntry> = []
+    for e in reg.entries {
+        if e.id == id && e.owner_content == .Some(owner) {
+            found = true
+        } else {
+            kept.push(e.clone())
+        }
+    }
+    if found {
+        reg.entries = move kept
+    }
+    found
+}
+
+pub fn CommandRegistry.find(reg: CommandRegistry, id: str) -> Option<CommandEntry> {
+    for e in reg.entries {
+        if e.id == id { return .Some(e.clone()) }
+    }
+    .None
+}
+
 pub fn CommandRegistry.contains(reg: CommandRegistry, id: str) -> bool {
     for e in reg.entries {
         if e.id == id { return true }
     }
     false
+}
+
+/// Encode registered command metadata as plain JSON for `@app/commands.list()`.
+pub fn CommandRegistry.list_json(reg: CommandRegistry) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('[')
+    for i in 0u64..reg.entries.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let e = reg.entries[i]
+        let shape_s = match e.shape { .Instant => "instant", .Gesture => "gesture" }
+        let builtin_s = if e.owner_content is .None { "true" } else { "false" }
+        buf.push_str("{\"id\":")
+        buf.push_str(json_quote(e.id))
+        buf.push_str(",\"shape\":\"")
+        buf.push_str(shape_s)
+        buf.push_str("\",\"builtin\":")
+        buf.push_str(builtin_s)
+        buf.push_byte('}')
+    }
+    buf.push_byte(']')
+    buf.to_str() catch { std.Malformed { .. } => "[]" }
 }
 
 /// Remove commands owned by `owner_content` whose generation does not match `keep_gen`.
@@ -606,4 +682,196 @@ test "command registry contains built-in command IDs" {
     assert reg.remove_owned_except(owner, .None) == 1u64
     assert !reg.contains("ext.v2")
     assert reg.contains(CMD_CAMERA_PAN)
+
+    // Script command registration, owner-scoped unregister, and JSON listing.
+    let other = NodeId.new(99u64)
+    assert !reg.register_script(CMD_CAMERA_RESET, "onReset", 1u64, owner)
+    assert !reg.register_script("ext.empty", "", 1u64, owner)
+    assert reg.register_script("ext.ping", "onPing", 3u64, owner)
+    assert reg.find("ext.ping") is .Some(fe) && fe.handler_export == "onPing"
+    assert !reg.unregister_owned("ext.ping", other)
+    assert !reg.unregister_owned(CMD_CAMERA_RESET, owner)
+    assert reg.list_json().contains("\"id\":\"ext.ping\",\"shape\":\"instant\",\"builtin\":false")
+    assert reg.unregister_owned("ext.ping", owner)
+    assert !reg.contains("ext.ping")
+}
+
+/// Pure-data UI/menu slot contribution owned by a `Content` / extension node (`@app/slots`).
+@derive(Eq, Show)
+pub struct SlotEntry {
+    pub slot: str = ""
+    pub id: str = ""
+    pub label: str = ""
+    pub command: str = ""
+    pub args: str = "{}"
+    pub when: str = ""
+    pub order: i64 = 0i64
+    pub generation: u64 = 0u64
+    pub owner_content: NodeId
+}
+
+/// Host-owned, generation-tagged registry of declarative UI/menu slot contributions.
+pub struct SlotRegistry {
+    pub entries: Vec<SlotEntry> = []
+}
+
+pub fn SlotRegistry.new() -> SlotRegistry { SlotRegistry {} }
+
+pub fn SlotRegistry.clone_registry(src: SlotRegistry) -> SlotRegistry {
+    let entries: Vec<SlotEntry> = []
+    for e in src.entries { entries.push(e.clone()) }
+    SlotRegistry { entries: move entries }
+}
+
+/// Contribute or update a slot item owned by `entry.owner_content`.
+/// Rejects empty required fields or collisions with a foreign owner's `(slot, id)`.
+pub fn SlotRegistry.contribute(mut reg: SlotRegistry, entry: SlotEntry) -> bool {
+    if entry.slot.is_empty() || entry.id.is_empty() || entry.label.is_empty() || entry.command.is_empty() {
+        return false
+    }
+    for e in reg.entries {
+        if e.slot == entry.slot && e.id == entry.id && e.owner_content != entry.owner_content {
+            return false
+        }
+    }
+    let kept: Vec<SlotEntry> = []
+    for e in reg.entries {
+        if !(e.slot == entry.slot && e.id == entry.id) {
+            kept.push(e.clone())
+        }
+    }
+    kept.push(entry.clone())
+    reg.entries = move kept
+    true
+}
+
+/// Remove a slot contribution owned by `owner`. Fails closed on foreign or missing items.
+pub fn SlotRegistry.remove_owned(mut reg: SlotRegistry, slot: str, id: str, owner: NodeId) -> bool {
+    let found = false
+    let kept: Vec<SlotEntry> = []
+    for e in reg.entries {
+        if e.slot == slot && e.id == id && e.owner_content == owner {
+            found = true
+        } else {
+            kept.push(e.clone())
+        }
+    }
+    if found { reg.entries = move kept }
+    found
+}
+
+/// Remove slot contributions owned by `owner` whose generation does not match `keep_gen`.
+pub fn SlotRegistry.remove_owned_except(mut reg: SlotRegistry, owner: NodeId, keep_gen: Option<u64>) -> u64 {
+    let kept: Vec<SlotEntry> = []
+    let removed = 0u64
+    for e in reg.entries {
+        let drop = if e.owner_content == owner {
+            match keep_gen { .Some(kg) => e.generation != kg, .None => true }
+        } else {
+            false
+        }
+        if drop {
+            removed += 1u64
+        } else {
+            kept.push(e.clone())
+        }
+    }
+    reg.entries = move kept
+    removed
+}
+
+priv fn slot_entry_less(a: SlotEntry, b: SlotEntry) -> bool {
+    if a.order != b.order {
+        a.order < b.order
+    } else {
+        a.id < b.id
+    }
+}
+
+/// List slot contributions for `slot`, sorted deterministically by `(order, id)`,
+/// optionally filtered by `InputStateMachine.eval_when`, encoded as plain JSON.
+pub fn SlotRegistry.list_slot_json(reg: SlotRegistry, slot: str, sm: InputStateMachine, filter_when: bool) -> str {
+    let matched: Vec<SlotEntry> = []
+    for e in reg.entries {
+        if e.slot == slot {
+            if !filter_when || sm.eval_when(e.when) {
+                matched.push(e.clone())
+            }
+        }
+    }
+    // Insertion sort by (order, id).
+    let n = matched.len()
+    let i = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && slot_entry_less(matched[j], matched[j - 1u64]) {
+            let tmp = matched[j].clone()
+            matched[j] = matched[j - 1u64].clone()
+            matched[j - 1u64] = move tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('[')
+    for k in 0u64..matched.len() {
+        if k > 0u64 { buf.push_byte(',') }
+        let e = matched[k]
+        let args_str = if e.args.is_empty() { "{}" } else { e.args }
+        buf.push_str("{\"slot\":")
+        buf.push_str(json_quote(e.slot))
+        buf.push_str(",\"id\":")
+        buf.push_str(json_quote(e.id))
+        buf.push_str(",\"label\":")
+        buf.push_str(json_quote(e.label))
+        buf.push_str(",\"command\":")
+        buf.push_str(json_quote(e.command))
+        buf.push_str(",\"args\":")
+        buf.push_str(args_str)
+        buf.push_str(",\"when\":")
+        buf.push_str(json_quote(e.when))
+        buf.push_str(",\"order\":${e.order}}")
+    }
+    buf.push_byte(']')
+    buf.to_str() catch { std.Malformed { .. } => "[]" }
+}
+
+test "slot registry contribute, ownership, ordering, guard filter, and generation cleanup" {
+    let reg = SlotRegistry.new()
+    let owner_a = NodeId.new(10u64)
+    let owner_b = NodeId.new(20u64)
+
+    assert reg.contribute(SlotEntry {
+        slot: "menu.hold", id: "b.item", label: "Second", command: "camera.reset", order: 20i64, generation: 1u64, owner_content: owner_a
+    })
+    assert reg.contribute(SlotEntry {
+        slot: "menu.hold", id: "a.item", label: "First", command: "menu.open", order: 10i64, generation: 1u64, owner_content: owner_a
+    })
+    assert reg.contribute(SlotEntry {
+        slot: "menu.hold", id: "sel.item", label: "Only Selection", command: "selection.select", when: "selection", order: 5i64, generation: 2u64, owner_content: owner_a
+    })
+
+    // Foreign owner cannot overwrite or remove owner_a's item.
+    assert !reg.contribute(SlotEntry {
+        slot: "menu.hold", id: "a.item", label: "Hijack", command: "camera.reset", order: 1i64, generation: 1u64, owner_content: owner_b
+    })
+    assert !reg.remove_owned("menu.hold", "a.item", owner_b)
+
+    // Filtering by active when guards excludes "sel.item" when selection is false, and sorts by order.
+    let sm = InputStateMachine.new()
+    let j1 = reg.list_slot_json("menu.hold", sm, true)
+    let pos_a = std.text.find(j1, "\"a.item\"")?
+    let pos_b = std.text.find(j1, "\"b.item\"")?
+    assert pos_a < pos_b
+    assert !j1.contains("\"sel.item\"")
+
+    sm.set_context("selection", "true")
+    let j2 = reg.list_slot_json("menu.hold", sm, true)
+    assert j2.contains("\"sel.item\"")
+
+    // Generation cleanup keeps gen 2 and drops gen 1.
+    assert reg.remove_owned_except(owner_a, .Some(2u64)) == 2u64
+    assert reg.entries.len() == 1u64 && reg.entries[0].id == "sel.item"
+    assert reg.remove_owned("menu.hold", "sel.item", owner_a)
+    assert reg.entries.is_empty()
 }

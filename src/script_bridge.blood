@@ -14,6 +14,7 @@ pub const MAX_SCRIPT_ERROR_BYTES: u64 = 512u64
 pub const MAX_NODE_GROUPS: u64 = 32u64
 pub const MAX_TAG_LEN: u64 = 64u64
 pub const MAX_EXPORT_LEN: u64 = 128u64
+pub const MAX_PENDING_COMMAND_RUNS: u64 = 64u64
 pub const SCRIPT_HOST_FN: str = "__hippo_call"
 
 /// Capability scope bound to a single PsychoScript VM execution.
@@ -209,6 +210,11 @@ pub struct ScriptBridge {
     pub config_json: str
     pub scene: RootScene
     pub tools: ToolLayer
+    pub commands: CommandRegistry = CommandRegistry.new()
+    pub slots: SlotRegistry = SlotRegistry.new()
+    pub input_state: InputStateMachine = InputStateMachine.new()
+    pub active_leader: LeaderState = LeaderState {}
+    pub pending_command_runs: Vec<(str, str)> = []
     pub signals: SignalGraph
     pub sources: Map<str, str>
     pub logs: Vec<str> = []
@@ -236,17 +242,26 @@ pub fn bridge_from_state(state: HostState, scope: ScriptScope, sources: Map<str,
         config_json: state.config.encoded.clone()
         scene: state.root_scene.clone_scene()
         tools: state.tools.clone_tools()
+        commands: state.commands.clone_registry()
+        slots: state.slots.clone_registry()
+        input_state: state.input_state.clone_machine()
+        active_leader: state.active_leader.clone()
         signals: move sigs
         sources: sources.clone()
     }
 }
 
-/// Move live `RootScene`, `ToolLayer`, `SignalGraph`, `sources`, and `CameraController` into a
-/// `ScriptBridge` in O(1) with zero deep cloning. Caller must restore with `bridge_return_to_state`.
+/// Move live `RootScene`, `ToolLayer`, `CommandRegistry`, `SlotRegistry`, `InputStateMachine`,
+/// `SignalGraph`, `sources`, and `CameraController` into a `ScriptBridge` in O(1) with zero deep cloning.
+/// Caller must restore with `bridge_return_to_state`.
 pub fn bridge_take_from_state(mut state: HostState, scope: ScriptScope) -> ScriptBridge {
     let world_id = state.world.id
     let scene = std.mem.replace(mut state.root_scene, RootScene.empty_placeholder(world_id))
     let tools = std.mem.replace(mut state.tools, ToolLayer.new())
+    let commands = std.mem.replace(mut state.commands, CommandRegistry.new())
+    let slots = std.mem.replace(mut state.slots, SlotRegistry.new())
+    let input_state = std.mem.replace(mut state.input_state, InputStateMachine.new())
+    let active_leader = state.active_leader.clone()
     let camera = std.mem.replace(mut state.camera, CameraController.new(Camera.new(), .None))
     let (signals, sources): (SignalGraph, Map<str, str>) = match std.mem.replace(mut state.content, .None) {
         .Some(c) => {
@@ -264,6 +279,10 @@ pub fn bridge_take_from_state(mut state: HostState, scope: ScriptScope) -> Scrip
         config_json: state.config.encoded.clone()
         scene: move scene
         tools: move tools
+        commands: move commands
+        slots: move slots
+        input_state: move input_state
+        active_leader: move active_leader
         signals: move signals
         sources: move sources
     }
@@ -274,6 +293,9 @@ pub fn bridge_return_to_state(mut state: HostState, move b: ScriptBridge) {
     state.camera = move b.camera
     state.root_scene = move b.scene
     state.tools = move b.tools
+    state.commands = move b.commands
+    state.slots = move b.slots
+    state.input_state = move b.input_state
     if std.mem.replace(mut state.content, .None) is .Some(c) {
         c.signals = move b.signals
         c.sources = move b.sources
@@ -1116,6 +1138,132 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         return .Value { value: ps.str(if changed { "true" } else { "false" }) }
     }
 
+    // --- @app/commands (Content / Extension VM only) ---
+    if op == "commands.register" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let .Some(id) = json_str(payload, "id") else { return .Value { value: ps.str("false") } }
+        let .Some(handler) = json_str(payload, "handler") else { return .Value { value: ps.str("false") } }
+        let ok = b.commands.register_script(id, handler, generation, content_id)
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "commands.unregister" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let .Some(id) = json_str(payload, "id") else { return .Value { value: ps.str("false") } }
+        let ok = b.commands.unregister_owned(id, content_id)
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "commands.list" {
+        if !is_content_vm { return .Value { value: ps.str("[]") } }
+        return .Value { value: ps.str(b.commands.list_json()) }
+    }
+    if op == "commands.run" {
+        if !is_content_vm { return .Value { value: ps.str("{\"ok\":false,\"error\":\"forbidden\"}") } }
+        let .Some(id) = json_str(payload, "id") else {
+            return .Value { value: ps.str("{\"ok\":false,\"error\":\"missing command id\"}") }
+        }
+        let .Some(entry) = b.commands.find(id) else {
+            return .Value { value: ps.str("{\"ok\":false,\"error\":\"unknown command\"}") }
+        }
+        let args_json = match payload.get_view("args") {
+            .Some(v) if !v.is_null() => v.encode()
+            _ => "{}"
+        }
+        if entry.owner_content is .None {
+            if id == CMD_CAMERA_RESET {
+                let _ = b.camera.reset()
+                return .Value { value: ps.str("{\"ok\":true,\"executed\":true}") }
+            } else if id == CMD_MENU_OPEN {
+                let vt = b.camera.view_transform(b.viewport)
+                let _ = b.tools.open_menu(b.camera.camera.center, vt)
+                return .Value { value: ps.str("{\"ok\":true,\"executed\":true}") }
+            }
+        }
+        if b.pending_command_runs.len() >= MAX_PENDING_COMMAND_RUNS {
+            return .Value { value: ps.str("{\"ok\":false,\"error\":\"command queue full\"}") }
+        }
+        b.pending_command_runs.push((id.clone(), args_json))
+        return .Value { value: ps.str("{\"ok\":true,\"queued\":true}") }
+    }
+
+    // --- @app/slots (Content / Extension VM only) ---
+    if op == "slots.contribute" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let .Some(slot) = json_str(payload, "slot") else { return .Value { value: ps.str("false") } }
+        let .Some(id) = json_str(payload, "id") else { return .Value { value: ps.str("false") } }
+        let .Some(label) = json_str(payload, "label") else { return .Value { value: ps.str("false") } }
+        let .Some(command) = json_str(payload, "command") else { return .Value { value: ps.str("false") } }
+        let args_s = match payload.get_view("args") {
+            .Some(v) if !v.is_null() => v.encode()
+            _ => "{}"
+        }
+        let when_s = json_str(payload, "when") ?? ""
+        let order_v: i64 = match payload.get_view("order") {
+            .Some(v) => match v.as_f64() { .Some(n) => n.to_i64(), .None => 0i64 }
+            .None => 0i64
+        }
+        let ok = b.slots.contribute(SlotEntry {
+            slot
+            id
+            label
+            command
+            args: args_s
+            when: when_s
+            order: order_v
+            generation
+            owner_content: content_id
+        })
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "slots.remove" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let .Some(slot) = json_str(payload, "slot") else { return .Value { value: ps.str("false") } }
+        let .Some(id) = json_str(payload, "id") else { return .Value { value: ps.str("false") } }
+        let ok = b.slots.remove_owned(slot, id, content_id)
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "slots.list" {
+        if !is_content_vm { return .Value { value: ps.str("[]") } }
+        let .Some(slot) = json_str(payload, "slot") else { return .Value { value: ps.str("[]") } }
+        let filter_when = match payload.get_view("filterWhen") {
+            .Some(v) => match v.as_bool() { .Some(fv) => fv, .None => false }
+            .None => false
+        }
+        return .Value { value: ps.str(b.slots.list_slot_json(slot, b.input_state, filter_when)) }
+    }
+
+    // --- @app/input (narrow context & leader read surface; Content / Extension VM only) ---
+    if op == "input.setContext" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let .Some(key) = json_str(payload, "key") else { return .Value { value: ps.str("false") } }
+        let .Some(val) = json_str(payload, "value") else { return .Value { value: ps.str("false") } }
+        let ok = b.input_state.set_script_context(key, val, content_id, generation)
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "input.clearContext" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let .Some(key) = json_str(payload, "key") else { return .Value { value: ps.str("false") } }
+        let ok = b.input_state.clear_script_context(key, content_id)
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "input.getContext" {
+        if !is_content_vm { return .Value { value: ps.str("null") } }
+        let .Some(key) = json_str(payload, "key") else { return .Value { value: ps.str("null") } }
+        match b.input_state.context_value(key) {
+            .Some(v) => return .Value { value: ps.str(json_quote(v)) }
+            .None => return .Value { value: ps.str("null") }
+        }
+    }
+    if op == "input.leader" {
+        if !is_content_vm { return .Value { value: ps.str("{\"prefix\":\"\",\"completions\":[]}") } }
+        return .Value { value: ps.str(b.active_leader.to_json()) }
+    }
+    if op == "input.onLeaderChange" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let .Some(handler) = json_str(payload, "handler") else { return .Value { value: ps.str("false") } }
+        let ok = b.input_state.register_leader_listener(content_id, generation, handler)
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+
     // --- Host-managed @app/signals (queued FIFO; never re-enters VM inside call) ---
     if op == "signals.declareSignal" {
         let .Some(id_raw) = json_u64(payload, "nodeId") else { return .Value { value: ps.str("false") } }
@@ -1410,6 +1558,24 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     selectNode(id) { return __hc("tools.selectNode", { id: id === undefined ? null : id }); },
     focusNode(id) { return __hc("tools.focusNode", { id: id === undefined ? null : id }); },
   };
+  const __commandsMod = {
+    register(id, handler) { return __hc("commands.register", { id, handler }); },
+    unregister(id) { return __hc("commands.unregister", { id }); },
+    run(id, args) { return __hc("commands.run", { id, args: args === undefined ? {} : args }); },
+    list() { return __hc("commands.list"); },
+  };
+  const __slotsMod = {
+    contribute(entry) { return __hc("slots.contribute", entry || {}); },
+    remove(slot, id) { return __hc("slots.remove", { slot, id }); },
+    list(slot, opts) { return __hc("slots.list", { slot, filterWhen: !!(opts && opts.filterWhen) }); },
+  };
+  const __inputMod = {
+    setContext(key, value) { return __hc("input.setContext", { key, value: String(value) }); },
+    clearContext(key) { return __hc("input.clearContext", { key }); },
+    getContext(key) { return __hc("input.getContext", { key }); },
+    leader() { return __hc("input.leader"); },
+    onLeaderChange(handler) { return __hc("input.onLeaderChange", { handler }); },
+  };
   const __signalsMod = {
     declareSignal(nodeId, name) { return __hc("signals.declareSignal", { nodeId, name }); },
     connect(srcNodeId, signalName, dstNodeId, handlerExport) {
@@ -1474,10 +1640,13 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
       if (spec === "@app/signals") return __signalsMod;
       if (spec === "@rune/ui" || spec === "@hippo/ui") return __uiMod;
       if (__ALLOW_TOOLS__ && spec === "@app/tools") return __toolsMod;
-      if (!__ALLOW_TOOLS__ && spec === "@app/tools") {
-        throw new Error("module '@app/tools' is not available in node VM scope");
+      if (__ALLOW_TOOLS__ && spec === "@app/commands") return __commandsMod;
+      if (__ALLOW_TOOLS__ && spec === "@app/slots") return __slotsMod;
+      if (__ALLOW_TOOLS__ && spec === "@app/input") return __inputMod;
+      if (!__ALLOW_TOOLS__ && (spec === "@app/tools" || spec === "@app/commands" || spec === "@app/slots" || spec === "@app/input")) {
+        throw new Error("module '" + spec + "' is not available in node VM scope");
       }
-    } else if (spec === "@app/nodes" || spec === "@app/tools" || spec === "@app/signals" || spec === "@rune/ui" || spec === "@hippo/ui") {
+    } else if (spec === "@app/nodes" || spec === "@app/tools" || spec === "@app/commands" || spec === "@app/slots" || spec === "@app/input" || spec === "@app/signals" || spec === "@rune/ui" || spec === "@hippo/ui") {
       throw new Error("module '" + spec + "' is not available in hook scope");
     }
     if (Object.prototype.hasOwnProperty.call(__modCache, spec)) return __modCache[spec];

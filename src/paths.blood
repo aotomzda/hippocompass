@@ -5,6 +5,7 @@ pub const ENV_CONFIG: str = "HIPPOCOMPASS_CONFIG"
 pub const ENV_STATE: str = "HIPPOCOMPASS_STATE"
 pub const ENV_TOOL: str = "HIPPOCOMPASS_TOOL"
 pub const ENV_HOOKS: str = "HIPPOCOMPASS_HOOKS"
+pub const ENV_EXTENSIONS: str = "HIPPOCOMPASS_EXTENSIONS"
 pub const ENV_DRAW_LOG: str = "HIPPOCOMPASS_DRAW_LOG"
 pub const ENV_SEED_STROKES: str = "HIPPOCOMPASS_SEED_STROKES"
 
@@ -12,13 +13,14 @@ pub const CONFIG_FILE: str = "config.json"
 pub const STATE_DIR: str = "state"
 pub const VIEW_STATE_FILE: str = "workspace-view.json"
 
-/// Resolved host paths. `tool` and `hooks` default to `.None` (no script VMs, no dir scans).
+/// Resolved host paths. `tool`, `hooks`, and `extensions` default to `.None` (no script VMs, no dir scans).
 @derive(Eq, Show)
 pub struct Paths {
     pub config: str
     pub state: str
     pub tool: Option<str> = .None
     pub hooks: Option<str> = .None
+    pub extensions: Option<str> = .None
     pub draw_log: Option<str> = .None
     pub seed_strokes: Option<str> = .None
 }
@@ -70,6 +72,11 @@ priv fn parse_hooks_arg(args: [str]) -> Option<str> {
     parse_dir_arg(args, "--hooks")
 }
 
+/// Parse `--extensions DIR` / `--extensions=DIR` from command-line arguments.
+priv fn parse_extensions_arg(args: [str]) -> Option<str> {
+    parse_dir_arg(args, "--extensions")
+}
+
 priv fn non_empty_env(name: str) -> Option<str> needs { std.sys.Env } {
     match std.sys.Env.var(name) {
         .Some(v) if !v.is_empty() => .Some(v)
@@ -91,9 +98,13 @@ pub fn Paths.from_env_at_and_args(root: str, args: [str]) -> Paths needs { std.s
         .Some(v) => .Some(v)
         .None => non_empty_env(ENV_HOOKS)
     }
+    let extensions: Option<str> = match parse_extensions_arg(args) {
+        .Some(v) => .Some(v)
+        .None => non_empty_env(ENV_EXTENSIONS)
+    }
     let draw_log = non_empty_env(ENV_DRAW_LOG)
     let seed_strokes = non_empty_env(ENV_SEED_STROKES)
-    Paths { config, state, tool, hooks, draw_log, seed_strokes }
+    Paths { config, state, tool, hooks, extensions, draw_log, seed_strokes }
 }
 
 /// Resolve paths relative to the current working directory using env and process args.
@@ -108,9 +119,13 @@ test "paths defaults and CLI parsing" {
     assert p.state == "/work/hippo/state/workspace-view.json"
     assert p.tool is .None
     assert p.hooks is .None
+    assert p.extensions is .None
     assert parse_tool_arg(["--tool", "scripts/proof"]) == .Some("scripts/proof")
     assert parse_tool_arg(["--tool=custom/dir"]) == .Some("custom/dir")
     assert parse_tool_arg(["--tool="]) is .None
     assert parse_hooks_arg(["--hooks", "hooks/dir"]) == .Some("hooks/dir")
     assert parse_hooks_arg(["--hooks=hooks/alt"]) == .Some("hooks/alt")
+    assert parse_extensions_arg(["--extensions", "ext/root"]) == .Some("ext/root")
+    assert parse_extensions_arg(["--extensions=ext/alt"]) == .Some("ext/alt")
+    assert parse_extensions_arg(["--extensions="]) is .None
 }

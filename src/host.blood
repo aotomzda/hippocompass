@@ -33,6 +33,7 @@ pub struct HostState {
     pub keymap: KeymapState = KeymapState.new()
     pub input_state: InputStateMachine = InputStateMachine.new()
     pub commands: CommandRegistry = CommandRegistry.new()
+    pub slots: SlotRegistry = SlotRegistry.new()
     pub active_leader: LeaderState = LeaderState {}
     pub leader_revision: u64 = 0u64
     pub drawing: DrawingDocument
@@ -43,6 +44,7 @@ pub struct HostState {
     pub ink_prim_cache: InkPrimCache = InkPrimCache.new()
     pub render_plan_cache: RenderPlanCache = RenderPlanCache.new()
     pub content: Option<ContentUnit> = .None
+    pub extensions: ExtensionsPipeline = ExtensionsPipeline.empty()
     pub hooks: InputHooksPipeline = InputHooksPipeline.empty()
     pub system_dark: bool = true
     pub logs: Vec<str> = []
@@ -94,6 +96,7 @@ pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs 
     }
     let tool_opt = paths.tool.clone()
     let hooks_opt = paths.hooks.clone()
+    let ext_opt = paths.extensions.clone()
     state.paths = move paths
     state.camera = move camera
     state.config = move config
@@ -104,6 +107,10 @@ pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs 
     if tool_opt is .Some(dir) {
         let (sources, fp) = scan_source_dir(dir)
         let _ = mount_or_reload_content(mut state, dir, sources, fp, false, host_clock_ms())
+    }
+    if ext_opt is .Some(edir) {
+        state.extensions.root_dir = .Some(edir)
+        let _ = extensions_load_or_reload(mut state, host_clock_ms())
     }
     if hooks_opt is .Some(hdir) {
         state.hooks.root_dir = .Some(hdir)
@@ -668,12 +675,16 @@ pub fn HostState.poll_watch_at(mut state: HostState, now_ms: u64) -> bool needs 
             let _ = state.keymap.apply_config(value, mut state.logs)
             state.input_state.leader_timeout_ms = state.keymap.current.leader_timeout_ms
             content_fire_config_changed(mut state, now_ms)
+            extensions_fire_config_changed(mut state)
             hooks_fire_config_changed(mut state)
             changed = true
         }
         _ => {}
     }
     if content_poll_sources(mut state, now_ms) {
+        changed = true
+    }
+    if extensions_load_or_reload(mut state, now_ms) {
         changed = true
     }
     if hooks_load_or_reload(mut state) {
@@ -753,11 +764,13 @@ priv fn HostState.sync_input_contexts(mut state: HostState) {
 }
 
 /// Sync read-only `active_leader` snapshot and bump `leader_revision` on change (`input.leader`).
+/// Notifies registered generation-tagged `onLeaderChange` script listeners at host boundaries.
 priv fn HostState.sync_leader_state(mut state: HostState) {
     let next = state.input_state.leader_state(state.keymap.current)
     if next != state.active_leader {
         state.active_leader = move next
         state.leader_revision += 1u64
+        dispatch_leader_change_listeners(mut state)
     }
 }
 
@@ -840,10 +853,13 @@ test "host poll_watch_at applies keymap config" {
     }
 }
 
-/// Execute a registered built-in command ID (Phase 1). Returns true if handled.
-pub fn HostState.execute_command(mut state: HostState, id: str, ctx: CommandCtx) -> bool {
-    if !state.commands.contains(id) {
+/// Execute a registered built-in or script command ID with bounded re-entrancy depth.
+pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: CommandCtx, depth: u64) -> bool {
+    let .Some(entry) = state.commands.find(id) else {
         return false
+    }
+    if entry.owner_content is .Some(owner) {
+        return dispatch_script_command(mut state, owner, entry.handler_export, ctx.args, depth)
     }
     if id == CMD_CAMERA_PAN {
         if ctx.dx != 0.0 || ctx.dy != 0.0 {
@@ -907,6 +923,11 @@ pub fn HostState.execute_command(mut state: HostState, id: str, ctx: CommandCtx)
         return true
     }
     false
+}
+
+/// Execute a registered built-in or script command ID (Phase 1+2). Returns true if handled.
+pub fn HostState.execute_command(mut state: HostState, id: str, ctx: CommandCtx) -> bool {
+    state.execute_command_at_depth(id, ctx, 0u64)
 }
 
 pub fn HostState.set_runtime_context(mut state: HostState, key: str, value: str) {

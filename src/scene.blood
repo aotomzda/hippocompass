@@ -1226,6 +1226,8 @@ pub fn RootScene.nodes_in_group_scoped(
     out
 }
 
+pub fn json_quote(s: str) -> str { json_escape_str(s) }
+
 priv fn json_escape_str(s: str) -> str {
     let out = std.bytes.Bytes.new()
     out.push_byte('"')
