@@ -1084,3 +1084,64 @@ test "headless ui empty workspace invariant, wheel zoom, drag ink, selection, an
     let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
     assert sc.slab.shown.find(vp_id.child(SELECTION_KEY)) is .Some(_)
 }
+
+priv fn make_ptr_host_event(kind: u32, btn_code: u32, x: f32, y: f32) -> ui.engine.HostEvent {
+    let mods = if kind == ui.engine.EV_MOVE { 0u32 } else { btn_code << ui.engine.BUTTON_SHIFT }
+    ui.engine.HostEvent {
+        kind
+        mods
+        a: (x * 16.0).to_i32()
+        b: (y * 16.0).to_i32()
+        t_ns: 0u64
+    }
+}
+
+test "headless ui routes middle-button pan and right-button bindings from HostEvent wire" {
+    let state = HostState.new_in_memory(Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+    let sc = ui.Scene.open<HostMsg>(256, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+    let sh = ui.FakeShell {}
+    sc.prefer(.Instant)
+
+    // Mount VIEWPORT_KEY v.on_input.
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+
+    // Middle-drag native pan (defaults): moves camera by (-60, -40) at zoom 1.0, draws no ink.
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_DOWN, 2u32, 300.0, 300.0), mut sc, mut state, host_draw, host_on_scene)
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_MOVE, 0u32, 360.0, 340.0), mut sc, mut state, host_draw, host_on_scene)
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_UP, 2u32, 360.0, 340.0), mut sc, mut state, host_draw, host_on_scene)
+    assert state.camera.camera.center == Vec2.new(-60.0, -40.0)
+    assert state.drawing.is_empty()
+    assert state.gesture is .None
+
+    // Reset camera and attach an Element centered at world (0, 0).
+    state.camera.camera = Camera.new()
+    state.sync_caches()
+    let el = state.root_scene.attach_node(state.root_scene.root, NodeSpec {
+        key: .Some("el.target")
+        bounds: .Some(Rect.new(-40.0, -40.0, 80.0, 80.0))
+        state: .Element { state: ElementState { label: "target" } }
+    })?
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+
+    // Default secondary click/drag is none: right-click does not select.
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_DOWN, 1u32, 480.0, 320.0), mut sc, mut state, host_draw, host_on_scene)
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_UP, 1u32, 480.0, 320.0), mut sc, mut state, host_draw, host_on_scene)
+    assert state.tools.session.selected_node is .None
+
+    // Bind secondary click -> select and drag -> draw.
+    let cfg = std.json.Value.parse("{\"input\":{\"bindings\":{\"secondary\":{\"click\":\"select\",\"drag\":\"draw\"}}}}")?
+    let logs: Vec<str> = []
+    assert state.bindings.apply_config(cfg, mut logs)
+
+    // Right-click selects the Element without committing a stroke.
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_DOWN, 1u32, 480.0, 320.0), mut sc, mut state, host_draw, host_on_scene)
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_UP, 1u32, 480.0, 320.0), mut sc, mut state, host_draw, host_on_scene)
+    assert state.tools.session.selected_node == .Some(el)
+    assert state.drawing.is_empty()
+
+    // Right-drag draws a stroke.
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_DOWN, 1u32, 100.0, 100.0), mut sc, mut state, host_draw, host_on_scene)
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_MOVE, 0u32, 180.0, 140.0), mut sc, mut state, host_draw, host_on_scene)
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_UP, 1u32, 180.0, 140.0), mut sc, mut state, host_draw, host_on_scene)
+    assert state.drawing.strokes.len() == 1u64
+}

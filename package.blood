@@ -5,9 +5,9 @@ Package {
     caps: [.Env, .Fs, .Stdio, .Clock]
     test_caps: [.Env, .Fs, .Stdio, .Clock]
     deps: [
-        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
-        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
-        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "ui", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "5e1ab940b1607077914d928e74143f8160cd11f0", path: "pkg/ui" }, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "5e1ab940b1607077914d928e74143f8160cd11f0", path: "pkg/ui/app" }, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "5e1ab940b1607077914d928e74143f8160cd11f0", path: "pkg/ui/tokens" } }
         Dep { name: "psychoscript", caps: [] }
     ]
 }

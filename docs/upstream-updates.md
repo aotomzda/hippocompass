@@ -4,7 +4,7 @@ Guide for checking, upgrading, and verifying the two fast-moving upstream depend
 
 ## Current upstream pins
 
-- **Blood (`anomalyco/blood`):** compiler `v0.0.23` (`blood 0.0.23`, `#304e45c1`, store vintage `#ce5d0f30`). All `source: .Blood` dependencies in [`package.blood`](../package.blood) (`ui`, `ui.app`, `ui.tokens`) and [`vendor/psychoscript/package.blood`](../vendor/psychoscript/package.blood) (`regex`) are locked together in [`package.lock`](../package.lock) to `refs/tags/v0.0.23` (`f3fc22cb0beab5bef698feaf274a7d472deb61af`).
+- **Blood (`anomalyco/blood`):** compiler `v0.0.23` (`blood 0.0.23`, `#304e45c1`, store vintage `#ce5d0f30`). In [`package.blood`](../package.blood), `ui`, `ui.app`, and `ui.tokens` (along with their transitive `ui.*`/`abi` workspace siblings in [`package.lock`](../package.lock)) are pinned via `.Git` to commit `5e1ab940b1607077914d928e74143f8160cd11f0` (43 commits past `v0.0.23`) for cross-host mouse button identity on `EV_DOWN`/`EV_UP` (`#299`, macOS/Wayland/X11/Windows). `regex` in [`vendor/psychoscript/package.blood`](../vendor/psychoscript/package.blood) remains on `source: .Blood` (`refs/tags/v0.0.23`). Revert `ui`, `ui.app`, and `ui.tokens` back to `source: .Blood` once `v0.0.24` ships.
 - **PsychoScript (`anomalyco/psychoscript`):** `vendor/psychoscript/` is vendored from `blood/psychoscript` plus `LICENSE` at commit `a3de80e8f9aaf2bb175ae9dda288ba17108228ab` (MIT, `caps: []`, zero FFI) and wired into the root [`workspace.blood`](../workspace.blood) (`members: [".", "vendor/psychoscript"]`).
 
 ## Checking for updates
