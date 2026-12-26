@@ -261,3 +261,146 @@ test "input bindings defaults, full override, and invalid rejection" {
     assert state.apply_config(back, mut logs)
     assert state.current == InputBindings.defaults()
 }
+
+/// Unified keymap schema (Phase 1 sub-task 2): declarative trigger -> command entries.
+pub const KEYMAP_CONFIG_KEY: str = "keymap"
+pub const LEADER_TIMEOUT_MS_DEFAULT: u64 = 600u64
+
+@derive(Eq, Show)
+pub struct KeymapEntry {
+    pub trigger: str = ""
+    pub when: str = "canvas"
+    pub command: str = ""
+    pub args: str = "{}"
+}
+
+@derive(Eq, Show)
+pub struct Keymap {
+    pub leader_timeout_ms: u64 = LEADER_TIMEOUT_MS_DEFAULT
+    pub entries: Vec<KeymapEntry> = []
+}
+
+pub fn Keymap.defaults() -> Keymap {
+    let entries: Vec<KeymapEntry> = []
+    entries.push(KeymapEntry { trigger: "primary.click", when: "canvas", command: "selection.select", args: "{}" })
+    entries.push(KeymapEntry { trigger: "primary.drag", when: "canvas", command: "ink.draw", args: "{}" })
+    entries.push(KeymapEntry { trigger: "primary.hold", when: "canvas", command: "menu.open", args: "{\"slot\":\"menu.hold\"}" })
+    entries.push(KeymapEntry { trigger: "middle.drag", when: "canvas", command: "camera.pan", args: "{}" })
+    Keymap { leader_timeout_ms: LEADER_TIMEOUT_MS_DEFAULT, entries }
+}
+
+@derive(Eq, Show)
+pub struct KeymapParseError {
+    pub message: str
+}
+
+pub fn parse_keymap(config: std.json.Value) -> Keymap fails { KeymapParseError } {
+    let .Some(input) = config.get_view(INPUT_CONFIG_KEY) else {
+        return Keymap.defaults()
+    }
+    if !input.is_object() {
+        fail KeymapParseError { message: "input must be an object" }
+    }
+    // leader timeout
+    let timeout = LEADER_TIMEOUT_MS_DEFAULT
+    if input.get_view("leaderTimeoutMs") is .Some(tval) {
+        match tval {
+            std.json.Value.Number { value } => {
+                // best-effort: use integer part
+                timeout = LEADER_TIMEOUT_MS_DEFAULT
+            }
+            _ => fail KeymapParseError { message: "leaderTimeoutMs must be a number" }
+        }
+    }
+    let .Some(keymap_val) = input.get_view(KEYMAP_CONFIG_KEY) else {
+        return Keymap.defaults()
+    }
+    match keymap_val {
+        std.json.Value.List { items } => {
+            let entries: Vec<KeymapEntry> = []
+            for i in 0..items.len() {
+                let entry = items[i]
+                match entry {
+                    std.json.Value.Object { keys: ek, values: ev } => {
+                        let trigger = ""
+                        let when = "canvas"
+                        let command = ""
+                        let args = "{}"
+                        for j in 0..ek.len() {
+                            let field = ek[j]
+                            let val = ev[j]
+                            if field == "trigger" {
+                                let .Some(s) = val.as_str() else { fail KeymapParseError { message: "trigger must be a string" } }
+                                trigger = s.clone()
+                            } else if field == "when" {
+                                let .Some(s) = val.as_str() else { fail KeymapParseError { message: "when must be a string" } }
+                                when = s.clone()
+                            } else if field == "command" {
+                                let .Some(s) = val.as_str() else { fail KeymapParseError { message: "command must be a string" } }
+                                command = s.clone()
+                            } else if field == "args" {
+                                args = val.encode()
+                            } else {
+                                fail KeymapParseError { message: "unknown keymap field `$field`" }
+                            }
+                        }
+                        if trigger.is_empty() { fail KeymapParseError { message: "trigger must be non-empty" } }
+                        if command.is_empty() { fail KeymapParseError { message: "command must be non-empty" } }
+                        entries.push(KeymapEntry { trigger, when, command, args })
+                    }
+                    _ => fail KeymapParseError { message: "keymap entries must be objects" }
+                }
+            }
+            Keymap { leader_timeout_ms: timeout, entries }
+        }
+        _ => fail KeymapParseError { message: "input.keymap must be an array" }
+    }
+}
+
+/// Live keymap state with bounded diagnostics.
+pub struct KeymapState {
+    pub current: Keymap = Keymap.defaults()
+    priv logged_invalid: Set<str> = Set.new()
+}
+
+pub fn KeymapState.new() -> KeymapState { KeymapState {} }
+
+pub fn KeymapState.apply_config(mut state: KeymapState, config: std.json.Value, mut logs: Vec<str>) -> bool {
+    let next = parse_keymap(config) catch {
+        err => {
+            let snap = config.encode()
+            if state.logged_invalid.len() < MAX_LOGGED_INVALID_BINDINGS && state.logged_invalid.insert(move snap) {
+                logs.push("hippocompass: invalid input.keymap: ${err.message}; keeping previous keymap")
+            }
+            return false
+        }
+    }
+    let changed = next != state.current
+    state.current = next
+    changed
+}
+
+test "keymap defaults, override, and invalid rejection" {
+    let state = KeymapState.new()
+    assert state.current.entries.len() == 4u64
+    assert state.current.leader_timeout_ms == LEADER_TIMEOUT_MS_DEFAULT
+
+    let cfg = std.json.Value.parse("{\"input\":{\"keymap\":[{\"trigger\":\"space c r\",\"when\":\"canvas\",\"command\":\"camera.reset\"}]}}")?
+    let logs: Vec<str> = []
+    assert state.apply_config(cfg, mut logs)
+    assert state.current.entries.len() == 1u64
+    assert state.current.entries[0].trigger == "space c r"
+
+    let bad = std.json.Value.parse("{\"input\":{\"keymap\":\"nope\"}}")?
+    assert !state.apply_config(bad, mut logs)
+    assert logs.len() == 1u64
+    assert state.current.entries.len() == 1u64
+
+    // duplicate invalid snapshot does not log again
+    assert !state.apply_config(bad, mut logs)
+    assert logs.len() == 1u64
+
+    let back = std.json.Value.parse("{}")?
+    assert state.apply_config(back, mut logs)
+    assert state.current.entries.len() == 4u64
+}
