@@ -157,7 +157,7 @@ pub fn HostState.sync_caches_timed(mut state: HostState, view_start_ns: u64) nee
     let vis = vt.visible_world_rect(0.0)
     state.ink_cache.sync_visible(state.drawing, vis)
     let t1 = std.sys.Clock.now()
-    let (completed_hit, active_hit, committed_geom) = state.ink_prim_cache.sync_with_diag(state.drawing, state.ink_cache, true)
+    let (completed_hit, active_hit, committed_geom) = state.ink_prim_cache.sync_with_diag(state.drawing, state.ink_cache, vt.zoom, true)
     let t2 = std.sys.Clock.now()
     if state.drawing.has_ink() {
         let active = state.drawing.active is .Some(_)

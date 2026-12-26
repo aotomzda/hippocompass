@@ -231,3 +231,435 @@ test "proof stopwatch tick re-renders only dirty stopwatch Elements and idle pol
         )
     }
 }
+
+priv fn pt_seg_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let ax = a.x.to_f64()
+    let ay = a.y.to_f64()
+    let dx = b.x.to_f64() - ax
+    let dy = b.y.to_f64() - ay
+    let len_sq = dx * dx + dy * dy
+    if len_sq <= 0.0 {
+        return std.f64.hypot(p.x.to_f64() - ax, p.y.to_f64() - ay)
+    }
+    let t = ((p.x.to_f64() - ax) * dx + (p.y.to_f64() - ay) * dy) / len_sq
+    let ct = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    std.f64.hypot(p.x.to_f64() - (ax + dx * ct), p.y.to_f64() - (ay + dy * ct))
+}
+
+priv fn max_polyline_error(orig: [Vec2], simp: [Vec2]) -> f64 {
+    let max_e: f64 = 0.0
+    for p in orig {
+        let best: f64 = 1.0e18
+        for j in 0u64..(simp.len() - 1u64) {
+            let d = pt_seg_dist(p, simp[j], simp[j + 1u64])
+            if d < best { best = d }
+        }
+        if best > max_e { max_e = best }
+    }
+    max_e
+}
+
+test "RDP simplification preserves anchors, bounds error, and reduces segments across zoom LODs" {
+    assert InkLod.for_zoom(1.0) == .Fine
+    assert InkLod.for_zoom(0.75) == .Fine
+    assert InkLod.for_zoom(0.5) == .Medium
+    assert InkLod.for_zoom(0.25) == .Medium
+    assert InkLod.for_zoom(0.24) == .Coarse
+    assert InkLod.for_zoom(0.1) == .Coarse
+
+    let two: [Vec2] = [Vec2.new(1.0, 2.0), Vec2.new(9.0, 4.0)]
+    assert simplify_centerline_rdp(two, 10.0) == two
+
+    // Build a dense 64-point smooth curve (width 2.0).
+    let raw: Vec<Vec2> = []
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let fi = i.to_f32()
+        raw.push(Vec2.new(fi * 3.0, std.f32.sin(fi * 0.16) * 20.0))
+        i += 1u64
+    }
+    let width: f32 = 2.0
+    let filtered = filter_centerline(raw, width)
+    let (_, _, raw_segs) = stroke_centerline_stats(raw, width)
+
+    for lod in [InkLod.Fine, InkLod.Medium, InkLod.Coarse] {
+        let tol = lod.tolerance(width)
+        let simp = simplify_centerline_rdp(filtered, tol)
+        assert simp.len() >= 2u64
+        assert simp[0u64] == filtered[0u64]
+        assert simp[simp.len() - 1u64] == filtered[filtered.len() - 1u64]
+        let err = max_polyline_error(filtered, simp)
+        std.test.assert_msg(err <= tol + 1.0e-6, "lod=${lod.tag()} err=$err tol=$tol")
+    }
+
+    let (_, _, fine_segs) = stroke_centerline_lod_stats(raw, width, .Fine)
+    let (_, _, med_segs) = stroke_centerline_lod_stats(raw, width, .Medium)
+    let (_, _, coarse_segs) = stroke_centerline_lod_stats(raw, width, .Coarse)
+    assert fine_segs < raw_segs
+    assert med_segs <= fine_segs
+    assert coarse_segs <= med_segs
+    assert coarse_segs < fine_segs
+}
+
+test "world-space ink tiles isolate commit invalidation, cull off-screen tiles, and cache zoom LODs lazily" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    let style = StrokeStyle.theme_default(true)
+
+    // Stroke 1 in tile (0, 0)
+    assert state.drawing.begin(Vec2.new(10.0, 20.0), style)
+    assert state.drawing.extend(Vec2.new(110.0, 80.0))
+    assert state.drawing.finish() is .Some(_)
+
+    // Stroke 2 in far tile (3, 0)
+    assert state.drawing.begin(Vec2.new(3200.0, 20.0), style)
+    assert state.drawing.extend(Vec2.new(3300.0, 80.0))
+    assert state.drawing.finish() is .Some(_)
+
+    // Stroke 3 spanning x = 1024.0 border (midpoint 1040 -> tile (1, 0), AABB reaches x = 900)
+    assert state.drawing.begin(Vec2.new(900.0, 120.0), style)
+    assert state.drawing.extend(Vec2.new(1180.0, 120.0))
+    assert state.drawing.finish() is .Some(_)
+
+    state.sync_caches()
+    assert state.ink_prim_cache.active_lod == .Fine
+    assert state.ink_prim_cache.fine.tiles.len() == 3u64
+    assert state.ink_prim_cache.medium.tiles.is_empty()
+    assert state.ink_prim_cache.coarse.tiles.is_empty()
+
+    let tile_00_rev_before = state.ink_prim_cache.fine.tiles[0u64].rev
+    let tile_30_rev_before = state.ink_prim_cache.fine.tiles[2u64].rev
+
+    // Commit a dense curved stroke inside tile (0, 0): only tile (0, 0)'s rev bumps.
+    assert state.drawing.begin(Vec2.new(20.0, 200.0), style)
+    let k: u64 = 1u64
+    while k < 64u64 {
+        let kf = k.to_f32()
+        assert state.drawing.extend(Vec2.new(20.0 + kf * 2.5, 200.0 + std.f32.sin(kf * 0.2) * 18.0))
+        k += 1u64
+    }
+    assert state.drawing.finish() is .Some(_)
+    state.sync_caches()
+    assert state.ink_prim_cache.fine.tiles[0u64].rev > tile_00_rev_before
+    assert state.ink_prim_cache.fine.tiles[2u64].rev == tile_30_rev_before
+
+    // Render centered at (960, 120) @ 1.0: visible x = [480, 1440] includes border stroke in tile (1, 0),
+    // but culls far tile (3, 0) completely.
+    let sc = ui.Scene.open<HostMsg>(256, 960.0, 640.0)
+    let sh = ui.Window.headless(.Dark)
+    sc.prefer(.Instant)
+    state.camera.camera = Camera { center: Vec2.new(960.0, 120.0), zoom: 1.0 }
+    state.sync_caches()
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let vt = state.view_transform()
+    let border_start = vt.world_to_viewport(Vec2.new(900.0, 120.0))
+    let far_start = vt.world_to_viewport(Vec2.new(3200.0, 20.0))
+    let saw_border = false
+    let saw_far = false
+    for st in sh.core.fb.strokes {
+        let c = std.simd.f32x4.to_array(st.ctrl)
+        if approx_eq_f32(c[0u64], border_start.x, 0.1) && approx_eq_f32(c[1u64], border_start.y, 0.1) {
+            saw_border = true
+        }
+        if approx_eq_f32(c[0u64], far_start.x, 0.1) && approx_eq_f32(c[1u64], far_start.y, 0.1) {
+            saw_far = true
+        }
+    }
+    assert saw_border
+    assert !saw_far
+
+    // Zooming 1.0 -> 0.5 -> 0.2 builds Medium and Coarse lazily with fewer prims; returning to 1.0 hits Fine.
+    let fine_prims = lod_prim_count(state.ink_prim_cache.fine)
+    let misses_at_fine = state.ink_prim_cache.completed_misses
+
+    state.camera.camera = Camera { center: Vec2.zero(), zoom: 0.5 }
+    state.sync_caches()
+    assert state.ink_prim_cache.active_lod == .Medium
+    let med_prims = lod_prim_count(state.ink_prim_cache.medium)
+    assert med_prims > 0u64 && med_prims <= fine_prims
+
+    state.camera.camera = Camera { center: Vec2.zero(), zoom: 0.2 }
+    state.sync_caches()
+    assert state.ink_prim_cache.active_lod == .Coarse
+    let coarse_prims = lod_prim_count(state.ink_prim_cache.coarse)
+    assert coarse_prims > 0u64 && coarse_prims < fine_prims
+
+    let misses_before_return = state.ink_prim_cache.completed_misses
+    state.camera.camera = Camera { center: Vec2.zero(), zoom: 1.0 }
+    state.sync_caches()
+    assert state.ink_prim_cache.active_lod == .Fine
+    assert state.ink_prim_cache.completed_misses == misses_before_return
+    assert misses_at_fine < misses_before_return
+}
+
+priv fn probe_now_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+priv fn probe_find_btn(st: HostState, root: NodeId, btn_key: str) -> Option<(NodeId, u64)> {
+    let found: Option<(NodeId, u64)> = .None
+    if st.content is .Some(c) {
+        let ids = scene_element_ids_preorder(st.root_scene, c.content_id)
+        for eid in ids {
+            if !st.root_scene.is_descendant_or_self(root, eid) { continue }
+            if st.content is .Some(cc) {
+                if cc.surfaces.get_view(eid.raw) is .Some(surf) {
+                    if surf.key == btn_key && surf.action_id is .Some(aid) {
+                        found = .Some((eid, aid))
+                        break
+                    }
+                    for ch in surf.children {
+                        if ch.key == btn_key && ch.action_id is .Some(aid) {
+                            found = .Some((eid, aid))
+                            break
+                        }
+                    }
+                }
+            }
+            if found is .Some(_) { break }
+        }
+    }
+    found
+}
+
+priv fn probe_add_dense_strokes(mut state: HostState, target: u64, style: StrokeStyle) {
+    let s = state.drawing.strokes.len()
+    while s < target {
+        let col = (s % 40u64).to_f32()
+        let row = ((s / 40u64) % 25u64).to_f32()
+        let base_x = col * 27.0 - 540.0
+        let base_y = row * 25.0 - 300.0
+        assert state.drawing.begin(Vec2.new(base_x, base_y), style)
+        let p: u64 = 1u64
+        while p < 64u64 {
+            let pf = p.to_f32()
+            let _ = state.drawing.extend(Vec2.new(base_x + pf * 0.35, base_y + std.f32.sin(pf * 0.25) * 9.0))
+            p += 1u64
+        }
+        assert state.drawing.finish() is .Some(_)
+        s += 1u64
+    }
+}
+
+test "perf probe: proof cards with scaling ink" {
+    let enabled = provide { std.sys.Host } {
+        match std.sys.Env.var("HIPPOCOMPASS_PERF_PROBE") {
+            .Some(v) => v != "" && v != "0"
+            .None => false
+        }
+    }
+    if !enabled { return }
+
+    let (init_src, card_src) = provide { std.sys.Host } {
+        (
+            std.sys.Fs.read_text("scripts/proof/init.js")?,
+            std.sys.Fs.read_text("scripts/proof/card.js")?,
+        )
+    }
+
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("proof")?
+        std.sys.write_text("proof/init.js", init_src)?
+        std.sys.write_text("proof/card.js", card_src)?
+        std.sys.write_text("config.json", "{\"proof\":{\"label\":\"Probe\",\"accent\":\"#4ade80\",\"spinSeconds\":4}}")?
+
+        let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("proof"), hooks: .None }
+        let state = HostState.load(move paths, Viewport.new(1280.0, 800.0))
+        let cid = match state.content {
+            .Some(c) => {
+                assert c.live
+                assert c.node_vms.len() == 2u64
+                c.content_id
+            }
+            .None => { assert false; return }
+        }
+        let orig_ids = state.root_scene.nodes_in_group_scoped(cid, .None, "proof-original", .None)
+        let orig_root = orig_ids[0u64]
+        let .Some((press_el, press_aid)) = probe_find_btn(state, orig_root, "proof.press") else {
+            std.test.fail_msg("missing proof.press")
+            return
+        }
+        let .Some((sync_el, sync_aid)) = probe_find_btn(state, orig_root, "proof.sync") else {
+            std.test.fail_msg("missing proof.sync")
+            return
+        }
+
+        let sc = ui.Scene.open<HostMsg>(512, 1280.0, 800.0)
+        let sh = ui.Window.headless(.Dark)
+        sc.prefer(.Instant)
+        state.sync_caches()
+        sc.pending = .Rebuild(.Msg)
+        let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+
+        let style = StrokeStyle.theme_default(true)
+        let vclock_ms = host_clock_ms() + 1000u64
+        let targets: [u64] = [0u64, 50u64, 200u64, 500u64, 1000u64, 2000u64]
+
+        provide { std.sys.Host } {
+            std.sys.Stdio.eprintln("PERF_PROBE_HEADER strokes | prims | fb_strokes | tick_host_us tick_ui_us | press_host_us press_ui_us | sync_host_us sync_ui_us | ext_host_us ext_ui_us | commit_host_us commit_ui_us | panzoom_host_us panzoom_ui_us")
+        }
+
+        for target in targets {
+            probe_add_dense_strokes(mut state, target, style)
+            state.camera.camera = Camera { center: Vec2.zero(), zoom: 1.0 }
+            state.sync_caches()
+            sc.pending = .Rebuild(.Msg)
+            let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+
+            let tick_host_ns = 0u64
+            let tick_ui_ns = 0u64
+            let i = 0u64
+            while i < 10u64 {
+                vclock_ms += 100u64
+                let t0 = probe_now_ns()
+                let _ = state.poll_frame(vclock_ms)
+                state.sync_caches()
+                let t1 = probe_now_ns()
+                sc.pending = .Rebuild(.Msg)
+                let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+                let t2 = probe_now_ns()
+                tick_host_ns += (t1 - t0)
+                tick_ui_ns += (t2 - t1)
+                i += 1u64
+            }
+
+            let press_host_ns = 0u64
+            let press_ui_ns = 0u64
+            i = 0u64
+            while i < 10u64 {
+                let t0 = probe_now_ns()
+                assert invoke_element_action(mut state, press_el, press_aid, vclock_ms)
+                state.sync_caches()
+                let t1 = probe_now_ns()
+                sc.pending = .Rebuild(.Msg)
+                let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+                let t2 = probe_now_ns()
+                press_host_ns += (t1 - t0)
+                press_ui_ns += (t2 - t1)
+                i += 1u64
+            }
+
+            let sync_host_ns = 0u64
+            let sync_ui_ns = 0u64
+            i = 0u64
+            while i < 10u64 {
+                let t0 = probe_now_ns()
+                assert invoke_element_action(mut state, sync_el, sync_aid, vclock_ms)
+                state.sync_caches()
+                let t1 = probe_now_ns()
+                sc.pending = .Rebuild(.Msg)
+                let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+                let t2 = probe_now_ns()
+                sync_host_ns += (t1 - t0)
+                sync_ui_ns += (t2 - t1)
+                i += 1u64
+            }
+
+            assert state.drawing.begin(Vec2.new(-240.0, -180.0), style)
+            let ext_host_ns = 0u64
+            let ext_ui_ns = 0u64
+            i = 1u64
+            while i <= 32u64 {
+                let fi = i.to_f32()
+                let t0 = probe_now_ns()
+                assert state.drawing.extend(Vec2.new(-240.0 + fi * 12.0, -180.0 + std.f32.sin(fi * 0.3) * 45.0))
+                state.sync_caches()
+                let t1 = probe_now_ns()
+                sc.pending = .Rebuild(.Msg)
+                let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+                let t2 = probe_now_ns()
+                ext_host_ns += (t1 - t0)
+                ext_ui_ns += (t2 - t1)
+                i += 1u64
+            }
+
+            let c0 = probe_now_ns()
+            assert state.drawing.finish() is .Some(_)
+            state.sync_caches()
+            let c1 = probe_now_ns()
+            sc.pending = .Rebuild(.Msg)
+            let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+            let c2 = probe_now_ns()
+            let commit_host_us = (c1 - c0) / 1000u64
+            let commit_ui_us = (c2 - c1) / 1000u64
+
+            let pz_host_ns = 0u64
+            let pz_ui_ns = 0u64
+            i = 0u64
+            while i < 10u64 {
+                let t0 = probe_now_ns()
+                if i % 2u64 == 0u64 {
+                    let _ = state.camera.pan_by_screen_delta(state.viewport, 24.0, 12.0)
+                } else {
+                    let _ = state.camera.zoom_at_screen(state.viewport, Vec2.new(640.0, 400.0), 1.12)
+                }
+                state.sync_caches()
+                let t1 = probe_now_ns()
+                sc.pending = .Rebuild(.Msg)
+                let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+                let t2 = probe_now_ns()
+                pz_host_ns += (t1 - t0)
+                pz_ui_ns += (t2 - t1)
+                i += 1u64
+            }
+            state.camera.camera = Camera { center: Vec2.zero(), zoom: 1.0 }
+            state.sync_caches()
+            sc.pending = .Rebuild(.Msg)
+            let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+
+            let prims = lod_prim_count(state.ink_prim_cache.fine)
+            let fb_strokes = sh.core.fb.strokes.len()
+            let actual = state.drawing.strokes.len()
+            let line = "PERF_PROBE $actual | $prims | $fb_strokes | ${tick_host_ns / 10000u64} ${tick_ui_ns / 10000u64} | ${press_host_ns / 10000u64} ${press_ui_ns / 10000u64} | ${sync_host_ns / 10000u64} ${sync_ui_ns / 10000u64} | ${ext_host_ns / 32000u64} ${ext_ui_ns / 32000u64} | $commit_host_us $commit_ui_us | ${pz_host_ns / 10000u64} ${pz_ui_ns / 10000u64}"
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln(line)
+            }
+        }
+
+        for z in [1.0f32, 0.5, 0.2] {
+            state.camera.camera = Camera { center: Vec2.zero(), zoom: z }
+            state.sync_caches()
+            sc.pending = .Rebuild(.Msg)
+            let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+            let ui_ns = 0u64
+            let j = 0u64
+            while j < 5u64 {
+                let t0 = probe_now_ns()
+                sc.pending = .Rebuild(.Msg)
+                let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+                let t1 = probe_now_ns()
+                ui_ns += (t1 - t0)
+                j += 1u64
+            }
+            let lprims = lod_prim_count(state.ink_prim_cache.active_layer())
+            let lfb = sh.core.fb.strokes.len()
+            let ltag = state.ink_prim_cache.active_lod.tag()
+            provide { std.sys.Host } {
+                std.sys.Stdio.eprintln("LOD_SWEEP zoom=$z lod=$ltag prims=$lprims fb_strokes=$lfb ui_us=${ui_ns / 5000u64}")
+            }
+        }
+
+        let tstate = HostState.new_in_memory(Viewport.new(1280.0, 800.0))
+        seed_probe_strokes(mut tstate.drawing, 2001u64, .Tiled, style)
+        tstate.camera.camera = Camera { center: Vec2.new(512.0, 512.0), zoom: 1.0 }
+        tstate.sync_caches()
+        sc.pending = .Rebuild(.Msg)
+        let _ = sc.step_with(tstate, mut sh, ui.OutlineText {}, host_draw)
+        let tui_ns = 0u64
+        let j = 0u64
+        while j < 10u64 {
+            let t0 = probe_now_ns()
+            sc.pending = .Rebuild(.Msg)
+            let _ = sc.step_with(tstate, mut sh, ui.OutlineText {}, host_draw)
+            let t1 = probe_now_ns()
+            tui_ns += (t1 - t0)
+            j += 1u64
+        }
+        let total_p = lod_prim_count(tstate.ink_prim_cache.fine)
+        let tiled_fb = sh.core.fb.strokes.len()
+        let tile_count = tstate.ink_prim_cache.fine.tiles.len()
+        provide { std.sys.Host } {
+            std.sys.Stdio.eprintln("TILED_4X4 strokes=2001 tiles=$tile_count total_prims=$total_p visible_fb_strokes=$tiled_fb ui_us=${tui_ns / 10000u64}")
+        }
+    }
+}

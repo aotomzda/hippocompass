@@ -6,6 +6,10 @@ pub fn main() -> u8 {
         let paths = Paths.from_env()
         let state = HostState.load(move paths, Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
         state.init_draw_diag()
+        if parse_seed_strokes(state.paths.seed_strokes) is .Some((seed_count, seed_layout)) {
+            seed_probe_strokes(mut state.drawing, seed_count, seed_layout, StrokeStyle.theme_default(state.system_dark))
+            state.sync_caches()
+        }
         ui.app.run(
             "Hippocompass",
             DEFAULT_WINDOW_WIDTH,

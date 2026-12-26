@@ -1,6 +1,6 @@
 # Hippocompass
 
-On the `blood` branch, Hippocompass is a **thin, generic native Blood host** (`package.blood`, `workspace.blood`, `src/*.blood`) for a 2D world-space workspace built on Blood's `pkg/ui` and `pkg/ui/app`, embedding pure-Blood PsychoScript (`vendor/psychoscript/`, MIT, `caps: []`, zero FFI) as the default live tier for script-owned content and optional direct input hooks. The host owns `Viewport`/`CameraController`/`ViewTransform`, the always-present `RootScene` with default native `Camera`, `Background`, and `Grid` nodes (plus generic `Element` nodes and `Background`/`Grid` controller commands), the adaptive grid (`GridCache`/`GridPrimCache`), the session-only freehand `DrawingDocument` with incremental `ActiveStrokeFilter`, `InkWorldCache`, and revision-keyed world-space `InkPrimCache` (transformed in O(1) across pan/zoom/resize via `Style.scale` + `View.begin_memo`), opt-in `HIPPOCOMPASS_DRAW_LOG` draw diagnostics (`src/draw_diag.blood`), `RenderPlanCache`, bounds-based click selection, the native default wheel policy, the host `ToolLayer`/hold-left menu, tolerant `config.json` + reserved `input.bindings`, atomic `state/workspace-view.json` persistence, reload generation transactions, host-managed per-scripted-Element node VMs, `@app/*` capabilities, and opt-in wheel hooks. See [Blood host rewrite](.agents/notes/implemented/architecture/2026-12-25-blood-host-rewrite.md), [pure-Blood PsychoScript embedding](.agents/notes/implemented/architecture/2026-12-25-blood-psychoscript-embedding.md), [Blood host performance](.agents/notes/implemented/architecture/2026-12-25-blood-host-performance.md), and [world-space ink and draw diagnostics](.agents/notes/implemented/architecture/2026-12-25-blood-world-ink-and-draw-diag.md).
+On the `blood` branch, Hippocompass is a **thin, generic native Blood host** (`package.blood`, `workspace.blood`, `src/*.blood`) for a 2D world-space workspace built on Blood's `pkg/ui` and `pkg/ui/app`, embedding pure-Blood PsychoScript (`vendor/psychoscript/`, MIT, `caps: []`, zero FFI) as the default live tier for script-owned content and optional direct input hooks. The host owns `Viewport`/`CameraController`/`ViewTransform`, the always-present `RootScene` with default native `Camera`, `Background`, and `Grid` nodes (plus generic `Element` nodes and `Background`/`Grid` controller commands), the adaptive grid (`GridCache`/`GridPrimCache`), the session-only freehand `DrawingDocument` with incremental `ActiveStrokeFilter`, `InkWorldCache`, and RDP-simplified, 3-LOD (`Fine`/`Medium`/`Coarse`), `1024×1024` world-space tiled `InkPrimCache` (transformed in O(1) across pan/zoom/resize via `Style.scale` + per-tile `View.begin_memo`), opt-in `HIPPOCOMPASS_DRAW_LOG` draw diagnostics (`src/draw_diag.blood`), `RenderPlanCache`, bounds-based click selection, the native default wheel policy, the host `ToolLayer`/hold-left menu, tolerant `config.json` + reserved `input.bindings`, atomic `state/workspace-view.json` persistence, reload generation transactions, host-managed per-scripted-Element node VMs, `@app/*` capabilities, and opt-in wheel hooks. See [Blood host rewrite](.agents/notes/implemented/architecture/2026-12-25-blood-host-rewrite.md), [pure-Blood PsychoScript embedding](.agents/notes/implemented/architecture/2026-12-25-blood-psychoscript-embedding.md), [Blood host performance](.agents/notes/implemented/architecture/2026-12-25-blood-host-performance.md), [world-space ink and draw diagnostics](.agents/notes/implemented/architecture/2026-12-25-blood-world-ink-and-draw-diag.md), and [ink simplification and world tiling](.agents/notes/implemented/architecture/2026-12-26-ink-simplification-and-world-tiling.md).
 
 ## Requirements
 
@@ -69,6 +69,46 @@ HIPPOCOMPASS_DRAW_LOG=/tmp/hippocompass-draw.log blood run -- --tool scripts/pro
 ```
 
 Lines include per-stroke `commit`/`cancel` summaries (id, outcome, duration, pointer events, accepted/ignored, raw/filtered/segments, rate, build timings) and ~1 s `rolling` summaries (build cadence, stage/view averages and maxima, peak/total counts, redraw-cause counts, and ink-cache hit/miss counts). Never writes to `HostState.logs` or `state/`.
+
+### Scaling perf probe (headless and full GUI, opt-in)
+
+#### Headless CPU probe (`blood test`)
+
+`src/perf_tests.blood` includes an opt-in scaling benchmark (`perf probe: proof cards with scaling ink`) that returns immediately during normal `blood test` runs unless `HIPPOCOMPASS_PERF_PROBE` is set to a non-empty value other than `0`:
+
+```bash
+BLOOD_NO_VERDICT_CACHE=1 HIPPOCOMPASS_PERF_PROBE=1 \
+  blood test 'hippocompass.' -k 'perf probe' --release --engine native --show-output
+```
+
+It runs unmodified `scripts/proof/{init,card}.js` (2 isolated node VMs, 16 Elements) inside a headless `1280×800` `ui.Scene` with `ui.Window.headless(.Dark)` and prints:
+
+- **`PERF_PROBE` tiers (`1`, `51`, `201`, `501`, `1,001`, `2,001` dense visible 64-pt strokes):** completed primitive count, `fb.strokes`, and `host_us` / `ui_us` averages for stopwatch ticks, card Press, cross-card Sync, active stroke `extend`, stroke `finish`, and pan/zoom.
+- **`LOD_SWEEP` (`zoom = 1.0`, `0.5`, `0.2` at 2,001 dense strokes):** active LOD tier (`fine`/`med`/`coarse`), primitive count, `fb.strokes`, and `ui_us`.
+- **`TILED_4X4` (2,001 strokes spread across 16 `1024×1024` tiles, viewing tile `(0, 0)`):** total prims, visible `fb.strokes`, and `ui_us`.
+
+`host_us` measures host logic plus `sync_caches()`, while `ui_us` measures `pkg/ui`'s CPU retained-tree and `fb.strokes` projection pass (excluding `wgpu-native` GPU rasterization, FreeType/HarfBuzz text shaping, and compositor latency).
+
+#### Full GUI stress test (`HIPPOCOMPASS_SEED_STROKES`)
+
+`HIPPOCOMPASS_SEED_STROKES` seeds deterministic 64-pt freehand strokes at startup (off by default so the empty workspace invariant is preserved; session-only in memory, never persisted, capped at `10,000`):
+
+- unset, empty, `0`, or invalid: disabled;
+- `<N>` or `<N>:dense`: `N` strokes packed inside the initial `1280×800` viewport;
+- `<N>:tiled`: `N` strokes spread across a `4×4` grid of `1024×1024` world tiles centered around the origin.
+
+```bash
+# Live desktop window + draw monitor (dense or tiled)
+HIPPOCOMPASS_SEED_STROKES=2000 HIPPOCOMPASS_DRAW_LOG=stderr \
+  blood run --release -- --tool scripts/proof
+
+HIPPOCOMPASS_SEED_STROKES=2000:tiled HIPPOCOMPASS_DRAW_LOG=stderr \
+  blood run --release -- --tool scripts/proof
+
+# Automated real-GPU PNG capture (wgpu-native)
+HIPPOCOMPASS_SEED_STROKES=2000 \
+  blood run --release -- --tool scripts/proof --headless-render /tmp/gui-2000.png --frames 10
+```
 
 ## Build, check, lint, and test
 

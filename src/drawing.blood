@@ -172,36 +172,173 @@ pub struct SmoothedCenterline {
     pub segments: Vec<CenterlineSegment>
 }
 
+/// Discrete zoom-level LOD bucket for completed ink simplification.
+@derive(Copy, Eq, Show)
+pub enum InkLod {
+    Fine
+    Medium
+    Coarse
+}
+
+pub fn InkLod.for_zoom(zoom: f32) -> InkLod {
+    if !is_finite_f32(zoom) || zoom >= 0.75 {
+        .Fine
+    } else if zoom >= 0.25 {
+        .Medium
+    } else {
+        .Coarse
+    }
+}
+
+pub fn InkLod.tolerance(lod: InkLod, width: f32) -> f64 {
+    let w = if is_finite_f32(width) && width > 0.0 {
+        width.to_f64()
+    } else {
+        DEFAULT_STROKE_WIDTH.to_f64()
+    }
+    match lod {
+        .Fine => w * 0.18
+        .Medium => w * 0.50
+        .Coarse => w * 1.50
+    }
+}
+
+pub fn InkLod.tag(lod: InkLod) -> str {
+    match lod {
+        .Fine => "fine"
+        .Medium => "med"
+        .Coarse => "coarse"
+    }
+}
+
+priv fn point_segment_dist_sq(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    let ax = a.x.to_f64()
+    let ay = a.y.to_f64()
+    let bx = b.x.to_f64()
+    let by = b.y.to_f64()
+    let px = p.x.to_f64()
+    let py = p.y.to_f64()
+    let dx = bx - ax
+    let dy = by - ay
+    let len_sq = dx * dx + dy * dy
+    if len_sq <= 0.0 {
+        let ex = px - ax
+        let ey = py - ay
+        return ex * ex + ey * ey
+    }
+    let t = ((px - ax) * dx + (py - ay) * dy) / len_sq
+    let ct = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    let proj_x = ax + dx * ct
+    let proj_y = ay + dy * ct
+    let ex = px - proj_x
+    let ey = py - proj_y
+    ex * ex + ey * ey
+}
+
+/// Deterministic iterative Ramer-Douglas-Peucker simplification preserving exact first and last
+/// anchors and point order.
+pub fn simplify_centerline_rdp(points: [Vec2], tolerance: f64) -> Vec<Vec2> {
+    let n = points.len()
+    if n <= 2u64 || tolerance <= 0.0 {
+        let copy: Vec<Vec2> = Vec.with_capacity(n)
+        for p in points { copy.push(p) }
+        return copy
+    }
+    let tol_sq = tolerance * tolerance
+    let keep: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0u64..n { keep.push(false) }
+    keep[0u64] = true
+    keep[n - 1u64] = true
+    let stack: Vec<(u64, u64)> = [(0u64, n - 1u64)]
+    while !stack.is_empty() {
+        let .Some((start, end)) = (try stack.pop()).ok() else { break }
+        if end <= start + 1u64 { continue }
+        let a = points[start]
+        let b = points[end]
+        let max_dist_sq: f64 = -1.0
+        let max_idx: u64 = start
+        for i in (start + 1u64)..end {
+            let d_sq = point_segment_dist_sq(points[i], a, b)
+            if d_sq > max_dist_sq {
+                max_dist_sq = d_sq
+                max_idx = i
+            }
+        }
+        if max_dist_sq > tol_sq && max_idx > start && max_idx < end {
+            keep[max_idx] = true
+            stack.push((start, max_idx))
+            stack.push((max_idx, end))
+        }
+    }
+    let out: Vec<Vec2> = []
+    for i in 0u64..n {
+        if keep[i] { out.push(points[i]) }
+    }
+    out
+}
+
+/// Stage 2 of constant-width ink smoothing: midpoint quadratic Bézier segments from filtered points.
+pub fn centerline_from_filtered(pts: [Vec2]) -> Option<SmoothedCenterline> {
+    let flen = pts.len()
+    if flen < 2u64 { return .None }
+    let last = flen - 1u64
+    let start = pts[0u64]
+    if last == 1u64 {
+        return .Some(SmoothedCenterline {
+            start
+            segments: [.Line { to: pts[1u64] }]
+        })
+    }
+    let segments: Vec<CenterlineSegment> = Vec.with_capacity((last - 1u64) + 2u64)
+    let first_mid = point_mid(pts[0u64], pts[1u64])
+    segments.push(.Line { to: first_mid })
+    for i in 1u64..last {
+        let control = pts[i]
+        let next_mid = point_mid(pts[i], pts[i + 1u64])
+        segments.push(.Quad { control, to: next_mid })
+    }
+    segments.push(.Line { to: pts[last] })
+    .Some(SmoothedCenterline { start, segments: move segments })
+}
+
+/// Simplify cached Stage-1 filtered points for `lod` and build Stage-2 smoothed segments.
+pub fn simplify_filtered_lod(filtered: [Vec2], width: f32, lod: InkLod) -> Option<SmoothedCenterline> {
+    if filtered.len() < 2u64 { return .None }
+    let simplified = simplify_centerline_rdp(filtered, lod.tolerance(width))
+    centerline_from_filtered(simplified)
+}
+
 /// Stages 1 and 2 of constant-width ink smoothing returning `(centerline, filtered_points, segments)`.
-/// Returns `.None` for the centerline when fewer than two distinct points remain.
+/// Unsimplified so it matches `ActiveStrokeFilter` bit-for-bit.
 pub fn stroke_centerline_stats(points: [Vec2], width: f32) -> (Option<SmoothedCenterline>, u64, u64) {
     let filtered = filter_centerline(points, width)
     let flen = filtered.len()
-    if flen < 2u64 { return (.None, flen, 0u64) }
-    let last = flen - 1u64
-    let start = filtered[0u64]
-    if last == 1u64 {
-        return (.Some(SmoothedCenterline {
-            start
-            segments: [.Line { to: filtered[1u64] }]
-        }), flen, 1u64)
+    match centerline_from_filtered(filtered) {
+        .Some(cl) => {
+            let slen = cl.segments.len()
+            (.Some(move cl), flen, slen)
+        }
+        .None => (.None, flen, 0u64)
     }
-    let segments: Vec<CenterlineSegment> = Vec.with_capacity((last - 1u64) + 2u64)
-    let first_mid = point_mid(filtered[0u64], filtered[1u64])
-    segments.push(.Line { to: first_mid })
-    for i in 1u64..last {
-        let control = filtered[i]
-        let next_mid = point_mid(filtered[i], filtered[i + 1u64])
-        segments.push(.Quad { control, to: next_mid })
+}
+
+/// Stages 1 (streamline filter), RDP simplification at `lod`, and Stage 2 (quadratic Bézier).
+/// Returns `(centerline, filtered_points, segments)`.
+pub fn stroke_centerline_lod_stats(points: [Vec2], width: f32, lod: InkLod) -> (Option<SmoothedCenterline>, u64, u64) {
+    let filtered = filter_centerline(points, width)
+    let flen = filtered.len()
+    match simplify_filtered_lod(filtered, width, lod) {
+        .Some(cl) => {
+            let slen = cl.segments.len()
+            (.Some(move cl), flen, slen)
+        }
+        .None => (.None, flen, 0u64)
     }
-    segments.push(.Line { to: filtered[last] })
-    let slen = segments.len()
-    (.Some(SmoothedCenterline { start, segments: move segments }), flen, slen)
 }
 
 /// Stages 1 and 2 of constant-width ink smoothing: `filter_centerline` followed by midpoint
 /// quadratic Bézier segments. Returns `.None` when fewer than two distinct points remain.
-pub fn smoothed_centerline(points: [Vec2], width: f32) -> Option<SmoothedCenterline> {
+priv fn smoothed_centerline(points: [Vec2], width: f32) -> Option<SmoothedCenterline> {
     let (cl, _, _) = stroke_centerline_stats(points, width)
     cl
 }
@@ -324,11 +461,12 @@ pub fn DrawingDocument.to_json(doc: DrawingDocument) -> str {
     buf.to_str() catch { std.Malformed { .. } => "{\"strokes\":[]}" }
 }
 
-/// Per-completed-stroke world-space cache entry (lazy centerline + conservative padded bounds).
+/// Per-completed-stroke world-space cache entry (lazy filtered points, Fine centerline, and bounds).
 pub struct CachedStrokeWorld {
     pub stroke_id: u64
     pub bounds: Option<Rect>
     pub computed: bool = false
+    pub filtered: Vec<Vec2> = []
     pub centerline: Option<SmoothedCenterline> = .None
     pub style: StrokeStyle
 }
@@ -497,7 +635,9 @@ pub fn InkWorldCache.sync_visible(mut cache: InkWorldCache, doc: DrawingDocument
         }
         if !b.intersects(visible) { continue }
         let st = doc.strokes[i]
-        let cl = smoothed_centerline(st.points, st.style.width)
+        let filt = filter_centerline(st.points, st.style.width)
+        let cl = simplify_filtered_lod(filt, st.style.width, .Fine)
+        cache.entries[i].filtered = move filt
         cache.entries[i].centerline = move cl
         cache.entries[i].computed = true
         if cache.uncomputed_count > 0u64 { cache.uncomputed_count -= 1u64 }
@@ -551,4 +691,103 @@ test "drawing lifecycle, revisions, smoothing, and lazy culling cache" {
     cache.sync_visible(doc, Rect.new(4900.0, 4900.0, 300.0, 300.0))
     assert cache.entries[1u64].computed
     assert cache.smoothed_count == 2u64
+}
+
+pub const MAX_SEED_STROKES: u64 = 10_000u64
+
+/// Layout for opt-in `HIPPOCOMPASS_SEED_STROKES` stress-test strokes.
+@derive(Copy, Eq, Show)
+pub enum SeedLayout {
+    Dense
+    Tiled
+}
+
+/// Parse `HIPPOCOMPASS_SEED_STROKES` (`"<N>"`, `"<N>:dense"`, or `"<N>:tiled"`).
+/// Empty, `"0"`, and invalid values return `.None`; counts clamp to `MAX_SEED_STROKES`.
+pub fn parse_seed_strokes(raw: Option<str>) -> Option<(u64, SeedLayout)> {
+    let .Some(s) = raw else { return .None }
+    let trimmed = s.trim()
+    if trimmed == "" || trimmed == "0" { return .None }
+    let (count_s, layout): (view str, SeedLayout) = match (try trimmed.find(":")).ok() {
+        .Some(idx) => {
+            let head: view str = trimmed[0u64..idx]
+            let tail: view str = trimmed[(idx + 1u64)..trimmed.len()]
+            let lay = if tail == "dense" || tail == "" {
+                SeedLayout.Dense
+            } else if tail == "tiled" {
+                SeedLayout.Tiled
+            } else {
+                return .None
+            }
+            (head, lay)
+        }
+        .None => (trimmed, SeedLayout.Dense)
+    }
+    let count = match (try std.num.parse_u64(count_s.trim())).ok() {
+        .Some(n) => n
+        .None => return .None
+    }
+    if count == 0u64 { return .None }
+    let clamped = if count > MAX_SEED_STROKES { MAX_SEED_STROKES } else { count }
+    .Some((clamped, layout))
+}
+
+/// Append `count` deterministic 64-point sinusoidal strokes for perf probing / GUI stress testing.
+pub fn seed_probe_strokes(
+    mut doc: DrawingDocument,
+    count: u64,
+    layout: SeedLayout,
+    style: StrokeStyle,
+) {
+    let tile_xs: [f32; 4] = [0.0f32, 1024.0, -1024.0, 2048.0]
+    let tile_ys: [f32; 4] = [0.0f32, -1024.0, 1024.0, -2048.0]
+    let s: u64 = 0u64
+    while s < count {
+        let (bx, by) = match layout {
+            .Dense => {
+                let col = (s % 40u64).to_f32()
+                let row = ((s / 40u64) % 25u64).to_f32()
+                (col * 27.0 - 540.0, row * 25.0 - 300.0)
+            }
+            .Tiled => {
+                let tx = tile_xs[s % 4u64]
+                let ty = tile_ys[(s / 4u64) % 4u64]
+                let lx = 40.0 + ((s / 16u64) % 16u64).to_f32() * 55.0
+                let ly = 40.0 + ((s / 256u64) % 12u64).to_f32() * 70.0
+                (tx + lx, ty + ly)
+            }
+        }
+        let _ = doc.begin(Vec2.new(bx, by), style)
+        let p: u64 = 1u64
+        while p < 64u64 {
+            let pf = p.to_f32()
+            let _ = doc.extend(Vec2.new(bx + pf * 0.35, by + std.f32.sin(pf * 0.25) * 9.0))
+            p += 1u64
+        }
+        let _ = doc.finish()
+        s += 1u64
+    }
+}
+
+test "parse_seed_strokes and seed_probe_strokes" {
+    assert parse_seed_strokes(.None) is .None
+    assert parse_seed_strokes(.Some("")) is .None
+    assert parse_seed_strokes(.Some("0")) is .None
+    assert parse_seed_strokes(.Some("abc")) is .None
+    assert parse_seed_strokes(.Some("10:bogus")) is .None
+    assert parse_seed_strokes(.Some("200")) == .Some((200u64, .Dense))
+    assert parse_seed_strokes(.Some("200:dense")) == .Some((200u64, .Dense))
+    assert parse_seed_strokes(.Some("500:tiled")) == .Some((500u64, .Tiled))
+    assert parse_seed_strokes(.Some("999999:tiled")) == .Some((MAX_SEED_STROKES, .Tiled))
+
+    let style = StrokeStyle.theme_default(true)
+    let doc_d = DrawingDocument.new()
+    seed_probe_strokes(mut doc_d, 8u64, .Dense, style)
+    assert doc_d.strokes.len() == 8u64
+    assert doc_d.strokes[0u64].points.len() == 64u64
+
+    let doc_t = DrawingDocument.new()
+    seed_probe_strokes(mut doc_t, 16u64, .Tiled, style)
+    assert doc_t.strokes.len() == 16u64
+    assert doc_t.strokes[0u64].points.len() == 64u64
 }

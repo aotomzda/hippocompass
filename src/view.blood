@@ -92,13 +92,252 @@ pub fn TransformKey.from_vt(vt: ViewTransform) -> TransformKey {
     }
 }
 
-/// World-space completed/active ink primitive cache keyed by document revisions only.
-/// Pan, zoom, and viewport resize never rebuild completed or active ink primitives: the view
-/// applies the canonical camera transform via `Style.scale` + `View.begin_memo`.
+pub const INK_TILE_WORLD_SIZE: f32 = 1024.0
+
+priv fn ink_tile_coord(v: f32) -> i64 {
+    std.f32.floor(v / INK_TILE_WORLD_SIZE).to_i64()
+}
+
+priv fn prim_tile_and_bounds(prim: CanvasPrim) -> (i64, i64, f32, f32, f32, f32) {
+    match prim {
+        .Line { a, b, style } => {
+            let hw = if is_finite_f32(style.width) && style.width > 0.0 { style.width * 0.5 } else { 0.0 }
+            let mx = (a.x + b.x) * 0.5
+            let my = (a.y + b.y) * 0.5
+            let min_x = if a.x < b.x { a.x } else { b.x }
+            let max_x = if a.x > b.x { a.x } else { b.x }
+            let min_y = if a.y < b.y { a.y } else { b.y }
+            let max_y = if a.y > b.y { a.y } else { b.y }
+            (ink_tile_coord(mx), ink_tile_coord(my), min_x - hw, min_y - hw, max_x + hw, max_y + hw)
+        }
+        .Quad { p0, ctrl, p1, style } => {
+            let hw = if is_finite_f32(style.width) && style.width > 0.0 { style.width * 0.5 } else { 0.0 }
+            let mx = (p0.x + p1.x) * 0.5
+            let my = (p0.y + p1.y) * 0.5
+            let min_x = p0.x
+            if ctrl.x < min_x { min_x = ctrl.x }
+            if p1.x < min_x { min_x = p1.x }
+            let max_x = p0.x
+            if ctrl.x > max_x { max_x = ctrl.x }
+            if p1.x > max_x { max_x = p1.x }
+            let min_y = p0.y
+            if ctrl.y < min_y { min_y = ctrl.y }
+            if p1.y < min_y { min_y = p1.y }
+            let max_y = p0.y
+            if ctrl.y > max_y { max_y = ctrl.y }
+            if p1.y > max_y { max_y = p1.y }
+            (ink_tile_coord(mx), ink_tile_coord(my), min_x - hw, min_y - hw, max_x + hw, max_y + hw)
+        }
+    }
+}
+
+/// One fixed world-space tile holding completed ink primitives whose midpoints fall inside `(tx, ty)`.
+pub struct InkTile {
+    pub tx: i64
+    pub ty: i64
+    pub rev: u64 = 0u64
+    pub min_x: f32 = 0.0
+    pub min_y: f32 = 0.0
+    pub max_x: f32 = 0.0
+    pub max_y: f32 = 0.0
+    pub has_bounds: bool = false
+    pub prims: Vec<CanvasPrim> = []
+}
+
+pub fn InkTile.bounds(t: InkTile) -> Rect {
+    Rect.new(t.min_x, t.min_y, t.max_x - t.min_x, t.max_y - t.min_y)
+}
+
+pub fn InkTile.append_prim(mut t: InkTile, prim: CanvasPrim, min_x: f32, min_y: f32, max_x: f32, max_y: f32, rev: u64) {
+    if !t.has_bounds {
+        t.min_x = min_x
+        t.min_y = min_y
+        t.max_x = max_x
+        t.max_y = max_y
+        t.has_bounds = true
+    } else {
+        if min_x < t.min_x { t.min_x = min_x }
+        if min_y < t.min_y { t.min_y = min_y }
+        if max_x > t.max_x { t.max_x = max_x }
+        if max_y > t.max_y { t.max_y = max_y }
+    }
+    t.prims.push(prim)
+    t.rev = rev
+}
+
+/// One lazily built zoom-LOD completed-ink layer partitioned into sorted world-space tiles.
+pub struct InkLodLayer {
+    pub completed_rev: Option<u64> = .None
+    pub stroke_ids: Vec<u64> = []
+    pub tiles: Vec<InkTile> = []
+    pub raw_points: u64 = 0u64
+    pub filtered_points: u64 = 0u64
+    pub segments: u64 = 0u64
+}
+
+pub fn InkLodLayer.new() -> InkLodLayer { InkLodLayer {} }
+
+pub fn InkLodLayer.clear(mut layer: InkLodLayer) {
+    layer.completed_rev = .None
+    layer.stroke_ids.clear()
+    layer.tiles.clear()
+    layer.raw_points = 0u64
+    layer.filtered_points = 0u64
+    layer.segments = 0u64
+}
+
+priv fn lod_prim_count(layer: InkLodLayer) -> u64 {
+    let total = 0u64
+    for t in layer.tiles { total += t.prims.len() }
+    total
+}
+
+priv fn find_or_insert_tile(mut tiles: Vec<InkTile>, tx: i64, ty: i64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = tiles.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let t = tiles[mid]
+        if t.ty < ty || (t.ty == ty && t.tx < tx) {
+            lo = mid + 1u64
+        } else if t.ty > ty || t.tx > tx {
+            hi = mid
+        } else {
+            return mid
+        }
+    }
+    let nt = InkTile { tx, ty }
+    let _ = (try tiles.insert(lo, move nt)).ok()
+    lo
+}
+
+priv fn append_centerline_to_tiles(
+    mut layer: InkLodLayer,
+    cl: SmoothedCenterline,
+    style: StrokeStyle,
+    rev: u64,
+) {
+    let width = style.width
+    if !is_finite_f32(width) || width <= 0.0 { return }
+    let ink = style.effective_color()
+    let st = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+    let cur = ui.canvas.Pt.new(cl.start.x, cl.start.y)
+    let last_tx: i64 = 0i64
+    let last_ty: i64 = 0i64
+    let last_idx: u64 = 0u64
+    let has_last = false
+    for seg in cl.segments {
+        let prim = match seg {
+            .Line { to } => {
+                let next = ui.canvas.Pt.new(to.x, to.y)
+                let p = CanvasPrim.Line { a: cur, b: next, style: st }
+                cur = next
+                p
+            }
+            .Quad { control, to } => {
+                let ctrl = ui.canvas.Pt.new(control.x, control.y)
+                let next = ui.canvas.Pt.new(to.x, to.y)
+                let p = CanvasPrim.Quad { p0: cur, ctrl, p1: next, style: st }
+                cur = next
+                p
+            }
+        }
+        let (tx, ty, min_x, min_y, max_x, max_y) = prim_tile_and_bounds(prim)
+        let idx = if has_last && tx == last_tx && ty == last_ty {
+            last_idx
+        } else {
+            let found = find_or_insert_tile(mut layer.tiles, tx, ty)
+            last_tx = tx
+            last_ty = ty
+            last_idx = found
+            has_last = true
+            found
+        }
+        layer.tiles[idx].append_prim(prim, min_x, min_y, max_x, max_y, rev)
+    }
+}
+
+priv fn sync_lod_layer(
+    mut layer: InkLodLayer,
+    doc: DrawingDocument,
+    world_cache: InkWorldCache,
+    lod: InkLod,
+    collect_diag: bool,
+) -> (bool, u64, Vec<DrawStrokeGeom>) {
+    let committed_geom: Vec<DrawStrokeGeom> = []
+    if layer.completed_rev == .Some(doc.completed_revision) {
+        return (true, 0u64, committed_geom)
+    }
+    let prefix_ok = layer.stroke_ids.len() <= doc.strokes.len()
+    if prefix_ok {
+        for i in 0..layer.stroke_ids.len() {
+            if layer.stroke_ids[i] != doc.strokes[i].id {
+                prefix_ok = false
+                break
+            }
+        }
+    }
+    if !prefix_ok {
+        layer.clear()
+    }
+    let start_i = layer.stroke_ids.len()
+    let appends = 0u64
+    for i in start_i..doc.strokes.len() {
+        let st = doc.strokes[i]
+        let reused = i < world_cache.entries.len()
+            && world_cache.entries[i].stroke_id == st.id
+            && world_cache.entries[i].computed
+        let filtered_pts: u64 = 0u64
+        let seg_count: u64 = 0u64
+        if reused && !collect_diag {
+            filtered_pts = world_cache.entries[i].filtered.len()
+            match lod {
+                .Fine => {
+                    if world_cache.entries[i].centerline is .Some(cl) {
+                        seg_count = cl.segments.len()
+                        append_centerline_to_tiles(mut layer, cl, st.style, doc.completed_revision)
+                    }
+                }
+                _ => {
+                    if simplify_filtered_lod(world_cache.entries[i].filtered, st.style.width, lod) is .Some(cl) {
+                        seg_count = cl.segments.len()
+                        append_centerline_to_tiles(mut layer, cl, st.style, doc.completed_revision)
+                    }
+                }
+            }
+        } else {
+            let (cl_opt, flen, slen) = stroke_centerline_lod_stats(st.points, st.style.width, lod)
+            filtered_pts = flen
+            seg_count = slen
+            if cl_opt is .Some(cl) {
+                append_centerline_to_tiles(mut layer, cl, st.style, doc.completed_revision)
+            }
+        }
+        layer.stroke_ids.push(st.id)
+        layer.raw_points += st.points.len()
+        layer.filtered_points += filtered_pts
+        layer.segments += seg_count
+        appends += 1u64
+        if collect_diag {
+            committed_geom.push(DrawStrokeGeom {
+                id: st.id
+                filtered: filtered_pts
+                segments: seg_count
+            })
+        }
+    }
+    layer.completed_rev = .Some(doc.completed_revision)
+    (false, appends, committed_geom)
+}
+
+/// World-space completed/active ink primitive cache with 3 lazy zoom-LOD tiled layers.
+/// Pan, zoom within an LOD, and viewport resize never rebuild completed or active ink primitives;
+/// committing a stroke appends only to the touched tile(s) and bumps only their `rev`.
 pub struct InkPrimCache {
-    priv completed_rev: Option<u64> = .None
-    priv completed_stroke_ids: Vec<u64> = []
-    pub completed_prims: Vec<CanvasPrim> = []
+    pub fine: InkLodLayer = InkLodLayer.new()
+    pub medium: InkLodLayer = InkLodLayer.new()
+    pub coarse: InkLodLayer = InkLodLayer.new()
+    pub active_lod: InkLod = .Fine
     pub completed_hits: u64 = 0u64
     pub completed_misses: u64 = 0u64
     pub completed_smoothed_appends: u64 = 0u64
@@ -117,18 +356,27 @@ pub struct InkPrimCache {
 
 pub fn InkPrimCache.new() -> InkPrimCache { InkPrimCache {} }
 
+pub fn InkPrimCache.active_layer(cache: InkPrimCache) -> view InkLodLayer {
+    match cache.active_lod {
+        .Fine => cache.fine
+        .Medium => cache.medium
+        .Coarse => cache.coarse
+    }
+}
+
 pub fn InkPrimCache.sync_with_diag(
     mut cache: InkPrimCache,
     doc: DrawingDocument,
     world_cache: InkWorldCache,
+    zoom: f32,
     collect_diag: bool,
 ) -> (bool, bool, Vec<DrawStrokeGeom>) {
     let committed_geom: Vec<DrawStrokeGeom> = []
     if !doc.has_ink() {
-        cache.completed_prims.clear()
-        cache.completed_stroke_ids.clear()
+        cache.fine.clear()
+        cache.medium.clear()
+        cache.coarse.clear()
         cache.active_prims.clear()
-        cache.completed_rev = .None
         cache.active_rev = .None
         cache.completed_raw_points = 0u64
         cache.completed_filtered_points = 0u64
@@ -140,62 +388,36 @@ pub fn InkPrimCache.sync_with_diag(
         return (true, true, committed_geom)
     }
 
-    let completed_hit = cache.completed_rev == .Some(doc.completed_revision)
+    let lod = InkLod.for_zoom(zoom)
+    cache.active_lod = lod
+    let (completed_hit, appends, geom_out) = match lod {
+        .Fine => sync_lod_layer(mut cache.fine, doc, world_cache, lod, collect_diag)
+        .Medium => sync_lod_layer(mut cache.medium, doc, world_cache, lod, collect_diag)
+        .Coarse => sync_lod_layer(mut cache.coarse, doc, world_cache, lod, collect_diag)
+    }
     if completed_hit {
         cache.completed_hits += 1u64
     } else {
-        let prefix_ok = cache.completed_stroke_ids.len() <= doc.strokes.len()
-        if prefix_ok {
-            for i in 0..cache.completed_stroke_ids.len() {
-                if cache.completed_stroke_ids[i] != doc.strokes[i].id {
-                    prefix_ok = false
-                    break
-                }
-            }
-        }
-        if !prefix_ok {
-            cache.completed_prims.clear()
-            cache.completed_stroke_ids.clear()
-            cache.completed_raw_points = 0u64
-            cache.completed_filtered_points = 0u64
-            cache.completed_segments = 0u64
-        }
-        let start_i = cache.completed_stroke_ids.len()
-        for i in start_i..doc.strokes.len() {
-            let st = doc.strokes[i]
-            let reused = i < world_cache.entries.len()
-                && world_cache.entries[i].stroke_id == st.id
-                && world_cache.entries[i].computed
-            let filtered_pts: u64 = 0u64
-            let seg_count: u64 = 0u64
-            if reused && !collect_diag {
-                if world_cache.entries[i].centerline is .Some(cl) {
-                    append_world_centerline_prims(cl, st.style, mut cache.completed_prims)
-                    seg_count = cl.segments.len()
-                }
-            } else {
-                let (cl_opt, flen, slen) = stroke_centerline_stats(st.points, st.style.width)
-                filtered_pts = flen
-                seg_count = slen
-                if cl_opt is .Some(cl) {
-                    append_world_centerline_prims(cl, st.style, mut cache.completed_prims)
-                }
-            }
-            cache.completed_stroke_ids.push(st.id)
-            cache.completed_raw_points += st.points.len()
-            cache.completed_filtered_points += filtered_pts
-            cache.completed_segments += seg_count
-            cache.completed_smoothed_appends += 1u64
-            if collect_diag {
-                committed_geom.push(DrawStrokeGeom {
-                    id: st.id
-                    filtered: filtered_pts
-                    segments: seg_count
-                })
-            }
-        }
-        cache.completed_rev = .Some(doc.completed_revision)
         cache.completed_misses += 1u64
+        cache.completed_smoothed_appends += appends
+        committed_geom = move geom_out
+    }
+    match lod {
+        .Fine => {
+            cache.completed_raw_points = cache.fine.raw_points
+            cache.completed_filtered_points = cache.fine.filtered_points
+            cache.completed_segments = cache.fine.segments
+        }
+        .Medium => {
+            cache.completed_raw_points = cache.medium.raw_points
+            cache.completed_filtered_points = cache.medium.filtered_points
+            cache.completed_segments = cache.medium.segments
+        }
+        .Coarse => {
+            cache.completed_raw_points = cache.coarse.raw_points
+            cache.completed_filtered_points = cache.coarse.filtered_points
+            cache.completed_segments = cache.coarse.segments
+        }
     }
 
     let active_hit = cache.active_rev == .Some(doc.revision)
@@ -230,9 +452,9 @@ pub fn InkPrimCache.sync(
     mut cache: InkPrimCache,
     doc: DrawingDocument,
     world_cache: InkWorldCache,
-    _vt: ViewTransform,
+    vt: ViewTransform,
 ) {
-    let (_, _, _) = cache.sync_with_diag(doc, world_cache, false)
+    let (_, _, _) = cache.sync_with_diag(doc, world_cache, vt.zoom, false)
 }
 
 /// Projected adaptive grid primitive cache keyed by `(TransformKey, minor, major)`.
@@ -535,12 +757,57 @@ priv fn emit_world_ink_layer(
     }
 }
 
+priv fn emit_world_ink_tiles(
+    mut v: ui.View<HostMsg>,
+    layer_key: str,
+    lod: InkLod,
+    vt: ViewTransform,
+    layer: InkLodLayer,
+    vis: Rect,
+) {
+    let any_visible = for tile in layer.tiles {
+        if !tile.prims.is_empty() && tile.has_bounds && tile.bounds().intersects(vis) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_visible { return }
+    let tx = vt.viewport_width * 0.5 - vt.center.x * vt.zoom
+    let ty = vt.viewport_height * 0.5 - vt.center.y * vt.zoom
+    let pos_x = if tx >= 0.0 { tx } else { 0.0 }
+    let neg_x = if tx < 0.0 { 0.0 - tx } else { 0.0 }
+    let pos_y = if ty >= 0.0 { ty } else { 0.0 }
+    let neg_y = if ty < 0.0 { 0.0 - ty } else { 0.0 }
+    let pad = ui.Insets { left: pos_x, top: pos_y, right: 0.0, bottom: 0.0, specified: true }
+    let shift_st = v.style(ui.Style { scale: 2.0, anchor_x: 1.0, anchor_y: 1.0 })
+    let zoom_st = v.style(ui.Style { scale: vt.zoom * 0.5, anchor_x: 0.0, anchor_y: 0.0 })
+    let unit = ui.Size { w: 1.0, h: 1.0 }
+    let lod_tag = lod.tag()
+    v.stack(layer_key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+        v.stack("shift", ui.Box { w: .Fixed(neg_x), h: .Fixed(neg_y), style: shift_st }) { mut v =>
+            v.stack("zoom", ui.Box { w: .Fixed(0.0), h: .Fixed(0.0), style: zoom_st }) { mut v =>
+                for tile in layer.tiles {
+                    if tile.prims.is_empty() || !tile.has_bounds || !tile.bounds().intersects(vis) {
+                        continue
+                    }
+                    let tkey = "t_${lod_tag}_${tile.tx}_${tile.ty}"
+                    if v.begin_memo(tkey, tile.rev) is .Some(m) {
+                        emit_chunked_canvas(mut v, "c", unit, tile.prims)
+                        v.end_memo(move m)
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn draw_ink_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransform, _size: ui.Size) {
     if !s.drawing.has_ink() { return }
+    let vis = vt.visible_world_rect(0.0)
+    let lod = s.ink_prim_cache.active_lod
     v.stack(INK_KEY, ui.Box.fill()) { mut v =>
-        if !s.ink_prim_cache.completed_prims.is_empty() {
-            emit_world_ink_layer(mut v, INK_COMPLETED_KEY, s.drawing.completed_revision, vt, s.ink_prim_cache.completed_prims)
-        }
+        emit_world_ink_tiles(mut v, INK_COMPLETED_KEY, lod, vt, s.ink_prim_cache.active_layer(), vis)
         if !s.ink_prim_cache.active_prims.is_empty() {
             emit_world_ink_layer(mut v, INK_ACTIVE_KEY, s.drawing.revision, vt, s.ink_prim_cache.active_prims)
         }
