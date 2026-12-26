@@ -546,3 +546,29 @@ pub fn CommandRegistry.contains(reg: CommandRegistry, id: str) -> bool {
     }
     false
 }
+
+test "command registry contains built-in command IDs" {
+    let reg = CommandRegistry.new()
+    assert reg.contains(CMD_CAMERA_PAN)
+    assert reg.contains(CMD_CAMERA_ZOOM)
+    assert reg.contains(CMD_CAMERA_RESET)
+    assert reg.contains(CMD_INK_DRAW)
+    assert reg.contains(CMD_SELECTION_SELECT)
+    assert reg.contains(CMD_MENU_OPEN)
+
+    // Duplicate registration is rejected.
+    assert !reg.register(CMD_CAMERA_PAN, .Instant, 1u64, .None)
+
+    // New command carries generation and owner metadata.
+    assert reg.register("custom.cmd", .Instant, 7u64, .None)
+    let saw: u64 = 0u64
+    for e in reg.entries {
+        if e.id == "custom.cmd" {
+            assert e.shape is .Instant
+            assert e.generation == 7u64
+            assert e.owner_content is .None
+            saw = 1u64
+        }
+    }
+    assert saw == 1u64
+}
