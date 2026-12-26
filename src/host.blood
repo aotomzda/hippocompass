@@ -651,10 +651,19 @@ test "host state click selection, draw precedence, middle pan, and hold menu" {
 /// Dispatch a normalized trigger string through the unified keymap/state machine (Phase 1).
 /// Returns the resolved command ID, if any; executes the resolved built-in command.
 pub fn HostState.dispatch_keymap(mut state: HostState, trigger: str, now_ms: u64) -> Option<str> {
+    if trigger == "escape" {
+        let _ = state.input_state.clear_capture()
+    }
     state.input_state.leader_timeout_ms = state.keymap.current.leader_timeout_ms
+    state.input_state.set_context("last_trigger", trigger)
     let resolved = InputStateMachine.dispatch(mut state.input_state, state.keymap.current, trigger, now_ms)
     if resolved is .Some(id) {
-        let _ = state.execute_command(id, CommandCtx {})
+        if state.commands.contains(id) {
+            let _ = state.leader_prefix()
+            state.set_runtime_context("last_command", id)
+            let _ = state.runtime_context("mode")
+            let _ = state.execute_command(id, CommandCtx {})
+        }
     }
     resolved
 }
