@@ -85,6 +85,21 @@ test "apply wheel default pans on shift/precise and zooms on discrete vertical" 
     assert !apply_wheel_default(mut ctrl, vp, WheelInput { dy: 120.0, cancelled: true })
 }
 
+/// One matching next-step completion for an active leader prefix.
+@derive(Eq, Show)
+pub struct LeaderCompletion {
+    pub key: str = ""
+    pub command: str = ""
+    pub is_prefix: bool = false
+}
+
+/// Read-only snapshot of active leader prefix and matching completions (`input.leader`).
+@derive(Eq, Show)
+pub struct LeaderState {
+    pub prefix: str = ""
+    pub completions: Vec<LeaderCompletion> = []
+}
+
 /// Unified input state machine (Phase 1 sub-task 3): leader prefix, capture, contexts.
 @derive(Eq, Show)
 pub struct InputGestureState {
@@ -126,6 +141,52 @@ pub fn InputStateMachine.clear_leader(mut sm: InputStateMachine) {
 
 pub fn InputStateMachine.clear_capture(mut sm: InputStateMachine) {
     sm.capture = .None
+}
+
+pub fn InputStateMachine.begin_gesture(mut sm: InputStateMachine, trigger: str, command: str, now_ms: u64) {
+    sm.capture = .Some(command.clone())
+    sm.gesture = .Some(InputGestureState { trigger: trigger.clone(), started_ms: now_ms })
+}
+
+pub fn InputStateMachine.end_gesture(mut sm: InputStateMachine) {
+    sm.capture = .None
+    sm.gesture = .None
+}
+
+/// Read-only lookup of a direct trigger entry matching active `when` guards (no leader mutation).
+pub fn InputStateMachine.resolve_trigger(sm: InputStateMachine, keymap: Keymap, trigger: str) -> Option<KeymapEntry> {
+    for e in keymap.entries {
+        if e.trigger == trigger && eval_guard(sm, e.when) {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+/// Compute read-only active leader prefix and matching next-step completions (`input.leader`).
+pub fn InputStateMachine.leader_state(sm: InputStateMachine, keymap: Keymap) -> LeaderState {
+    if sm.leader_prefix.is_empty() {
+        return LeaderState {}
+    }
+    let pat = "${sm.leader_prefix} "
+    let completions: Vec<LeaderCompletion> = []
+    for e in keymap.entries {
+        if e.trigger.starts_with(pat) && eval_guard(sm, e.when) {
+            let rest = (e.trigger[pat.len()..e.trigger.len()]).clone()
+            let (next_key, is_prefix, cmd) = match (try std.text.find(rest, " ")) {
+                .Ok(sp) => ((rest[0..sp]).clone(), true, "")
+                .Err(_) => (rest, false, e.command.clone())
+            }
+            let seen = false
+            for existing in completions {
+                if existing.key == next_key { seen = true }
+            }
+            if !seen && !next_key.is_empty() {
+                completions.push(LeaderCompletion { key: next_key, command: cmd, is_prefix })
+            }
+        }
+    }
+    LeaderState { prefix: sm.leader_prefix.clone(), completions }
 }
 
 pub fn InputStateMachine.tick(mut sm: InputStateMachine, now_ms: u64) {
@@ -240,7 +301,7 @@ pub fn InputStateMachine.dispatch_entry(mut sm: InputStateMachine, keymap: Keyma
     // Escape or blur cancels any active leader sequence without falling through.
     if t == "blur" {
         sm.clear_leader()
-        sm.clear_capture()
+        sm.end_gesture()
         return .None
     }
     if t == "escape" && !sm.leader_prefix.is_empty() {
@@ -443,4 +504,43 @@ test "input built-in overlay/selection contexts and key trigger formatting" {
     assert InputStateMachine.dispatch(mut sm, km, "ctrl+r", 0u64) is .None
     let c2 = InputStateMachine.dispatch(mut sm, km, "x", 0u64)
     assert c2 is .Some(v2) && v2 == "overlay.close"
+}
+
+test "input leader_state completions and gesture capture lifecycle" {
+    let km = Keymap {
+        leader_timeout_ms: 500u64,
+        entries: [
+            KeymapEntry { trigger: "space c r", when: "canvas", command: "camera.reset", args: "{}" },
+            KeymapEntry { trigger: "space c z", when: "canvas", command: "camera.zoom", args: "{}" },
+            KeymapEntry { trigger: "space m", when: "canvas", command: "menu.open", args: "{}" },
+            KeymapEntry { trigger: "space s", when: "selection", command: "selection.select", args: "{}" },
+        ]
+    }
+    let sm = InputStateMachine.new()
+    assert sm.leader_state(km).prefix == ""
+    assert sm.leader_state(km).completions.len() == 0u64
+
+    // Entering "space" exposes "c" (prefix, deduped) and "m" (leaf); "s" filtered out by selection=false.
+    let _ = InputStateMachine.dispatch(mut sm, km, "space", 0u64)
+    let ls1 = sm.leader_state(km)
+    assert ls1.prefix == "space"
+    assert ls1.completions.len() == 2u64
+    assert ls1.completions[0].key == "c" && ls1.completions[0].is_prefix
+    assert ls1.completions[1].key == "m" && !ls1.completions[1].is_prefix && ls1.completions[1].command == "menu.open"
+
+    // Advancing to "space c" exposes "r" and "z".
+    let _ = InputStateMachine.dispatch(mut sm, km, "c", 10u64)
+    let ls2 = sm.leader_state(km)
+    assert ls2.prefix == "space c"
+    assert ls2.completions.len() == 2u64
+    assert ls2.completions[0].key == "r" && ls2.completions[0].command == "camera.reset"
+    assert ls2.completions[1].key == "z" && ls2.completions[1].command == "camera.zoom"
+
+    // Gesture capture lifecycle.
+    sm.begin_gesture("primary.drag", "ink.draw", 42u64)
+    assert sm.capture == .Some("ink.draw")
+    assert sm.gesture is .Some(g) && g.trigger == "primary.drag" && g.started_ms == 42u64
+    sm.end_gesture()
+    assert sm.capture is .None
+    assert sm.gesture is .None
 }

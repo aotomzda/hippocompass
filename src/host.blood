@@ -33,6 +33,8 @@ pub struct HostState {
     pub keymap: KeymapState = KeymapState.new()
     pub input_state: InputStateMachine = InputStateMachine.new()
     pub commands: CommandRegistry = CommandRegistry.new()
+    pub active_leader: LeaderState = LeaderState {}
+    pub leader_revision: u64 = 0u64
     pub drawing: DrawingDocument
     pub draw_diag: DrawDiag = DrawDiag.disabled()
     pub grid_cache: GridCache
@@ -227,20 +229,84 @@ pub fn HostState.select_at(mut state: HostState, world_point: Vec2) -> bool {
 }
 
 /// Handle a mouse click at viewport-local `screen_point` using accepted `input.bindings`.
-pub fn HostState.handle_click(mut state: HostState, button: BindingButton, screen_point: Vec2) -> bool {
-    if !state.bindings.current.selects_on_click(button) { return false }
-    let world_point = state.view_transform().viewport_to_world(screen_point)
-    state.select_at(world_point)
+priv fn button_trigger(button: BindingButton, kind: str) -> str {
+    match button {
+        .Primary => "primary.$kind"
+        .Secondary => "secondary.$kind"
+        .Middle => "middle.$kind"
+    }
 }
 
-/// Handle wheel input through the native default policy (pure path, no hooks).
+priv fn wheel_trigger(shift: bool, alt: bool) -> str {
+    if shift && alt {
+        "shift+alt+wheel"
+    } else if shift {
+        "shift+wheel"
+    } else if alt {
+        "alt+wheel"
+    } else {
+        "wheel"
+    }
+}
+
+pub fn HostState.handle_click(mut state: HostState, button: BindingButton, screen_point: Vec2) -> bool {
+    state.sync_input_contexts()
+    let trigger = button_trigger(button, "click")
+    let .Some(entry) = state.input_state.resolve_trigger(state.keymap.current, trigger) else {
+        return false
+    }
+    if !state.commands.contains(entry.command) { return false }
+    let world_point = state.view_transform().viewport_to_world(screen_point)
+    if entry.command == CMD_SELECTION_SELECT {
+        return state.select_at(world_point)
+    }
+    let ctx = CommandCtx {
+        id: entry.command.clone()
+        args: entry.args.clone()
+        x: screen_point.x
+        y: screen_point.y
+        world_x: world_point.x
+        world_y: world_point.y
+    }
+    state.execute_command(entry.command, ctx)
+}
+
+/// Handle wheel input through the unified keymap and native default policy (pure path, no hooks).
 pub fn HostState.handle_wheel(mut state: HostState, event: WheelInput) -> bool {
     if !state.tools.is_active(NAVIGATION_TOOL) { return false }
-    state.camera.begin_continuous_input()
-    let changed = apply_wheel_default(mut state.camera, state.viewport, event)
-    state.camera.end_continuous_input()
-    if changed { state.sync_caches() }
-    changed
+    state.sync_input_contexts()
+    let mod_trig = wheel_trigger(event.shift, event.alt)
+    let resolved: Option<KeymapEntry> = match state.input_state.resolve_trigger(state.keymap.current, mod_trig) {
+        .Some(e) => .Some(e)
+        .None => if mod_trig != "wheel" {
+            state.input_state.resolve_trigger(state.keymap.current, "wheel")
+        } else {
+            .None
+        }
+    }
+    let .Some(entry) = resolved else { return false }
+    if !state.commands.contains(entry.command) { return false }
+    if entry.command == CMD_CAMERA_ZOOM {
+        state.camera.begin_continuous_input()
+        let changed = apply_wheel_default(mut state.camera, state.viewport, event)
+        state.camera.end_continuous_input()
+        if changed { state.sync_caches() }
+        return changed
+    }
+    let wp = state.view_transform().viewport_to_world(Vec2.new(event.x, event.y))
+    let ctx = CommandCtx {
+        id: entry.command.clone()
+        args: entry.args.clone()
+        x: event.x
+        y: event.y
+        world_x: wp.x
+        world_y: wp.y
+        dx: event.dx
+        dy: event.dy
+        precise: event.precise
+        phase: "moved"
+    }
+    state.execute_command(entry.command, ctx)
 }
 
 /// Handle wheel input through active scripted tools -> direct input hooks -> native default
@@ -331,12 +397,20 @@ pub fn HostState.handle_pointer_down_at(mut state: HostState, button: BindingBut
     let world_point = vt.viewport_to_world(screen_point)
     let draw_active = false
     let pan_active = false
+    state.sync_input_contexts()
 
-    // Bound mouse drag drawing takes precedence over native middle-button pan fallback.
-    if state.bindings.current.draws_on_drag(button) {
+    let drag_trigger = button_trigger(button, "drag")
+    let drag_cmd: Option<str> = match state.input_state.resolve_trigger(state.keymap.current, drag_trigger) {
+        .Some(e) if state.commands.contains(e.command) => .Some(e.command)
+        _ => .None
+    }
+
+    // Bound mouse drag drawing takes precedence over native pan.
+    if drag_cmd == .Some(CMD_INK_DRAW) {
         let style = StrokeStyle.theme_default(state.system_dark)
         if state.drawing.begin(world_point, style) {
             draw_active = true
+            state.input_state.begin_gesture(drag_trigger, CMD_INK_DRAW, now_ns / 1_000_000u64)
             if state.draw_diag.enabled {
                 if state.drawing.active is .Some(a) {
                     state.draw_diag.stroke_begin(a.id, now_ns)
@@ -345,15 +419,21 @@ pub fn HostState.handle_pointer_down_at(mut state: HostState, button: BindingBut
             }
             state.sync_if_unmonitored()
         }
-    } else if button is .Middle && state.tools.is_active(MIDDLE_PAN_TOOL) {
+    } else if drag_cmd == .Some(CMD_CAMERA_PAN) && state.tools.is_active(MIDDLE_PAN_TOOL) {
         let start_center = state.camera.begin_drag()
         state.tools.begin_pan_capture(start_center)
+        state.input_state.begin_gesture(drag_trigger, CMD_CAMERA_PAN, now_ns / 1_000_000u64)
         pan_active = true
     }
 
     let hold_token: u64 = 0u64
     let arm_hold: Option<u64> = .None
-    if button is .Primary && state.tools.is_active(HOLD_MENU_TOOL) {
+    let hold_trigger = button_trigger(button, "hold")
+    let hold_bound = match state.input_state.resolve_trigger(state.keymap.current, hold_trigger) {
+        .Some(e) => state.commands.contains(e.command)
+        .None => false
+    }
+    if hold_bound && state.tools.is_active(HOLD_MENU_TOOL) {
         hold_token = state.next_hold_token
         state.next_hold_token += 1u64
         arm_hold = .Some(hold_token)
@@ -427,7 +507,7 @@ pub fn HostState.handle_pointer_up_at(mut state: HostState, button: BindingButto
     let .Some(g) = state.gesture else { return false }
     if !cancelled && g.button != button { return false }
     state.gesture = .None
-    state.input_state.clear_capture()
+    state.input_state.end_gesture()
 
     let dx = screen_point.x - g.start_screen.x
     let dy = screen_point.y - g.start_screen.y
@@ -530,9 +610,24 @@ pub fn HostState.handle_hold_timer_at(mut state: HostState, token: u64, now_ns: 
         state.sync_if_unmonitored()
     }
     state.gesture = .None
+    state.input_state.end_gesture()
+    state.sync_input_contexts()
+    let hold_trigger = button_trigger(g.button, "hold")
+    let .Some(entry) = state.input_state.resolve_trigger(state.keymap.current, hold_trigger) else {
+        return false
+    }
+    if !state.commands.contains(entry.command) { return false }
     let vt = state.view_transform()
     let anchor_world = vt.viewport_to_world(g.last_screen)
-    state.tools.open_menu(anchor_world, vt)
+    let ctx = CommandCtx {
+        id: entry.command.clone()
+        args: entry.args.clone()
+        x: g.last_screen.x
+        y: g.last_screen.y
+        world_x: anchor_world.x
+        world_y: anchor_world.y
+    }
+    state.execute_command(entry.command, ctx)
 }
 
 /// Handle firing of a scheduled hold-left timer token.
@@ -657,9 +752,19 @@ priv fn HostState.sync_input_contexts(mut state: HostState) {
     state.set_runtime_context("selection", has_selection)
 }
 
+/// Sync read-only `active_leader` snapshot and bump `leader_revision` on change (`input.leader`).
+priv fn HostState.sync_leader_state(mut state: HostState) {
+    let next = state.input_state.leader_state(state.keymap.current)
+    if next != state.active_leader {
+        state.active_leader = move next
+        state.leader_revision += 1u64
+    }
+}
+
 /// Cancel active leader sequence and input capture on window/viewport blur.
 pub fn HostState.handle_blur(mut state: HostState) {
     let _ = InputStateMachine.dispatch_entry(mut state.input_state, state.keymap.current, "blur", 0u64)
+    state.sync_leader_state()
 }
 
 /// Dispatch a normalized trigger string with populated `CommandCtx` through the unified keymap/state machine.
@@ -671,6 +776,7 @@ pub fn HostState.dispatch_keymap_ctx(mut state: HostState, trigger: str, ctx: Co
     state.sync_input_contexts()
     state.input_state.leader_timeout_ms = state.keymap.current.leader_timeout_ms
     let resolved = InputStateMachine.dispatch_entry(mut state.input_state, state.keymap.current, trigger, now_ms)
+    state.sync_leader_state()
     if resolved is .Some(entry) {
         let mut_world_x = ctx.world_x
         let mut_world_y = ctx.world_y
@@ -858,4 +964,26 @@ test "host built-in command execution and dispatch" {
     // selection.select dispatches cleanly when menu is closed
     let d = state.dispatch_keymap("primary.click", 0u64)
     assert d is .Some(c) && c == "selection.select"
+
+    // Custom keymap rebinds primary.click -> camera.reset and alt+wheel -> camera.reset
+    let cfg = std.json.Value.parse("{\"input\":{\"keymap\":[{\"trigger\":\"primary.click\",\"when\":\"canvas\",\"command\":\"camera.reset\"},{\"trigger\":\"alt+wheel\",\"when\":\"canvas\",\"command\":\"camera.reset\"},{\"trigger\":\"space c r\",\"when\":\"canvas\",\"command\":\"camera.reset\"}]}}")?
+    let logs: Vec<str> = []
+    assert state.keymap.apply_config(cfg, mut logs)
+    assert state.camera.pan_by_screen_delta(state.viewport, 60.0, 20.0)
+    assert state.handle_click(.Primary, Vec2.new(100.0, 100.0))
+    assert state.camera.camera == Camera.new()
+
+    assert state.camera.pan_by_screen_delta(state.viewport, 60.0, 20.0)
+    assert state.handle_wheel(WheelInput { x: 480.0, y: 320.0, dy: -120.0, alt: true })
+    assert state.camera.camera == Camera.new()
+
+    // active_leader & leader_revision expose live completions on leader entry/advance/clear
+    let rev0 = state.leader_revision
+    let _ = state.dispatch_keymap("space", 10u64)
+    assert state.leader_revision > rev0
+    assert state.active_leader.prefix == "space"
+    assert state.active_leader.completions.len() == 1u64
+    assert state.active_leader.completions[0].key == "c" && state.active_leader.completions[0].is_prefix
+    state.handle_blur()
+    assert state.active_leader.prefix == ""
 }

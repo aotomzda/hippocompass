@@ -1205,10 +1205,10 @@ test "headless ui routes middle-button pan and right-button bindings from HostEv
     let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_UP, 1u32, 480.0, 320.0), mut sc, mut state, host_draw, host_on_scene)
     assert state.tools.session.selected_node is .None
 
-    // Bind secondary click -> select and drag -> draw.
+    // Bind secondary click -> select and drag -> draw (legacy input.bindings translated into unified keymap).
     let cfg = std.json.Value.parse("{\"input\":{\"bindings\":{\"secondary\":{\"click\":\"select\",\"drag\":\"draw\"}}}}")?
     let logs: Vec<str> = []
-    assert state.bindings.apply_config(cfg, mut logs)
+    assert state.keymap.apply_config(cfg, mut logs)
 
     // Right-click selects the Element without committing a stroke.
     let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_DOWN, 1u32, 480.0, 320.0), mut sc, mut state, host_draw, host_on_scene)
