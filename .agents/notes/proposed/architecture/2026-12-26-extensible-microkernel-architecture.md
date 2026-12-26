@@ -1,148 +1,53 @@
 ---
 status: proposed
 category: architecture
-topic: Extensible microkernel architecture (commands, keymap/leader input, slots, overlays, multi-extension host)
+topic: Extensible microkernel Phase 1 — native command registry and unified input state machine
 scope:
   - "src/bindings.blood"
   - "src/input.blood"
   - "src/tools.blood"
-  - "src/input_hooks.blood"
-  - "src/content.blood"
-  - "src/script_bridge.blood"
   - "src/host.blood"
   - "src/view.blood"
-  - "src/paths.blood"
+  - "src/config.blood"
   - "docs/architecture.md"
   - "docs/scripting.md"
   - "AGENTS.md"
-decided: null
-supersedes: []
+decided: 2026-12-26
+supersedes:
+  - ".agents/notes/implemented/architecture/2026-12-25-host-click-selection.md"
+  - ".agents/notes/implemented/architecture/2026-12-25-host-draw-operations.md"
 superseded_by: []
 ---
 
-# Extensible microkernel architecture
+# Extensible microkernel Phase 1 — native command registry and unified input state machine
 
 ## Problem
 
-Today's Blood host splits input handling, tools, menus, and extensibility across four overlapping, partially closed mechanisms:
+The host's input and tool handling is split across `src/bindings.blood`, `src/tools.blood`, and `src/host.blood`, with only a narrow `{primary, secondary, middle} × {click, drag}` binding namespace, hardcoded precedence, and no keyboard/chord/leader support. Extending triggers (chords, leader sequences, wheel modifiers, pinch, keyboard) or binding arbitrary commands currently requires editing host Blood code. This Phase 1 scope delivers the native foundation that later phases build on, while leaving multi-extension loading, overlays, and new host capabilities to separate follow-up scopes.
 
-1. **Narrow mouse bindings (`src/bindings.blood`):** only `{primary, secondary, middle} × {click, drag} → {select, draw, none}`. There are no keyboard bindings, no chords (e.g. `space+primary.drag`), no leader sequences (e.g. `space c r`), and no `pan` or custom command targets.
-2. **Closed tool and menu layer (`src/tools.blood`, `src/view.blood`):** hardcodes three native tools (`navigation`, `middle-pan`, `hold-menu`), a hardcoded 2-item placeholder menu (`draw_host_menu`), and a separate scripted-tool list where only `wheel` is wired into `dispatch_scripted_tool_event`.
-3. **Separate wheel-only hook pipeline (`src/input_hooks.blood`):** mounts isolated invisible `--hooks` VMs restricted to `points: ["wheel"]` and `@app/camera` + `@app/config`, creating a second lifecycle/scanner/reload path separate from content tools.
-4. **Hardcoded precedence and closed host services (`src/host.blood`, `src/view.blood`):** precedence between drawing, selection, middle-pan, and hold-menu is hardcoded; keyboard events are not forwarded in `src/view.blood`; scripts can render only world-space `Element`s (no screen-space overlays); `DrawingDocument` and `EditorSession` expose no capabilities or change events; and only one monolithic `--tool` directory can be mounted at a time.
+This note scopes **Phase 1 only**. Out of scope here (future scopes): multi-extension loader and `@app/commands`/`@app/slots` (Phase 2), screen overlay layer and 2D canvas primitives plus reference menus (Phase 3), and `@app/ink`/`@app/selection` capabilities plus retirement of `src/input_hooks.blood` and remaining `ToolLayer` glue (Phase 4). Legacy mechanisms are retired incrementally as those phases land, not in Phase 1.
 
-Because triggers, actions, and menu UI are coupled together, extending the hold menu, replacing it with a radial ring/pie menu, or letting users bind arbitrary chords/leader sequences requires modifying host Blood code across multiple files.
+## Decision
 
-## Proposed architecture: 5 orthogonal kernel primitives
+Implement, in native Blood, a unified Command Registry and a declarative Input State Machine/Keymap, and migrate all built-in actions onto commands:
 
-Keep the Blood host as a thin, fast native microkernel owning heavy state, hot paths, and rendering, and build all user-facing features (menus, ring menus, toolbars, brush pickers, shortcuts, tools, cards) from five orthogonal primitives:
+- **Command Registry (`@app/commands`-shaped host service):** every built-in action (`camera.pan`, `camera.zoom`, `camera.reset`, `ink.draw`, `selection.select`, `menu.open`, etc.) shares one string command ID namespace. Commands have either an instant `run(ctx)` shape or a native-only continuous gesture lifecycle (`begin`/`update`/`end`/`cancel`) for hot paths (`ink.draw`, `camera.pan`, `camera.zoom`); script-registered commands use the instant shape only. Commands are generation-tagged and cleaned up on extension reload/failure rollback where applicable.
+- **Unified Input State Machine & Keymap (`config.json`):** replace the narrow `input.bindings` click+drag namespace with a declarative trigger → command keymap handling mouse clicks/drags/holds, first-class `wheel`/modifier+`wheel`/`pinch` carrying `{ x, y, worldX, worldY, dx, dy, precise, phase }` in `ctx`, keyboard keys, modifier/key chords, and multi-step leader sequences with configurable `leaderTimeoutMs`. Includes `when` context guards combining built-in contexts (`canvas`, `overlay`, `selection`, `text`, `global`) with script-settable dynamic contexts via `@app/input.setContext(key, value)`, plus `Esc`/blur/timeout cancellation and gesture-scoped capture. Exposes read-only active leader-prefix state and matching completions via an `input.leader` change event.
+- **Defaults preserved:** absent config keeps today's empty-workspace behavior (primary click selects, primary drag draws, primary hold opens menu, middle drag pans, wheel zooms/pans), with `Space` as the default leader/chord key. Invalid keymap snapshots retain the last accepted keymap with one bounded diagnostic per distinct invalid snapshot.
+- **Wire keyboard events** in `src/view.blood` into the state machine.
+- **Migrate all listed built-ins** (`ink.draw`, `camera.pan`, `camera.zoom`, `selection.select`, `menu.open`) onto commands using the upgraded keymap.
 
-### 1. Unified Command Registry (`@app/commands`)
-
-- Every action—built-in host actions (`camera.pan`, `camera.zoom`, `camera.reset`, `ink.draw`, `selection.select`, `menu.open`, etc.) and script-registered actions—shares one string command ID namespace.
-- Commands declare one of two shapes:
-  - **Instant command (`run(ctx)`):** runs once with optional plain-JSON args and event context (e.g. `{ command: "menu.open", args: { slot: "menu.hold" } }`). All script-registered `@app/commands.register` commands use this single instant handler shape, keeping the scripting API simple and zero-overhead on mousemove.
-  - **Continuous gesture command (native Blood only):** `begin` / `update` / `end` / `cancel` lifecycle for built-in hot paths (`ink.draw`, `camera.pan`, `camera.zoom`), staying 100% compiled Blood with **zero PsychoScript calls per mousemove/frame**. Open overlay drag/flick interactions (such as the ring-menu hold → drag → release flick) are handled directly by the open overlay's pointer events in Primitive 4.
-- Script-registered commands are generation-tagged and automatically cleaned up on extension reload or failure rollback.
-- Scripts can invoke commands by ID (`commands.run(id, args)`) and list registered metadata (`commands.list()`).
-
-### 2. Declarative Input State Machine & Keymap (`config.json`)
-
-- One native Blood state machine replaces ad-hoc precedence checks across `bindings.blood`, `tools.blood`, and `host.blood`.
-- Handles mouse clicks, drags, holds (configurable delay/slop), first-class `wheel` / modifier+`wheel` (e.g. `alt+wheel`, `shift+wheel`) / `pinch` triggers carrying `{ x, y, worldX, worldY, dx, dy, precise, phase }` in `ctx` (fully replacing the separate `--hooks` wheel pipeline in `src/input_hooks.blood`), keyboard keys, modifier/key chords (e.g. `space+primary.drag`, `ctrl+z`), and multi-step leader sequences (e.g. `space c r`, `space m h`) with configurable `leaderTimeoutMs`.
-- Handles `Esc`, window blur, and timeout cancellation cleanly, plus gesture-scoped capture so releasing or canceling a chord/drag never strands host state.
-- Supports `when` context guards combining built-in contexts (`canvas`, `overlay`, `selection`, `text`, `global`) with script-settable dynamic contexts via `@app/input.setContext(key, value)` (e.g. `mode = "draw" | "select" | "eraser"` matched by `"canvas && mode == 'eraser'"`, generation-cleaned on extension reload/unload) so canvas bindings never steal typing or overlay navigation and extensions can build custom Vim-like modes with zero host edits.
-- Exposes read-only active leader-prefix state and matching completions (`input.leader` change event) so PsychoScript extensions can render `which-key` hints or ring-menu previews without polling.
-- Preserves today's exact empty-workspace defaults when unconfigured (primary click selects, primary drag draws, primary hold opens menu, middle drag pans, wheel zooms/pans) with `Space` as the default leader/chord key (tap enters leader sequence; hold acts as chord modifier such as `space+primary.drag`). Replaces `input.bindings` directly and retains bounded diagnostics for invalid config snapshots (last accepted keymap remains live).
-
-Example `config.json` snippet:
-
-```json
-{
-  "input": {
-    "leaderTimeoutMs": 600,
-    "keymap": [
-      { "trigger": "primary.click", "when": "canvas", "command": "selection.select" },
-      { "trigger": "primary.drag", "when": "canvas", "command": "ink.draw" },
-      { "trigger": "middle.drag", "when": "canvas", "command": "camera.pan" },
-      { "trigger": "space+primary.drag", "when": "canvas", "command": "camera.pan" },
-      { "trigger": "primary.hold", "when": "canvas", "command": "menu.open", "args": { "slot": "menu.hold" } },
-      { "trigger": "space c r", "when": "canvas", "command": "camera.reset" },
-      { "trigger": "space m h", "when": "canvas", "command": "menu.open", "args": { "slot": "menu.hold" } },
-      { "trigger": "alt+wheel", "when": "canvas", "command": "ink.resizeBrush" },
-      { "trigger": "primary.click", "when": "canvas && mode == 'eraser'", "command": "ink.eraseAt" },
-      { "trigger": "escape", "when": "overlay", "command": "overlay.close" }
-    ]
-  }
-}
-```
-
-### 3. Generic Contribution Slots (`@app/slots`)
-
-- One small, generation-tagged key-value slot registry in the host—no hardcoded "hold menu item", "toolbar button", or "inspector panel" concepts in Blood.
-- Any extension contributes plain-JSON descriptors to named slots (e.g. `menu.hold`, `menu.context`, `tool.modes`, `status.bar`) via `slots.contribute(slot, entry)`.
-- Any UI extension reads ordered entries via `slots.list(slot)` and subscribes to `slots.changed`.
-- Adding a feature to the hold menu becomes one script registering a command and contributing `{ command, label, icon?, order? }` to `"menu.hold"`. Replacing the list menu with a radial ring menu swaps only the UI extension handling `menu.open`—all existing contributions continue working unchanged.
-
-### 4. Screen Overlay Layer & 2D Canvas Primitives (`@app/overlays` + `@rune/ui`)
-
-- The host owns a generic screen-space / anchor-positioned overlay stack above `RootScene` `Element`s, ink, and selection outlines, including modal input capture and `Esc`/outside-press dismissal.
-- Extensions render overlays using `@rune/ui` plus lightweight GPU-backed 2D canvas draw primitives (`line`, `quad`, `arc`/`wedge`, `circle`, `text`, and hit regions).
-- List menus, radial ring/pie menus, `which-key` leader popups, command palettes, and custom selection gizmos all share this single surface contract.
-
-### 5. Multi-Extension Loader & Host Service Capabilities
-
-- Extend the single `--tool` unit loader into a `0..N` extension loader (**still `0` loaded by default**, preserving the empty-workspace invariant). Each extension runs in an isolated PsychoScript VM with generation-safe reload transactions and rollback on failure.
-- Users can enable, disable, or swap individual extensions (e.g. swap `list-menu` for `ring-menu`) without touching other features.
-- Keep heavy data and GPU rendering native in Blood (`InkPrimCache`, `CameraController`, `RootScene`, `EditorSession`), exposing narrow capabilities and change events to extensions:
-  - Existing: `@app/camera`, `@app/config`, `@app/nodes`, `@app/signals`.
-  - Added: `@app/ink` (active brush style, clear/undo/remove strokes, bounds/counts) and `@app/selection` (get/set/clear selected node, `selection.changed`).
-
-## Integration with `RootScene` and node structure
-
-- **Zero new `NodeKind`s:** keeps the closed 7-kind `NodeKind` (`RootScene`, `Camera`, `Background`, `Grid`, `Content`, `Controller`, `Element`). Replaces the singleton `HostState.content: Option<ContentUnit>` with `0..N` mounted `Content` children under `RootScene` (e.g. `editor.ext.<id>`), reusing Godot-style `enter`/`ready`/`exit` lifecycle and existing `(owner_content: NodeId, generation: u64)` ownership tags across `Element`s, `Controller`s, commands, slot contributions, and overlays:
-
-  ```text
-  RootScene (always present — strictly 2D world-space)
-  ├── Camera                (native)
-  ├── Background            (native; extensible via Controller)
-  ├── Grid                  (native; extensible via Controller)
-  ├── Content: proof        (extension VM → owns its 16 card Elements & intra-ext signals)
-  ├── Content: ring-menu    (extension VM → renders overlay, reads "menu.hold" slot)
-  └── Content: brush-tools  (extension VM → registers commands & "menu.hold" items)
-  ```
-
-- **Decoupled cross-extension boundaries:** `@app/nodes` and `@app/signals` stay scoped to each extension's own `Content` subtree; cross-extension interaction goes through `@app/commands` and `@app/slots`.
-- **Host services and screen overlays stay above `RootScene`:** the Input State Machine/Keymap, Command Registry, Contribution Slot Registry, `DrawingDocument`, and `EditorSession` stay non-node host controllers/services. Screen overlays (`@app/overlays`: list menu, ring menu, `which-key`, command palette) render in the dedicated host overlay pass above `editor.ink` and `editor.selection`, supporting both screen and world-projected anchors while keeping `RootScene` strictly 2D world-space (no special cases in world click-selection, visibility culling, auto-pause, or ink z-order).
-
-## Simplifications and retirements
-
-Once the corresponding phases land:
-
-- Remove hardcoded `draw_host_menu` and placeholder `MenuItem`s from `src/tools.blood` / `src/view.blood` (replaced by a swappable overlay extension).
-- Retire the separate wheel-only `src/input_hooks.blood` pipeline and duplicate reload/scanner code.
-- Collapse split native-vs-scripted `ToolLayer` dispatch into the unified Command + Input State Machine.
-- Generalize narrow 2-verb `input.bindings` into the declarative keymap while keeping default behavior unchanged when absent.
+Phase 1 does not add multi-extension loading, overlays, new capabilities, or retire `src/input_hooks.blood`/hardcoded menu UI; those remain governed by later scopes. Existing host tests and verification gates (`blood check .`, `blood lint .`, `blood test 'hippocompass.' --engine native`) apply.
 
 ## Alternatives considered
 
-- **Expand `--hooks` into a raw `handleInput(event)` firehose for all pointer/key events:** rejected. Stateless hooks cannot safely own `Down → Move → Up/Cancel` gestures without stranding host strokes/pans, firing JS on uncaptured hover `PointerMove` wastes frame budget, and granting hooks scene/selection APIs duplicates `@app/tools` into two competing extension models.
-- **Add separate host registries for menus, toolbars, shortcuts, and inspectors:** rejected. Hardcodes UI concepts into the thin host and scales poorly as users invent new UI surfaces.
-- **Hardcode a native ring menu in Blood while keeping one monolithic `--tool`:** rejected. Violates the thin-host / PsychoScript-default live tier and prevents swapping or customizing menu presentation independently of features.
+- **Keep `input.bindings` and add a parallel keymap layer:** strongest case: avoids breaking existing config consumers. Rejected because two overlapping binding mechanisms reintroduce the coupling Phase 1 removes; the keymap replaces `input.bindings` directly while preserving defaults when absent.
+- **Expose continuous gesture lifecycles to scripts:** strongest case: richer scriptable canvas gestures. Rejected for Phase 1 to keep zero PsychoScript calls per mousemove/frame; continuous gestures stay native-only, and overlays own open-overlay drag/flick tracking.
+- **Fold Phases 2–4 into this scope:** strongest case: one coordinated landing. Rejected to keep the change bounded and reviewable; later phases depend on this foundation but are independent scopes.
 
-## Phased delivery plan
+## Consequences
 
-1. **Phase 1 — Native Command Registry + Unified Input State Machine:** wire keyboard events in `src/view.blood`, implement chords/leader sequences/timeouts/gesture capture/`when` contexts in native Blood, and migrate built-in actions (`ink.draw`, `camera.pan`, `camera.zoom`, `selection.select`, `menu.open`) onto commands using the upgraded `config.json` keymap (preserving today's defaults).
-2. **Phase 2 — Multi-Extension Loader + `@app/commands` & `@app/slots`:** support loading `0..N` isolated extensions with generation-tagged command registration and slot contributions/change events.
-3. **Phase 3 — Screen Overlay Layer + 2D Canvas Primitives:** replace hardcoded `draw_host_menu` with the host-managed overlay layer and `@rune/ui` canvas primitives, shipping reference List Menu and Ring/Pie Menu extensions reading the same `"menu.hold"` slot.
-4. **Phase 4 — Host Service Capabilities & Legacy Retirement:** add narrow `@app/ink` and `@app/selection` capabilities/events, then retire `src/input_hooks.blood` and remaining split `ToolLayer` glue.
-
-## Aligned decisions
-
-1. **Keymap config schema:** replace `input.bindings` directly with the unified trigger → command schema (keeping current empty-workspace defaults when absent).
-2. **Leader key default:** default `Space` (tap enters leader sequence; hold acts as chord modifier such as `space+primary.drag`).
-3. **Multi-extension discovery:** load from an extensions directory (`--extensions DIR` / `HIPPOCOMPASS_EXTENSIONS` plus optional `config.json` enable/disable list), migrating `scripts/proof` into this layout in Phase 2.
-4. **Ring menu interaction style (Phase 3):** support both click-to-pick slices and hold → drag toward slice → release (marking-menu flick).
-5. **Script command handler shape:** instant handler `run(ctx)` only for `@app/commands.register` (native Blood owns continuous canvas gestures; overlays own open-overlay drag/flick tracking).
-6. **Wheel/pinch extensibility:** fully replace `--hooks` (`src/input_hooks.blood`) with first-class `wheel` / modifier+`wheel` / `pinch` keymap triggers carrying `{ x, y, worldX, worldY, dx, dy, precise, phase }` in `ctx`.
-7. **Script-owned modes / contexts:** expose `@app/input.setContext(key, value)` for custom `when` predicates in `config.json`.
+- **Benefit:** one native input/command foundation with chords, leaders, wheel modifiers, and contexts; built-in actions become command-addressable; empty-workspace defaults unchanged.
+- **Cost / trade-off:** substantial host input/command API surface and validation; `input.bindings` consumers migrate to the keymap schema; `AGENTS.md`/docs invariant language about reserved `input.bindings` must be amended mechanically at implementation. `src/input_hooks.blood`, hardcoded `draw_host_menu`, and split `ToolLayer` dispatch remain until their respective phases.
+- **Supersedes:** replaces the `input.bindings` click/drag decisions in the host click-selection and host draw-operations notes with the unified keymap schema. Direct input hooks, tool-layer precedence, and host hold-left menu remain in force until later phases supersede them. (Mechanical doc alignment is authorized with this change but is performed by the executor at implementation, not by this planner.)
+- **Verification:** standard host gates above; docs/changelog updated factually.
