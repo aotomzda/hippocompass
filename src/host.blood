@@ -97,6 +97,7 @@ pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs 
     state.config = move config
     state.bindings = move bindings
     state.keymap = move keymap
+    state.input_state.leader_timeout_ms = state.keymap.current.leader_timeout_ms
     state.logs = move logs
     if tool_opt is .Some(dir) {
         let (sources, fp) = scan_source_dir(dir)
@@ -568,6 +569,8 @@ pub fn HostState.poll_watch_at(mut state: HostState, now_ms: u64) -> bool needs 
     match state.config.scan(mut state.logs) {
         .Valid { value } => {
             let _ = state.bindings.apply_config(value, mut state.logs)
+            let _ = state.keymap.apply_config(value, mut state.logs)
+            state.input_state.leader_timeout_ms = state.keymap.current.leader_timeout_ms
             content_fire_config_changed(mut state, now_ms)
             hooks_fire_config_changed(mut state)
             changed = true
@@ -648,6 +651,7 @@ test "host state click selection, draw precedence, middle pan, and hold menu" {
 /// Dispatch a normalized trigger string through the unified keymap/state machine (Phase 1).
 /// Returns the resolved command ID, if any; does not execute commands yet.
 pub fn HostState.dispatch_keymap(mut state: HostState, trigger: str, now_ms: u64) -> Option<str> {
+    state.input_state.leader_timeout_ms = state.keymap.current.leader_timeout_ms
     InputStateMachine.dispatch(mut state.input_state, state.keymap.current, trigger, now_ms)
 }
 
@@ -657,4 +661,27 @@ test "host default keymap dispatches primary click to selection.select" {
     assert cmd is .Some(c) && c == "selection.select"
     let cmd2 = state.dispatch_keymap("primary.drag", 0u64)
     assert cmd2 is .Some(c2) && c2 == "ink.draw"
+}
+
+test "host configured leader timeout propagates to input state" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    let cfg = std.json.Value.parse("{\"input\":{\"leaderTimeoutMs\":777,\"keymap\":[{\"trigger\":\"space\",\"when\":\"canvas\",\"command\":\"x\"}]}}")?
+    let logs: Vec<str> = []
+    let _ = state.keymap.apply_config(cfg, mut logs)
+    let _ = state.dispatch_keymap("space", 0u64)
+    assert state.input_state.leader_prefix == "space"
+    assert state.input_state.leader_deadline_ms == 777u64
+}
+
+test "host poll_watch_at applies keymap config" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("config.json", "{\"input\":{\"leaderTimeoutMs\":555,\"keymap\":[{\"trigger\":\"primary.click\",\"when\":\"canvas\",\"command\":\"selection.select\"}]}}")?
+        let paths = Paths.for_root(".")
+        let state = HostState.load(move paths, Viewport.new(960.0, 640.0))
+        std.sys.write_text("config.json", "{\"input\":{\"leaderTimeoutMs\":999,\"keymap\":[{\"trigger\":\"primary.click\",\"when\":\"canvas\",\"command\":\"ink.draw\"}]}}")?
+        let changed = state.poll_watch_at(10u64)
+        assert changed
+        assert state.keymap.current.leader_timeout_ms == 999u64
+        assert state.keymap.current.entries[0].command == "ink.draw"
+    }
 }
