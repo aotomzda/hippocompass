@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: implemented
 category: architecture
 topic: Extensible microkernel Phase 1 — native command registry and unified input state machine
 scope:
