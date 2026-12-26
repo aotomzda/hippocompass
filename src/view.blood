@@ -21,8 +21,9 @@ pub enum HostMsg {
     PointerUp { button: ui.Button, x: f32, y: f32, vw: f32, vh: f32 }
     PointerCancel
     Wheel { x: f32, y: f32, dx: f32, dy: f32, precise: bool, shift: bool, alt: bool, vw: f32, vh: f32 }
-    KeyDown { key: str, ctrl: bool, shift: bool, alt: bool, vw: f32, vh: f32 }
+    KeyDown { key: str, ctrl: bool, shift: bool, alt: bool, time_ms: u64, vw: f32, vh: f32 }
     KeyUp { key: str, ctrl: bool, shift: bool, alt: bool, vw: f32, vh: f32 }
+    Blur
     HoldTimer { token: u64 }
     MenuItem { index: u8 }
     MenuPadding
@@ -992,8 +993,71 @@ pub fn host_draw(s: HostState, mut v: ui.View<HostMsg>) {
                 vw
                 vh
             })
+            .Key { key, .. } => match key_in_name(key) {
+                .Some(name) => .Send(.KeyDown {
+                    key: name
+                    ctrl: ev.mods.ctrl
+                    shift: ev.mods.shift
+                    alt: ev.mods.opt
+                    time_ms: ev.time_ns / 1_000_000u64
+                    vw
+                    vh
+                })
+                .None => .Pass
+            }
+            .KeyUp { key } => match key_in_name(key) {
+                .Some(name) => .Send(.KeyUp {
+                    key: name
+                    ctrl: ev.mods.ctrl
+                    shift: ev.mods.shift
+                    alt: ev.mods.opt
+                    vw
+                    vh
+                })
+                .None => .Pass
+            }
+            .Blur => .Send(.Blur)
             _ => .Pass
         }
+    }
+}
+
+priv fn key_in_name(key: ui.KeyIn) -> Option<str> {
+    match key {
+        .Tab => .Some("tab")
+        .Enter => .Some("enter")
+        .Escape => .Some("escape")
+        .Backspace => .Some("backspace")
+        .Space => .Some("space")
+        .Insert => .Some("insert")
+        .Delete => .Some("delete")
+        .Home => .Some("home")
+        .End => .Some("end")
+        .PageUp => .Some("pageup")
+        .PageDown => .Some("pagedown")
+        .Left => .Some("left")
+        .Right => .Some("right")
+        .Up => .Some("up")
+        .Down => .Some("down")
+        .F { n } => .Some("f$n")
+        .Char { ch } => {
+            if ch == 32u32 {
+                .Some("space")
+            } else if ch >= 65u32 && ch <= 90u32 {
+                let b = std.bytes.Bytes.new()
+                b.push_byte((ch + 32u32).to_u8())
+                let s = b.to_str() catch { std.Malformed { .. } => return .None }
+                .Some(s)
+            } else if ch >= 33u32 && ch <= 126u32 {
+                let b = std.bytes.Bytes.new()
+                b.push_byte(ch.to_u8())
+                let s = b.to_str() catch { std.Malformed { .. } => return .None }
+                .Some(s)
+            } else {
+                .None
+            }
+        }
+        .Hotkey { .. } => .None
     }
 }
 
@@ -1006,12 +1070,6 @@ pub fn host_on(mut s: HostState, move msg: HostMsg, mut cmds: ui.Cmds<HostMsg>) 
             if s.handle_pointer_down(btn, Vec2.new(x, y)) is .Some(token) {
                 cmds.after(std.time.millis(LONG_PRESS_DELAY_MS.to_i64()), .HoldTimer { token })
             }
-            let trigger = match btn {
-                BindingButton.Primary => "primary.click"
-                BindingButton.Secondary => "secondary.click"
-                BindingButton.Middle => "middle.click"
-            }
-            let _ = s.dispatch_keymap(trigger, 0u64)
         }
         .PointerMove { x, y, vw, vh } => {
             if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
@@ -1030,14 +1088,17 @@ pub fn host_on(mut s: HostState, move msg: HostMsg, mut cmds: ui.Cmds<HostMsg>) 
         .Wheel { x, y, dx, dy, precise, shift, alt, vw, vh } => {
             if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
             let _ = s.handle_wheel(WheelInput { x, y, dx, dy, precise, shift, alt })
-            let _ = s.dispatch_keymap("wheel", 0u64)
         }
-        .KeyDown { key, vw, vh, .. } => {
+        .KeyDown { key, ctrl, shift, alt, time_ms, vw, vh } => {
             if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
-            let _ = s.dispatch_keymap("key.${key}", 0u64)
+            let trigger = format_key_trigger(key, KeyMods { ctrl, shift, alt })
+            let _ = s.dispatch_keymap(trigger, time_ms)
         }
         .KeyUp { vw, vh, .. } => {
             if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
+        }
+        .Blur => {
+            s.handle_blur()
         }
         .HoldTimer { token } => {
             let _ = s.handle_hold_timer(token)
@@ -1160,4 +1221,35 @@ test "headless ui routes middle-button pan and right-button bindings from HostEv
     let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_MOVE, 0u32, 180.0, 140.0), mut sc, mut state, host_draw, host_on_scene)
     let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_UP, 1u32, 180.0, 140.0), mut sc, mut state, host_draw, host_on_scene)
     assert state.drawing.strokes.len() == 1u64
+}
+
+test "host_on routes keyboard chords, multi-step leaders with real timestamps, and blur" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    let cfg = std.json.Value.parse("{\"input\":{\"leaderTimeoutMs\":500,\"keymap\":[{\"trigger\":\"space c r\",\"when\":\"canvas\",\"command\":\"camera.reset\"}]}}")?
+    let logs: Vec<str> = []
+    assert state.keymap.apply_config(cfg, mut logs)
+    assert state.camera.pan_by_screen_delta(state.viewport, 50.0, 30.0)
+    assert state.camera.camera != Camera.new()
+
+    let cmds = ui.Cmds<HostMsg>.new()
+    host_on(mut state, .KeyDown { key: "space", ctrl: false, shift: false, alt: false, time_ms: 100u64, vw: 960.0, vh: 640.0 }, mut cmds)
+    assert state.input_state.leader_prefix == "space"
+    // Timeout expires when advancing time_ms past deadline (600ms).
+    host_on(mut state, .KeyDown { key: "c", ctrl: false, shift: false, alt: false, time_ms: 700u64, vw: 960.0, vh: 640.0 }, mut cmds)
+    assert state.input_state.leader_prefix == ""
+    assert state.camera.camera != Camera.new()
+
+    // Full 3-step leader sequence within timeout resets camera.
+    host_on(mut state, .KeyDown { key: "space", ctrl: false, shift: false, alt: false, time_ms: 800u64, vw: 960.0, vh: 640.0 }, mut cmds)
+    host_on(mut state, .KeyDown { key: "c", ctrl: false, shift: false, alt: false, time_ms: 900u64, vw: 960.0, vh: 640.0 }, mut cmds)
+    assert state.input_state.leader_prefix == "space c"
+    host_on(mut state, .KeyDown { key: "r", ctrl: false, shift: false, alt: false, time_ms: 1000u64, vw: 960.0, vh: 640.0 }, mut cmds)
+    assert state.input_state.leader_prefix == ""
+    assert state.camera.camera == Camera.new()
+
+    // Blur cancels active leader.
+    host_on(mut state, .KeyDown { key: "space", ctrl: false, shift: false, alt: false, time_ms: 1100u64, vw: 960.0, vh: 640.0 }, mut cmds)
+    assert state.input_state.leader_prefix == "space"
+    host_on(mut state, .Blur, mut cmds)
+    assert state.input_state.leader_prefix == ""
 }

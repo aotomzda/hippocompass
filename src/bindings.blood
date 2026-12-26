@@ -286,6 +286,7 @@ pub fn Keymap.defaults() -> Keymap {
     entries.push(KeymapEntry { trigger: "primary.drag", when: "canvas", command: "ink.draw", args: "{}" })
     entries.push(KeymapEntry { trigger: "primary.hold", when: "canvas", command: "menu.open", args: "{\"slot\":\"menu.hold\"}" })
     entries.push(KeymapEntry { trigger: "middle.drag", when: "canvas", command: "camera.pan", args: "{}" })
+    entries.push(KeymapEntry { trigger: "wheel", when: "canvas", command: "camera.zoom", args: "{}" })
     Keymap { leader_timeout_ms: LEADER_TIMEOUT_MS_DEFAULT, entries }
 }
 
@@ -384,7 +385,7 @@ pub fn KeymapState.apply_config(mut state: KeymapState, config: std.json.Value, 
 
 test "keymap defaults, override, and invalid rejection" {
     let state = KeymapState.new()
-    assert state.current.entries.len() == 4u64
+    assert state.current.entries.len() == 5u64
     assert state.current.leader_timeout_ms == LEADER_TIMEOUT_MS_DEFAULT
 
     let cfg = std.json.Value.parse("{\"input\":{\"leaderTimeoutMs\":1234,\"keymap\":[{\"trigger\":\"space c r\",\"when\":\"canvas\",\"command\":\"camera.reset\"}]}}")?
@@ -397,7 +398,7 @@ test "keymap defaults, override, and invalid rejection" {
     // timeout-only config propagates timeout with default entries
     let tcfg = std.json.Value.parse("{\"input\":{\"leaderTimeoutMs\":999}}")?
     assert state.apply_config(tcfg, mut logs)
-    assert state.current.entries.len() == 4u64
+    assert state.current.entries.len() == 5u64
     assert state.current.leader_timeout_ms == 999u64
 
     // non-numeric timeout rejected
@@ -407,7 +408,7 @@ test "keymap defaults, override, and invalid rejection" {
     let bad = std.json.Value.parse("{\"input\":{\"keymap\":\"nope\"}}")?
     assert !state.apply_config(bad, mut logs)
     assert logs.len() == 2u64
-    assert state.current.entries.len() == 4u64
+    assert state.current.entries.len() == 5u64
 
     // duplicate invalid snapshot does not log again
     assert !state.apply_config(bad, mut logs)
@@ -415,5 +416,5 @@ test "keymap defaults, override, and invalid rejection" {
 
     let back = std.json.Value.parse("{}")?
     assert state.apply_config(back, mut logs)
-    assert state.current.entries.len() == 4u64
+    assert state.current.entries.len() == 5u64
 }

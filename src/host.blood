@@ -427,6 +427,7 @@ pub fn HostState.handle_pointer_up_at(mut state: HostState, button: BindingButto
     let .Some(g) = state.gesture else { return false }
     if !cancelled && g.button != button { return false }
     state.gesture = .None
+    state.input_state.clear_capture()
 
     let dx = screen_point.x - g.start_screen.x
     let dy = screen_point.y - g.start_screen.y
@@ -648,24 +649,58 @@ test "host state click selection, draw precedence, middle pan, and hold menu" {
     assert state.logs.len() == 1u64 && state.logs[0u64] == MENU_ITEM1_ACTION
 }
 
+/// Sync built-in dynamic contexts (`overlay`, `selection`) from live host state into `input_state`.
+priv fn HostState.sync_input_contexts(mut state: HostState) {
+    let has_overlay = if state.tools.menu is .Some(_) { "true" } else { "false" }
+    let has_selection = if state.tools.session.selected_node is .Some(_) { "true" } else { "false" }
+    state.set_runtime_context("overlay", has_overlay)
+    state.set_runtime_context("selection", has_selection)
+}
+
+/// Cancel active leader sequence and input capture on window/viewport blur.
+pub fn HostState.handle_blur(mut state: HostState) {
+    let _ = InputStateMachine.dispatch_entry(mut state.input_state, state.keymap.current, "blur", 0u64)
+}
+
+/// Dispatch a normalized trigger string with populated `CommandCtx` through the unified keymap/state machine.
+/// Returns the resolved command ID, if any; executes the resolved built-in command.
+pub fn HostState.dispatch_keymap_ctx(mut state: HostState, trigger: str, ctx: CommandCtx, now_ms: u64) -> Option<str> {
+    if trigger == "escape" {
+        state.input_state.clear_capture()
+    }
+    state.sync_input_contexts()
+    state.input_state.leader_timeout_ms = state.keymap.current.leader_timeout_ms
+    let resolved = InputStateMachine.dispatch_entry(mut state.input_state, state.keymap.current, trigger, now_ms)
+    if resolved is .Some(entry) {
+        let mut_world_x = ctx.world_x
+        let mut_world_y = ctx.world_y
+        if mut_world_x == 0.0 && mut_world_y == 0.0 && (ctx.x != 0.0 || ctx.y != 0.0) {
+            let wp = state.view_transform().viewport_to_world(Vec2.new(ctx.x, ctx.y))
+            mut_world_x = wp.x
+            mut_world_y = wp.y
+        }
+        let populated = CommandCtx {
+            id: entry.command.clone()
+            args: entry.args.clone()
+            x: ctx.x
+            y: ctx.y
+            world_x: mut_world_x
+            world_y: mut_world_y
+            dx: ctx.dx
+            dy: ctx.dy
+            precise: ctx.precise
+            phase: ctx.phase.clone()
+        }
+        let _ = state.execute_command(entry.command, populated)
+        return .Some(entry.command)
+    }
+    .None
+}
+
 /// Dispatch a normalized trigger string through the unified keymap/state machine (Phase 1).
 /// Returns the resolved command ID, if any; executes the resolved built-in command.
 pub fn HostState.dispatch_keymap(mut state: HostState, trigger: str, now_ms: u64) -> Option<str> {
-    if trigger == "escape" {
-        let _ = state.input_state.clear_capture()
-    }
-    state.input_state.leader_timeout_ms = state.keymap.current.leader_timeout_ms
-    state.input_state.set_context("last_trigger", trigger)
-    let resolved = InputStateMachine.dispatch(mut state.input_state, state.keymap.current, trigger, now_ms)
-    if resolved is .Some(id) {
-        if state.commands.contains(id) {
-            let _ = state.leader_prefix()
-            state.set_runtime_context("last_command", id)
-            let _ = state.runtime_context("mode")
-            let _ = state.execute_command(id, CommandCtx {})
-        }
-    }
-    resolved
+    state.dispatch_keymap_ctx(trigger, CommandCtx {}, now_ms)
 }
 
 test "host default keymap dispatches primary click to selection.select" {
@@ -699,21 +734,70 @@ test "host poll_watch_at applies keymap config" {
     }
 }
 
-/// Execute a built-in command ID (Phase 1). Returns true if handled.
+/// Execute a registered built-in command ID (Phase 1). Returns true if handled.
 pub fn HostState.execute_command(mut state: HostState, id: str, ctx: CommandCtx) -> bool {
+    if !state.commands.contains(id) {
+        return false
+    }
     if id == CMD_CAMERA_PAN {
+        if ctx.dx != 0.0 || ctx.dy != 0.0 {
+            if state.camera.pan_by_screen_delta(state.viewport, ctx.dx, ctx.dy) {
+                state.sync_caches()
+            }
+        }
         return true
     } else if id == CMD_CAMERA_ZOOM {
+        if ctx.dx != 0.0 || ctx.dy != 0.0 {
+            let _ = state.handle_wheel(WheelInput {
+                x: ctx.x
+                y: ctx.y
+                dx: ctx.dx
+                dy: ctx.dy
+                precise: ctx.precise
+            })
+        }
         return true
     } else if id == CMD_CAMERA_RESET {
-        state.camera.camera = Camera.new()
-        state.sync_caches()
+        if state.camera.reset() {
+            state.sync_caches()
+        }
         return true
     } else if id == CMD_SELECTION_SELECT {
+        let world_point = if ctx.world_x != 0.0 || ctx.world_y != 0.0 {
+            Vec2.new(ctx.world_x, ctx.world_y)
+        } else {
+            state.view_transform().viewport_to_world(Vec2.new(ctx.x, ctx.y))
+        }
+        let _ = state.select_at(world_point)
         return true
     } else if id == CMD_MENU_OPEN {
+        let vt = state.view_transform()
+        let world_point = if ctx.world_x != 0.0 || ctx.world_y != 0.0 {
+            Vec2.new(ctx.world_x, ctx.world_y)
+        } else {
+            vt.viewport_to_world(Vec2.new(ctx.x, ctx.y))
+        }
+        let _ = state.tools.open_menu(world_point, vt)
         return true
     } else if id == CMD_INK_DRAW {
+        let wp = Vec2.new(ctx.world_x, ctx.world_y)
+        if ctx.phase == "begin" {
+            if state.drawing.begin(wp, StrokeStyle.theme_default(state.system_dark)) {
+                state.sync_caches()
+            }
+        } else if ctx.phase == "update" {
+            if state.drawing.extend(wp) {
+                state.sync_caches()
+            }
+        } else if ctx.phase == "end" {
+            if state.drawing.finish() is .Some(_) {
+                state.sync_caches()
+            }
+        } else if ctx.phase == "cancel" {
+            if state.drawing.cancel() {
+                state.sync_caches()
+            }
+        }
         return true
     }
     false
@@ -723,11 +807,11 @@ pub fn HostState.set_runtime_context(mut state: HostState, key: str, value: str)
     state.input_state.set_context(key, value)
 }
 
-pub fn HostState.runtime_context(state: HostState, key: str) -> Option<str> {
+priv fn HostState.runtime_context(state: HostState, key: str) -> Option<str> {
     state.input_state.context_value(key)
 }
 
-pub fn HostState.leader_prefix(state: HostState) -> str {
+priv fn HostState.leader_prefix(state: HostState) -> str {
     state.input_state.leader_prefix.clone()
 }
 
@@ -745,13 +829,33 @@ test "host command execution context and leader helpers" {
 
 test "host built-in command execution and dispatch" {
     let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
-    assert state.execute_command("camera.pan", CommandCtx {}) == true
-    assert state.execute_command("camera.zoom", CommandCtx {}) == true
-    assert state.execute_command("camera.reset", CommandCtx {}) == true
-    assert state.execute_command("ink.draw", CommandCtx {}) == true
-    assert state.execute_command("selection.select", CommandCtx {}) == true
-    assert state.execute_command("menu.open", CommandCtx {}) == true
 
+    // camera.pan mutates camera center
+    assert state.execute_command("camera.pan", CommandCtx { dx: 40.0, dy: -20.0 }) == true
+    assert state.camera.camera.center.x != 0.0 && state.camera.camera.center.y != 0.0
+    assert state.camera.dirty
+
+    // camera.zoom mutates camera zoom
+    assert state.execute_command("camera.zoom", CommandCtx { x: 480.0, y: 320.0, dy: -120.0 }) == true
+    assert state.camera.camera.zoom != 1.0
+
+    // camera.reset restores default pose via CameraController.reset
+    assert state.execute_command("camera.reset", CommandCtx {}) == true
+    assert state.camera.camera == Camera.new()
+
+    // ink.draw begin/update/end commits a stroke
+    assert state.execute_command("ink.draw", CommandCtx { world_x: 10.0, world_y: 10.0, phase: "begin" }) == true
+    assert state.execute_command("ink.draw", CommandCtx { world_x: 30.0, world_y: 25.0, phase: "update" }) == true
+    assert state.execute_command("ink.draw", CommandCtx { phase: "end" }) == true
+    assert state.drawing.strokes.len() == 1u64
+
+    // menu.open opens host menu and sync_input_contexts reflects overlay
+    assert state.execute_command("menu.open", CommandCtx { x: 200.0, y: 200.0 }) == true
+    assert state.tools.menu is .Some(_)
+    assert state.dispatch_keymap("primary.click", 0u64) is .None
+    let _ = state.tools.close_menu()
+
+    // selection.select dispatches cleanly when menu is closed
     let d = state.dispatch_keymap("primary.click", 0u64)
     assert d is .Some(c) && c == "selection.select"
 }

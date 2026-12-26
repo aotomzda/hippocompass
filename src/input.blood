@@ -146,11 +146,28 @@ priv fn trim_quotes(s: str) -> str {
     t
 }
 
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    let max_u64 = 18_446_744_073_709_551_615u64
+    if b > max_u64 - a { max_u64 } else { a + b }
+}
+
+priv fn is_context_true(sm: InputStateMachine, key: str) -> bool {
+    match sm.context_value(key) {
+        .Some(v) => v == "true"
+        .None => false
+    }
+}
+
 priv fn eval_clause(sm: InputStateMachine, clause: str) -> bool {
     let c = std.text.trim(clause)
     if c.is_empty() { return true }
-    if c == "canvas" || c == "global" { return true }
-    if c == "text" || c == "overlay" { return false }
+    if c == "global" { return true }
+    if c == "canvas" {
+        return !is_context_true(sm, "overlay") && !is_context_true(sm, "text")
+    }
+    if c == "overlay" || c == "selection" || c == "text" {
+        return is_context_true(sm, c)
+    }
     if c.contains("==") {
         let pos = std.text.find(c, "==") catch { std.NotFound { .. } => return false }
         let left = std.text.trim(c[0..pos])
@@ -201,45 +218,80 @@ priv fn eval_guard(sm: InputStateMachine, guard: str) -> bool {
     }
 }
 
-pub fn InputStateMachine.dispatch(mut sm: InputStateMachine, keymap: Keymap, trigger: str, now_ms: u64) -> Option<str> {
+@derive(Copy, Eq, Show)
+pub struct KeyMods {
+    pub ctrl: bool = false
+    pub shift: bool = false
+    pub alt: bool = false
+}
+
+pub fn format_key_trigger(key: str, mods: KeyMods) -> str {
+    let prefix = ""
+    if mods.ctrl { prefix = "${prefix}ctrl+" }
+    if mods.shift { prefix = "${prefix}shift+" }
+    if mods.alt { prefix = "${prefix}alt+" }
+    "${prefix}${key}"
+}
+
+pub fn InputStateMachine.dispatch_entry(mut sm: InputStateMachine, keymap: Keymap, trigger: str, now_ms: u64) -> Option<KeymapEntry> {
     sm.tick(now_ms)
     let t = trigger.clone()
 
-    // Leader entry: space tap starts leader sequence.
-    if sm.leader_prefix.is_empty() && (t == "space" || t == "space.down") {
-        sm.leader_prefix = "space"
-        sm.leader_deadline_ms = now_ms + sm.leader_timeout_ms
+    // Escape or blur cancels any active leader sequence without falling through.
+    if t == "blur" {
+        sm.clear_leader()
+        sm.clear_capture()
+        return .None
+    }
+    if t == "escape" && !sm.leader_prefix.is_empty() {
+        sm.clear_leader()
         return .None
     }
 
-    // If in leader mode, try combined trigger.
+    // If in leader mode, resolve exact match or advance multi-step prefix.
     if !sm.leader_prefix.is_empty() {
         let combined = "${sm.leader_prefix} ${t}"
         for e in keymap.entries {
             if e.trigger == combined && eval_guard(sm, e.when) {
                 sm.clear_leader()
-                return .Some(e.command.clone())
+                return .Some(e.clone())
             }
         }
-        // timeout or no match cancels leader
+        let next_prefix = "${combined} "
+        for e in keymap.entries {
+            if e.trigger.starts_with(next_prefix) && eval_guard(sm, e.when) {
+                sm.leader_prefix = combined
+                sm.leader_deadline_ms = saturating_add_u64(now_ms, sm.leader_timeout_ms)
+                return .None
+            }
+        }
+        // Unmatched follow-up cancels leader cleanly without falling through to direct bindings.
         sm.clear_leader()
+        return .None
+    }
+
+    // Leader entry: space tap starts leader sequence.
+    if t == "space" || t == "space.down" {
+        sm.leader_prefix = "space"
+        sm.leader_deadline_ms = saturating_add_u64(now_ms, sm.leader_timeout_ms)
+        return .None
     }
 
     // Direct trigger resolution.
     for e in keymap.entries {
         if e.trigger == t && eval_guard(sm, e.when) {
-            return .Some(e.command.clone())
+            return .Some(e.clone())
         }
     }
     .None
 }
 
-// Trigger construction helpers.
-pub fn trigger_primary_click() -> str { "primary.click" }
-pub fn trigger_primary_drag() -> str { "primary.drag" }
-pub fn trigger_primary_hold() -> str { "primary.hold" }
-pub fn trigger_middle_drag() -> str { "middle.drag" }
-pub fn trigger_wheel() -> str { "wheel" }
+priv fn InputStateMachine.dispatch(mut sm: InputStateMachine, keymap: Keymap, trigger: str, now_ms: u64) -> Option<str> {
+    match InputStateMachine.dispatch_entry(mut sm, keymap, trigger, now_ms) {
+        .Some(e) => .Some(e.command)
+        .None => .None
+    }
+}
 
 test "input state machine leader, timeout, context, capture" {
     let km = Keymap.defaults()
@@ -323,4 +375,72 @@ test "input empty guard clause matches" {
     let sm = InputStateMachine.new()
     let c = InputStateMachine.dispatch(mut sm, km, "primary.click", 0u64)
     assert c is .Some(x) && x == "cmd.empty"
+}
+
+test "input multi-step leader sequence, escape/blur cancel, and no fallthrough" {
+    let km = Keymap {
+        leader_timeout_ms: 500u64,
+        entries: [
+            KeymapEntry { trigger: "space c r", when: "canvas", command: "camera.reset", args: "{\"all\":true}" },
+            KeymapEntry { trigger: "z", when: "canvas", command: "direct.z", args: "{}" },
+        ]
+    }
+    let sm = InputStateMachine.new()
+    sm.leader_timeout_ms = 500u64
+
+    // 3-step leader sequence: space -> c -> r
+    assert InputStateMachine.dispatch(mut sm, km, "space", 10u64) is .None
+    assert sm.leader_prefix == "space"
+    assert InputStateMachine.dispatch(mut sm, km, "c", 100u64) is .None
+    assert sm.leader_prefix == "space c"
+    let entry = InputStateMachine.dispatch_entry(mut sm, km, "r", 200u64)
+    assert entry is .Some(e) && e.command == "camera.reset" && e.args == "{\"all\":true}"
+    assert sm.leader_prefix == ""
+
+    // Unmatched follow-up cancels leader cleanly without firing direct binding "z".
+    assert InputStateMachine.dispatch(mut sm, km, "space", 300u64) is .None
+    assert InputStateMachine.dispatch(mut sm, km, "z", 350u64) is .None
+    assert sm.leader_prefix == ""
+
+    // Escape cancels leader.
+    assert InputStateMachine.dispatch(mut sm, km, "space", 400u64) is .None
+    assert InputStateMachine.dispatch(mut sm, km, "escape", 450u64) is .None
+    assert sm.leader_prefix == ""
+
+    // Blur cancels leader and capture.
+    sm.capture = .Some("drag")
+    assert InputStateMachine.dispatch(mut sm, km, "space", 500u64) is .None
+    assert InputStateMachine.dispatch(mut sm, km, "blur", 510u64) is .None
+    assert sm.leader_prefix == ""
+    assert sm.capture is .None
+
+    // Huge leaderTimeoutMs saturates without overflowing.
+    sm.leader_timeout_ms = 18_446_744_073_709_551_615u64
+    assert InputStateMachine.dispatch(mut sm, km, "space", 1000u64) is .None
+    assert sm.leader_deadline_ms == 18_446_744_073_709_551_615u64
+}
+
+test "input built-in overlay/selection contexts and key trigger formatting" {
+    let km = Keymap {
+        leader_timeout_ms: 500u64,
+        entries: [
+            KeymapEntry { trigger: "ctrl+r", when: "canvas && selection", command: "camera.reset", args: "{}" },
+            KeymapEntry { trigger: "x", when: "overlay", command: "overlay.close", args: "{}" },
+        ]
+    }
+    let sm = InputStateMachine.new()
+    assert format_key_trigger("r", KeyMods { ctrl: true }) == "ctrl+r"
+    assert format_key_trigger("space", KeyMods {}) == "space"
+
+    // selection false initially -> ctrl+r does not match
+    assert InputStateMachine.dispatch(mut sm, km, "ctrl+r", 0u64) is .None
+    sm.set_context("selection", "true")
+    let c1 = InputStateMachine.dispatch(mut sm, km, "ctrl+r", 0u64)
+    assert c1 is .Some(v) && v == "camera.reset"
+
+    // overlay true disables canvas and enables overlay
+    sm.set_context("overlay", "true")
+    assert InputStateMachine.dispatch(mut sm, km, "ctrl+r", 0u64) is .None
+    let c2 = InputStateMachine.dispatch(mut sm, km, "x", 0u64)
+    assert c2 is .Some(v2) && v2 == "overlay.close"
 }
