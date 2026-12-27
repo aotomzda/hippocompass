@@ -740,7 +740,7 @@ test "HostState draw_diag integration records commit, pan cache hits, and keeps 
         assert lines[0u64].contains("stroke id=1 outcome=commit")
         assert lines[0u64].contains("raw=3")
         assert lines[1u64].contains("rolling ")
-        // t0: completed_rev None->0 (miss), t1: rev 0 (hit), t2: commit rev 1 (miss), t3: pan rev 1 (hit)
-        assert lines[1u64].contains("completed_hits=2 completed_misses=2")
+        // t0: Pending (no ink yet), t1: DragBegin completed_rev None->0 (miss), t2: commit rev 1 (miss), t3: pan rev 1 (hit)
+        assert lines[1u64].contains("completed_hits=1 completed_misses=2")
     }
 }

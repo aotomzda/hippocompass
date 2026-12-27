@@ -83,9 +83,7 @@ pub fn main() -> u8 {
                             let _ = s.handle_pointer_up_at(btn, Vec2.new(x, y), false, now_ns)
                         }
                         .PointerCancel => {
-                            if s.gesture is .Some(g) {
-                                let _ = s.handle_pointer_up_at(g.button, g.last_screen, true, now_ns)
-                            }
+                            let _ = s.handle_pointer_cancel_at(now_ns)
                         }
                         .HoldTimer { token } => {
                             let _ = s.handle_hold_timer_at(token, now_ns)

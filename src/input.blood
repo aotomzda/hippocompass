@@ -763,3 +763,313 @@ test "input script context ownership, reserved keys, and generation cleanup" {
     assert sm.clear_script_context("tool.v2", owner_a)
     assert sm.context_value("tool.v2") is .None
 }
+
+/// Maximum buffered sub-slop pointer samples replayed when a managed press crosses into `DragBegin`.
+pub const MAX_PENDING_SAMPLES: u64 = 32u64
+
+/// Resolved semantic pointer action emitted by Layer 1 (`PointerGestureRecognizer`) to Layer 2 (`HostState`).
+/// World/tool handlers consume only these resolved actions and never inspect raw pointer slop.
+@derive(Copy, Eq, Show)
+pub enum PointerAction {
+    None
+    Click { button: BindingButton, screen: Vec2 }
+    Hold { button: BindingButton, screen: Vec2 }
+    /// Immediate unpressed raw pointer move emitted while `Idle` when `"pointer.move"` is active.
+    RawMove { prev_screen: Vec2, current_screen: Vec2, dx: f32, dy: f32 }
+    DragBegin { button: BindingButton, start_screen: Vec2, current_screen: Vec2 }
+    DragMove { button: BindingButton, start_screen: Vec2, prev_screen: Vec2, current_screen: Vec2 }
+    DragEnd { button: BindingButton, start_screen: Vec2, current_screen: Vec2, cancelled: bool }
+    /// Single-step drag where release exceeded slop without an intervening move event.
+    DragSingle { button: BindingButton, start_screen: Vec2, end_screen: Vec2 }
+}
+
+/// Internal screen-space phase of `PointerGestureRecognizer`.
+@derive(Copy, Eq, Show)
+pub enum PointerPhase {
+    Idle
+    Pending { button: BindingButton, start_screen: Vec2, last_screen: Vec2, hold_token: u64 }
+    Dragging { button: BindingButton, start_screen: Vec2, last_screen: Vec2 }
+    RawDragging { button: BindingButton, start_screen: Vec2, last_screen: Vec2 }
+}
+
+/// Layer 1 screen-space pointer gesture recognizer with dual `Raw` and `Managed` lanes.
+/// Operates strictly in viewport logical pixels with zero access to `ViewTransform`, camera, scene, or drawing.
+pub struct PointerGestureRecognizer {
+    pub phase: PointerPhase = .Idle
+    pub last_hover: Option<Vec2> = .None
+    priv pending_samples: Vec<Vec2> = []
+    priv next_hold_token: u64 = 1u64
+}
+
+pub fn PointerGestureRecognizer.new() -> PointerGestureRecognizer {
+    PointerGestureRecognizer {}
+}
+
+/// Drain sub-slop move samples buffered while `Pending` (replayed by Layer 2 on `DragBegin`/`DragSingle`).
+pub fn PointerGestureRecognizer.take_pending_samples(mut r: PointerGestureRecognizer) -> Vec<Vec2> {
+    std.mem.take(mut r.pending_samples)
+}
+
+/// Begin tracking a raw pointer press at viewport-local `screen`.
+/// When `lane` is `.Raw`, enters `RawDragging` immediately (0 px slop, no hold timer) and returns `DragBegin`.
+/// Otherwise enters `Pending` and returns an optional hold timer token when `arm_hold` is true.
+pub fn PointerGestureRecognizer.on_down(
+    mut r: PointerGestureRecognizer,
+    button: BindingButton,
+    screen: Vec2,
+    lane: PointerLane,
+    arm_hold: bool,
+) -> (PointerAction, Option<u64>) {
+    r.pending_samples.clear()
+    r.last_hover = .Some(screen)
+    if lane == .Raw {
+        r.phase = .RawDragging {
+            button
+            start_screen: screen
+            last_screen: screen
+        }
+        return (.DragBegin { button, start_screen: screen, current_screen: screen }, .None)
+    }
+    let hold_token = if arm_hold {
+        let tok = r.next_hold_token
+        r.next_hold_token += 1u64
+        tok
+    } else {
+        0u64
+    }
+    r.phase = .Pending {
+        button
+        start_screen: screen
+        last_screen: screen
+        hold_token
+    }
+    (.None, if arm_hold { .Some(hold_token) } else { .None })
+}
+
+/// Advance the recognizer on a raw pointer move at viewport-local `screen`.
+/// When `Idle` and `raw_move_active` is true, immediately emits `RawMove` without requiring a press.
+pub fn PointerGestureRecognizer.on_move(
+    mut r: PointerGestureRecognizer,
+    screen: Vec2,
+    raw_move_active: bool,
+) -> PointerAction {
+    let prev_hover = r.last_hover ?? screen
+    r.last_hover = .Some(screen)
+    match r.phase {
+        .Idle => {
+            if raw_move_active {
+                .RawMove {
+                    prev_screen: prev_hover
+                    current_screen: screen
+                    dx: screen.x - prev_hover.x
+                    dy: screen.y - prev_hover.y
+                }
+            } else {
+                .None
+            }
+        }
+        .Pending { button, start_screen, hold_token, .. } => {
+            let dist = std.f32.hypot(screen.x - start_screen.x, screen.y - start_screen.y)
+            if dist > LONG_PRESS_CLICK_SLOP {
+                r.phase = .Dragging { button, start_screen, last_screen: screen }
+                .DragBegin { button, start_screen, current_screen: screen }
+            } else {
+                if r.pending_samples.len() < MAX_PENDING_SAMPLES && screen != start_screen {
+                    r.pending_samples.push(screen)
+                }
+                r.phase = .Pending { button, start_screen, last_screen: screen, hold_token }
+                .None
+            }
+        }
+        .Dragging { button, start_screen, last_screen } => {
+            r.phase = .Dragging { button, start_screen, last_screen: screen }
+            .DragMove { button, start_screen, prev_screen: last_screen, current_screen: screen }
+        }
+        .RawDragging { button, start_screen, last_screen } => {
+            r.phase = .RawDragging { button, start_screen, last_screen: screen }
+            .DragMove { button, start_screen, prev_screen: last_screen, current_screen: screen }
+        }
+    }
+}
+
+/// Resolve the active gesture on raw pointer release or cancellation.
+pub fn PointerGestureRecognizer.on_up(
+    mut r: PointerGestureRecognizer,
+    button: BindingButton,
+    screen: Vec2,
+    cancelled: bool,
+) -> PointerAction {
+    r.last_hover = .Some(screen)
+    match r.phase {
+        .Idle => .None
+        .Pending { button: pbtn, start_screen, .. } => {
+            if !cancelled && pbtn != button { return .None }
+            r.phase = .Idle
+            if cancelled {
+                r.pending_samples.clear()
+                return .None
+            }
+            let dist = std.f32.hypot(screen.x - start_screen.x, screen.y - start_screen.y)
+            if dist > LONG_PRESS_CLICK_SLOP {
+                .DragSingle { button: pbtn, start_screen, end_screen: screen }
+            } else {
+                r.pending_samples.clear()
+                .Click { button: pbtn, screen }
+            }
+        }
+        .Dragging { button: pbtn, start_screen, .. } => {
+            if !cancelled && pbtn != button { return .None }
+            r.phase = .Idle
+            r.pending_samples.clear()
+            .DragEnd { button: pbtn, start_screen, current_screen: screen, cancelled }
+        }
+        .RawDragging { button: pbtn, start_screen, .. } => {
+            if !cancelled && pbtn != button { return .None }
+            r.phase = .Idle
+            r.pending_samples.clear()
+            .DragEnd { button: pbtn, start_screen, current_screen: screen, cancelled }
+        }
+    }
+}
+
+/// Cancel the active gesture regardless of button (e.g. `PointerCancel`).
+pub fn PointerGestureRecognizer.on_cancel(mut r: PointerGestureRecognizer) -> PointerAction {
+    r.pending_samples.clear()
+    match r.phase {
+        .Idle => .None
+        .Pending { .. } => {
+            r.phase = .Idle
+            .None
+        }
+        .Dragging { button, start_screen, last_screen } => {
+            r.phase = .Idle
+            .DragEnd { button, start_screen, current_screen: last_screen, cancelled: true }
+        }
+        .RawDragging { button, start_screen, last_screen } => {
+            r.phase = .Idle
+            .DragEnd { button, start_screen, current_screen: last_screen, cancelled: true }
+        }
+    }
+}
+
+/// Resolve a hold gesture when the scheduled hold timer fires while still `Pending`.
+pub fn PointerGestureRecognizer.on_hold_timer(mut r: PointerGestureRecognizer, token: u64) -> PointerAction {
+    match r.phase {
+        .Pending { button, last_screen, hold_token, .. } if hold_token != 0u64 && hold_token == token => {
+            r.phase = .Idle
+            r.pending_samples.clear()
+            .Hold { button, screen: last_screen }
+        }
+        _ => .None
+    }
+}
+
+test "pointer gesture recognizer enforces screen-space slop for click, hold, drag, raw lane, and raw hover move" {
+    let r = PointerGestureRecognizer.new()
+    assert r.phase is .Idle
+
+    // Unpressed hover when inactive returns None; when raw_move_active is true, emits RawMove immediately.
+    assert r.on_move(Vec2.new(100.0, 100.0), false) == .None
+    assert r.on_move(Vec2.new(112.0, 95.0), true) == .RawMove {
+        prev_screen: Vec2.new(100.0, 100.0)
+        current_screen: Vec2.new(112.0, 95.0)
+        dx: 12.0
+        dy: -5.0
+    }
+    assert r.phase is .Idle
+
+    // Managed lane: sub-slop move stays Pending and resolves to Click on release.
+    let (a1, tok1_opt) = r.on_down(.Primary, Vec2.new(100.0, 100.0), .Managed, true)
+    assert a1 == .None
+    let .Some(tok1) = tok1_opt else {
+        assert false
+        return
+    }
+    assert r.on_move(Vec2.new(103.0, 102.0), false) == .None
+    assert r.on_up(.Primary, Vec2.new(103.0, 102.0), false) == .Click {
+        button: .Primary
+        screen: Vec2.new(103.0, 102.0)
+    }
+    assert r.phase is .Idle
+    assert r.take_pending_samples().is_empty()
+    // Stale hold timer after release is ignored.
+    assert r.on_hold_timer(tok1) == .None
+
+    // Managed lane: hold timer firing while Pending (with sub-slop jitter) emits Hold.
+    let (a2, tok2_opt) = r.on_down(.Primary, Vec2.new(200.0, 200.0), .Managed, true)
+    assert a2 == .None
+    let .Some(tok2) = tok2_opt else {
+        assert false
+        return
+    }
+    assert r.on_move(Vec2.new(202.0, 203.0), false) == .None
+    assert r.on_hold_timer(tok2) == .Hold {
+        button: .Primary
+        screen: Vec2.new(202.0, 203.0)
+    }
+    assert r.phase is .Idle
+    assert r.on_up(.Primary, Vec2.new(202.0, 203.0), false) == .None
+
+    // Managed lane: crossing slop emits DragBegin and preserves buffered sub-slop samples.
+    let (a3, tok3_opt) = r.on_down(.Primary, Vec2.new(50.0, 50.0), .Managed, true)
+    assert a3 == .None
+    let .Some(tok3) = tok3_opt else {
+        assert false
+        return
+    }
+    assert r.on_move(Vec2.new(52.0, 51.0), false) == .None
+    assert r.on_move(Vec2.new(54.0, 52.0), false) == .None
+    assert r.on_move(Vec2.new(60.0, 50.0), false) == .DragBegin {
+        button: .Primary
+        start_screen: Vec2.new(50.0, 50.0)
+        current_screen: Vec2.new(60.0, 50.0)
+    }
+    let replay = r.take_pending_samples()
+    assert replay.len() == 2u64
+    assert replay[0] == Vec2.new(52.0, 51.0) && replay[1] == Vec2.new(54.0, 52.0)
+    assert r.on_hold_timer(tok3) == .None
+    assert r.on_move(Vec2.new(80.0, 70.0), false) == .DragMove {
+        button: .Primary
+        start_screen: Vec2.new(50.0, 50.0)
+        prev_screen: Vec2.new(60.0, 50.0)
+        current_screen: Vec2.new(80.0, 70.0)
+    }
+    assert r.on_up(.Primary, Vec2.new(80.0, 70.0), false) == .DragEnd {
+        button: .Primary
+        start_screen: Vec2.new(50.0, 50.0)
+        current_screen: Vec2.new(80.0, 70.0)
+        cancelled: false
+    }
+    assert r.phase is .Idle
+
+    // Raw lane: on_down enters RawDragging immediately (0 px slop, no hold token).
+    let (raw_begin, raw_tok) = r.on_down(.Primary, Vec2.new(10.0, 10.0), .Raw, true)
+    assert raw_tok is .None
+    assert raw_begin == .DragBegin {
+        button: .Primary
+        start_screen: Vec2.new(10.0, 10.0)
+        current_screen: Vec2.new(10.0, 10.0)
+    }
+    assert r.on_move(Vec2.new(11.0, 10.0), false) == .DragMove {
+        button: .Primary
+        start_screen: Vec2.new(10.0, 10.0)
+        prev_screen: Vec2.new(10.0, 10.0)
+        current_screen: Vec2.new(11.0, 10.0)
+    }
+    assert r.on_cancel() == .DragEnd {
+        button: .Primary
+        start_screen: Vec2.new(10.0, 10.0)
+        current_screen: Vec2.new(11.0, 10.0)
+        cancelled: true
+    }
+    assert r.phase is .Idle
+
+    // Fast Down -> Up exceeding slop without Move emits DragSingle.
+    let _ = r.on_down(.Primary, Vec2.new(10.0, 10.0), .Managed, false)
+    assert r.on_up(.Primary, Vec2.new(40.0, 10.0), false) == .DragSingle {
+        button: .Primary
+        start_screen: Vec2.new(10.0, 10.0)
+        end_screen: Vec2.new(40.0, 10.0)
+    }
+    assert r.phase is .Idle
+}

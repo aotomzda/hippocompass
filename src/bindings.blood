@@ -272,6 +272,7 @@ pub struct KeymapEntry {
     pub when: str = "canvas"
     pub command: str = ""
     pub args: str = "{}"
+    pub lane: Option<PointerLane> = .None
 }
 
 @derive(Eq, Show)
@@ -372,6 +373,7 @@ pub fn parse_keymap(config: std.json.Value) -> Keymap fails { KeymapParseError }
                         let when = "canvas"
                         let command = ""
                         let args = "{}"
+                        let lane: Option<PointerLane> = .None
                         for j in 0..ek.len() {
                             let field = ek[j]
                             let val = ev[j]
@@ -386,13 +388,19 @@ pub fn parse_keymap(config: std.json.Value) -> Keymap fails { KeymapParseError }
                                 command = s.clone()
                             } else if field == "args" {
                                 args = val.encode()
+                            } else if field == "lane" {
+                                let .Some(s) = val.as_str() else { fail KeymapParseError { message: "lane must be a string" } }
+                                let .Some(parsed_lane) = PointerLane.parse(s) else {
+                                    fail KeymapParseError { message: "unknown keymap lane `$s`" }
+                                }
+                                lane = .Some(parsed_lane)
                             } else {
                                 fail KeymapParseError { message: "unknown keymap field `$field`" }
                             }
                         }
                         if trigger.is_empty() { fail KeymapParseError { message: "trigger must be non-empty" } }
                         if command.is_empty() { fail KeymapParseError { message: "command must be non-empty" } }
-                        entries.push(KeymapEntry { trigger, when, command, args })
+                        entries.push(KeymapEntry { trigger, when, command, args, lane })
                     }
                     _ => fail KeymapParseError { message: "keymap entries must be objects" }
                 }
@@ -473,4 +481,15 @@ test "keymap defaults, override, and invalid rejection" {
         if e.trigger == "primary.click" { has_pri_click = true }
     }
     assert has_sec_click && has_sec_drag && !has_pri_click
+
+    // Per-entry lane ("raw" / "managed") and "pointer.move" trigger parse cleanly; invalid lane rejects section.
+    let lane_cfg = std.json.Value.parse("{\"input\":{\"keymap\":[{\"trigger\":\"primary.drag\",\"when\":\"ink.mode == 'pen'\",\"command\":\"ink.draw\",\"lane\":\"raw\"},{\"trigger\":\"pointer.move\",\"when\":\"game.fps == 'true'\",\"command\":\"fps.look\",\"lane\":\"raw\"}]}}")?
+    assert state.apply_config(lane_cfg, mut logs)
+    assert state.current.entries.len() == 2u64
+    assert state.current.entries[0].lane == .Some(.Raw)
+    assert state.current.entries[1].trigger == "pointer.move" && state.current.entries[1].lane == .Some(.Raw)
+
+    let bad_lane = std.json.Value.parse("{\"input\":{\"keymap\":[{\"trigger\":\"primary.drag\",\"command\":\"ink.draw\",\"lane\":\"turbo\"}]}}")?
+    assert !state.apply_config(bad_lane, mut logs)
+    assert state.current.entries.len() == 2u64
 }

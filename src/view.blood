@@ -354,6 +354,8 @@ pub struct InkPrimCache {
     pub completed_filtered_points: u64 = 0u64
     pub completed_segments: u64 = 0u64
     priv active_rev: Option<u64> = .None
+    priv active_built_lod: Option<InkLod> = .None
+    pub active_prims_rev: u64 = 0u64
     pub active_prims: Vec<CanvasPrim> = []
     pub active_hits: u64 = 0u64
     pub active_misses: u64 = 0u64
@@ -389,6 +391,7 @@ pub fn InkPrimCache.sync_with_diag(
         cache.coarse.clear()
         cache.active_prims.clear()
         cache.active_rev = .None
+        cache.active_built_lod = .None
         cache.completed_raw_points = 0u64
         cache.completed_filtered_points = 0u64
         cache.completed_segments = 0u64
@@ -437,7 +440,7 @@ pub fn InkPrimCache.sync_with_diag(
         }
     }
 
-    let active_hit = cache.active_rev == .Some(doc.revision)
+    let active_hit = cache.active_rev == .Some(doc.revision) && cache.active_built_lod == .Some(lod)
     if active_hit {
         cache.active_hits += 1u64
     } else {
@@ -448,11 +451,15 @@ pub fn InkPrimCache.sync_with_diag(
         match doc.active {
             .Some(active_stroke) => {
                 cache.active_raw_points = active_stroke.points.len()
-                let (cl_opt, flen, slen) = cache.active_filter.centerline_with_stats(active_stroke)
+                let (cl_opt, flen, _slen) = cache.active_filter.centerline_with_stats(active_stroke)
                 cache.active_filtered_points = flen
-                cache.active_segments = slen
                 if cl_opt is .Some(cl) {
-                    append_world_centerline_prims(cl, active_stroke.style, mut cache.active_prims)
+                    let render_cl = match lod {
+                        .Detail => cl
+                        _ => simplify_centerline_lod(cl, active_stroke.style.width, lod) ?? cl
+                    }
+                    cache.active_segments = render_cl.segments.len()
+                    append_world_centerline_prims(render_cl, active_stroke.style, mut cache.active_prims)
                 }
             }
             .None => {
@@ -460,9 +467,53 @@ pub fn InkPrimCache.sync_with_diag(
             }
         }
         cache.active_rev = .Some(doc.revision)
+        cache.active_built_lod = .Some(lod)
+        cache.active_prims_rev += 1u64
         cache.active_misses += 1u64
     }
     (completed_hit, active_hit, committed_geom)
+}
+
+/// Fast path for active freehand drawing: updates only `active_prims` for `doc.active`
+/// at the current zoom LOD without touching completed LOD layers or `InkWorldCache`.
+pub fn InkPrimCache.sync_active_only(
+    mut cache: InkPrimCache,
+    doc: DrawingDocument,
+    zoom: f32,
+) {
+    let lod = InkLod.for_zoom(zoom)
+    cache.active_lod = lod
+    let active_hit = cache.active_rev == .Some(doc.revision) && cache.active_built_lod == .Some(lod)
+    if active_hit {
+        cache.active_hits += 1u64
+        return
+    }
+    cache.active_prims.clear()
+    cache.active_raw_points = 0u64
+    cache.active_filtered_points = 0u64
+    cache.active_segments = 0u64
+    match doc.active {
+        .Some(active_stroke) => {
+            cache.active_raw_points = active_stroke.points.len()
+            let (cl_opt, flen, _slen) = cache.active_filter.centerline_with_stats(active_stroke)
+            cache.active_filtered_points = flen
+            if cl_opt is .Some(cl) {
+                let render_cl = match lod {
+                    .Detail => cl
+                    _ => simplify_centerline_lod(cl, active_stroke.style.width, lod) ?? cl
+                }
+                cache.active_segments = render_cl.segments.len()
+                append_world_centerline_prims(render_cl, active_stroke.style, mut cache.active_prims)
+            }
+        }
+        .None => {
+            cache.active_filter.reset()
+        }
+    }
+    cache.active_rev = .Some(doc.revision)
+    cache.active_built_lod = .Some(lod)
+    cache.active_prims_rev += 1u64
+    cache.active_misses += 1u64
 }
 
 pub fn InkPrimCache.sync(
@@ -477,6 +528,7 @@ pub fn InkPrimCache.sync(
 /// Projected adaptive grid primitive cache keyed by `(TransformKey, minor, major)`.
 pub struct GridPrimCache {
     priv key: Option<(TransformKey, ui.Color, ui.Color)> = .None
+    pub rev: u64 = 0u64
     pub prims: Vec<CanvasPrim> = []
     pub hits: u64 = 0u64
     pub misses: u64 = 0u64
@@ -520,6 +572,7 @@ pub fn GridPrimCache.sync(
         })
     }
     cache.key = .Some(key)
+    cache.rev += 1u64
     cache.misses += 1u64
 }
 
@@ -638,7 +691,10 @@ priv fn draw_grid_node(
     let tk = TransformKey.from_vt(vt)
     if s.grid_prim_cache.key == .Some((tk, minor, major)) && !s.grid_prim_cache.prims.is_empty() {
         v.stack(key, ui.Box.fill()) { mut v =>
-            emit_chunked_canvas(mut v, "chunk", size, s.grid_prim_cache.prims)
+            if v.begin_memo("grid", s.grid_prim_cache.rev) is .Some(m) {
+                emit_chunked_canvas(mut v, "chunk", size, s.grid_prim_cache.prims)
+                v.end_memo(move m)
+            }
         }
         return
     }
@@ -953,7 +1009,7 @@ priv fn draw_ink_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransfor
     v.stack(INK_KEY, ui.Box.fill()) { mut v =>
         emit_world_ink_tiles(mut v, INK_COMPLETED_KEY, lod, vt, s.ink_prim_cache.active_layer(), vis)
         if !s.ink_prim_cache.active_prims.is_empty() {
-            emit_world_ink_layer(mut v, INK_ACTIVE_KEY, s.drawing.revision, vt, s.ink_prim_cache.active_prims)
+            emit_world_ink_layer(mut v, INK_ACTIVE_KEY, s.ink_prim_cache.active_prims_rev, vt, s.ink_prim_cache.active_prims)
         }
     }
 }
@@ -1220,9 +1276,7 @@ pub fn host_on(mut s: HostState, move msg: HostMsg, mut cmds: ui.Cmds<HostMsg>) 
             let _ = s.handle_pointer_up(btn, Vec2.new(x, y), false)
         }
         .PointerCancel => {
-            if s.gesture is .Some(g) {
-                let _ = s.handle_pointer_up(g.button, g.last_screen, true)
-            }
+            let _ = s.handle_pointer_cancel()
         }
         .Wheel { x, y, dx, dy, precise, shift, alt, vw, vh } => {
             if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
@@ -1335,7 +1389,8 @@ test "headless ui routes middle-button pan and right-button bindings from HostEv
     let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_UP, 2u32, 360.0, 340.0), mut sc, mut state, host_draw, host_on_scene)
     assert state.camera.camera.center == Vec2.new(-60.0, -40.0)
     assert state.drawing.is_empty()
-    assert state.gesture is .None
+    assert state.pointer.phase is .Idle
+    assert state.active_drag is .None
 
     // Reset camera and attach an Element centered at world (0, 0).
     state.camera.camera = Camera.new()

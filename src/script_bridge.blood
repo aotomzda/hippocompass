@@ -1126,7 +1126,14 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         if !is_content_vm { return .Value { value: ps.str("false") } }
         let .Some(id) = json_str(payload, "id") else { return .Value { value: ps.str("false") } }
         let .Some(handler) = json_str(payload, "handler") else { return .Value { value: ps.str("false") } }
-        let ok = b.commands.register_script(id, handler, generation, content_id)
+        let lane: PointerLane = match json_str(payload, "lane") {
+            .Some(ls) => match PointerLane.parse(ls) {
+                .Some(p) => p
+                .None => return .Value { value: ps.str("false") }
+            }
+            .None => PointerLane.Managed
+        }
+        let ok = b.commands.register_script(id, handler, lane, generation, content_id)
         return .Value { value: ps.str(if ok { "true" } else { "false" }) }
     }
     if op == "commands.unregister" {
@@ -1755,7 +1762,11 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     focusNode(id) { return __hc("tools.focusNode", { id: id === undefined ? null : id }); },
   };
   const __commandsMod = {
-    register(id, handler) { return __hc("commands.register", { id, handler }); },
+    register(id, handler, opts) {
+      const p = { id, handler };
+      if (opts && typeof opts.lane === "string") p.lane = opts.lane;
+      return __hc("commands.register", p);
+    },
     unregister(id) { return __hc("commands.unregister", { id }); },
     run(id, args) { return __hc("commands.run", { id, args: args === undefined ? {} : args }); },
     list() { return __hc("commands.list"); },

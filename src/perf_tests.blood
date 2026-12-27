@@ -667,34 +667,43 @@ priv fn assert_curve_error_bounded(pts: [Vec2], width: f32, label: str) needs { 
 }
 
 test "finishing strokes matches active centerline exactly at zoomed-in Detail LOD and bounds curve error across LODs" {
-    // Case 1: zoomed all the way in (zoom = 8.0), active and completed primitives match bit-for-bit.
-    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
-    state.camera.camera = Camera { center: Vec2.new(200.0, 200.0), zoom: 8.0 }
+    // Case 1: active and completed primitives match bit-for-bit across all 4 zoom LODs (no pop on release).
+    let lod_cases: [(f32, InkLod)] = [
+        (8.0, .Detail),
+        (1.0, .Fine),
+        (0.5, .Medium),
+        (0.1, .Coarse),
+    ]
     let style = StrokeStyle.theme_default(true)
     let tau: f64 = 6.283185307179586
-    assert state.drawing.begin(Vec2.new(205.0, 200.0), style)
-    for i in 1u64..48u64 {
-        let ang = tau * i.to_f64() / 47.0
-        let px = 200.0 + (5.0 * std.f64.cos(ang)).to_f32()
-        let py = 200.0 + (5.0 * std.f64.sin(ang)).to_f32()
-        let _ = state.drawing.extend(Vec2.new(px, py))
-    }
-    state.sync_caches()
-    assert state.ink_prim_cache.active_lod == .Detail
-    let active_snapshot: Vec<CanvasPrim> = []
-    for p in state.ink_prim_cache.active_prims {
-        active_snapshot.push(p)
-    }
-    assert !active_snapshot.is_empty()
+    for (zoom, expected_lod) in lod_cases {
+        let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+        state.camera.camera = Camera { center: Vec2.new(200.0, 200.0), zoom }
+        assert state.drawing.begin(Vec2.new(250.0, 200.0), style)
+        for i in 1u64..48u64 {
+            let ang = tau * i.to_f64() / 47.0
+            let px = 200.0 + (50.0 * std.f64.cos(ang)).to_f32()
+            let py = 200.0 + (50.0 * std.f64.sin(ang)).to_f32()
+            let _ = state.drawing.extend(Vec2.new(px, py))
+        }
+        state.sync_caches()
+        assert state.ink_prim_cache.active_lod == expected_lod
+        let active_snapshot: Vec<CanvasPrim> = []
+        for p in state.ink_prim_cache.active_prims {
+            active_snapshot.push(p)
+        }
+        assert !active_snapshot.is_empty()
 
-    assert state.drawing.finish() is .Some(_)
-    state.sync_caches()
-    assert state.ink_prim_cache.active_lod == .Detail
-    assert state.ink_prim_cache.detail.tiles.len() == 1u64
-    let tile_prims = state.ink_prim_cache.detail.tiles[0u64].prims.view_of()
-    assert tile_prims.len() == active_snapshot.len()
-    for i in 0u64..active_snapshot.len() {
-        std.test.assert_msg(prim_eq(active_snapshot[i], tile_prims[i]), "detail prim mismatch at index $i")
+        assert state.drawing.finish() is .Some(_)
+        state.sync_caches()
+        assert state.ink_prim_cache.active_lod == expected_lod
+        let layer = state.ink_prim_cache.active_layer()
+        assert layer.tiles.len() == 1u64
+        let tile_prims = layer.tiles[0u64].prims.view_of()
+        assert tile_prims.len() == active_snapshot.len()
+        for i in 0u64..active_snapshot.len() {
+            std.test.assert_msg(prim_eq(active_snapshot[i], tile_prims[i]), "${expected_lod.tag()} prim mismatch at index $i")
+        }
     }
 
     // Case 2: midpoint-Bezier corner-cutting regression (45-deg straight-leg bend) and 64-pt S-curve.
@@ -1018,4 +1027,35 @@ test "perf probe: proof cards with scaling ink" {
             std.sys.Stdio.eprintln("TILED_4X4 strokes=2001 tiles=$tile_count total_prims=$total_p visible_fb_strokes=$tiled_fb ui_us=${tui_ns / 10000u64}")
         }
     }
+}
+
+test "active-ink fast path skips grid/completed sync and GridPrimCache.rev bumps only on grid rebuild" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    let grid_rev0 = state.grid_prim_cache.rev
+    let grid_hits0 = state.grid_prim_cache.hits
+    let grid_misses0 = state.grid_prim_cache.misses
+    let comp_hits0 = state.ink_prim_cache.completed_hits
+    let comp_misses0 = state.ink_prim_cache.completed_misses
+    assert grid_rev0 > 0u64
+
+    // Active drawing updates only active_prims without touching grid or completed ink caches.
+    let _ = state.handle_pointer_down(.Primary, Vec2.new(100.0, 100.0))
+    assert state.handle_pointer_move(Vec2.new(130.0, 110.0))
+    assert state.handle_pointer_move(Vec2.new(160.0, 130.0))
+    assert !state.ink_prim_cache.active_prims.is_empty()
+    assert state.grid_prim_cache.rev == grid_rev0
+    assert state.grid_prim_cache.hits == grid_hits0
+    assert state.grid_prim_cache.misses == grid_misses0
+    assert state.ink_prim_cache.completed_hits == comp_hits0
+    assert state.ink_prim_cache.completed_misses == comp_misses0
+
+    // Finishing the stroke syncs completed ink without rebuilding the unchanged grid.
+    assert state.handle_pointer_up(.Primary, Vec2.new(180.0, 140.0), false)
+    assert state.drawing.strokes.len() == 1u64
+    assert state.grid_prim_cache.rev == grid_rev0
+
+    // Panning camera rebuilds grid and bumps GridPrimCache.rev.
+    assert state.camera.pan_by_screen_delta(state.viewport, 40.0, 20.0)
+    state.sync_caches()
+    assert state.grid_prim_cache.rev > grid_rev0
 }

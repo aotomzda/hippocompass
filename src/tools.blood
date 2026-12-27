@@ -503,6 +503,25 @@ pub enum CommandShape {
     Gesture
 }
 
+/// Pointer input lane requested by a command or keymap rule.
+/// `Managed` uses Layer-1 click/hold/drag disambiguation when competing bindings exist;
+/// `Raw` enters Layer-1 zero-slop raw pointer handling immediately.
+@derive(Copy, Eq, Show)
+pub enum PointerLane {
+    Managed
+    Raw
+}
+
+pub fn PointerLane.parse(name: str) -> Option<PointerLane> {
+    if name == "managed" {
+        .Some(.Managed)
+    } else if name == "raw" {
+        .Some(.Raw)
+    } else {
+        .None
+    }
+}
+
 @derive(Eq, Show)
 pub struct CommandCtx {
     pub id: str = ""
@@ -521,6 +540,7 @@ pub struct CommandCtx {
 pub struct CommandEntry {
     pub id: str
     pub shape: CommandShape
+    pub lane: PointerLane = .Managed
     pub handler_export: str = ""
     pub generation: u64 = 0u64
     pub owner_content: Option<NodeId> = .None
@@ -564,12 +584,13 @@ pub fn CommandRegistry.register(mut reg: CommandRegistry, id: str, shape: Comman
     true
 }
 
-/// Register an instant-only script command owned by `owner` at `generation`.
+/// Register an instant-only script command owned by `owner` at `generation` with an explicit pointer lane.
 /// Rejects empty IDs, empty handler export names, duplicates, and built-in command IDs.
 pub fn CommandRegistry.register_script(
     mut reg: CommandRegistry,
     id: str,
     handler_export: str,
+    lane: PointerLane,
     generation: u64,
     owner: NodeId,
 ) -> bool {
@@ -580,6 +601,7 @@ pub fn CommandRegistry.register_script(
     reg.entries.push(CommandEntry {
         id: id.clone()
         shape: .Instant
+        lane
         handler_export: handler_export.clone()
         generation
         owner_content: .Some(owner)
@@ -701,9 +723,9 @@ test "command registry contains built-in command IDs" {
 
     // Script command registration, owner-scoped unregister, and JSON listing.
     let other = NodeId.new(99u64)
-    assert !reg.register_script(CMD_CAMERA_RESET, "onReset", 1u64, owner)
-    assert !reg.register_script("ext.empty", "", 1u64, owner)
-    assert reg.register_script("ext.ping", "onPing", 3u64, owner)
+    assert !reg.register_script(CMD_CAMERA_RESET, "onReset", .Managed, 1u64, owner)
+    assert !reg.register_script("ext.empty", "", .Managed, 1u64, owner)
+    assert reg.register_script("ext.ping", "onPing", .Managed, 3u64, owner)
     assert reg.find("ext.ping") is .Some(fe) && fe.handler_export == "onPing"
     assert !reg.unregister_owned("ext.ping", other)
     assert !reg.unregister_owned(CMD_CAMERA_RESET, owner)
