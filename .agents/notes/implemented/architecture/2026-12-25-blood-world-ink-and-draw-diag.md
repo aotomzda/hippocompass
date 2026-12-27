@@ -45,6 +45,8 @@ superseded_by: []
 3. **Blood branch documentation cleanup:**
    - Updated `AGENTS.md`, `README.md`, `docs/problems.md`, `docs/roadmap.md`, `docs/architecture.md`, `docs/index.md`, and `docs/changelog.md` to reflect the native Blood host as the current implementation on the `blood` branch while pointing to `docs/history.md` and `exp/thin-host` for legacy Rust/Rune context.
 
+## Alternatives considered
+
 ## Consequences
 
 - **Benefit:** Camera pan, zoom, and viewport resize produce zero `completed_misses` and zero stroke re-smoothing; finishing stroke #N+1 appends only that one stroke in O(1); `pkg/ui` transforms and viewport-clips the memoized world-space ink layers directly; `HIPPOCOMPASS_DRAW_LOG` provides opt-in observability with zero disabled overhead; `blood` branch docs no longer give contradictory Cargo/Rune instructions.

@@ -51,6 +51,8 @@ Implement targeted, semantics-preserving hot-path optimizations across `src/*.bl
 5. **Adaptive `FrameTick` (`src/node_runtime.blood`, `src/main.blood`):**
    - `next_timer_wake_ms(state, now_ms)` schedules `FrameTick` at `clamp(due_delta, 16, 200)` ms when awake node VMs have pending timers or queued signals, and disarms `FrameTick` completely when idle.
 
+## Alternatives considered
+
 ## Consequences
 
 - **Benefit:** Eliminated all `clone_in_loop`, `needless_clone`, and `remove_front_in_loop` lint findings across `src/*.blood`. Static frames hit every host/view cache; active ink drawing performs O(1) incremental filtering without rebuilding completed strokes; proof stopwatch ticks re-render only the 2 dirty stopwatch Elements instead of all 16; idle frames perform zero runtime resolution or VM entries.

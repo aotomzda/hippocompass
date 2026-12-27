@@ -49,6 +49,8 @@ Embed pure-Blood `psychoscript` (vendored from `anomalyco/psychoscript` `blood/p
 3. **Host-managed node runtime (`src/node_runtime.blood`):** isolated per-scripted-Element `NodeVmUnit` VMs (`script` option), subtree visibility and pause inheritance (`off`/`render`/`full`, `timeoutMs`, `manual`), render culling, frozen virtual clocks across full logic pause with zero catch-up burst, uniform foreground/background wake with auto re-quiesce, and lockstep reload with content.
 4. **Opt-in direct input hooks (`src/input_hooks.blood`):** empty default (`Paths.hooks == None`), isolated VMs receiving only `@app/camera`/`@app/config`, ascending `(priority, id)` order, exact `docs/scripting.md` `handleInput` envelope, truthy/falsy/invalid result rules, 1000 ms per-hook error rate limiting, and last-good reload retention.
 
+## Alternatives considered
+
 ## Consequences
 
 - **Benefit:** Real `scripts/proof/init.js` and `scripts/proof/card.js` run unmodified on the pure-Blood host with dual isolated card node VMs, stopwatch timers, full off-screen pause/freeze, render-mode background logic, cross-card `@app/signals` `time-sync`/`time-stop`, live `config.changed.Connect`, interactive button actions, and hot reload.

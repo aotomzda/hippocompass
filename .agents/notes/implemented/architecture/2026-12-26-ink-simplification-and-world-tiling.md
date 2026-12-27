@@ -40,6 +40,8 @@ Approved decisions (2026-12-26): **tile-local draw order** across tile boundarie
    - `emit_world_ink_tiles` culls off-screen tiles against `vt.visible_world_rect(0.0)` and wraps each visible tile in `v.begin_memo("t_${lod}_${tx}_${ty}", tile.rev)` inside the existing O(1) `Style.scale` world transform wrapper (`emit_world_ink_layer` remains for the active stroke).
    - `src/host.blood` passes `vt.zoom` into `InkPrimCache.sync_with_diag`; disabled `HIPPOCOMPASS_DRAW_LOG` stays zero-work.
 
+## Alternatives considered
+
 ## Consequences
 
 - **Before/after `--release` benchmark (Clang 23, `1280×800`, unmodified `scripts/proof/{init,card}.js` + 64-pt strokes):**
