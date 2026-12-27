@@ -1,3 +1,5 @@
 /.blood/
 /hippocompass
 /state/
+
+__pycache__/
