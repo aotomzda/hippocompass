@@ -440,7 +440,8 @@ test "composer extension opens floating overlay, submits multiline text into edi
         assert state.commands.contains("composer.open")
         assert state.commands.contains("composer.newNote")
 
-        // Open floating composer overlay.
+        // enter() opens the floating composer overlay automatically; composer.open repositions it.
+        assert state.overlays.entries.len() == 1u64
         assert state.execute_command("composer.open", CommandCtx { x: 120.0, y: 120.0 })
         assert state.overlays.entries.len() == 1u64
         let ov_owner = state.overlays.entries[0].owner_content.raw
@@ -449,22 +450,22 @@ test "composer extension opens floating overlay, submits multiline text into edi
             return
         }
         // Find composer.input in the overlay surface.
-        let .Some((in_key, in_val)) = lookup_surface_input(state, ov_owner, true, .Some(1u64), .Some(2u64)) else {
+        let .Some((in_key, in_val, in_cid, in_sid)) = lookup_surface_input_by_key(state, ov_owner, true, "composer.input") else {
             std.test.fail_msg("composer overlay missing input surface node")
             return
         }
         let _ = ov_surf
         assert in_key == "composer.input" && in_val == ""
 
-        // Focus composer input, type "Hello\nWorld", and submit with Ctrl+Enter.
+        // Focus composer input, type "Hi\nW", and submit with Ctrl+Enter.
         state.focus_text_input(FocusedTextInput {
             owner_or_node_id: ov_owner
             is_overlay: true
             input_key: in_key
             value: in_val
             multiline: true
-            change_action_id: .Some(1u64)
-            submit_action_id: .Some(2u64)
+            change_action_id: in_cid
+            submit_action_id: in_sid
         })
         assert state.input_state.context_value("text") == .Some("true")
         let _ = state.handle_focused_text_key(.Char { ch: 72u32 }, false, 10u64) // H

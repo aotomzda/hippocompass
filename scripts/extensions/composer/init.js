@@ -174,6 +174,8 @@ exports.enter = function () {
     command: "composer.newNote",
     order: 41,
   });
+
+  openComposerOverlay();
 };
 
 exports.onOpen = function (args) {

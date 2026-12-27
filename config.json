@@ -3,5 +3,19 @@
     "label": "Milestone 1",
     "accent": "#facc15",
     "spinSeconds": 4
+  },
+  "input": {
+    "keymap": [
+      { "trigger": "primary.click", "when": "canvas", "command": "selection.select" },
+      { "trigger": "primary.drag", "when": "canvas", "command": "ink.draw" },
+      { "trigger": "primary.hold", "when": "canvas", "command": "holdMenu.open" },
+      { "trigger": "middle.drag", "when": "canvas", "command": "camera.pan" },
+      { "trigger": "wheel", "when": "canvas", "command": "camera.zoom" },
+      { "trigger": "ctrl+k", "when": "canvas", "command": "composer.open" },
+      { "trigger": "ctrl+z", "when": "canvas", "command": "ink.undo" },
+      { "trigger": "ctrl+shift+z", "when": "canvas", "command": "ink.redo" },
+      { "trigger": "backspace", "when": "canvas && inkSelection", "command": "ink.delete" },
+      { "trigger": "delete", "when": "canvas && inkSelection", "command": "ink.delete" }
+    ]
   }
 }
