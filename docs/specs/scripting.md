@@ -6,7 +6,7 @@ Contract between the native Blood host (`src/*.blood`) and embedded pure-Blood P
 
 - **Explicit mounting only:** by default (`Paths.tool == None`, `Paths.extensions == None`), no script VM exists and no script directory is scanned.
   - `--tool DIR` / `HIPPOCOMPASS_TOOL=DIR`: mounts one `Content` node (`src/content.blood`).
-  - `--extensions DIR` / `HIPPOCOMPASS_EXTENSIONS=DIR`: loads immediate subdirectories in sorted order as independent `Content` nodes with isolated VMs (`src/extensions.blood`). Reference extensions live in `scripts/extensions/{hold-menu,ink-editor,leader-hud}`.
+  - `--extensions DIR` / `HIPPOCOMPASS_EXTENSIONS=DIR`: loads immediate subdirectories in sorted order as independent `Content` nodes with isolated VMs (`src/extensions.blood`). Reference extensions live in `scripts/extensions/{composer,hold-menu,ink-editor,leader-hud}`.
 - **Snapshot loading:** each unit loads `init.js` and recursive `.js`/`.json` sources from its directory. Keep `config.json` outside script directories so config edits do not trigger source reloads.
 - **Sandbox:** `vendor/psychoscript/` runs with `caps: []` and zero FFI. Scripts receive `@rune/ui` plus only the `@app/*` modules granted to their VM scope. No filesystem, network, process, or coding-agent capability is granted.
 
@@ -27,7 +27,7 @@ Retired in microkernel Phase 4 (`src/input_hooks.blood` and `--hooks`/`HIPPOCOMP
 - **`Content` nodes do not render a top-level `exports.render(view)`:** the host renders only `.Element` nodes (`@app/nodes.attachElement`) and screen-space overlays (`@app/overlays.open`), plus an error card when a content unit fails to load. To display UI on screen, a content or extension unit **must** either:
   - **Screen-space HUD / panel / menu:** call `@app/overlays.open(id, { anchorX, anchorY, modal, blocksInput, zOrder, surface })` (and call `overlays.open` / `overlays.update` again whenever state changes; see `scripts/extensions/leader-hud/init.js` and `scripts/extensions/hold-menu/init.js`).
   - **World-space canvas element:** attach an `Element` via `@app/nodes.attachElement(parentId, "renderExportName", props, { bounds: { x, y, width, height } })` and update it via `nodes.setElement` (see `scripts/proof/init.js`).
-- **String export names vs. JS callbacks:** all `@app/*` calls cross a JSON bridge (`__hc`). `@app/commands.register(id, handlerExportName, opts)`, `@app/tools.register(name, handlerExportName)`, `@app/input.onLeaderChange(handlerExportName)`, and `@app/signals.connect(...)` require a **string export name** that is exported on `module.exports`—passing a JS function reference drops the field during JSON serialization and fails registration. By contrast, `onPress` inside `@rune/ui` `ui.box(...)` *is* a JS function callback (the `@rune/ui` shim registers an action ID for it).
+- **String export names vs. JS callbacks:** all `@app/*` calls cross a JSON bridge (`__hc`). `@app/commands.register(id, handlerExportName, opts)`, `@app/tools.register(name, handlerExportName)`, `@app/input.onLeaderChange(handlerExportName)`, and `@app/signals.connect(...)` require a **string export name** that is exported on `module.exports`—passing a JS function reference drops the field during JSON serialization and fails registration. By contrast, `onPress` inside `@rune/ui` `ui.box(...)` and `onChange`/`onSubmit` inside `ui.input(...)` *are* JS function callbacks (the `@rune/ui` shim registers action IDs for them).
 - **`input.keymap` lives in `config.json`:** registering a command via `@app/commands.register` makes the command ID available, but triggers (`primary.drag`, `pointer.move`, key chords) only fire when bound in `config.json`'s `input.keymap` (with matching `when` context guards).
 - **`pointer.move` vs. `lane: "raw" | "managed"`:** `"pointer.move"` is an unpressed `Idle` hover stream that always fires immediately whenever it resolves in `input.keymap` + context (no slop). `lane: "raw"` vs. `"managed"` governs **button `.drag` triggers** (e.g. `primary.drag` coexisting with `primary.click`/`primary.hold`: `"raw"` enters `RawDragging` at 0 px slop with no hold timer; `"managed"` waits for `6.0` px `LONG_PRESS_CLICK_SLOP` and replays up to 32 buffered sub-slop samples).
 
@@ -35,7 +35,7 @@ Retired in microkernel Phase 4 (`src/input_hooks.blood` and `--hooks`/`HIPPOCOMP
 
 | Module | Content / Extension VM | Scripted-Element Node VM | Summary |
 | --- | :---: | :---: | --- |
-| `@rune/ui` | Yes | Yes | Retained UI primitives (`box`, `text`, `button`, `canvas` + `line`/`quad`/`cubic`/`arc`/`ring`/`tri`, capped at `512` canvas prims) |
+| `@rune/ui` | Yes | Yes | Retained UI primitives (`box`, `text`, `button`, `input`, `canvas` + `line`/`quad`/`cubic`/`arc`/`ring`/`tri`, capped at `512` canvas prims) |
 | `@app/camera` | Yes | Yes | `get()`, `panByScreenDelta`, `zoomAtScreen`, `fitBounds`, `focusPoint`, `reset` |
 | `@app/config` | Yes | Yes | `get()` (full raw valid `config.json`) and `changed` signal |
 | `@app/nodes` | Yes (owned + controllers) | Subtree only | Scene snapshots, `Background`/`Grid` controllers (content only), `Element` CRUD, pause/resume/wake, group queries, `node-event` |

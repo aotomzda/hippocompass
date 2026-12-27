@@ -1848,6 +1848,7 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
   const __uiMod = {
     box(props, children) { return { __kind: "box", props: props || {}, children: Array.isArray(children) ? children : [] }; },
     text(value, props) { return { __kind: "text", text: String(value), props: props || {} }; },
+    input(props) { return { __kind: "input", props: props || {} }; },
     canvas(props, prims) { return { __kind: "canvas", props: props || {}, prims: Array.isArray(prims) ? prims : [] }; },
     line(x1, y1, x2, y2, opts) { return Object.assign({ op: "line", x1, y1, x2, y2 }, opts || {}); },
     quad(x0, y0, cx, cy, x1, y1, opts) { return Object.assign({ op: "quad", x0, y0, cx, cy, x1, y1 }, opts || {}); },
@@ -1862,9 +1863,26 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
   function __serializeUi(node, bucket) {
     if (!node || typeof node !== "object") return null;
     const p = node.props || {};
-    const out = { kind: node.__kind === "text" ? "text" : (node.__kind === "canvas" ? "canvas" : "box") };
+    const out = { kind: node.__kind === "text" ? "text" : (node.__kind === "canvas" ? "canvas" : (node.__kind === "input" ? "input" : "box")) };
     if (node.__kind === "text") out.text = String(node.text === undefined ? "" : node.text);
     if (node.__kind === "canvas" && Array.isArray(node.prims)) out.prims = node.prims;
+    if (node.__kind === "input") {
+      if (p.value !== undefined && p.value !== null) out.value = String(p.value);
+      if (typeof p.placeholder === "string") out.placeholder = p.placeholder;
+      if (typeof p.multiline === "boolean") out.multiline = p.multiline;
+      if (typeof p.onChange === "function") {
+        const cid = __nextActionId;
+        __nextActionId += 1;
+        bucket[cid] = p.onChange;
+        out.changeActionId = cid;
+      }
+      if (typeof p.onSubmit === "function") {
+        const sid = __nextActionId;
+        __nextActionId += 1;
+        bucket[sid] = p.onSubmit;
+        out.submitActionId = sid;
+      }
+    }
     if (typeof p.key === "string") out.key = p.key;
     if (p.pin && typeof p.pin === "object") {
       if (typeof p.pin.left === "number" && isFinite(p.pin.left)) out.pinLeft = p.pin.left;
@@ -2013,15 +2031,16 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     if (typeof fn !== "function") return null;
     const bucket = {};
     __actionsByNode[nodeId] = bucket;
-    const tree = fn(viewInfo, props);
+    const vi = viewInfo && typeof viewInfo === "object" ? Object.assign({}, viewInfo, { nodeId }) : { nodeId };
+    const tree = fn(vi, props);
     return __serializeUi(tree, bucket);
   };
-  __exp.__hippo_invoke_action = function(nodeId, actionId) {
+  __exp.__hippo_invoke_action = function(nodeId, actionId, payload) {
     const bucket = __actionsByNode[nodeId];
     if (!bucket) return false;
     const fn = bucket[actionId];
     if (typeof fn !== "function") return false;
-    fn();
+    if (payload !== undefined) fn(payload); else fn();
     return true;
   };
   return __exp;

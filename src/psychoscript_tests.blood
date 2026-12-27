@@ -422,3 +422,97 @@ test "real scripts/proof init.js + card.js mounts isolated node VMs, timers, pau
         std.test.assert_msg(state.logs.contains("proof:exit"), "logs=${std.text.join(state.logs, " | ")}")
     }
 }
+
+test "composer extension opens floating overlay, submits multiline text into editable canvas note, and edits note title" {
+    let composer_src = provide { std.sys.Host } {
+        std.sys.Fs.read_text("scripts/extensions/composer/init.js")?
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("exts/composer")?
+        std.sys.write_text("exts/composer/init.js", composer_src)?
+
+        let paths = Paths.for_root(".")
+        paths.extensions = .Some("exts")
+        let state = HostState.load(move paths, Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+
+        assert state.extensions.units.len() == 1u64
+        assert state.extensions.units[0].id == "composer" && state.extensions.units[0].live
+        assert state.commands.contains("composer.open")
+        assert state.commands.contains("composer.newNote")
+
+        // Open floating composer overlay.
+        assert state.execute_command("composer.open", CommandCtx { x: 120.0, y: 120.0 })
+        assert state.overlays.entries.len() == 1u64
+        let ov_owner = state.overlays.entries[0].owner_content.raw
+        let .Some(ov_surf) = state.overlays.entries[0].surface else {
+            std.test.fail_msg("composer overlay missing surface")
+            return
+        }
+        // Find composer.input in the overlay surface.
+        let .Some((in_key, in_val)) = lookup_surface_input(state, ov_owner, true, .Some(1u64), .Some(2u64)) else {
+            std.test.fail_msg("composer overlay missing input surface node")
+            return
+        }
+        let _ = ov_surf
+        assert in_key == "composer.input" && in_val == ""
+
+        // Focus composer input, type "Hello\nWorld", and submit with Ctrl+Enter.
+        state.focus_text_input(FocusedTextInput {
+            owner_or_node_id: ov_owner
+            is_overlay: true
+            input_key: in_key
+            value: in_val
+            multiline: true
+            change_action_id: .Some(1u64)
+            submit_action_id: .Some(2u64)
+        })
+        assert state.input_state.context_value("text") == .Some("true")
+        let _ = state.handle_focused_text_key(.Char { ch: 72u32 }, false, 10u64) // H
+        let _ = state.handle_focused_text_key(.Char { ch: 105u32 }, false, 11u64) // i
+        let _ = state.handle_focused_text_key(.Enter, false, 12u64) // \n
+        let _ = state.handle_focused_text_key(.Char { ch: 87u32 }, false, 13u64) // W
+        let _ = state.handle_focused_text_key(.Enter, true, 14u64) // Ctrl+Enter submit
+
+        // Submitting spawned a world-space canvas note Element and cleared the composer draft.
+        assert state.focused_text_input is .Some(fi_after) && fi_after.value == ""
+        let note_id_opt: Option<NodeId> = .None
+        for rn in state.root_scene.render_nodes() {
+            if rn.key == "composer.note.1" {
+                note_id_opt = .Some(rn.id)
+                break
+            }
+        }
+        let .Some(note_id) = note_id_opt else {
+            std.test.fail_msg("composer did not spawn canvas note composer.note.1; logs=${std.text.join(state.logs, " | ")}")
+            return
+        }
+        let .Some(note_es) = state.root_scene.element_state_copy(note_id) else {
+            std.test.fail_msg("missing note element state")
+            return
+        }
+        assert note_es.props_json.contains("\"title\":\"Hi\"")
+        assert note_es.props_json.contains("\"body\":\"W\"")
+
+        // Focus the spawned note's title ui.input and type '!' -> updates Element props via nodes.setElement.
+        let .Some((t_key, t_val, t_cid, t_sid)) = lookup_surface_input_by_key(state, note_id.raw, false, "note.title") else {
+            std.test.fail_msg("spawned note missing title input surface")
+            return
+        }
+        assert t_key == "note.title" && t_val == "Hi"
+        state.focus_text_input(FocusedTextInput {
+            owner_or_node_id: note_id.raw
+            is_overlay: false
+            input_key: t_key
+            value: t_val
+            multiline: false
+            change_action_id: t_cid
+            submit_action_id: t_sid
+        })
+        let _ = state.handle_focused_text_key(.Char { ch: 33u32 }, false, 20u64) // !
+        let .Some(note_es2) = state.root_scene.element_state_copy(note_id) else {
+            std.test.fail_msg("missing note element state after edit")
+            return
+        }
+        assert note_es2.props_json.contains("\"title\":\"Hi!\"")
+    }
+}

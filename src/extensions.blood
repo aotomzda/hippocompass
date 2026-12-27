@@ -17,6 +17,9 @@ pub struct ExtensionUnit {
     pub runtime: Option<ps.Runtime> = .None
     pub live: bool = false
     pub error: Option<str> = .None
+    pub surfaces: Map<u64, UiSurfaceNode> = Map.new()
+    pub surface_versions: Map<u64, u64> = Map.new()
+    pub surfaces_revision: u64 = 0u64
 }
 
 /// Collection of opt-in mounted extensions (`root_dir == .None` by default -> zero VMs/scans).
@@ -337,19 +340,19 @@ pub fn extensions_load_or_reload(mut state: HostState, _now_ms: u64) -> bool nee
     true
 }
 
-/// Invoke a script-registered command export on its owning `Content` or `ExtensionUnit` VM.
-pub fn dispatch_script_command(
+/// Invoke a script-registered command export with a pre-formatted JSON argument array `call_args`.
+priv fn dispatch_script_raw_args(
     mut state: HostState,
     owner: NodeId,
     handler_export: str,
-    args_json: str,
+    call_args: str,
     depth: u64,
 ) -> bool {
     if depth >= MAX_COMMAND_RUN_DEPTH {
         state.logs.push("hippocompass: command re-entrancy depth limit ($MAX_COMMAND_RUN_DEPTH) exceeded")
         return false
     }
-    let call_args = if args_json.is_empty() { "[{}]" } else { "[$args_json]" }
+    let rev_before = state.root_scene.revision
 
     // Check primary mounted ContentUnit first.
     if state.content is .Some(c) && c.content_id == owner && c.live {
@@ -374,6 +377,13 @@ pub fn dispatch_script_command(
             }
             for pair in pending {
                 let _ = state.execute_command_at_depth(pair.0, CommandCtx { id: pair.0.clone(), args: pair.1.clone() }, depth + 1u64)
+            }
+            if state.root_scene.revision != rev_before {
+                provide { std.sys.Clock.Fixed } {
+                    let _ = resolve_element_runtimes(mut state, 0u64)
+                    refresh_element_surfaces(mut state, 0u64)
+                }
+                state.sync_caches()
             }
             return ok
         }
@@ -418,13 +428,123 @@ pub fn dispatch_script_command(
     for pair in pending {
         let _ = state.execute_command_at_depth(pair.0, CommandCtx { id: pair.0.clone(), args: pair.1.clone() }, depth + 1u64)
     }
+    if state.root_scene.revision != rev_before {
+        provide { std.sys.Clock.Fixed } {
+            let _ = resolve_element_runtimes(mut state, 0u64)
+            refresh_element_surfaces(mut state, 0u64)
+        }
+        state.sync_caches()
+    }
     ok
+}
+
+/// Invoke a script-registered command export on its owning `Content` or `ExtensionUnit` VM.
+pub fn dispatch_script_command(
+    mut state: HostState,
+    owner: NodeId,
+    handler_export: str,
+    args_json: str,
+    depth: u64,
+) -> bool {
+    let call_args = if args_json.is_empty() { "[{}]" } else { "[$args_json]" }
+    dispatch_script_raw_args(mut state, owner, handler_export, call_args, depth)
 }
 
 /// Invoke an interactive `onPress` action inside a screen-space overlay owned by `owner`.
 pub fn invoke_overlay_action(mut state: HostState, owner: NodeId, action_id: u64) -> bool {
-    let args = "[0,$action_id]"
-    dispatch_script_command(mut state, owner, "__hippo_invoke_action", args, 0u64)
+    dispatch_script_raw_args(mut state, owner, "__hippo_invoke_action", "[0,$action_id]", 0u64)
+}
+
+/// Invoke an interactive `onChange` / `onSubmit` action inside a screen-space overlay owned by `owner`.
+pub fn invoke_overlay_action_with_str(mut state: HostState, owner: NodeId, action_id: u64, value: str) -> bool {
+    let args = "[0,$action_id,${json_escape_str(value)}]"
+    dispatch_script_raw_args(mut state, owner, "__hippo_invoke_action", args, 0u64)
+}
+
+/// Invoke an interactive action on an extension-owned world-space `Element`.
+pub fn invoke_extension_element_action(
+    mut state: HostState,
+    owner: NodeId,
+    node_id: NodeId,
+    action_id: u64,
+    payload_str: Option<str>,
+) -> bool {
+    let args = match payload_str {
+        .Some(v) => "[${node_id.raw},$action_id,${json_escape_str(v)}]"
+        .None => "[${node_id.raw},$action_id]"
+    }
+    dispatch_script_raw_args(mut state, owner, "__hippo_invoke_action", args, 0u64)
+}
+
+/// Refresh cached `@rune/ui` surfaces for world-space `Element`s owned by mounted extensions.
+pub fn refresh_extension_element_surfaces(mut state: HostState) needs { std.sys.Clock } {
+    if state.extensions.units.is_empty() { return }
+    let cur_rev = state.root_scene.revision
+    let vt = state.view_transform()
+    let view_info = "{\"width\":${vt.viewport_width},\"height\":${vt.viewport_height},\"zoom\":${vt.zoom}}"
+    let units = std.mem.take(mut state.extensions.units)
+    let out_units: Vec<ExtensionUnit> = []
+    for u in move units {
+        if u.live && u.surfaces_revision != cur_rev {
+            let owner = u.content_id
+            let gen = u.generation
+            let metas = state.root_scene.collect_element_metas(owner)
+            let live_ids: Set<u64> = Set.new()
+            for meta in metas {
+                let id = meta.id
+                if meta.runtime.render_culled {
+                    let _ = u.surfaces.remove(id.raw)
+                    let _ = u.surface_versions.remove(id.raw)
+                    continue
+                }
+                live_ids.insert(id.raw)
+                let up_to_date = u.surfaces.contains(id.raw)
+                    && match u.surface_versions.get_view(id.raw) {
+                        .Some(ver) => ver.to_owned() == meta.render_version
+                        .None => false
+                    }
+                if up_to_date { continue }
+                let .Some(es) = state.root_scene.element_state_copy(id) else { continue }
+                let call_args = "[${json_escape_str(es.export_name)},$view_info,${es.props_json},${id.raw}]"
+                let srcs = std.mem.replace(mut u.sources, Map.new())
+                if std.mem.replace(mut u.runtime, .None) is .Some(rt) {
+                    let b_init = bridge_take_from_state(
+                        mut state,
+                        .Content { content_id: owner, generation: gen, is_candidate: false },
+                    )
+                    b_init.sources = move srcs
+                    let bridge = Shared.new_mutex(move b_init)
+                    let out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
+                        ps.rt_session_call(mut rt, "__hippo_render_export", call_args)
+                    }
+                    if unwrap_bridge(move bridge) is .Some(b) {
+                        u.sources = std.mem.replace(mut b.sources, Map.new())
+                        bridge_return_to_state(mut state, move b)
+                    }
+                    u.runtime = .Some(move rt)
+                    if out.ok {
+                        if parse_ui_surface_json(out.value_json) is .Some(surf) {
+                            let _ = u.surfaces.insert(id.raw, move surf)
+                            let _ = u.surface_versions.insert(id.raw, meta.render_version)
+                        }
+                    } else {
+                        state.logs.push("hippocompass: extension '${u.id}' element render error (${es.export_name}): ${bound_diag(out.error.message)}")
+                    }
+                }
+            }
+            let stale: Vec<u64> = []
+            for k in u.surfaces.keys() {
+                if !live_ids.contains(k) { stale.push(k) }
+            }
+            for sk in stale {
+                let _ = u.surfaces.remove(sk)
+                let _ = u.surface_versions.remove(sk)
+            }
+            u.surfaces_revision = cur_rev
+        }
+        out_units.push(move u)
+    }
+    state.extensions.units = move out_units
 }
 
 /// Deliver `input.leader` change snapshots to registered generation-tagged listeners at host boundaries.

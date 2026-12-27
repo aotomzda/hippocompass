@@ -14,6 +14,7 @@ pub enum UiSurfaceKind {
     Box
     Text
     Canvas
+    Input
 }
 
 /// One finite-sanitized 2D canvas primitive produced by `@rune/ui` `ui.canvas(props, prims)`.
@@ -45,6 +46,11 @@ pub struct UiSurfaceNode {
     pub role_button: bool = false
     pub label: str = ""
     pub action_id: Option<u64> = .None
+    pub value: str = ""
+    pub placeholder: str = ""
+    pub multiline: bool = false
+    pub change_action_id: Option<u64> = .None
+    pub submit_action_id: Option<u64> = .None
     pub text_size: f32 = 14.0
     pub text_color: Option<ui.Color> = .None
     pub prims: Vec<UiCanvasPrim> = []
@@ -128,6 +134,8 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceN
         .Text
     } else if kind_s == "canvas" {
         .Canvas
+    } else if kind_s == "input" {
+        .Input
     } else {
         .Box
     }
@@ -181,6 +189,11 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceN
         role_button
         label: json_str(v, "label") ?? ""
         action_id: json_u64(v, "actionId")
+        value: json_str(v, "value") ?? ""
+        placeholder: json_str(v, "placeholder") ?? ""
+        multiline: json_bool(v, "multiline") ?? false
+        change_action_id: json_u64(v, "changeActionId")
+        submit_action_id: json_u64(v, "submitActionId")
         text_size: json_num(v, "size") ?? 14.0
         text_color: parse_surface_color(v, "color")
         prims: move prims
@@ -877,6 +890,7 @@ pub fn poll_node_vms(mut state: HostState, now_ms: u64) -> bool needs { std.sys.
 /// skips culled Elements (removing stale cache), and skips unchanged Elements whose
 /// `render_version` matches `surface_versions[id]` (zero VM calls, zero cloning).
 pub fn refresh_element_surfaces(mut state: HostState, now_ms: u64) needs { std.sys.Clock } {
+    refresh_extension_element_surfaces(mut state)
     let cur_rev = state.root_scene.revision
     let .Some((content_id, gen)) = (match state.content {
         .Some(c) => {
@@ -1003,22 +1017,39 @@ pub fn refresh_element_surfaces(mut state: HostState, now_ms: u64) needs { std.s
     }
 }
 
-/// Dispatch an interactive `@rune/ui` button `onPress` callback registered during render.
-pub fn invoke_element_action(
+/// Dispatch an interactive `@rune/ui` callback (`onPress`, `onChange`, `onSubmit`) registered during render.
+pub fn invoke_element_action_with_str(
     mut state: HostState,
     node_id: NodeId,
     action_id: u64,
+    payload_str: Option<str>,
     now_ms: u64,
 ) -> bool needs { std.sys.Clock } {
+    let .Some(es) = state.root_scene.element_state_copy(node_id) else { return false }
+    if es.runtime.render_culled { return false }
+
+    // Extension-owned Elements route to their owning ExtensionUnit.
+    let is_primary_content = match state.content {
+        .Some(c) => c.live && es.owner_content == .Some(c.content_id)
+        .None => false
+    }
+    if !is_primary_content {
+        if es.owner_content is .Some(owner) {
+            return invoke_extension_element_action(mut state, owner, node_id, action_id, payload_str)
+        }
+        return false
+    }
+
     let .Some((content_id, gen)) = (match state.content {
         .Some(c) => if c.live { .Some((c.content_id, c.generation)) } else { .None }
         .None => .None
     }) else { return false }
-    let .Some(es) = state.root_scene.element_state_copy(node_id) else { return false }
-    if es.runtime.render_culled { return false }
 
     let host_vm_root = state.root_scene.nearest_scripted_ancestor(node_id)
-    let args = "[${node_id.raw},$action_id]"
+    let args = match payload_str {
+        .Some(v) => "[${node_id.raw},$action_id,${json_escape_str(v)}]"
+        .None => "[${node_id.raw},$action_id]"
+    }
     let ok = false
     let err_opt: Option<str> = .None
     let bridge = Shared.new_mutex(bridge_take_from_state(
@@ -1076,4 +1107,14 @@ pub fn invoke_element_action(
     refresh_element_surfaces(mut state, now_ms)
     state.sync_caches()
     ok
+}
+
+/// Dispatch an interactive `@rune/ui` button `onPress` callback registered during render.
+pub fn invoke_element_action(
+    mut state: HostState,
+    node_id: NodeId,
+    action_id: u64,
+    now_ms: u64,
+) -> bool needs { std.sys.Clock } {
+    invoke_element_action_with_str(mut state, node_id, action_id, .None, now_ms)
 }

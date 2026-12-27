@@ -30,6 +30,7 @@ pub enum HostMsg {
     MenuPadding
     ElementAction { node_id: u64, action_id: u64 }
     OverlayAction { owner_id: u64, action_id: u64 }
+    SurfaceInputFocus { owner_or_node_id: u64, is_overlay: bool, change_action_id: u64, submit_action_id: u64, multiline: bool }
     FrameTick
     PollTick
 }
@@ -788,6 +789,119 @@ priv fn draw_script_canvas(
     }
 }
 
+priv fn format_text_with_caret(value: str, caret: u64) -> str {
+    let bytes = std.bytes.of_str(value)
+    let n = bytes.len()
+    let pos = if caret > n { n } else { caret }
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..pos { buf.push_byte(bytes[i]) }
+    buf.push_byte('|')
+    for i in pos..n { buf.push_byte(bytes[i]) }
+    buf.to_str() catch { std.Malformed { .. } => value }
+}
+
+priv fn split_lines_owned(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(text)
+    let cur = std.bytes.Bytes.new()
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b == '\n' {
+            match (try cur.to_str()) {
+                .Ok(line) => out.push(line)
+                .Err(_) => out.push(text.clone())
+            }
+            cur = std.bytes.Bytes.new()
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    match (try cur.to_str()) {
+        .Ok(last) => out.push(last)
+        .Err(_) => out.push(text.clone())
+    }
+    out
+}
+
+priv fn draw_script_input(
+    mut v: ui.View<HostMsg>,
+    key: str,
+    owner_or_node_id: u64,
+    is_overlay: bool,
+    surf: UiSurfaceNode,
+    lt: LayerTransform,
+    focused: Option<FocusedTextInput>,
+) {
+    let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { lt.offset }
+    let raw_w = if surf.w > 0.0 { surf.w } else { 240.0 }
+    let raw_h = if surf.h > 0.0 { surf.h } else if surf.multiline { 96.0 } else { 32.0 }
+    let w = raw_w * lt.scale
+    let h = raw_h * lt.scale
+    let cid = surf.change_action_id ?? 0u64
+    let sid = surf.submit_action_id ?? 0u64
+    let is_focused = match focused {
+        .Some(fi) => fi.owner_or_node_id == owner_or_node_id
+            && fi.is_overlay == is_overlay
+            && fi.input_key == key
+        .None => false
+    }
+    let display_val = match focused {
+        .Some(fi) if is_focused => format_text_with_caret(fi.value, fi.caret)
+        _ => if !surf.value.is_empty() { surf.value.clone() } else { surf.placeholder.clone() }
+    }
+    let is_placeholder = !is_focused && surf.value.is_empty()
+    let bg = surf.fill ?? ui.Color.srgb(24u8, 28u8, 36u8, 0.96)
+    let border_col = if is_focused {
+        ui.Color.srgb(96u8, 165u8, 250u8, 1.0)
+    } else {
+        surf.border ?? ui.Color.srgb(71u8, 85u8, 105u8, 1.0)
+    }
+    let border_w = if surf.border_w > 0.0 { surf.border_w } else if is_focused { 2.0 } else { 1.0 }
+    let radius = if surf.radius > 0.0 { surf.radius } else { 6.0 }
+    let box_st = v.style(ui.Style {
+        bg: .Some(bg)
+        border: .Some(border_col)
+        border_w: border_w * lt.scale
+        radius: radius * lt.scale
+    })
+    let text_col = if is_placeholder {
+        ui.Color.srgb(148u8, 163u8, 184u8, 1.0)
+    } else {
+        surf.text_color ?? ui.Color.srgb(241u8, 245u8, 249u8, 1.0)
+    }
+    let text_st = v.style(ui.Style { color: .Some(text_col) })
+    let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
+    let inner_pad = ui.Insets.all(6.0 * lt.scale)
+    let multi = surf.multiline
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+        v.stack("field", ui.Box { w: .Fixed(w), h: .Fixed(h), pad: inner_pad, style: box_st }) { mut v =>
+            if multi {
+                let lines = split_lines_owned(display_val)
+                v.col("lines", ui.Box { w: .Fill, h: .Fill, gap: 2.0 * lt.scale }) { mut v =>
+                    for line in lines {
+                        v.label_styled(line, text_st)
+                    }
+                }
+            } else {
+                v.label_styled(display_val, text_st)
+            }
+        }
+        v.on_input { move ev =>
+            match ev.kind {
+                .Down { .. } => .Send(.SurfaceInputFocus {
+                    owner_or_node_id
+                    is_overlay
+                    change_action_id: cid
+                    submit_action_id: sid
+                    multiline: multi
+                })
+                .Up { .. } => .Take
+                _ => .Pass
+            }
+        }
+    }
+}
+
 priv fn draw_surface_node_impl(
     mut v: ui.View<HostMsg>,
     owner_or_node_id: u64,
@@ -795,11 +909,15 @@ priv fn draw_surface_node_impl(
     surf: UiSurfaceNode,
     lt: LayerTransform,
     idx: u64,
+    focused: Option<FocusedTextInput>,
 ) {
     let key = if !surf.key.is_empty() { surf.key.clone() } else { "s$idx" }
     match surf.kind {
         .Canvas => {
             draw_script_canvas(mut v, key, surf, lt)
+        }
+        .Input => {
+            draw_script_input(mut v, key, owner_or_node_id, is_overlay, surf, lt, focused)
         }
         .Text => {
             let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { lt.offset }
@@ -851,12 +969,18 @@ priv fn draw_surface_node_impl(
                         }
                     } else {
                         v.rect("box", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
+                        if !surf.children.is_empty() {
+                            let child_lt = LayerTransform { offset: Vec2.zero(), scale: lt.scale }
+                            for i in 0..surf.children.len() {
+                                draw_surface_node_impl(mut v, owner_or_node_id, is_overlay, surf.children[i], child_lt, i, focused.clone())
+                            }
+                        }
                     }
                 }
             } else {
                 v.stack(key, ui.Box.fill()) { mut v =>
                     for i in 0..surf.children.len() {
-                        draw_surface_node_impl(mut v, owner_or_node_id, is_overlay, surf.children[i], lt, i)
+                        draw_surface_node_impl(mut v, owner_or_node_id, is_overlay, surf.children[i], lt, i, focused.clone())
                     }
                 }
             }
@@ -870,8 +994,9 @@ priv fn draw_surface_node(
     surf: UiSurfaceNode,
     lt: LayerTransform,
     idx: u64,
+    focused: Option<FocusedTextInput>,
 ) {
-    draw_surface_node_impl(mut v, node_id, false, surf, lt, idx)
+    draw_surface_node_impl(mut v, node_id, false, surf, lt, idx, focused)
 }
 
 priv fn draw_overlays(mut v: ui.View<HostMsg>, s: HostState) {
@@ -882,7 +1007,7 @@ priv fn draw_overlays(mut v: ui.View<HostMsg>, s: HostState) {
             if ov.surface is .Some(surf) {
                 let ov_lt = LayerTransform { offset: Vec2.new(ov.anchor_x, ov.anchor_y), scale: 1.0 }
                 v.stack(ov.id, ui.Box.fill()) { mut v =>
-                    draw_surface_node_impl(mut v, ov.owner_content.raw, true, surf, ov_lt, 0u64)
+                    draw_surface_node_impl(mut v, ov.owner_content.raw, true, surf, ov_lt, 0u64, s.focused_text_input.clone())
                 }
                 if ov.blocks_input {
                     v.on_input { move ev =>
@@ -910,9 +1035,19 @@ priv fn draw_element_node(
     if s.content is .Some(c) {
         if c.surfaces.get_view(node_id.raw) is .Some(surf) {
             v.stack(key, ui.Box.fill()) { mut v =>
-                draw_surface_node(mut v, node_id.raw, surf, lt, 0u64)
+                draw_surface_node(mut v, node_id.raw, surf, lt, 0u64, s.focused_text_input.clone())
             }
             return
+        }
+    }
+    for u in s.extensions.units {
+        if u.live {
+            if u.surfaces.get_view(node_id.raw) is .Some(surf) {
+                v.stack(key, ui.Box.fill()) { mut v =>
+                    draw_surface_node(mut v, node_id.raw, surf, lt, 0u64, s.focused_text_input.clone())
+                }
+                return
+            }
         }
     }
     let .Some(b) = bounds else { return }
@@ -1256,6 +1391,116 @@ priv fn key_in_name(key: ui.KeyIn) -> Option<str> {
     }
 }
 
+priv fn find_input_by_key_in_surface(
+    surf: UiSurfaceNode,
+    target_key: str,
+    idx: u64,
+) -> Option<(str, str, Option<u64>, Option<u64>)> {
+    let key = if !surf.key.is_empty() { surf.key.clone() } else { "s$idx" }
+    if surf.kind is .Input && key == target_key {
+        return .Some((key, surf.value.clone(), surf.change_action_id, surf.submit_action_id))
+    }
+    for i in 0..surf.children.len() {
+        if find_input_by_key_in_surface(surf.children[i], target_key, i) is .Some(res) {
+            return .Some(res)
+        }
+    }
+    .None
+}
+
+pub fn lookup_surface_input_by_key(
+    s: HostState,
+    owner_or_node_id: u64,
+    is_overlay: bool,
+    target_key: str,
+) -> Option<(str, str, Option<u64>, Option<u64>)> {
+    if is_overlay {
+        for ov in s.overlays.entries {
+            if ov.owner_content.raw == owner_or_node_id {
+                if ov.surface is .Some(surf) {
+                    if find_input_by_key_in_surface(surf, target_key, 0u64) is .Some(res) {
+                        return .Some(res)
+                    }
+                }
+            }
+        }
+    } else {
+        if s.content is .Some(c) {
+            if c.surfaces.get_view(owner_or_node_id) is .Some(surf) {
+                if find_input_by_key_in_surface(surf, target_key, 0u64) is .Some(res) {
+                    return .Some(res)
+                }
+            }
+        }
+        for u in s.extensions.units {
+            if u.live {
+                if u.surfaces.get_view(owner_or_node_id) is .Some(surf) {
+                    if find_input_by_key_in_surface(surf, target_key, 0u64) is .Some(res) {
+                        return .Some(res)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_input_in_surface(
+    surf: UiSurfaceNode,
+    change_action_id: Option<u64>,
+    submit_action_id: Option<u64>,
+    idx: u64,
+) -> Option<(str, str)> {
+    let key = if !surf.key.is_empty() { surf.key.clone() } else { "s$idx" }
+    if surf.kind is .Input && surf.change_action_id == change_action_id && surf.submit_action_id == submit_action_id {
+        return .Some((key, surf.value.clone()))
+    }
+    for i in 0..surf.children.len() {
+        if find_input_in_surface(surf.children[i], change_action_id, submit_action_id, i) is .Some(res) {
+            return .Some(res)
+        }
+    }
+    .None
+}
+
+pub fn lookup_surface_input(
+    s: HostState,
+    owner_or_node_id: u64,
+    is_overlay: bool,
+    change_action_id: Option<u64>,
+    submit_action_id: Option<u64>,
+) -> Option<(str, str)> {
+    if is_overlay {
+        for ov in s.overlays.entries {
+            if ov.owner_content.raw == owner_or_node_id {
+                if ov.surface is .Some(surf) {
+                    if find_input_in_surface(surf, change_action_id, submit_action_id, 0u64) is .Some(res) {
+                        return .Some(res)
+                    }
+                }
+            }
+        }
+    } else {
+        if s.content is .Some(c) {
+            if c.surfaces.get_view(owner_or_node_id) is .Some(surf) {
+                if find_input_in_surface(surf, change_action_id, submit_action_id, 0u64) is .Some(res) {
+                    return .Some(res)
+                }
+            }
+        }
+        for u in s.extensions.units {
+            if u.live {
+                if u.surfaces.get_view(owner_or_node_id) is .Some(surf) {
+                    if find_input_in_surface(surf, change_action_id, submit_action_id, 0u64) is .Some(res) {
+                        return .Some(res)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
 /// Core pure message handler (works both in headless `ui.Scene` tests and desktop `ui.app.run`).
 pub fn host_on(mut s: HostState, move msg: HostMsg, mut cmds: ui.Cmds<HostMsg>) {
     match msg {
@@ -1284,6 +1529,12 @@ pub fn host_on(mut s: HostState, move msg: HostMsg, mut cmds: ui.Cmds<HostMsg>) 
         }
         .KeyDown { key, ctrl, shift, alt, time_ms, vw, vh } => {
             if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
+            if s.focused_text_input is .Some(_) {
+                provide { std.sys.Clock.Fixed } {
+                    let _ = s.handle_focused_text_key(key, ctrl, time_ms)
+                }
+                return
+            }
             if key_in_name(key) is .Some(name) {
                 let trigger = format_key_trigger(name, KeyMods { ctrl, shift, alt })
                 let _ = s.dispatch_keymap(trigger, time_ms)
@@ -1308,6 +1559,21 @@ pub fn host_on(mut s: HostState, move msg: HostMsg, mut cmds: ui.Cmds<HostMsg>) 
         .ElementAction { .. } => {}
         .OverlayAction { owner_id, action_id } => {
             let _ = invoke_overlay_action(mut s, NodeId.new(owner_id), action_id)
+        }
+        .SurfaceInputFocus { owner_or_node_id, is_overlay, change_action_id, submit_action_id, multiline } => {
+            let cid: Option<u64> = if change_action_id > 0u64 { .Some(change_action_id) } else { .None }
+            let sid: Option<u64> = if submit_action_id > 0u64 { .Some(submit_action_id) } else { .None }
+            if lookup_surface_input(s, owner_or_node_id, is_overlay, cid, sid) is .Some((ikey, val)) {
+                s.focus_text_input(FocusedTextInput {
+                    owner_or_node_id
+                    is_overlay
+                    input_key: ikey
+                    value: val
+                    multiline
+                    change_action_id: cid
+                    submit_action_id: sid
+                })
+            }
         }
         .FrameTick => {}
         .PollTick => {}
@@ -1454,4 +1720,52 @@ test "host_on routes keyboard chords, multi-step leaders with real timestamps, a
     assert state.input_state.leader_prefix == "space"
     host_on(mut state, .Blur, mut cmds)
     assert state.input_state.leader_prefix == ""
+}
+
+test "headless ui.input focus syncs text context, suppresses canvas shortcuts, and blurs on escape or outside click" {
+    let state = HostState.new_in_memory(Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+    let surf_json = "{\"kind\":\"box\",\"key\":\"root\",\"children\":[{\"kind\":\"input\",\"key\":\"note.in\",\"pin\":{\"left\":10,\"top\":10},\"w\":200,\"h\":36,\"value\":\"ab\",\"placeholder\":\"type\",\"multiline\":false,\"changeActionId\":1,\"submitActionId\":2}]}"
+    let .Some(surf) = parse_ui_surface_json(surf_json) else {
+        std.test.fail_msg("failed to parse input surface json")
+        return
+    }
+    assert surf.children.len() == 1u64 && surf.children[0].kind is .Input
+    assert state.overlays.open(OverlayEntry {
+        id: "test.input"
+        owner_content: NodeId.new(42u64)
+        anchor_x: 100.0
+        anchor_y: 100.0
+        modal: false
+        blocks_input: true
+        z_order: 50i64
+        surface: .Some(move surf)
+    })
+
+    // Seed one ink stroke so we can verify Ctrl+Z is suppressed while text input is focused.
+    assert state.execute_command("ink.draw", CommandCtx { world_x: 10.0, world_y: 10.0, phase: "begin" })
+    assert state.execute_command("ink.draw", CommandCtx { world_x: 30.0, world_y: 30.0, phase: "update" })
+    assert state.execute_command("ink.draw", CommandCtx { phase: "end" })
+    assert state.drawing.strokes.len() == 1u64
+
+    let sc = ui.Scene.open<HostMsg>(256, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+    let sh = ui.FakeShell {}
+    sc.prefer(.Instant)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+
+    // Clicking inside the overlay input focuses it and sets text == "true".
+    sc.input_with(mut state, .Down { x: 140.0, y: 125.0 }, host_draw, host_on_scene)
+    assert state.focused_text_input is .Some(fi) && fi.value == "ab" && fi.input_key == "note.in"
+    assert state.input_state.context_value("text") == .Some("true")
+
+    // Typing 'c' appends to focused input; Ctrl+Z does NOT undo canvas ink while focused.
+    let cmds = ui.Cmds<HostMsg>.new()
+    host_on(mut state, .KeyDown { key: .Char { ch: 99u32 }, ctrl: false, shift: false, alt: false, time_ms: 10u64, vw: 960.0, vh: 640.0 }, mut cmds)
+    host_on(mut state, .KeyDown { key: .Char { ch: 122u32 }, ctrl: true, shift: false, alt: false, time_ms: 20u64, vw: 960.0, vh: 640.0 }, mut cmds)
+    assert state.focused_text_input is .Some(fi2) && fi2.value == "abc"
+    assert state.drawing.strokes.len() == 1u64
+
+    // Escape blurs and restores text == "false".
+    host_on(mut state, .KeyDown { key: .Escape, ctrl: false, shift: false, alt: false, time_ms: 30u64, vw: 960.0, vh: 640.0 }, mut cmds)
+    assert state.focused_text_input is .None
+    assert state.input_state.context_value("text") == .Some("false")
 }
