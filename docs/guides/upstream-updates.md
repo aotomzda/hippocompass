@@ -4,7 +4,7 @@ Guide for checking, upgrading, and verifying the two fast-moving upstream depend
 
 ## Current upstream pins
 
-- **Blood (`anomalyco/blood`):** compiler `v0.0.24` (`blood 0.0.24`, store vintage `#e480e909`, tag commit `41b020de0f8213cccfbd1d538d937ca0eb4b9c1a`). All Blood packages (`ui`, `ui.app`, and `ui.tokens` in [`package.blood`](../../package.blood), `regex` in [`vendor/psychoscript/package.blood`](../../vendor/psychoscript/package.blood), and their transitive `ui.*`/`abi`/`color`/`gpu`/`motion` siblings in [`package.lock`](../../package.lock)) resolve cleanly via `source: .Blood` (`refs/tags/v0.0.24`).
+- **Blood (`anomalyco/blood`):** compiler `v0.0.25` (`blood 0.0.25`, store vintage `#e480e909`, tag commit `427981f4d5a53da52eaa1f70b75170bd23c2de46`). All Blood packages (`ui`, `ui.app`, and `ui.tokens` in [`package.blood`](../../package.blood), `regex` in [`vendor/psychoscript/package.blood`](../../vendor/psychoscript/package.blood), and their transitive `ui.*`/`abi`/`color`/`gpu`/`motion` siblings in [`package.lock`](../../package.lock)) resolve cleanly via `source: .Blood` (`refs/tags/v0.0.25`).
 - **PsychoScript (`anomalyco/psychoscript`):** `vendor/psychoscript/` is vendored from `blood/psychoscript` plus `LICENSE` at commit `0b43902dda87c2b30e4f56b0902af842dc6421d5` (MIT, `caps: []`, zero FFI) and wired into the root [`workspace.blood`](../../workspace.blood) (`members: [".", "vendor/psychoscript"]`).
 
 ## Checking for updates
@@ -12,12 +12,20 @@ Guide for checking, upgrading, and verifying the two fast-moving upstream depend
 These read-only commands work without `gh` authentication:
 
 ```bash
+# Built-in Blood release check (exits 0=current, 1=update available, 2=error)
+blood update --check
+
 # Blood tagged releases and recent main commits
 git ls-remote --tags --refs https://github.com/anomalyco/blood.git | awk '{print $2 "\t" $1}' | sort -V | tail -n 10
 curl -s https://api.github.com/repos/anomalyco/blood/releases/latest \
   | python3 -c "import sys,json; r=json.load(sys.stdin); print(r.get('tag_name'), r.get('published_at'), r.get('html_url'))"
 curl -s 'https://api.github.com/repos/anomalyco/blood/commits?per_page=5' \
   | python3 -c "import sys,json; d=json.load(sys.stdin); print('\n'.join(f\"{c['sha'][:8]} {c['commit']['committer']['date']} {c['commit']['message'].splitlines()[0]}\" for c in d))"
+
+# Inspect release notes and API diff before upgrading (distinguishes 0-diff patches from breaking releases)
+TAG=v0.0.25
+curl -sL "https://github.com/anomalyco/blood/releases/download/$TAG/api-diff.txt" | head -n 60
+curl -sL "https://github.com/anomalyco/blood/releases/download/$TAG/UPGRADE.md"
 
 # PsychoScript HEAD and recent blood/psychoscript commits
 git ls-remote https://github.com/anomalyco/psychoscript.git HEAD
@@ -29,11 +37,23 @@ curl -s 'https://api.github.com/repos/anomalyco/psychoscript/commits?path=blood/
 
 All `.Blood` dependencies (`ui`, `ui.app`, `ui.tokens`, and `regex`) resolve together in [`package.lock`](../../package.lock) against the installed Blood release tag.
 
-1. Upgrade the `blood` toolchain to the target release tag.
-2. Refresh the lockfile and verify from the repo root:
+1. Upgrade the `blood` toolchain and verify the active version, default toolchain, and `store vintage` hash (needed for the pin line above):
 
    ```bash
-   blood pkg lock
+   # Latest stable release (SHA-256 verified)
+   blood update
+   # Or pin to a specific release version:
+   # blood toolchain install <ver> && blood toolchain default <ver>
+
+   blood --version && blood toolchain list
+   ```
+
+2. Check the installed release artifacts under `~/.blood/toolchains/<tag>/share/migrations/` (`UPGRADE.md`, `api-diff.txt`). On releases with breaking changes or migration rules, preview and apply rewrites (`blood rewrite --to <ver> --from <prev>`, then add `--apply`); skip this step on 0-API-diff patch releases.
+3. Refresh the lockfile, inspect `package.lock`, and run the verification gate from the repo root:
+
+   ```bash
+   blood pkg lock            # or `blood pkg update` if `blood pkg lock` retains an older `refs/tags/<prev>`
+   git diff package.lock     # confirm every LockedDep points to the target commit SHA and `refs/tags/<tag>`
    blood check .
    blood lint .
    blood test 'hippocompass.' --engine native
@@ -41,8 +61,8 @@ All `.Blood` dependencies (`ui`, `ui.app`, `ui.tokens`, and `regex`) resolve tog
    blood build --release
    ```
 
-3. Keep the upgrade in its own commit (separate from feature work and, when possible, separate from PsychoScript bumps).
-4. Watch for version skew: upstream [`vendor/psychoscript/deps.sh`](../../vendor/psychoscript/deps.sh) can pin an older Blood release (for example `v0.0.19` while this repo locks `v0.0.23`). If a new Blood release breaks `vendor/psychoscript/`, either bump PsychoScript in tandem or stay on the previous Blood release until upstream catches up.
+4. Keep the upgrade in its own commit (separate from feature work and, when possible, separate from PsychoScript bumps).
+5. Watch for version skew: upstream [`vendor/psychoscript/deps.sh`](../../vendor/psychoscript/deps.sh) can pin an older Blood release (for example `v0.0.23` while this repo locks `v0.0.25`). If a new Blood release breaks `vendor/psychoscript/`, either bump PsychoScript in tandem or roll back quickly (`blood toolchain default <prev> && git checkout package.lock`) until upstream catches up.
 
 ## Upgrading vendored `vendor/psychoscript/`
 
@@ -55,7 +75,7 @@ Hippocompass vendors `blood/psychoscript` in-repo because upstream `blood/psycho
      - Add `priv use_blood_host: bool = false` to `pub struct Runtime`.
      - Add `pub fn rt_enable_blood_host(mut rt: Runtime)` and `pub fn rt_register_blood_fn(mut rt: Runtime, name: str)`.
      - Propagate `vm.use_blood_host = rt.use_blood_host` in `rt_boot_vm`.
-3. Keep all Hippocompass host and bridge logic outside `vendor/psychoscript/` (in `src/script_bridge.blood`, `src/content.blood`, `src/node_runtime.blood`, and `src/input_hooks.blood`).
+3. Keep all Hippocompass host and bridge logic outside `vendor/psychoscript/` (in `src/script_bridge.blood`, `src/content.blood`, `src/extensions.blood`, and `src/node_runtime.blood`).
 4. Run the verification gate below.
 
 ### Upstream lint baseline
@@ -79,6 +99,11 @@ Because [`workspace.blood`](../../workspace.blood) includes both `.` and `vendor
 - Require the full check, lint, native test suite, and both builds before landing a bump:
   - `blood check .`
   - `blood lint .` (`src/*.blood` stays at 0 warnings and 0 advice)
-  - `blood test 'hippocompass.' --engine native` (currently 58 tests, including [`src/psychoscript_tests.blood`](../../src/psychoscript_tests.blood) running unmodified `scripts/proof/init.js` + `card.js` and [`src/perf_tests.blood`](../../src/perf_tests.blood))
+  - `blood test 'hippocompass.' --engine native` (currently 67 tests, including [`src/psychoscript_tests.blood`](../../src/psychoscript_tests.blood) running unmodified `scripts/proof/init.js` + `card.js` and [`src/perf_tests.blood`](../../src/perf_tests.blood))
   - `blood build --dev` and `blood build --release`
-- After landing a bump, update the pinned refs in this document and add an entry to [Changelog](../history/changelog.md).
+  - `python3 .agents/skills/repo-checks/scripts/check_repo.py --root . --exclude '.agents/skills/docs-bootstrap/templates/**' --exclude 'scripts/archive/**' --notes --diff-check` (after updating docs)
+- **Post-bump doc sync** (current-fact files only; do not edit immutable `.agents/notes/implemented/**` entries or historical artifacts, and skip `.agents/notes/` decision notes for routine version bumps unless architectural or contract changes are needed):
+  - [`docs/guides/upstream-updates.md`](upstream-updates.md): pinned tag/commit, `blood <ver>`, `store vintage`, `refs/tags/<tag>`, and current native test count.
+  - [`README.md`](../../README.md): Requirements (`vX.Y.Z+`) and Credits dependency pins.
+  - [`docs/guides/development.md`](development.md): `pkg/ui` version note in Linux GUI setup (on Blood bumps).
+  - [`docs/history/changelog.md`](../history/changelog.md): factual entry with version/store vintage/commit, notable release changes, and verification results.
