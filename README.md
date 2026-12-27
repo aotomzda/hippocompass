@@ -18,7 +18,7 @@ Headless tests (`blood test 'hippocompass.' --engine native`) run without GUI li
 2. Install the Linux `-dev` headers probed by `pkg/ui`: `libwayland-dev`, `libxcb1-dev`, `libxcb-randr0-dev`, `libxkbcommon-dev`, `libfontconfig-dev`, `libfreetype-dev`, and `libharfbuzz-dev`.
 3. Rebuild without `BLOOD_CC` (clearing cached `ui` C objects if an earlier headerless build cached them): `blood run --release`.
 
-Note: on `pkg/ui` `v0.0.23`, the Linux X11/Wayland shells currently drop right/middle mouse buttons and horizontal scroll, so primary-drag ink, click selection, hold-menu, and vertical wheel zoom work while middle-drag pan is a `pkg/ui` Linux limitation.
+Note: on `pkg/ui` `v0.0.24`, the Linux X11/Wayland shells support primary, secondary, and middle mouse buttons (including middle-drag pan) and vertical wheel scroll, while horizontal scroll is still dropped by `pkg/ui`'s Linux shells.
 
 ## Quick start
 

@@ -52,7 +52,6 @@ pub struct HostState {
     pub system_dark: bool = true
     pub logs: Vec<str> = []
     pub gesture: Option<PointerGesture> = .None
-    pub poll_armed: bool = false
     pub frame_armed: bool = false
     priv next_hold_token: u64 = 1u64
 }

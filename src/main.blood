@@ -16,12 +16,23 @@ pub fn main() -> u8 {
             )
             state.sync_caches()
         }
-        ui.app.run(
-            "Hippocompass",
-            DEFAULT_WINDOW_WIDTH,
-            DEFAULT_WINDOW_HEIGHT,
-            move state,
-            host_draw,
+        let runner = ui.app.Runner.open<ui.app.Main, HostMsg>()
+        defer runner.close()
+        let opened = false
+        while runner.next(
+            mut state,
+            { s, mut sh =>
+                sh.window(ui.app.MAIN, "Hippocompass", DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+                sh.every("poll", std.time.millis(WATCH_INTERVAL_MS.to_i64()), .PollTick)
+                if !s.frame_armed {
+                    if next_timer_wake_ms(s, host_clock_ms()) is .Some(_) {
+                        sh.every("frame-kick", std.time.millis(16i64), .FrameTick)
+                    }
+                }
+            },
+            { _wid, s, mut v =>
+                host_draw(s, mut v)
+            },
             { mut s, move msg, mut cmds =>
                 let is_wheel = msg is .Wheel { .. }
                 let is_up = msg is .PointerUp { .. } || msg is .PointerCancel
@@ -31,11 +42,7 @@ pub fn main() -> u8 {
                 let is_ptr = msg is .PointerDown { .. } || msg is .PointerMove { .. } || msg is .PointerUp { .. } || msg is .PointerCancel || msg is .HoldTimer { .. }
                 let now_ns = if s.draw_diag.enabled { std.sys.Clock.now() } else { 0u64 }
                 let now_ms = if s.draw_diag.enabled { now_ns / 1_000_000u64 } else { host_clock_ms() }
-                if !s.poll_armed {
-                    s.poll_armed = true
-                    cmds.after(std.time.millis(WATCH_INTERVAL_MS.to_i64()), .PollTick)
-                }
-                if !s.frame_armed {
+                if !s.frame_armed && !is_frame {
                     if next_timer_wake_ms(s, now_ms) is .Some(wait_ms) {
                         let clamped = if wait_ms < 16u64 { 16u64 } else if wait_ms > 200u64 { 200u64 } else { wait_ms }
                         s.frame_armed = true
@@ -95,6 +102,7 @@ pub fn main() -> u8 {
                     match next_timer_wake_ms(s, now_ms) {
                         .Some(wait_ms) => {
                             let clamped = if wait_ms < 16u64 { 16u64 } else if wait_ms > 200u64 { 200u64 } else { wait_ms }
+                            s.frame_armed = true
                             cmds.after(std.time.millis(clamped.to_i64()), .FrameTick)
                         }
                         .None => {
@@ -104,7 +112,6 @@ pub fn main() -> u8 {
                 }
                 if is_tick {
                     let _ = s.poll_watch_at(now_ms)
-                    cmds.after(std.time.millis(WATCH_INTERVAL_MS.to_i64()), .PollTick)
                 }
                 if is_wheel || is_up {
                     s.flush_camera(false)
@@ -113,6 +120,13 @@ pub fn main() -> u8 {
                     s.draw_diag.flush()
                 }
             },
-        )
+        ) {
+            if !opened {
+                if !runner.is_open(ui.app.MAIN) { return 2u8 }
+                opened = true
+            }
+        }
+        if !opened && !runner.is_open(ui.app.MAIN) { return 2u8 }
+        0u8
     }
 }

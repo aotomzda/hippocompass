@@ -13,15 +13,6 @@ Each entry records fixed bullets: **Area**, **Impact**, **Symptoms and evidence*
 - **Open questions / next investigation:** run `HIPPOCOMPASS_DRAW_LOG=stderr blood run --release -- --tool scripts/proof` on a live desktop display to capture real-window draw timings and compare against perceived responsiveness.
 - **Links:** [Blood host performance](../.agents/notes/implemented/architecture/2026-12-25-blood-host-performance.md), [world-space ink and draw diagnostics](../.agents/notes/implemented/architecture/2026-12-25-blood-world-ink-and-draw-diag.md), [README diagnostics](../README.md#drawing-performance-diagnostics-opt-in).
 
-## Initial `PollTick`/`FrameTick` arming waits for the first UI message
-
-- **Area:** desktop entry loop (`src/main.blood`).
-- **Impact:** hot-reload/config scanning (`PollTick`) and node-VM timers/stopwatches (`FrameTick`) are armed inside the `ui.app.run` message handler rather than before the first event, so an idle window that has not received any initial pointer/window event will not tick until the first event arrives.
-- **Symptoms and evidence:** in `src/main.blood`, `if !s.poll_armed` and `if !s.frame_armed` run only inside the update closure passed to `ui.app.run`.
-- **Current mitigation:** any first window/input message arms both timers and keeps them rescheduled normally afterward.
-- **Open questions / next investigation:** verify whether `ui.app.run` emits a startup event on launch; if not, arm initial `PollTick`/`FrameTick` via `ui.app` startup hook or initial command support.
-- **Links:** [src/main.blood](../src/main.blood).
-
 ## Blood binary lacks headless `--tree`/`--snap`/`--script` CLI flags
 
 - **Area:** CLI headless inspection and compatibility with `scripts/dev/fast-content-check.py`.
