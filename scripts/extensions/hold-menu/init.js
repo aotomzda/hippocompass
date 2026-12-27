@@ -3,6 +3,7 @@
 const cmds = require("@app/commands");
 const slots = require("@app/slots");
 const overlays = require("@app/overlays");
+const input = require("@app/input");
 const ui = require("@rune/ui");
 
 const OVERLAY_ID = "ext.hold-menu";
@@ -55,6 +56,7 @@ function buildSurface(items) {
 }
 
 exports.enter = function() {
+  input.setContext("holdMenu.enabled", "true");
   slots.contribute({
     slot: "menu.hold",
     id: "camera.reset",

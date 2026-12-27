@@ -8,7 +8,8 @@
     "keymap": [
       { "trigger": "primary.click", "when": "canvas", "command": "selection.select" },
       { "trigger": "primary.drag", "when": "canvas", "command": "ink.draw" },
-      { "trigger": "primary.hold", "when": "canvas", "command": "holdMenu.open" },
+      { "trigger": "primary.hold", "when": "canvas && holdMenu.enabled == 'true'", "command": "holdMenu.open" },
+      { "trigger": "primary.hold", "when": "canvas", "command": "menu.open" },
       { "trigger": "middle.drag", "when": "canvas", "command": "camera.pan" },
       { "trigger": "wheel", "when": "canvas", "command": "camera.zoom" },
       { "trigger": "ctrl+k", "when": "canvas", "command": "composer.open" },

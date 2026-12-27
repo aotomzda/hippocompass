@@ -36,19 +36,23 @@ function spawnCanvasNote(title, body, worldX, worldY) {
   const baseY = cam && typeof cam.centerY === "number" ? cam.centerY : 0;
   const cx = typeof worldX === "number" ? worldX : baseX + (noteSeq - 1) * 28;
   const cy = typeof worldY === "number" ? worldY : baseY + (noteSeq - 1) * 28;
+  const noteX = cx - NOTE_W * 0.5;
+  const noteY = cy - NOTE_H * 0.5;
   return nodes.attachElement(
     parentId,
     "renderNote",
     {
       title: typeof title === "string" && title.length > 0 ? title : "Note " + noteSeq,
       body: typeof body === "string" ? body : "",
+      x: noteX,
+      y: noteY,
     },
     {
       key: "composer.note." + noteSeq,
       label: "Canvas Note",
       bounds: {
-        x: cx - NOTE_W * 0.5,
-        y: cy - NOTE_H * 0.5,
+        x: noteX,
+        y: noteY,
         width: NOTE_W,
         height: NOTE_H,
       },
@@ -198,16 +202,18 @@ exports.renderNote = function (view, props) {
   const nodeId = view && typeof view.nodeId === "number" ? view.nodeId : null;
   const title = props && typeof props.title === "string" ? props.title : "";
   const body = props && typeof props.body === "string" ? props.body : "";
+  const x = props && typeof props.x === "number" ? props.x : 0;
+  const y = props && typeof props.y === "number" ? props.y : 0;
   const update = (nextTitle, nextBody) => {
     if (nodeId === null) return;
     nodes.setElement(nodeId, {
-      props: { title: nextTitle, body: nextBody },
+      props: { title: nextTitle, body: nextBody, x, y },
     });
   };
   return ui.box(
     {
       key: "note.card",
-      pin: { left: 0, top: 0 },
+      pin: { left: x, top: y },
       w: NOTE_W,
       h: NOTE_H,
       radius: 10,
