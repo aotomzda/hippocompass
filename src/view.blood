@@ -935,7 +935,7 @@ priv fn draw_script_input(
                 }
                 .Key { key: k, .. } => .Send(.KeyDown {
                     key: k
-                    ctrl: ev.mods.ctrl
+                    ctrl: ev.mods.ctrl || ev.mods.cmd
                     shift: ev.mods.shift
                     alt: ev.mods.opt
                     time_ms: ev.time_ns / 1_000_000u64
@@ -944,7 +944,7 @@ priv fn draw_script_input(
                 })
                 .KeyUp { key: k } => .Send(.KeyUp {
                     key: k
-                    ctrl: ev.mods.ctrl
+                    ctrl: ev.mods.ctrl || ev.mods.cmd
                     shift: ev.mods.shift
                     alt: ev.mods.opt
                     vw: ev.rect.w
@@ -1399,7 +1399,7 @@ pub fn host_draw(s: HostState, mut v: ui.View<HostMsg>) {
             }
             .Key { key, .. } => .Send(.KeyDown {
                 key
-                ctrl: ev.mods.ctrl
+                ctrl: ev.mods.ctrl || ev.mods.cmd
                 shift: ev.mods.shift
                 alt: ev.mods.opt
                 time_ms: ev.time_ns / 1_000_000u64
@@ -1408,7 +1408,7 @@ pub fn host_draw(s: HostState, mut v: ui.View<HostMsg>) {
             })
             .KeyUp { key } => .Send(.KeyUp {
                 key
-                ctrl: ev.mods.ctrl
+                ctrl: ev.mods.ctrl || ev.mods.cmd
                 shift: ev.mods.shift
                 alt: ev.mods.opt
                 vw
@@ -1880,4 +1880,7 @@ test "headless ui.input focus syncs text context, suppresses canvas shortcuts, a
     let _ = ui.engine.dispatch_host_event_with(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: 13, b: 0, t_ns: 3000u64 }, mut sc2, mut state, host_draw, host_on_scene)
     let _ = ui.engine.dispatch_host_event_with(ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0, b: 33, t_ns: 4000u64 }, mut sc2, mut state, host_draw, host_on_scene)
     assert state.focused_text_input is .Some(fi_typed) && fi_typed.value == "Hi\n!"
+    // Linux Ctrl maps to MOD_PRIMARY (bit 0 -> ev.mods.cmd): Ctrl+Enter submits (does NOT insert a newline).
+    let _ = ui.engine.dispatch_host_event_with(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 13, b: 0, t_ns: 5000u64 }, mut sc2, mut state, host_draw, host_on_scene)
+    assert state.focused_text_input is .Some(fi_sub) && fi_sub.value == ""
 }
