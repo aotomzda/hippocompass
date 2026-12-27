@@ -149,7 +149,7 @@ function openComposerOverlay() {
     anchorX,
     anchorY,
     modal: false,
-    blocksInput: true,
+    blocksInput: false,
     zOrder: 60,
     surface: buildComposerSurface(),
   });
