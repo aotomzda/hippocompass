@@ -35,7 +35,7 @@ Retired in microkernel Phase 4 (`src/input_hooks.blood` and `--hooks`/`HIPPOCOMP
 
 | Module | Content / Extension VM | Scripted-Element Node VM | Summary |
 | --- | :---: | :---: | --- |
-| `@rune/ui` | Yes | Yes | Retained UI primitives (`box`, `text`, `button`, `input`, `canvas` + `line`/`quad`/`cubic`/`arc`/`ring`/`tri`, capped at `512` canvas prims) |
+| `@rune/ui` | Yes | Yes | Retained UI primitives (`box`, `row`, `col`, `stack`, `scroll`, `text`, `button`, `input`, `canvas` + `line`/`quad`/`cubic`/`arc`/`ring`/`tri`, capped at `512` canvas prims) and native `ui.kit` controls (`kitButton`, `switch`, `checkbox`, `radioGroup`, `slider`, `segments`, `tabs`, `select`, `progress`, `meter`, `spinner`, `badge`, `callout`, `divider`, `card`, `accordion`, plus screen-space `dialog`, `drawer`, `popover`) |
 | `@app/camera` | Yes | Yes | `get()`, `panByScreenDelta`, `zoomAtScreen`, `fitBounds`, `focusPoint`, `reset` |
 | `@app/config` | Yes | Yes | `get()` (full raw valid `config.json`) and `changed` signal |
 | `@app/nodes` | Yes (owned + controllers) | Subtree only | Scene snapshots, `Background`/`Grid` controllers (content only), `Element` CRUD, pause/resume/wake, group queries, `node-event` |

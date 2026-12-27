@@ -60,8 +60,8 @@ pub fn main() -> u8 {
                     }
                 } else if is_el_action {
                     match msg {
-                        .ElementAction { node_id, action_id } => {
-                            let _ = invoke_element_action(mut s, NodeId.new(node_id), action_id, now_ms)
+                        .ElementAction { node_id, action_id, payload } => {
+                            let _ = invoke_element_action_with_payload(mut s, NodeId.new(node_id), action_id, payload, now_ms)
                         }
                         _ => {}
                     }

@@ -1847,9 +1847,32 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
   };
   const __uiMod = {
     box(props, children) { return { __kind: "box", props: props || {}, children: Array.isArray(children) ? children : [] }; },
+    row(props, children) { return { __kind: "row", props: props || {}, children: Array.isArray(children) ? children : [] }; },
+    col(props, children) { return { __kind: "col", props: props || {}, children: Array.isArray(children) ? children : [] }; },
+    stack(props, children) { return { __kind: "stack", props: props || {}, children: Array.isArray(children) ? children : [] }; },
+    scroll(props, children) { return { __kind: "scroll", props: props || {}, children: Array.isArray(children) ? children : [] }; },
     text(value, props) { return { __kind: "text", text: String(value), props: props || {} }; },
     input(props) { return { __kind: "input", props: props || {} }; },
     canvas(props, prims) { return { __kind: "canvas", props: props || {}, prims: Array.isArray(prims) ? prims : [] }; },
+    kitButton(props) { return { __kind: "kitButton", props: props || {} }; },
+    switch(props) { return { __kind: "switch", props: props || {} }; },
+    checkbox(props) { return { __kind: "checkbox", props: props || {} }; },
+    radioGroup(props) { return { __kind: "radioGroup", props: props || {} }; },
+    slider(props) { return { __kind: "slider", props: props || {} }; },
+    segments(props) { return { __kind: "segments", props: props || {} }; },
+    tabs(props) { return { __kind: "tabs", props: props || {} }; },
+    select(props) { return { __kind: "select", props: props || {} }; },
+    progress(props) { return { __kind: "progress", props: props || {} }; },
+    meter(props) { return { __kind: "meter", props: props || {} }; },
+    spinner(props) { return { __kind: "spinner", props: props || {} }; },
+    badge(props) { return { __kind: "badge", props: props || {} }; },
+    callout(props) { return { __kind: "callout", props: props || {} }; },
+    divider(props) { return { __kind: "divider", props: props || {} }; },
+    card(props, children) { return { __kind: "card", props: props || {}, children: Array.isArray(children) ? children : [] }; },
+    accordion(props, children) { return { __kind: "accordion", props: props || {}, children: Array.isArray(children) ? children : [] }; },
+    dialog(props, children) { return { __kind: "dialog", props: props || {}, children: Array.isArray(children) ? children : [] }; },
+    drawer(props, children) { return { __kind: "drawer", props: props || {}, children: Array.isArray(children) ? children : [] }; },
+    popover(props, children) { return { __kind: "popover", props: props || {}, children: Array.isArray(children) ? children : [] }; },
     line(x1, y1, x2, y2, opts) { return Object.assign({ op: "line", x1, y1, x2, y2 }, opts || {}); },
     quad(x0, y0, cx, cy, x1, y1, opts) { return Object.assign({ op: "quad", x0, y0, cx, cy, x1, y1 }, opts || {}); },
     cubic(x0, y0, c1x, c1y, c2x, c2y, x1, y1, opts) { return Object.assign({ op: "cubic", x0, y0, c1x, c1y, c2x, c2y, x1, y1 }, opts || {}); },
@@ -1860,49 +1883,95 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
   };
   const __actionsByNode = {};
   let __nextActionId = 1;
+  function __regAction(bucket, fn) {
+    if (typeof fn !== "function") return undefined;
+    const id = __nextActionId;
+    __nextActionId += 1;
+    bucket[id] = fn;
+    return id;
+  }
   function __serializeUi(node, bucket) {
     if (!node || typeof node !== "object") return null;
     const p = node.props || {};
-    const out = { kind: node.__kind === "text" ? "text" : (node.__kind === "canvas" ? "canvas" : (node.__kind === "input" ? "input" : "box")) };
-    if (node.__kind === "text") out.text = String(node.text === undefined ? "" : node.text);
-    if (node.__kind === "canvas" && Array.isArray(node.prims)) out.prims = node.prims;
-    if (node.__kind === "input") {
+    const k = typeof node.__kind === "string" ? node.__kind : "box";
+    const out = { kind: k };
+    if (k === "text") out.text = String(node.text === undefined ? "" : node.text);
+    if (k === "canvas" && Array.isArray(node.prims)) out.prims = node.prims;
+    if (k === "input") {
       if (p.value !== undefined && p.value !== null) out.value = String(p.value);
       if (typeof p.placeholder === "string") out.placeholder = p.placeholder;
       if (typeof p.multiline === "boolean") out.multiline = p.multiline;
-      if (typeof p.onChange === "function") {
-        const cid = __nextActionId;
-        __nextActionId += 1;
-        bucket[cid] = p.onChange;
-        out.changeActionId = cid;
-      }
-      if (typeof p.onSubmit === "function") {
-        const sid = __nextActionId;
-        __nextActionId += 1;
-        bucket[sid] = p.onSubmit;
-        out.submitActionId = sid;
-      }
+    } else if (typeof p.placeholder === "string") {
+      out.placeholder = p.placeholder;
     }
+    const cid = __regAction(bucket, p.onChange);
+    if (cid !== undefined) out.changeActionId = cid;
+    const sid = __regAction(bucket, p.onSubmit);
+    if (sid !== undefined) out.submitActionId = sid;
+    const clid = __regAction(bucket, p.onClose || p.onToggle);
+    if (clid !== undefined) out.closeActionId = clid;
+    const aid = __regAction(bucket, p.onPress);
+    if (aid !== undefined) out.actionId = aid;
     if (typeof p.key === "string") out.key = p.key;
     if (p.pin && typeof p.pin === "object") {
       if (typeof p.pin.left === "number" && isFinite(p.pin.left)) out.pinLeft = p.pin.left;
       if (typeof p.pin.top === "number" && isFinite(p.pin.top)) out.pinTop = p.pin.top;
     }
-    if (typeof p.w === "number" && isFinite(p.w)) out.w = p.w;
-    if (typeof p.h === "number" && isFinite(p.h)) out.h = p.h;
+    if ((typeof p.w === "number" && isFinite(p.w)) || p.w === "fill" || p.w === "hug") out.w = p.w;
+    if ((typeof p.h === "number" && isFinite(p.h)) || p.h === "fill" || p.h === "hug") out.h = p.h;
+    if (typeof p.gap === "number" && isFinite(p.gap)) out.gap = p.gap;
+    if (typeof p.pad === "number" && isFinite(p.pad)) out.pad = p.pad;
+    if (typeof p.padX === "number" && isFinite(p.padX)) out.padX = p.padX;
+    if (typeof p.padY === "number" && isFinite(p.padY)) out.padY = p.padY;
+    if (typeof p.align === "string") out.align = p.align;
+    if (typeof p.justify === "string") out.justify = p.justify;
     if (typeof p.radius === "number" && isFinite(p.radius)) out.radius = p.radius;
     if (typeof p.fill === "string") out.fill = p.fill;
+    else if (typeof p.fill === "boolean") out.fillWidth = p.fill;
     if (typeof p.border === "string") out.border = p.border;
     if (typeof p.borderWidth === "number" && isFinite(p.borderWidth)) out.borderWidth = p.borderWidth;
+    if (typeof p.hoverBg === "string") out.hoverBg = p.hoverBg;
+    if (typeof p.pressedBg === "string") out.pressedBg = p.pressedBg;
+    if (typeof p.opacity === "number" && isFinite(p.opacity)) out.opacity = p.opacity;
+    if (typeof p.clipChildren === "boolean") out.clipChildren = p.clipChildren;
+    if (typeof p.theme === "string") out.theme = p.theme;
     if (typeof p.role === "string") out.role = p.role;
     if (typeof p.label === "string") out.label = p.label;
+    if (typeof p.title === "string") out.title = p.title;
+    if (typeof p.subtitle === "string") out.subtitle = p.subtitle;
+    if (typeof p.message === "string") out.text = p.message;
     if (typeof p.size === "number" && isFinite(p.size)) out.size = p.size;
+    else if (typeof p.size === "string") out.sizePreset = p.size;
     if (typeof p.color === "string") out.color = p.color;
-    if (typeof p.onPress === "function") {
-      const aid = __nextActionId;
-      __nextActionId += 1;
-      bucket[aid] = p.onPress;
-      out.actionId = aid;
+    if (typeof p.kind === "string") out.variant = p.kind;
+    else if (typeof p.tone === "string") out.variant = p.tone;
+    else if (typeof p.variant === "string") out.variant = p.variant;
+    else if (typeof p.orientation === "string") out.variant = p.orientation;
+    else if (typeof p.edge === "string") out.variant = p.edge;
+    else if (typeof p.side === "string") out.variant = p.side;
+    if (k === "popover" && typeof p.align === "string") out.sizePreset = p.align;
+    if (k === "switch" && p.compact === true) out.sizePreset = "compact";
+    if (typeof p.checked === "boolean") out.checked = p.checked;
+    if (typeof p.indeterminate === "boolean") out.indeterminate = p.indeterminate;
+    if (typeof p.disabled === "boolean") out.disabled = p.disabled;
+    if (typeof p.open === "boolean") out.open = p.open;
+    else if (typeof p.expanded === "boolean") out.open = p.expanded;
+    if (typeof p.dismissOnScrim === "boolean") out.dismissOnScrim = p.dismissOnScrim;
+    else if (typeof p.dismissOnOutside === "boolean") out.dismissOnScrim = p.dismissOnOutside;
+    if (typeof p.dismissOnEscape === "boolean") out.dismissOnEscape = p.dismissOnEscape;
+    if (typeof p.selected === "number" && isFinite(p.selected) && p.selected >= 0) out.selected = Math.floor(p.selected);
+    else if (typeof p.active === "number" && isFinite(p.active) && p.active >= 0) out.selected = Math.floor(p.active);
+    if (k !== "input" && typeof p.value === "number" && isFinite(p.value)) out.numValue = p.value;
+    if (typeof p.min === "number" && isFinite(p.min)) out.min = p.min;
+    if (typeof p.max === "number" && isFinite(p.max)) out.max = p.max;
+    if (typeof p.step === "number" && isFinite(p.step)) out.step = p.step;
+    if (typeof p.warnAt === "number" && isFinite(p.warnAt)) out.warnAt = p.warnAt;
+    if (typeof p.dangerAt === "number" && isFinite(p.dangerAt)) out.dangerAt = p.dangerAt;
+    if (typeof p.maxH === "number" && isFinite(p.maxH)) out.maxH = p.maxH;
+    if (Array.isArray(p.options)) {
+      const opts = [];
+      for (let i = 0; i < p.options.length; i += 1) opts.push(String(p.options[i]));
+      out.options = opts;
     }
     if (Array.isArray(node.children) && node.children.length > 0) {
       const kids = [];

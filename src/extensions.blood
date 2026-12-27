@@ -455,9 +455,38 @@ pub fn invoke_overlay_action(mut state: HostState, owner: NodeId, action_id: u64
     dispatch_script_raw_args(mut state, owner, "__hippo_invoke_action", "[0,$action_id]", 0u64)
 }
 
+/// Invoke an interactive overlay callback with a typed `Copy` scalar `ActionPayload`.
+pub fn invoke_overlay_action_with_payload(
+    mut state: HostState,
+    owner: NodeId,
+    action_id: u64,
+    payload: ActionPayload,
+) -> bool {
+    let args = match payload.to_json_arg() {
+        .Some(raw) => "[0,$action_id,$raw]"
+        .None => "[0,$action_id]"
+    }
+    dispatch_script_raw_args(mut state, owner, "__hippo_invoke_action", args, 0u64)
+}
+
 /// Invoke an interactive `onChange` / `onSubmit` action inside a screen-space overlay owned by `owner`.
 pub fn invoke_overlay_action_with_str(mut state: HostState, owner: NodeId, action_id: u64, value: str) -> bool {
     let args = "[0,$action_id,${json_escape_str(value)}]"
+    dispatch_script_raw_args(mut state, owner, "__hippo_invoke_action", args, 0u64)
+}
+
+/// Invoke an interactive action on an extension-owned world-space `Element` with pre-encoded JSON.
+pub fn invoke_extension_element_action_raw(
+    mut state: HostState,
+    owner: NodeId,
+    node_id: NodeId,
+    action_id: u64,
+    payload_json: Option<str>,
+) -> bool {
+    let args = match payload_json {
+        .Some(raw) => "[${node_id.raw},$action_id,$raw]"
+        .None => "[${node_id.raw},$action_id]"
+    }
     dispatch_script_raw_args(mut state, owner, "__hippo_invoke_action", args, 0u64)
 }
 
@@ -469,11 +498,11 @@ pub fn invoke_extension_element_action(
     action_id: u64,
     payload_str: Option<str>,
 ) -> bool {
-    let args = match payload_str {
-        .Some(v) => "[${node_id.raw},$action_id,${json_escape_str(v)}]"
-        .None => "[${node_id.raw},$action_id]"
+    let raw: Option<str> = match payload_str {
+        .Some(v) => .Some(json_escape_str(v))
+        .None => .None
     }
-    dispatch_script_raw_args(mut state, owner, "__hippo_invoke_action", args, 0u64)
+    invoke_extension_element_action_raw(mut state, owner, node_id, action_id, raw)
 }
 
 /// Refresh cached `@rune/ui` surfaces for world-space `Element`s owned by mounted extensions.

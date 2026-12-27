@@ -8,6 +8,24 @@ pub const MAX_SURFACE_DEPTH: u32 = 32u32
 pub const MAX_SURFACE_CHILDREN: u64 = 128u64
 pub const MAX_SCRIPT_CANVAS_PRIMS: u64 = 512u64
 
+/// Scalar `Copy` payload carried by `HostMsg.ElementAction` / `HostMsg.OverlayAction`.
+@derive(Copy, Eq, Show)
+pub enum ActionPayload {
+    None
+    Bool { value: bool }
+    Index { value: u64 }
+    Number { value: f32 }
+}
+
+pub fn ActionPayload.to_json_arg(p: ActionPayload) -> Option<str> {
+    match p {
+        .None => .None
+        .Bool { value } => .Some(if value { "true" } else { "false" })
+        .Index { value } => .Some("$value")
+        .Number { value } => .Some(if is_finite_f32(value) { "$value" } else { "0" })
+    }
+}
+
 /// Kind of a parsed `@rune/ui` surface descriptor node.
 @derive(Copy, Eq, Show)
 pub enum UiSurfaceKind {
@@ -15,6 +33,66 @@ pub enum UiSurfaceKind {
     Text
     Canvas
     Input
+    Row
+    Col
+    Stack
+    Scroll
+    KitButton
+    Switch
+    Checkbox
+    RadioGroup
+    Slider
+    Segments
+    Tabs
+    Select
+    Progress
+    Meter
+    Spinner
+    Badge
+    Callout
+    Divider
+    Card
+    Accordion
+    Dialog
+    Drawer
+    Popover
+}
+
+/// Sizing mode parsed from `"fill"`, `"hug"`, numeric pt, or omitted (`Auto`).
+@derive(Copy, Eq, Show)
+pub enum UiSizeMode {
+    Auto
+    Fixed
+    Fill
+    Hug
+}
+
+/// Theme override parsed from `"dark"` / `"light"` or inherited from parent.
+@derive(Copy, Eq, Show)
+pub enum UiSurfaceTheme {
+    Inherit
+    Dark
+    Light
+}
+
+/// Cross-axis alignment parsed from `"start" | "center" | "end" | "baseline"`.
+@derive(Copy, Eq, Show)
+pub enum UiAlignMode {
+    Start
+    Center
+    End
+    Baseline
+}
+
+/// Main-axis justification parsed from `"start" | "center" | "end" | "between" | "around" | "evenly"`.
+@derive(Copy, Eq, Show)
+pub enum UiJustifyMode {
+    Start
+    Center
+    End
+    SpaceBetween
+    SpaceAround
+    SpaceEvenly
 }
 
 /// One finite-sanitized 2D canvas primitive produced by `@rune/ui` `ui.canvas(props, prims)`.
@@ -53,6 +131,40 @@ pub struct UiSurfaceNode {
     pub submit_action_id: Option<u64> = .None
     pub text_size: f32 = 14.0
     pub text_color: Option<ui.Color> = .None
+    pub w_mode: UiSizeMode = .Auto
+    pub h_mode: UiSizeMode = .Auto
+    pub gap: f32 = 0.0
+    pub pad: f32 = 0.0
+    pub pad_x: f32 = -1.0
+    pub pad_y: f32 = -1.0
+    pub align: UiAlignMode = .Start
+    pub justify: UiJustifyMode = .Start
+    pub hover_bg: Option<ui.Color> = .None
+    pub pressed_bg: Option<ui.Color> = .None
+    pub opacity: f32 = 1.0
+    pub clip_children: bool = false
+    pub theme: UiSurfaceTheme = .Inherit
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub variant: str = ""
+    pub size_preset: str = ""
+    pub checked: bool = false
+    pub indeterminate: bool = false
+    pub disabled: bool = false
+    pub fill_width: bool = false
+    pub open: bool = false
+    pub dismiss_on_scrim: bool = true
+    pub dismiss_on_escape: bool = true
+    pub selected_index: Option<u64> = .None
+    pub num_value: f32 = 0.0
+    pub min_value: f32 = 0.0
+    pub max_value: f32 = 1.0
+    pub step_value: f32 = 0.0
+    pub warn_at: f32 = 0.7
+    pub danger_at: f32 = 0.9
+    pub max_h: f32 = 0.0
+    pub close_action_id: Option<u64> = .None
+    pub options: Vec<str> = []
     pub prims: Vec<UiCanvasPrim> = []
     pub children: Vec<UiSurfaceNode> = []
 }
@@ -127,18 +239,95 @@ priv fn parse_canvas_prim(v: std.json.Value) -> Option<UiCanvasPrim> {
     .None
 }
 
+priv fn parse_surface_kind(s: str) -> UiSurfaceKind {
+    if s == "text" { .Text }
+    else if s == "canvas" { .Canvas }
+    else if s == "input" { .Input }
+    else if s == "row" { .Row }
+    else if s == "col" { .Col }
+    else if s == "stack" { .Stack }
+    else if s == "scroll" { .Scroll }
+    else if s == "kitButton" { .KitButton }
+    else if s == "switch" { .Switch }
+    else if s == "checkbox" { .Checkbox }
+    else if s == "radioGroup" { .RadioGroup }
+    else if s == "slider" { .Slider }
+    else if s == "segments" { .Segments }
+    else if s == "tabs" { .Tabs }
+    else if s == "select" { .Select }
+    else if s == "progress" { .Progress }
+    else if s == "meter" { .Meter }
+    else if s == "spinner" { .Spinner }
+    else if s == "badge" { .Badge }
+    else if s == "callout" { .Callout }
+    else if s == "divider" { .Divider }
+    else if s == "card" { .Card }
+    else if s == "accordion" { .Accordion }
+    else if s == "dialog" { .Dialog }
+    else if s == "drawer" { .Drawer }
+    else if s == "popover" { .Popover }
+    else { .Box }
+}
+
+priv fn parse_size_mode(v: std.json.Value, key: str) -> (UiSizeMode, f32) {
+    if json_num(v, key) is .Some(n) {
+        if is_finite_f32(n) && n > 0.0 {
+            return (.Fixed, n)
+        }
+        return (.Auto, 0.0)
+    }
+    match json_str(v, key) {
+        .Some(s) => {
+            if s == "fill" { (.Fill, 0.0) }
+            else if s == "hug" { (.Hug, 0.0) }
+            else { (.Auto, 0.0) }
+        }
+        .None => (.Auto, 0.0)
+    }
+}
+
+priv fn parse_surface_theme(v: std.json.Value) -> UiSurfaceTheme {
+    match json_str(v, "theme") {
+        .Some(s) => {
+            if s == "light" { .Light }
+            else if s == "dark" { .Dark }
+            else { .Inherit }
+        }
+        .None => .Inherit
+    }
+}
+
+priv fn parse_align_mode(v: std.json.Value) -> UiAlignMode {
+    match json_str(v, "align") {
+        .Some(s) => {
+            if s == "center" { .Center }
+            else if s == "end" { .End }
+            else if s == "baseline" { .Baseline }
+            else { .Start }
+        }
+        .None => .Start
+    }
+}
+
+priv fn parse_justify_mode(v: std.json.Value) -> UiJustifyMode {
+    match json_str(v, "justify") {
+        .Some(s) => {
+            if s == "center" { .Center }
+            else if s == "end" { .End }
+            else if s == "between" || s == "spaceBetween" { .SpaceBetween }
+            else if s == "around" || s == "spaceAround" { .SpaceAround }
+            else if s == "evenly" || s == "spaceEvenly" { .SpaceEvenly }
+            else { .Start }
+        }
+        .None => .Start
+    }
+}
+
 priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceNode> {
     if depth > MAX_SURFACE_DEPTH || !v.is_object() { return .None }
-    let kind_s = json_str(v, "kind") ?? "box"
-    let kind: UiSurfaceKind = if kind_s == "text" {
-        .Text
-    } else if kind_s == "canvas" {
-        .Canvas
-    } else if kind_s == "input" {
-        .Input
-    } else {
-        .Box
-    }
+    let kind = parse_surface_kind(json_str(v, "kind") ?? "box")
+    let (w_mode, w_val) = parse_size_mode(v, "w")
+    let (h_mode, h_val) = parse_size_mode(v, "h")
     let pin_left = json_num(v, "pinLeft") ?? 0.0
     let pin_top = json_num(v, "pinTop") ?? 0.0
     let has_pin = v.get_view("pinLeft") is .Some(_) || v.get_view("pinTop") is .Some(_)
@@ -159,6 +348,20 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceN
             }
         }
     }
+    let options: Vec<str> = []
+    if v.get_view("options") is .Some(ov) {
+        if ov.is_array() {
+            let on = ov.len()
+            if on > MAX_SURFACE_CHILDREN { on = MAX_SURFACE_CHILDREN }
+            for oi in 0..on {
+                if ov.at_view(oi) is .Some(item) {
+                    if item.as_str() is .Some(s) {
+                        options.push(s.clone())
+                    }
+                }
+            }
+        }
+    }
     let children: Vec<UiSurfaceNode> = []
     if v.get_view("children") is .Some(cv) {
         if cv.is_array() {
@@ -173,6 +376,12 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceN
             }
         }
     }
+    let raw_opacity = json_num(v, "opacity") ?? 1.0
+    let opacity = if is_finite_f32(raw_opacity) {
+        if raw_opacity < 0.0 { 0.0 } else if raw_opacity > 1.0 { 1.0 } else { raw_opacity }
+    } else {
+        1.0
+    }
     .Some(UiSurfaceNode {
         kind
         key: json_str(v, "key") ?? ""
@@ -180,8 +389,8 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceN
         has_pin
         pin_left
         pin_top
-        w: json_num(v, "w") ?? 0.0
-        h: json_num(v, "h") ?? 0.0
+        w: w_val
+        h: h_val
         radius: json_num(v, "radius") ?? 0.0
         fill: parse_surface_color(v, "fill")
         border: parse_surface_color(v, "border")
@@ -196,6 +405,40 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceN
         submit_action_id: json_u64(v, "submitActionId")
         text_size: json_num(v, "size") ?? 14.0
         text_color: parse_surface_color(v, "color")
+        w_mode
+        h_mode
+        gap: json_num(v, "gap") ?? 0.0
+        pad: json_num(v, "pad") ?? 0.0
+        pad_x: json_num(v, "padX") ?? -1.0
+        pad_y: json_num(v, "padY") ?? -1.0
+        align: parse_align_mode(v)
+        justify: parse_justify_mode(v)
+        hover_bg: parse_surface_color(v, "hoverBg")
+        pressed_bg: parse_surface_color(v, "pressedBg")
+        opacity
+        clip_children: json_bool(v, "clipChildren") ?? false
+        theme: parse_surface_theme(v)
+        title: json_str(v, "title") ?? ""
+        subtitle: json_str(v, "subtitle") ?? ""
+        variant: json_str(v, "variant") ?? ""
+        size_preset: json_str(v, "sizePreset") ?? ""
+        checked: json_bool(v, "checked") ?? false
+        indeterminate: json_bool(v, "indeterminate") ?? false
+        disabled: json_bool(v, "disabled") ?? false
+        fill_width: json_bool(v, "fillWidth") ?? false
+        open: json_bool(v, "open") ?? false
+        dismiss_on_scrim: json_bool(v, "dismissOnScrim") ?? true
+        dismiss_on_escape: json_bool(v, "dismissOnEscape") ?? true
+        selected_index: json_u64(v, "selected")
+        num_value: json_num(v, "numValue") ?? 0.0
+        min_value: json_num(v, "min") ?? 0.0
+        max_value: json_num(v, "max") ?? 1.0
+        step_value: json_num(v, "step") ?? 0.0
+        warn_at: json_num(v, "warnAt") ?? 0.7
+        danger_at: json_num(v, "dangerAt") ?? 0.9
+        max_h: json_num(v, "maxH") ?? 0.0
+        close_action_id: json_u64(v, "closeActionId")
+        options: move options
         prims: move prims
         children: move children
     })
@@ -1017,12 +1260,12 @@ pub fn refresh_element_surfaces(mut state: HostState, now_ms: u64) needs { std.s
     }
 }
 
-/// Dispatch an interactive `@rune/ui` callback (`onPress`, `onChange`, `onSubmit`) registered during render.
-pub fn invoke_element_action_with_str(
+/// Dispatch an interactive `@rune/ui` callback with a pre-encoded optional JSON argument.
+priv fn invoke_element_action_raw_json(
     mut state: HostState,
     node_id: NodeId,
     action_id: u64,
-    payload_str: Option<str>,
+    payload_json: Option<str>,
     now_ms: u64,
 ) -> bool needs { std.sys.Clock } {
     let .Some(es) = state.root_scene.element_state_copy(node_id) else { return false }
@@ -1035,7 +1278,7 @@ pub fn invoke_element_action_with_str(
     }
     if !is_primary_content {
         if es.owner_content is .Some(owner) {
-            return invoke_extension_element_action(mut state, owner, node_id, action_id, payload_str)
+            return invoke_extension_element_action_raw(mut state, owner, node_id, action_id, payload_json)
         }
         return false
     }
@@ -1046,8 +1289,8 @@ pub fn invoke_element_action_with_str(
     }) else { return false }
 
     let host_vm_root = state.root_scene.nearest_scripted_ancestor(node_id)
-    let args = match payload_str {
-        .Some(v) => "[${node_id.raw},$action_id,${json_escape_str(v)}]"
+    let args = match payload_json {
+        .Some(raw) => "[${node_id.raw},$action_id,$raw]"
         .None => "[${node_id.raw},$action_id]"
     }
     let ok = false
@@ -1109,12 +1352,28 @@ pub fn invoke_element_action_with_str(
     ok
 }
 
-/// Dispatch an interactive `@rune/ui` button `onPress` callback registered during render.
-pub fn invoke_element_action(
+/// Dispatch an interactive `@rune/ui` callback (`onPress`, `onChange`, `onSubmit`) with an optional string payload.
+pub fn invoke_element_action_with_str(
     mut state: HostState,
     node_id: NodeId,
     action_id: u64,
+    payload_str: Option<str>,
     now_ms: u64,
 ) -> bool needs { std.sys.Clock } {
-    invoke_element_action_with_str(mut state, node_id, action_id, .None, now_ms)
+    let raw: Option<str> = match payload_str {
+        .Some(v) => .Some(json_escape_str(v))
+        .None => .None
+    }
+    invoke_element_action_raw_json(mut state, node_id, action_id, raw, now_ms)
+}
+
+/// Dispatch an interactive `@rune/ui` callback with a typed `Copy` scalar `ActionPayload`.
+pub fn invoke_element_action_with_payload(
+    mut state: HostState,
+    node_id: NodeId,
+    action_id: u64,
+    payload: ActionPayload,
+    now_ms: u64,
+) -> bool needs { std.sys.Clock } {
+    invoke_element_action_raw_json(mut state, node_id, action_id, payload.to_json_arg(), now_ms)
 }

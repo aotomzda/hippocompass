@@ -11,9 +11,9 @@ Implementation details of the embedded pure-Blood PsychoScript bridge, per-Eleme
 
 ## `@rune/ui` surface translation (`src/node_runtime.blood`, `src/view.blood`)
 
-- Script `render(view, props)` calls construct a plain-data `UiSurfaceNode` tree (`Box`, `Text`, `Button`, `Canvas`) cached per Element via `ElementState.render_version` so unchanged Elements skip VM re-entry.
+- Script `render(view, props)` and `@app/overlays` calls construct a plain-data `UiSurfaceNode` tree (`Box`, `Row`, `Col`, `Stack`, `Scroll`, `Text`, `Input`, `Canvas`, and stateless/controlled `ui.kit` widget kinds) cached per Element via `ElementState.render_version` so unchanged Elements skip VM re-entry.
 - `ui.canvas` translates `line`/`quad`/`cubic`/`arc`/`ring`/`tri` into `UiCanvasPrim` (capped at `MAX_SCRIPT_CANVAS_PRIMS = 512`), rendered in world space for Elements and screen space for `OverlayRegistry` entries (`editor.overlays`).
-- Button presses dispatch `HostMsg.ElementAction` / `HostMsg.OverlayAction` back to the owning VM at host boundaries, draining queued `@app/commands.run` calls up to `MAX_COMMAND_RUN_DEPTH = 8`.
+- Interactive controls dispatch `HostMsg.ElementAction` / `HostMsg.OverlayAction` with a `Copy` scalar `ActionPayload` (`None`, `Bool`, `Index`, `Number`) back to the owning VM at host boundaries, draining queued `@app/commands.run` calls up to `MAX_COMMAND_RUN_DEPTH = 8`.
 
 ## Per-Element node VMs & virtual clock (`src/node_runtime.blood`)
 

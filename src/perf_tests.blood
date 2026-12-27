@@ -922,7 +922,7 @@ test "perf probe: proof cards with scaling ink" {
             i = 0u64
             while i < 10u64 {
                 let t0 = probe_now_ns()
-                assert invoke_element_action(mut state, press_el, press_aid, vclock_ms)
+                assert invoke_element_action_with_payload(mut state, press_el, press_aid, .None, vclock_ms)
                 state.sync_caches()
                 let t1 = probe_now_ns()
                 sc.pending = .Rebuild(.Msg)
@@ -938,7 +938,7 @@ test "perf probe: proof cards with scaling ink" {
             i = 0u64
             while i < 10u64 {
                 let t0 = probe_now_ns()
-                assert invoke_element_action(mut state, sync_el, sync_aid, vclock_ms)
+                assert invoke_element_action_with_payload(mut state, sync_el, sync_aid, .None, vclock_ms)
                 state.sync_caches()
                 let t1 = probe_now_ns()
                 sc.pending = .Rebuild(.Msg)

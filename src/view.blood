@@ -28,8 +28,8 @@ pub enum HostMsg {
     HoldTimer { token: u64 }
     MenuItem { index: u8 }
     MenuPadding
-    ElementAction { node_id: u64, action_id: u64 }
-    OverlayAction { owner_id: u64, action_id: u64 }
+    ElementAction { node_id: u64, action_id: u64, payload: ActionPayload }
+    OverlayAction { owner_id: u64, action_id: u64, payload: ActionPayload }
     SurfaceInputFocus { owner_or_node_id: u64, is_overlay: bool, change_action_id: u64, submit_action_id: u64, multiline: bool }
     FrameTick
     PollTick
@@ -957,16 +957,187 @@ priv fn draw_script_input(
     }
 }
 
-priv fn draw_surface_node_impl(
+priv fn first_action_id(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match a {
+        .Some(id) => .Some(id)
+        .None => b
+    }
+}
+
+priv fn make_surface_action_msg(
+    owner_or_node_id: u64,
+    is_overlay: bool,
+    action_id: Option<u64>,
+    payload: ActionPayload,
+) -> HostMsg {
+    match action_id {
+        .Some(aid) if aid > 0u64 => {
+            if is_overlay {
+                .OverlayAction { owner_id: owner_or_node_id, action_id: aid, payload }
+            } else {
+                .ElementAction { node_id: owner_or_node_id, action_id: aid, payload }
+            }
+        }
+        _ => .MenuPadding
+    }
+}
+
+priv fn resolve_surface_theme(surf_theme: UiSurfaceTheme, inherited: ui.tokens.Theme) -> ui.tokens.Theme {
+    match surf_theme {
+        .Dark => .Dark
+        .Light => .Light
+        .Inherit => inherited
+    }
+}
+
+priv fn resolve_surface_sizing(mode: UiSizeMode, pt: f32, scale: f32, default_sz: ui.Sizing) -> ui.Sizing {
+    match mode {
+        .Fixed => .Fixed { pt: pt * scale }
+        .Fill => .Fill
+        .Hug => .Hug
+        .Auto => default_sz
+    }
+}
+
+priv fn resolve_surface_align(a: UiAlignMode) -> ui.Align {
+    match a {
+        .Start => .Start
+        .Center => .Center
+        .End => .End
+        .Baseline => .Baseline
+    }
+}
+
+priv fn resolve_surface_justify(j: UiJustifyMode) -> ui.Justify {
+    match j {
+        .Start => .Start
+        .Center => .Center
+        .End => .End
+        .SpaceBetween => .SpaceBetween
+        .SpaceAround => .SpaceAround
+        .SpaceEvenly => .SpaceEvenly
+    }
+}
+
+priv fn resolve_surface_insets(surf: UiSurfaceNode, scale: f32) -> ui.Insets {
+    if surf.pad_x >= 0.0 || surf.pad_y >= 0.0 {
+        let px = if surf.pad_x >= 0.0 { surf.pad_x } else { surf.pad }
+        let py = if surf.pad_y >= 0.0 { surf.pad_y } else { surf.pad }
+        ui.Insets.xy(px * scale, py * scale)
+    } else if surf.pad > 0.0 {
+        ui.Insets.all(surf.pad * scale)
+    } else {
+        ui.Insets.unset()
+    }
+}
+
+priv fn make_surface_container_style(mut v: ui.View<HostMsg>, surf: UiSurfaceNode, scale: f32) -> ui.StyleId {
+    let has_any = surf.fill is .Some(_)
+        || surf.border is .Some(_)
+        || surf.hover_bg is .Some(_)
+        || surf.pressed_bg is .Some(_)
+        || surf.radius > 0.0
+        || surf.border_w > 0.0
+        || surf.opacity < 1.0
+        || surf.clip_children
+    if !has_any {
+        return ui.StyleId.none()
+    }
+    v.style(ui.Style {
+        bg: surf.fill
+        hover_bg: surf.hover_bg
+        pressed_bg: surf.pressed_bg
+        border: surf.border
+        border_w: surf.border_w * scale
+        radius: surf.radius * scale
+        opacity: surf.opacity
+        clip_children: surf.clip_children
+    })
+}
+
+priv fn parse_kit_button_kind(s: str) -> ui.kit.ButtonKind {
+    if s == "primary" { .Primary }
+    else if s == "ghost" { .Ghost }
+    else if s == "danger" { .Danger }
+    else { .Secondary }
+}
+
+priv fn parse_kit_button_size(s: str) -> ui.kit.ButtonSize {
+    if s == "sm" { .Sm }
+    else if s == "lg" { .Lg }
+    else { .Md }
+}
+
+priv fn parse_kit_badge_tone(s: str) -> ui.kit.BadgeTone {
+    if s == "accent" { .Accent }
+    else if s == "ok" { .Ok }
+    else if s == "warn" { .Warn }
+    else if s == "danger" { .Danger }
+    else if s == "link" { .Link }
+    else { .Neutral }
+}
+
+priv fn parse_kit_feedback_tone(s: str) -> ui.kit.FeedbackTone {
+    if s == "ok" { .Ok }
+    else if s == "warn" { .Warn }
+    else if s == "danger" { .Danger }
+    else { .Info }
+}
+
+priv fn parse_kit_card_tone(s: str) -> ui.kit.CardTone {
+    if s == "elevated" { .Elevated }
+    else if s == "outlined" { .Outlined }
+    else if s == "subtle" { .Subtle }
+    else { .Default }
+}
+
+priv fn parse_kit_drawer_edge(s: str) -> ui.kit.DrawerEdge {
+    if s == "left" { .Left }
+    else if s == "top" { .Top }
+    else if s == "bottom" { .Bottom }
+    else { .Right }
+}
+
+priv fn parse_kit_popover_side(s: str) -> ui.kit.PopoverSide {
+    if s == "top" { .Top }
+    else if s == "left" { .Left }
+    else if s == "right" { .Right }
+    else { .Bottom }
+}
+
+priv fn parse_kit_popover_align(s: str) -> ui.kit.PopoverAlign {
+    if s == "center" { .Center }
+    else if s == "end" { .End }
+    else { .Start }
+}
+
+priv fn draw_surface_children_flow(
     mut v: ui.View<HostMsg>,
+    owner_or_node_id: u64,
+    is_overlay: bool,
+    children: Vec<UiSurfaceNode>,
+    scale: f32,
+    focused: Option<FocusedTextInput>,
+    theme: ui.tokens.Theme,
+) {
+    let child_lt = LayerTransform { offset: Vec2.zero(), scale }
+    for i in 0..children.len() {
+        draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, children[i], child_lt, i, focused, theme, true)
+    }
+}
+
+priv fn draw_surface_widget_body(
+    mut v: ui.View<HostMsg>,
+    key: str,
     owner_or_node_id: u64,
     is_overlay: bool,
     surf: UiSurfaceNode,
     lt: LayerTransform,
-    idx: u64,
     focused: Option<FocusedTextInput>,
+    theme: ui.tokens.Theme,
+    in_flow: bool,
 ) {
-    let key = if !surf.key.is_empty() { surf.key.clone() } else { "s$idx" }
+    let cur_theme = resolve_surface_theme(surf.theme, theme)
     match surf.kind {
         .Canvas => {
             draw_script_canvas(mut v, key, surf, lt)
@@ -975,12 +1146,239 @@ priv fn draw_surface_node_impl(
             draw_script_input(mut v, key, owner_or_node_id, is_overlay, surf, lt, focused)
         }
         .Text => {
-            let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { lt.offset }
             let col = surf.text_color ?? ui.Color.srgb(240u8, 244u8, 248u8, 1.0)
-            let st = v.style(ui.Style { color: .Some(col) })
-            let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
-            v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
-                v.label_styled(surf.text, st)
+            let st = v.style(ui.Style { color: .Some(col), opacity: surf.opacity })
+            if in_flow && !surf.has_pin {
+                v.text(key, surf.text, st)
+            } else {
+                let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { lt.offset }
+                let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
+                v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+                    v.label_styled(surf.text, st)
+                }
+            }
+        }
+        .Row => {
+            let st = make_surface_container_style(mut v, surf, lt.scale)
+            let b = ui.Box {
+                w: resolve_surface_sizing(surf.w_mode, surf.w, lt.scale, .Hug)
+                h: resolve_surface_sizing(surf.h_mode, surf.h, lt.scale, .Hug)
+                gap: surf.gap * lt.scale
+                pad: resolve_surface_insets(surf, lt.scale)
+                align: resolve_surface_align(surf.align)
+                justify: resolve_surface_justify(surf.justify)
+                style: st
+            }
+            v.row(key, b) { mut v =>
+                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme)
+            }
+        }
+        .Col => {
+            let st = make_surface_container_style(mut v, surf, lt.scale)
+            let b = ui.Box {
+                w: resolve_surface_sizing(surf.w_mode, surf.w, lt.scale, .Hug)
+                h: resolve_surface_sizing(surf.h_mode, surf.h, lt.scale, .Hug)
+                gap: surf.gap * lt.scale
+                pad: resolve_surface_insets(surf, lt.scale)
+                align: resolve_surface_align(surf.align)
+                justify: resolve_surface_justify(surf.justify)
+                style: st
+            }
+            v.col(key, b) { mut v =>
+                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme)
+            }
+        }
+        .Stack => {
+            let st = make_surface_container_style(mut v, surf, lt.scale)
+            let b = ui.Box {
+                w: resolve_surface_sizing(surf.w_mode, surf.w, lt.scale, .Hug)
+                h: resolve_surface_sizing(surf.h_mode, surf.h, lt.scale, .Hug)
+                pad: resolve_surface_insets(surf, lt.scale)
+                align: resolve_surface_align(surf.align)
+                justify: resolve_surface_justify(surf.justify)
+                style: st
+            }
+            v.stack(key, b) { mut v =>
+                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme)
+            }
+        }
+        .Scroll => {
+            let st = make_surface_container_style(mut v, surf, lt.scale)
+            let b = ui.Box {
+                w: resolve_surface_sizing(surf.w_mode, surf.w, lt.scale, .Fill)
+                h: resolve_surface_sizing(surf.h_mode, surf.h, lt.scale, .Fill)
+                gap: surf.gap * lt.scale
+                pad: resolve_surface_insets(surf, lt.scale)
+                align: resolve_surface_align(surf.align)
+                justify: resolve_surface_justify(surf.justify)
+                style: st
+            }
+            v.scroll(key, b) { mut v =>
+                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme)
+            }
+        }
+        .KitButton => {
+            let spec = ui.kit.ButtonStyle {
+                kind: parse_kit_button_kind(surf.variant)
+                size: parse_kit_button_size(surf.size_preset)
+                radius: if surf.radius > 0.0 { surf.radius } else { 6.0 }
+                disabled: surf.disabled
+                fill: surf.fill_width
+            }
+            let lbl = if !surf.label.is_empty() { surf.label } else { surf.text }
+            let msg = make_surface_action_msg(owner_or_node_id, is_overlay, surf.action_id, .None)
+            ui.kit.button(mut v, key, lbl, spec, cur_theme, msg)
+        }
+        .Switch => {
+            let aid = first_action_id(surf.change_action_id, first_action_id(surf.close_action_id, surf.action_id))
+            let msg = make_surface_action_msg(owner_or_node_id, is_overlay, aid, .Bool { value: !surf.checked })
+            if surf.size_preset == "compact" {
+                ui.kit.switch_compact(mut v, key, surf.label, surf.checked, msg, cur_theme)
+            } else {
+                ui.kit.switch(mut v, key, surf.label, surf.checked, msg, cur_theme)
+            }
+        }
+        .Checkbox => {
+            let aid = first_action_id(surf.change_action_id, surf.action_id)
+            let st: ui.kit.CheckState = if surf.indeterminate {
+                .Indeterminate
+            } else if surf.checked {
+                .Checked
+            } else {
+                .Unchecked
+            }
+            let msg = make_surface_action_msg(owner_or_node_id, is_overlay, aid, .Bool { value: !surf.checked })
+            ui.kit.checkbox(mut v, key, surf.label, st, msg, cur_theme)
+        }
+        .RadioGroup => {
+            let aid = first_action_id(surf.change_action_id, surf.action_id)
+            let sel = surf.selected_index ?? 0u64
+            let opts: [str] = surf.options
+            ui.kit.radio_group(mut v, key, opts, sel, cur_theme, |ix| {
+                make_surface_action_msg(owner_or_node_id, is_overlay, aid, .Index { value: ix })
+            })
+        }
+        .Slider => {
+            let aid = first_action_id(surf.change_action_id, surf.action_id)
+            let spec = ui.kit.SliderSpec {
+                min: surf.min_value
+                max: surf.max_value
+                step: surf.step_value
+                width: if surf.w > 0.0 { surf.w } else { 180.0 }
+                disabled: surf.disabled
+            }
+            ui.kit.slider(mut v, key, surf.label, surf.num_value, spec, cur_theme, |val| {
+                make_surface_action_msg(owner_or_node_id, is_overlay, aid, .Number { value: val })
+            })
+        }
+        .Segments => {
+            let aid = first_action_id(surf.change_action_id, surf.action_id)
+            let sel = surf.selected_index ?? 0u64
+            let width = if surf.w > 0.0 { surf.w } else { 200.0 }
+            let opts: [str] = surf.options
+            ui.kit.segments(mut v, key, opts, sel, width, cur_theme, |ix| {
+                make_surface_action_msg(owner_or_node_id, is_overlay, aid, .Index { value: ix })
+            })
+        }
+        .Tabs => {
+            let aid = first_action_id(surf.change_action_id, surf.action_id)
+            let sel = surf.selected_index ?? 0u64
+            let variant: ui.kit.TabVariant = if surf.variant == "pill" { .Pill } else { .Underline }
+            let opts: [str] = surf.options
+            ui.kit.tabs(mut v, key, opts, sel, variant, cur_theme, |ix| {
+                make_surface_action_msg(owner_or_node_id, is_overlay, aid, .Index { value: ix })
+            })
+        }
+        .Select => {
+            let toggle_aid = first_action_id(surf.close_action_id, surf.action_id)
+            let pick_aid = surf.change_action_id
+            let toggle_msg = make_surface_action_msg(owner_or_node_id, is_overlay, toggle_aid, .Bool { value: !surf.open })
+            let opts: [str] = surf.options
+            ui.kit.select(mut v, key, surf.placeholder, opts, surf.selected_index, surf.open, cur_theme, toggle_msg, |ix| {
+                make_surface_action_msg(owner_or_node_id, is_overlay, pick_aid, .Index { value: ix })
+            })
+        }
+        .Progress => {
+            ui.kit.progress_bar(mut v, key, surf.num_value, surf.w, cur_theme)
+        }
+        .Meter => {
+            ui.kit.meter(mut v, key, surf.num_value, surf.warn_at, surf.danger_at, surf.w, cur_theme)
+        }
+        .Spinner => {
+            let col = surf.text_color ?? ui.Color.srgb(96u8, 165u8, 250u8, 1.0)
+            ui.kit.spinner(mut v, key, surf.text_size, col)
+        }
+        .Badge => {
+            let lbl = if !surf.label.is_empty() { surf.label } else { surf.text }
+            ui.kit.badge(mut v, key, lbl, parse_kit_badge_tone(surf.variant), cur_theme)
+        }
+        .Callout => {
+            ui.kit.callout(mut v, key, parse_kit_feedback_tone(surf.variant), surf.title, surf.text, cur_theme)
+        }
+        .Divider => {
+            let orient: ui.kit.DividerOrientation = if surf.variant == "vertical" { .Vertical } else { .Horizontal }
+            ui.kit.divider_oriented(mut v, key, orient, cur_theme)
+        }
+        .Card => {
+            let tone = parse_kit_card_tone(surf.variant)
+            if !surf.title.is_empty() {
+                ui.kit.card_titled(mut v, key, surf.title, surf.subtitle, tone, cur_theme) { mut v =>
+                    draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme)
+                }
+            } else {
+                ui.kit.card_toned(mut v, key, tone, cur_theme) { mut v =>
+                    draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme)
+                }
+            }
+        }
+        .Accordion => {
+            let toggle_aid = first_action_id(surf.close_action_id, first_action_id(surf.change_action_id, surf.action_id))
+            let msg = make_surface_action_msg(owner_or_node_id, is_overlay, toggle_aid, .Bool { value: !surf.open })
+            ui.kit.accordion(mut v, key, surf.title, surf.open, cur_theme, msg) { mut v =>
+                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme)
+            }
+        }
+        .Dialog => {
+            if is_overlay {
+                let close_aid = first_action_id(surf.close_action_id, surf.action_id)
+                let msg = make_surface_action_msg(owner_or_node_id, true, close_aid, .None)
+                ui.kit.dialog(mut v, key, surf.open, surf.title, cur_theme, msg) { mut v =>
+                    draw_surface_children_flow(mut v, owner_or_node_id, true, surf.children, 1.0, focused, cur_theme)
+                }
+            }
+        }
+        .Drawer => {
+            if is_overlay {
+                let close_aid = first_action_id(surf.close_action_id, surf.action_id)
+                let spec = ui.kit.DrawerSpec {
+                    edge: parse_kit_drawer_edge(surf.variant)
+                    size: if surf.text_size > 14.0 { surf.text_size } else if surf.w > 0.0 { surf.w } else { 360.0 }
+                    dismiss_on_scrim: surf.dismiss_on_scrim
+                    dismiss_on_escape: surf.dismiss_on_escape
+                }
+                let msg = make_surface_action_msg(owner_or_node_id, true, close_aid, .None)
+                ui.kit.drawer(mut v, key, surf.open, surf.title, cur_theme, spec, msg) { mut v =>
+                    draw_surface_children_flow(mut v, owner_or_node_id, true, surf.children, 1.0, focused, cur_theme)
+                }
+            }
+        }
+        .Popover => {
+            if is_overlay {
+                let close_aid = first_action_id(surf.close_action_id, surf.action_id)
+                let cfg = ui.kit.PopoverConfig {
+                    width: if surf.w > 0.0 { surf.w } else { 280.0 }
+                    max_height: if surf.max_h > 0.0 { surf.max_h } else { 360.0 }
+                    radius: if surf.radius > 0.0 { surf.radius } else { 8.0 }
+                    pad: if surf.pad > 0.0 { surf.pad } else { 12.0 }
+                    side: parse_kit_popover_side(surf.variant)
+                    align: parse_kit_popover_align(surf.size_preset)
+                    dismiss_on_outside: surf.dismiss_on_scrim
+                    dismiss_on_escape: surf.dismiss_on_escape
+                }
+                let msg = make_surface_action_msg(owner_or_node_id, true, close_aid, .None)
+                ui.kit.popover(mut v, key, surf.open, cur_theme, cfg, msg) { mut v =>
+                    draw_surface_children_flow(mut v, owner_or_node_id, true, surf.children, 1.0, focused, cur_theme)
+                }
             }
         }
         .Box => {
@@ -991,9 +1389,13 @@ priv fn draw_surface_node_impl(
                 let h = surf.h * lt.scale
                 let st = v.style(ui.Style {
                     bg: surf.fill
+                    hover_bg: surf.hover_bg
+                    pressed_bg: surf.pressed_bg
                     border: surf.border
                     border_w: surf.border_w * lt.scale
                     radius: surf.radius * lt.scale
+                    opacity: surf.opacity
+                    clip_children: surf.clip_children
                 })
                 let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
                 let text_lbl: Option<str> = .None
@@ -1006,11 +1408,7 @@ priv fn draw_surface_node_impl(
                 v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
                     if surf.role_button {
                         if surf.action_id is .Some(aid) {
-                            let msg: HostMsg = if is_overlay {
-                                .OverlayAction { owner_id: owner_or_node_id, action_id: aid }
-                            } else {
-                                .ElementAction { node_id: owner_or_node_id, action_id: aid }
-                            }
+                            let msg = make_surface_action_msg(owner_or_node_id, is_overlay, .Some(aid), .None)
                             v.button_box(
                                 "btn",
                                 text_lbl ?? surf.label,
@@ -1027,7 +1425,7 @@ priv fn draw_surface_node_impl(
                         if !surf.children.is_empty() {
                             let child_lt = LayerTransform { offset: Vec2.zero(), scale: lt.scale }
                             for i in 0..surf.children.len() {
-                                draw_surface_node_impl(mut v, owner_or_node_id, is_overlay, surf.children[i], child_lt, i, focused.clone())
+                                draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[i], child_lt, i, focused.clone(), cur_theme, false)
                             }
                         }
                     }
@@ -1035,12 +1433,53 @@ priv fn draw_surface_node_impl(
             } else {
                 v.stack(key, ui.Box.fill()) { mut v =>
                     for i in 0..surf.children.len() {
-                        draw_surface_node_impl(mut v, owner_or_node_id, is_overlay, surf.children[i], lt, i, focused.clone())
+                        draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[i], lt, i, focused.clone(), cur_theme, false)
                     }
                 }
             }
         }
     }
+}
+
+priv fn draw_surface_node_flow(
+    mut v: ui.View<HostMsg>,
+    owner_or_node_id: u64,
+    is_overlay: bool,
+    surf: UiSurfaceNode,
+    lt: LayerTransform,
+    idx: u64,
+    focused: Option<FocusedTextInput>,
+    theme: ui.tokens.Theme,
+    in_flow: bool,
+) {
+    let key = if !surf.key.is_empty() { surf.key.clone() } else { "s$idx" }
+    let needs_pin_wrapper = !in_flow
+        && !(surf.kind is .Box || surf.kind is .Text || surf.kind is .Canvas || surf.kind is .Input
+             || surf.kind is .Dialog || surf.kind is .Drawer || surf.kind is .Popover)
+        && (surf.has_pin || lt.offset.x != 0.0 || lt.offset.y != 0.0)
+    if needs_pin_wrapper {
+        let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { lt.offset }
+        let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
+        let zero_lt = LayerTransform { offset: Vec2.zero(), scale: lt.scale }
+        v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+            draw_surface_widget_body(mut v, "body", owner_or_node_id, is_overlay, surf, zero_lt, focused, theme, true)
+        }
+    } else {
+        draw_surface_widget_body(mut v, key, owner_or_node_id, is_overlay, surf, lt, focused, theme, in_flow)
+    }
+}
+
+priv fn draw_surface_node_impl(
+    mut v: ui.View<HostMsg>,
+    owner_or_node_id: u64,
+    is_overlay: bool,
+    surf: UiSurfaceNode,
+    lt: LayerTransform,
+    idx: u64,
+    focused: Option<FocusedTextInput>,
+    theme: ui.tokens.Theme,
+) {
+    draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf, lt, idx, focused, theme, false)
 }
 
 priv fn draw_surface_node(
@@ -1050,19 +1489,21 @@ priv fn draw_surface_node(
     lt: LayerTransform,
     idx: u64,
     focused: Option<FocusedTextInput>,
+    theme: ui.tokens.Theme,
 ) {
-    draw_surface_node_impl(mut v, node_id, false, surf, lt, idx, focused)
+    draw_surface_node_impl(mut v, node_id, false, surf, lt, idx, focused, theme)
 }
 
 priv fn draw_overlays(mut v: ui.View<HostMsg>, s: HostState) {
     if !s.overlays.has_active() { return }
+    let theme: ui.tokens.Theme = if s.system_dark { .Dark } else { .Light }
     let sorted = s.overlays.sorted_entries()
     v.stack(OVERLAYS_KEY, ui.Box.fill()) { mut v =>
         for ov in sorted {
             if ov.surface is .Some(surf) {
                 let ov_lt = LayerTransform { offset: Vec2.new(ov.anchor_x, ov.anchor_y), scale: 1.0 }
                 v.stack(ov.id, ui.Box.fill()) { mut v =>
-                    draw_surface_node_impl(mut v, ov.owner_content.raw, true, surf, ov_lt, 0u64, s.focused_text_input.clone())
+                    draw_surface_node_impl(mut v, ov.owner_content.raw, true, surf, ov_lt, 0u64, s.focused_text_input.clone(), theme)
                 }
                 if ov.blocks_input {
                     v.on_input { move ev =>
@@ -1087,10 +1528,11 @@ priv fn draw_element_node(
     lt: LayerTransform,
     s: HostState,
 ) {
+    let theme: ui.tokens.Theme = if s.system_dark { .Dark } else { .Light }
     if s.content is .Some(c) {
         if c.surfaces.get_view(node_id.raw) is .Some(surf) {
             v.stack(key, ui.Box.fill()) { mut v =>
-                draw_surface_node(mut v, node_id.raw, surf, lt, 0u64, s.focused_text_input.clone())
+                draw_surface_node(mut v, node_id.raw, surf, lt, 0u64, s.focused_text_input.clone(), theme)
             }
             return
         }
@@ -1099,7 +1541,7 @@ priv fn draw_element_node(
         if u.live {
             if u.surfaces.get_view(node_id.raw) is .Some(surf) {
                 v.stack(key, ui.Box.fill()) { mut v =>
-                    draw_surface_node(mut v, node_id.raw, surf, lt, 0u64, s.focused_text_input.clone())
+                    draw_surface_node(mut v, node_id.raw, surf, lt, 0u64, s.focused_text_input.clone(), theme)
                 }
                 return
             }
@@ -1626,8 +2068,8 @@ pub fn host_on(mut s: HostState, move msg: HostMsg, mut cmds: ui.Cmds<HostMsg>) 
         }
         .MenuPadding => {}
         .ElementAction { .. } => {}
-        .OverlayAction { owner_id, action_id } => {
-            let _ = invoke_overlay_action(mut s, NodeId.new(owner_id), action_id)
+        .OverlayAction { owner_id, action_id, payload } => {
+            let _ = invoke_overlay_action_with_payload(mut s, NodeId.new(owner_id), action_id, payload)
         }
         .SurfaceInputFocus { owner_or_node_id, is_overlay, change_action_id, submit_action_id, multiline } => {
             let cid: Option<u64> = if change_action_id > 0u64 { .Some(change_action_id) } else { .None }
@@ -1891,4 +2333,87 @@ test "headless ui.input focus syncs text context, suppresses canvas shortcuts, a
     let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_UP, 2u32, 140.0, 120.0), mut sc2, mut state, host_draw, host_on_scene)
     assert state.focused_text_input is .None
     assert state.camera.camera.center != cam_before
+}
+
+test "headless ui native layout and ui.kit bridge rendering" {
+    let state = HostState.new_in_memory(Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+    let sc = ui.Scene.open<HostMsg>(512, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+    let sh = ui.FakeShell {}
+    sc.prefer(.Instant)
+
+    let surf_json = """
+{
+  "kind": "col",
+  "key": "kit.root",
+  "w": 360,
+  "h": "hug",
+  "gap": 8,
+  "pad": 12,
+  "theme": "dark",
+  "children": [
+    { "kind": "row", "key": "kit.row", "gap": 8, "align": "center", "children": [
+      { "kind": "kitButton", "key": "kit.btn", "label": "Save", "variant": "primary", "sizePreset": "md", "actionId": 1 },
+      { "kind": "badge", "key": "kit.badge", "label": "Beta", "variant": "accent" },
+      { "kind": "spinner", "key": "kit.spin", "size": 16 }
+    ]},
+    { "kind": "switch", "key": "kit.sw", "label": "Grid", "checked": true, "changeActionId": 2 },
+    { "kind": "checkbox", "key": "kit.chk", "label": "Snap", "checked": false, "changeActionId": 3 },
+    { "kind": "radioGroup", "key": "kit.rad", "options": ["Pen", "Eraser"], "selected": 0, "changeActionId": 4 },
+    { "kind": "slider", "key": "kit.sl", "label": "Width", "numValue": 0.5, "min": 0.0, "max": 1.0, "step": 0.1, "w": 180, "changeActionId": 5 },
+    { "kind": "segments", "key": "kit.seg", "options": ["Draw", "Select"], "selected": 1, "w": 180, "changeActionId": 6 },
+    { "kind": "tabs", "key": "kit.tabs", "options": ["Style", "Layers"], "selected": 0, "variant": "pill", "changeActionId": 7 },
+    { "kind": "select", "key": "kit.sel", "placeholder": "Mode", "options": ["A", "B"], "selected": 0, "open": true, "closeActionId": 8, "changeActionId": 9 },
+    { "kind": "progress", "key": "kit.prog", "numValue": 0.4, "w": 180 },
+    { "kind": "meter", "key": "kit.meter", "numValue": 0.8, "warnAt": 0.7, "dangerAt": 0.9, "w": 180 },
+    { "kind": "callout", "key": "kit.call", "variant": "info", "title": "Tip", "text": "Native kit" },
+    { "kind": "divider", "key": "kit.div", "variant": "horizontal" },
+    { "kind": "card", "key": "kit.card", "title": "Card", "subtitle": "Sub", "variant": "elevated", "children": [
+      { "kind": "text", "key": "kit.card.txt", "text": "Inside card" }
+    ]},
+    { "kind": "accordion", "key": "kit.acc", "title": "More", "open": true, "closeActionId": 10, "children": [
+      { "kind": "text", "key": "kit.acc.txt", "text": "Details" }
+    ]},
+    { "kind": "scroll", "key": "kit.scr", "w": 200, "h": 60, "children": [
+      { "kind": "text", "key": "kit.scr.txt", "text": "Scrollable" }
+    ]},
+    { "kind": "dialog", "key": "kit.dlg", "open": true, "title": "Confirm", "closeActionId": 11, "children": [
+      { "kind": "text", "key": "kit.dlg.txt", "text": "Dialog body" }
+    ]},
+    { "kind": "drawer", "key": "kit.drw", "open": true, "title": "Inspector", "variant": "right", "w": 240, "closeActionId": 12, "children": [
+      { "kind": "text", "key": "kit.drw.txt", "text": "Drawer body" }
+    ]},
+    { "kind": "popover", "key": "kit.pop", "open": true, "variant": "bottom", "sizePreset": "start", "w": 200, "closeActionId": 13, "children": [
+      { "kind": "text", "key": "kit.pop.txt", "text": "Popover body" }
+    ]}
+  ]
+}
+"""
+    let .Some(surf) = parse_ui_surface_json(surf_json) else {
+        std.test.fail_msg("failed to parse native kit surface json")
+        return
+    }
+    state.overlays.open(OverlayEntry {
+        id: "ext.kit"
+        owner_content: NodeId.new(42u64)
+        generation: 1u64
+        anchor_x: 24.0
+        anchor_y: 24.0
+        modal: false
+        blocks_input: false
+        z_order: 20i64
+        surface: .Some(move surf)
+    })
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let ov_id = ui.Id.root().child(VIEWPORT_KEY).child(OVERLAYS_KEY).child("ext.kit")
+    let wrap_id = ov_id.child("kit.root")
+    let col_id = wrap_id.child("body")
+    assert sc.slab.shown.find(col_id) is .Some(_)
+    assert sc.slab.shown.find(col_id.child("kit.row").child("kit.btn")) is .Some(_)
+    assert sc.slab.shown.find(col_id.child("kit.sw")) is .Some(_)
+    assert sc.slab.shown.find(col_id.child("kit.sl")) is .Some(_)
+    assert sc.slab.shown.find(col_id.child("kit.tabs")) is .Some(_)
+    assert sc.slab.shown.find(col_id.child("kit.card")) is .Some(_)
+    assert sc.slab.shown.find(col_id.child("kit.dlg")) is .Some(_)
+    assert sc.slab.shown.find(col_id.child("kit.drw")) is .Some(_)
+    assert sc.slab.shown.find(col_id.child("kit.pop")) is .Some(_)
 }
