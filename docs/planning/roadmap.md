@@ -1,11 +1,10 @@
 # Roadmap
 
-Current status and explicitly deferred/next ideas on the `blood` branch (native Blood host core + embedded pure-Blood PsychoScript + O(1) world-space ink + opt-in draw diagnostics; see [Blood host rewrite](../../.agents/notes/implemented/architecture/2026-12-25-blood-host-rewrite.md), [pure-Blood PsychoScript embedding](../../.agents/notes/implemented/architecture/2026-12-25-blood-psychoscript-embedding.md), [Blood host performance](../../.agents/notes/implemented/architecture/2026-12-25-blood-host-performance.md), and [world-space ink and draw diagnostics](../../.agents/notes/implemented/architecture/2026-12-25-blood-world-ink-and-draw-diag.md)). Completed Rust/Rune M1–M2 checklists live in [History](../history/history.md); landed changes are in [Changelog](../history/changelog.md); rationale, alternatives, and costs live in `.agents/notes/implemented/`. Known current problems with evidence and mitigations live in [Open problems](problems.md).
+Current status and explicitly deferred/next ideas on the `blood` branch (native Blood host + embedded pure-Blood PsychoScript; see [Architecture](../specs/architecture.md), [Scripting](../specs/scripting.md), and `.agents/notes/implemented/`). Completed Rust/Rune M1–M2 checklists live in [History](../history/history.md); landed changes are in [Changelog](../history/changelog.md); known current problems live in [Open problems](problems.md).
 
-## Current status (Blood branch)
+## Current status (`blood` branch)
 
-- **Native Blood host + embedded PsychoScript:** root `package.blood`, `workspace.blood`, `vendor/psychoscript/`, and `src/*.blood` on `pkg/ui`, `pkg/ui/app`, and `ui.tokens`. Implements `Viewport`/`CameraController`/`ViewTransform`, atomic `state/workspace-view.json` persistence, native default wheel policy + magnify, tolerant `config.json` (cached `encoded`) + `input.bindings`, always-present `RootScene` (`Camera`, `Background`, `Grid`, generic `Element`, `Background`/`Grid` controller commands, `ElementMeta`, `RenderPlanCache`), bounds-based click selection + `editor.selection` outline, adaptive `grid` + `GridCache`/`GridPrimCache`, session-only `DrawingDocument` + incremental `ActiveStrokeFilter` + `InkWorldCache` + revision-keyed world-space `InkPrimCache` (transformed in O(1) across pan/zoom/resize via `Style.scale` + `View.begin_memo` and `<= 256`-stroke chunked `canvas_static` layers), opt-in `HIPPOCOMPASS_DRAW_LOG` monitor (`src/draw_diag.blood`), `ToolLayer` + scripted tools + world-anchored hold-left `editor.menu`, pure-Blood PsychoScript content/node VMs (`@app/camera`, `@app/config.changed`, `@app/nodes`, `@app/signals`, `@app/tools`, `@rune/ui`), reload generation transactions, zero-clone live/hook bridges, memoized dirty-only Element surface rendering, adaptive `FrameTick`, and opt-in direct input hooks.
-- **Prior Rust/Rune reference:** Milestone 1–2 host history and reference contracts originated on `exp/thin-host`; see [History](../history/history.md).
+- **Native Blood host + embedded PsychoScript:** `src/*.blood`, `package.blood`, `workspace.blood`, and `vendor/psychoscript/` (`caps: []`, zero FFI) on Blood `pkg/ui`, `pkg/ui/app`, and `ui.tokens`. Implements `Viewport`/`CameraController`/`ViewTransform`, atomic `state/workspace-view.json` persistence, native default wheel policy + magnify, tolerant `config.json` + unified `input.keymap` (with legacy `input.bindings` translation), Layer-1 `PointerGestureRecognizer` (`Raw`/`Managed` lanes, `LONG_PRESS_CLICK_SLOP`, sub-slop replay, immediate `pointer.move`) + `InputStateMachine` (leaders/contexts), `CommandRegistry`, `SlotRegistry`, `OverlayRegistry`, always-present 7-kind `RootScene`, bounds-based click selection, adaptive `Grid` (`GridPrimCache` + `View.begin_memo`), session-only `DrawingDocument` (select/move/restyle/delete/erase/undo/redo, `ActiveStrokeFilter`, prefix-stable streaming 4-LOD simplification, `1024×1024` world-space `InkPrimCache` tiling + `sync_active_only` fast path), opt-in `HIPPOCOMPASS_DRAW_LOG`, `--tool` content + `--extensions` multi-extension VMs (`@rune/ui` + `@app/{camera,config,nodes,signals,tools,commands,slots,overlays,ink,selection,input}`), per-Element node VMs with virtual-clock pause/wake, reload generation transactions, and `ui.app.Runner` startup tick arming.
 
 ## Deferred / next ideas
 
@@ -13,9 +12,8 @@ Unchecked items are explicitly deferred or next-idea candidates, not commitments
 
 ### Blood host follow-ups
 
-- [ ] Real-window desktop smoke test and GPU paint timing capture via `HIPPOCOMPASS_DRAW_LOG=stderr blood run --release -- --tool scripts/proof`.
-- [ ] Arm initial `PollTick`/`FrameTick` before the first UI message in `src/main.blood` if `ui.app.run` does not emit a startup event.
-- [ ] Headless CLI inspection flags (`--tree`/`--snap`/`--script`) or Blood-native replacement for `scripts/dev/fast-content-check.py`.
+- [ ] Real-window desktop smoke test and GPU paint timing capture via `HIPPOCOMPASS_DRAW_LOG=stderr blood run --release -- --tool scripts/proof` (see [Open problems](problems.md)).
+- [ ] OS-level cursor/pointer lock past viewport edges for unpressed `pointer.move` once upstream `pkg/ui` exposes it.
 - [ ] Retire `vendor/psychoscript/` and the extra workspace member in `workspace.blood` once upstream `anomalyco/psychoscript` addresses `#512` (pure-Blood `ps.Host` session API) and `#513` (direct `.Git`/`blood pkg lock` consumption); see [upstream-updates.md](../guides/upstream-updates.md).
 
 ### Architecture and promotion
@@ -24,25 +22,22 @@ Unchecked items are explicitly deferred or next-idea candidates, not commitments
 
 ### UI and workspace
 
-- [ ] Opt-in screen overlays/panels beyond the host hold-left menu (no default panels, toolbars, HUD, or overlays).
+- [ ] Multi-document / multi-workspace state.
 - [ ] Further grid/background options beyond current color/visibility overrides.
-- [ ] Tool selection UI, shortcut system, custom/scripted menu items, or scripted menu customization.
-- [ ] Multi-document/workspace state.
+- [ ] Richer opt-in extension UI (floating toolbars, style palettes, shape/sticky-note tools) built on `@app/overlays` + `@app/ink` + `lane: "raw"`.
 
 ### Nodes, input, and tools
 
-- [ ] Node catalog or additional node kinds beyond the generic `Element` (no catalog).
+- [ ] Persistent drawing/document files (versioned save/load schema).
+- [ ] Variable-width / pressure / velocity-sensitive freehand ink rendering, laser pointer, collaboration, and PNG/SVG/PDF export.
+- [ ] Node catalog or additional node kinds beyond the generic `Element`.
 - [ ] 3D editor, 3D nodes/transforms, or 3D navigation/tools (2D only).
-- [ ] Arbitrary script node mutation, general node serialization, or undo/history.
+- [ ] General node serialization and scene-level undo/history beyond session ink.
 - [ ] Live coding-agent wiring or no-reload live execution of agent-authored PsychoScript UI.
-- [ ] Input hook points beyond `wheel`.
-- [ ] Separate runtime/gameplay input layer and scripted long-press dispatch while native `hold-menu` is inactive.
-- [ ] Persistent drawing files/save-load and document schema versioning.
-- [ ] Excalidraw-inspired stroke editing: selecting/moving/restyling/deleting existing strokes, undo/redo history, clear/erase commands, variable-width/pressure/perfect-freehand rendering and smoothing tuning, drawing tool modes/toolbar/style controls, laser/collaboration/PDF-image export.
 - [ ] Selection/focus auto-pruning on general host node detach beyond content generation cleanup.
 - [ ] Time-windowed scripted tool diagnostics.
 - [ ] Broader controller parent command set beyond narrow `Background`/`Grid` commands.
-- [ ] Multiple mounted content nodes/children worlds.
+- [ ] Multiple mounted `--tool` content nodes / child worlds beyond `--extensions`.
 - [ ] Fixed time steps and group VMs/connections (groups remain tags).
 - [ ] Preview/process isolation.
 
@@ -50,7 +45,7 @@ Unchecked items are explicitly deferred or next-idea candidates, not commitments
 
 - [ ] Coding-agent capability.
 - [ ] File capabilities.
-- [ ] Spatial culling/virtualization beyond per-Element bounds visibility, render culling, and viewport stroke clipping.
+- [ ] Spatial culling/virtualization beyond per-Element bounds visibility, render culling, and `1024×1024` ink tiling.
 
 ### Polish
 
