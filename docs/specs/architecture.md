@@ -91,7 +91,7 @@ Key performance invariants:
 
 - **Ink smoothing & prefix-stable streaming LOD (`src/drawing.blood`):** Stage-1 exponential streamline filter (`STREAMLINE_ALPHA = 0.45`, exact endpoints, width-relative micro-move drop, sharp-corner preservation) → Stage-2 midpoint quadratic Bézier → flattening + deterministic left-to-right `simplify_centerline_streaming` per `InkLod` (`Detail >= 1.5`, `Fine >= 0.75`, `Medium >= 0.25`, `Coarse < 0.25`). Both active and completed ink use the same streaming LOD pipeline so already-drawn segments never wobble during drawing and match bit-for-bit on button release.
 - **Active-ink fast path (`src/host.blood`, `src/view.blood`):** during `ActiveDrag.Draw`, `sync_active_ink_if_unmonitored` calls `InkPrimCache.sync_active_only` (skipping `render_plan_cache`, `grid_cache`, `grid_prim_cache`, `ink_cache`, and completed LOD checks), and `draw_grid_node` memoizes grid canvas emission via `View.begin_memo("grid", grid_prim_cache.rev)`.
-- **Diagnostics:** opt-in `HIPPOCOMPASS_DRAW_LOG` (`src/draw_diag.blood`) is zero-work when disabled; see [docs/development.md](development.md#drawing-performance-diagnostics-opt-in).
+- **Diagnostics:** opt-in `HIPPOCOMPASS_DRAW_LOG` (`src/draw_diag.blood`) is zero-work when disabled; see [docs/development.md](../guides/development.md#drawing-performance-diagnostics-opt-in).
 
 ## Local config files
 

@@ -15,7 +15,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-STATUSES = ("proposed", "implemented", "rejected", "archived")
+STATUSES = ("proposed", "implemented", "rejected")
 CATEGORIES = (
     "feature",
     "bug-fix",
@@ -31,8 +31,8 @@ REQUIRED_FIELDS = (
     "scope",
     "decided",
     "supersedes",
-    "superseded_by",
 )
+OPTIONAL_FIELDS = ("superseded_by",)
 FIXED_SECTIONS = ("Problem", "Decision", "Alternatives considered", "Consequences")
 NOTE_NAME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-([^\s/\\]+)\.md$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -212,11 +212,12 @@ def read_note(path: Path) -> Tuple[Dict[str, Any], str]:
 def validate_fields(fields: Dict[str, Any]) -> List[str]:
     errors: List[str] = []
     required = set(REQUIRED_FIELDS)
+    allowed = set(REQUIRED_FIELDS) | set(OPTIONAL_FIELDS)
     for key in REQUIRED_FIELDS:
         if key not in fields:
             errors.append(f"missing frontmatter field: {key}")
     for key in fields:
-        if key not in required:
+        if key not in allowed:
             errors.append(f"unexpected frontmatter field: {key}")
     if "status" in fields:
         if not isinstance(fields["status"], str) or fields["status"] not in STATUSES:
@@ -663,7 +664,6 @@ def scaffold_note(
         f"{scope_lines}\n"
         f"decided: {decided}\n"
         "supersedes: []\n"
-        "superseded_by: []\n"
         "---\n"
         + body
     )

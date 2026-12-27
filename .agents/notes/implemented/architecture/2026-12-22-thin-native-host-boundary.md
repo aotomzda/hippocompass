@@ -20,7 +20,7 @@ Hippocompass needs a reusable 2D world-space workspace host whose Rust code stay
 
 ## Decision
 
-The host is a thin, generic native Rune host. Native Rust owns the shell, `Viewport`, `CameraHandle`/`ViewTransform`, always-present `RootScene` node tree and lifecycle, `ToolLayer`/`EditorSession`/hold-left menu, native default wheel policy, grid/background, config/state persistence, narrow capabilities, VM runtimes, and reload generation transactions. Mounted PsychoScript content owns app UI and behavior; optional direct input hooks own opt-in wheel interception. The host does not interpret config keys, and `scripts/proof/init.js` is explicitly mounted proof content rather than built-in content. `crates/host` carries `#![forbid(unsafe_code)]`. Current contracts are in [AGENTS.md](../../../../AGENTS.md), [architecture](../../../../docs/architecture.md), and [scripting](../../../../docs/scripting.md).
+The host is a thin, generic native Rune host. Native Rust owns the shell, `Viewport`, `CameraHandle`/`ViewTransform`, always-present `RootScene` node tree and lifecycle, `ToolLayer`/`EditorSession`/hold-left menu, native default wheel policy, grid/background, config/state persistence, narrow capabilities, VM runtimes, and reload generation transactions. Mounted PsychoScript content owns app UI and behavior; optional direct input hooks own opt-in wheel interception. The host does not interpret config keys, and `scripts/proof/init.js` is explicitly mounted proof content rather than built-in content. `crates/host` carries `#![forbid(unsafe_code)]`. Current contracts are in [AGENTS.md](../../../../AGENTS.md), [architecture](../../../../docs/specs/architecture.md), and [scripting](../../../../docs/specs/scripting.md).
 
 ## Alternatives considered
 

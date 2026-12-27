@@ -1,0 +1,45 @@
+# Rendering and caching internals
+
+Implementation details of `host_draw`, O(1) world-space transforms, primitive caches, and `View.begin_memo` invalidation (`src/view.blood`, `src/host.blood`, `src/grid.blood`, `src/main.blood`).
+
+## View tree order (`host_draw` in `src/view.blood`)
+
+`host_draw` reads the live viewport size (`v.width()`, `v.height()`, falling back to `s.viewport`), constructs canonical `ViewTransform` and `LayerTransform`, and emits inside `editor.viewport` (`clip_children: true`):
+
+1. **`RootScene.render_nodes()`** (cached in `RenderPlanCache` keyed by `root_scene.revision`):
+   - `.Background`: solid fill rect (`theme_bg` or controller color).
+   - `.Grid`: adaptive grid lines (`draw_grid_node`).
+   - `.Content`: screen-space error card (`editor.content.error`) when `!live` and `error` is present.
+   - `.Element`: world-space wrapper (`draw_element_node`) rendering either a scripted `@rune/ui` surface or a plain fill box.
+2. **`editor.ink`** (`draw_ink_overlay`, omitted when `!s.drawing.has_ink()`):
+   - `editor.ink.completed` (`emit_world_ink_tiles`): visible `1024×1024` tiles for `active_lod`.
+   - `editor.ink.active` (`emit_world_ink_layer`): in-progress stroke primitives when non-empty.
+3. **`editor.selection`** (`draw_selection_outline`): non-interactive 2 px accent outline around the selected `Element` or selected ink stroke.
+4. **`editor.overlays`** (`draw_overlays`): screen-space script overlays from `OverlayRegistry`, sorted by `z_order` (with optional `blocks_input` event capture).
+5. **`editor.menu`** (`draw_host_menu`): topmost world-anchored placeholder menu when open.
+
+## O(1) world-space ink transform & memoization
+
+`emit_world_ink_layer` and `emit_world_ink_tiles` avoid re-projecting world coordinates on pan, zoom, or viewport resize:
+
+- Computes screen offset `tx = vw * 0.5 - cx * zoom`, `ty = vh * 0.5 - cy * zoom`.
+- Splits into non-negative `pad` (`pos_x`, `pos_y`) and negative offset (`neg_x`, `neg_y`) realized via `scale: 2.0, anchor: (1.0, 1.0)` on an inner `shift` stack, followed by `scale: zoom * 0.5, anchor: (0.0, 0.0)` on a `zoom` stack (both `transition: .Snap`).
+- Inside `zoom`, each visible completed tile is memoized with `v.begin_memo("t_${lod}_${tx}_${ty}", tile.rev)` and the active layer with `v.begin_memo("world", s.ink_prim_cache.active_prims_rev)`. Primitives are emitted in `<= 256`-primitive `canvas_static` chunks (`emit_chunked_canvas`).
+
+## Cache hierarchy & active-stroke fast path
+
+| Cache | Location | Invalidation key | Skipped on active draw? |
+| --- | --- | --- | :---: |
+| `RenderPlanCache` | `src/view.blood` | `root_scene.revision` | Yes |
+| `GridCache` | `src/grid.blood` | `(viewport, center, zoom)` | Yes |
+| `GridPrimCache` | `src/view.blood` | `(TransformKey, minor, major)` → monotonic `rev` | Yes (`v.begin_memo("grid", rev)`) |
+| `InkWorldCache` | `src/drawing.blood` | `completed_revision`, `mutated_revision`, `visible_world_rect` | Yes |
+| `InkPrimCache` (completed) | `src/view.blood` | `completed_revision`, `mutated_revision`, `InkLod` | Yes |
+| `InkPrimCache` (active) | `src/view.blood` | `(drawing.revision, InkLod)` → `active_prims_rev` | Rebuilt via `sync_active_only` |
+
+- On `ActiveDrag.Draw` (`begin_active_drag` / `update_active_drag`), `HostState.sync_active_ink_if_unmonitored` calls only `ink_prim_cache.sync_active_only(state.drawing, vt.zoom)`.
+- When `HIPPOCOMPASS_DRAW_LOG` is enabled, `main.blood` calls `sync_caches_timed(now_ns)` so `DrawDiag` records accurate build timings and cache hit/miss counters; when disabled, `draw_diag` performs zero clock reads or allocations.
+
+## Main loop & timer arming (`src/main.blood`)
+
+`main.blood` runs `ui.app.Runner.open` / `Runner.next` with declarative `sh.every("poll", 200ms, .PollTick)` (config/content/extension watch cadence) and `sh.every("frame-kick", 16ms, .FrameTick)` when `!frame_armed` and `next_timer_wake_ms` is present (node-VM timers). Camera persistence flushes after `.Wheel` and `.PointerUp`/`.PointerCancel` (deferred while a pan drag is active).

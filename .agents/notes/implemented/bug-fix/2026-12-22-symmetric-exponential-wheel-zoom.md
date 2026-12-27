@@ -22,7 +22,7 @@ Equal and opposite wheel deltas drifted the zoom level. Linear factors multiply 
 
 ## Decision
 
-The wheel zoom factor is symmetric exponential: `wheel_zoom_factor(dy) = exp(dy / 200)` clamped to `0.05..20`; non-finite or zero deltas produce `1.0`. Because `factor(+d) * factor(-d) = 1` in real arithmetic, equal opposite deltas cancel, and `apply_wheel_default` skips `factor == 1`. The camera service keeps the zoom clamp `0.1..=8.0`, canonical anchoring, and persistence rules. See [Scripting: Native wheel default](../../../../docs/scripting.md#native-wheel-default).
+The wheel zoom factor is symmetric exponential: `wheel_zoom_factor(dy) = exp(dy / 200)` clamped to `0.05..20`; non-finite or zero deltas produce `1.0`. Because `factor(+d) * factor(-d) = 1` in real arithmetic, equal opposite deltas cancel, and `apply_wheel_default` skips `factor == 1`. The camera service keeps the zoom clamp `0.1..=8.0`, canonical anchoring, and persistence rules. See [Scripting: Native wheel default](../../../../docs/specs/scripting.md#native-wheel-default).
 
 ## Alternatives considered
 

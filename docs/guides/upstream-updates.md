@@ -4,8 +4,8 @@ Guide for checking, upgrading, and verifying the two fast-moving upstream depend
 
 ## Current upstream pins
 
-- **Blood (`anomalyco/blood`):** compiler `v0.0.24` (`blood 0.0.24`, store vintage `#e480e909`, tag commit `41b020de0f8213cccfbd1d538d937ca0eb4b9c1a`). All Blood packages (`ui`, `ui.app`, and `ui.tokens` in [`package.blood`](../package.blood), `regex` in [`vendor/psychoscript/package.blood`](../vendor/psychoscript/package.blood), and their transitive `ui.*`/`abi`/`color`/`gpu`/`motion` siblings in [`package.lock`](../package.lock)) resolve cleanly via `source: .Blood` (`refs/tags/v0.0.24`).
-- **PsychoScript (`anomalyco/psychoscript`):** `vendor/psychoscript/` is vendored from `blood/psychoscript` plus `LICENSE` at commit `0b43902dda87c2b30e4f56b0902af842dc6421d5` (MIT, `caps: []`, zero FFI) and wired into the root [`workspace.blood`](../workspace.blood) (`members: [".", "vendor/psychoscript"]`).
+- **Blood (`anomalyco/blood`):** compiler `v0.0.24` (`blood 0.0.24`, store vintage `#e480e909`, tag commit `41b020de0f8213cccfbd1d538d937ca0eb4b9c1a`). All Blood packages (`ui`, `ui.app`, and `ui.tokens` in [`package.blood`](../../package.blood), `regex` in [`vendor/psychoscript/package.blood`](../../vendor/psychoscript/package.blood), and their transitive `ui.*`/`abi`/`color`/`gpu`/`motion` siblings in [`package.lock`](../../package.lock)) resolve cleanly via `source: .Blood` (`refs/tags/v0.0.24`).
+- **PsychoScript (`anomalyco/psychoscript`):** `vendor/psychoscript/` is vendored from `blood/psychoscript` plus `LICENSE` at commit `0b43902dda87c2b30e4f56b0902af842dc6421d5` (MIT, `caps: []`, zero FFI) and wired into the root [`workspace.blood`](../../workspace.blood) (`members: [".", "vendor/psychoscript"]`).
 
 ## Checking for updates
 
@@ -27,7 +27,7 @@ curl -s 'https://api.github.com/repos/anomalyco/psychoscript/commits?path=blood/
 
 ## Upgrading Blood (compiler and `.Blood` packages)
 
-All `.Blood` dependencies (`ui`, `ui.app`, `ui.tokens`, and `regex`) resolve together in [`package.lock`](../package.lock) against the installed Blood release tag.
+All `.Blood` dependencies (`ui`, `ui.app`, `ui.tokens`, and `regex`) resolve together in [`package.lock`](../../package.lock) against the installed Blood release tag.
 
 1. Upgrade the `blood` toolchain to the target release tag.
 2. Refresh the lockfile and verify from the repo root:
@@ -42,7 +42,7 @@ All `.Blood` dependencies (`ui`, `ui.app`, `ui.tokens`, and `regex`) resolve tog
    ```
 
 3. Keep the upgrade in its own commit (separate from feature work and, when possible, separate from PsychoScript bumps).
-4. Watch for version skew: upstream [`vendor/psychoscript/deps.sh`](../vendor/psychoscript/deps.sh) can pin an older Blood release (for example `v0.0.19` while this repo locks `v0.0.23`). If a new Blood release breaks `vendor/psychoscript/`, either bump PsychoScript in tandem or stay on the previous Blood release until upstream catches up.
+4. Watch for version skew: upstream [`vendor/psychoscript/deps.sh`](../../vendor/psychoscript/deps.sh) can pin an older Blood release (for example `v0.0.19` while this repo locks `v0.0.23`). If a new Blood release breaks `vendor/psychoscript/`, either bump PsychoScript in tandem or stay on the previous Blood release until upstream catches up.
 
 ## Upgrading vendored `vendor/psychoscript/`
 
@@ -50,8 +50,8 @@ Hippocompass vendors `blood/psychoscript` in-repo because upstream `blood/psycho
 
 1. Replace `vendor/psychoscript/` with upstream `blood/psychoscript/` plus `LICENSE` from the target `anomalyco/psychoscript` commit.
 2. Re-apply the two minimal local patches:
-   - [`vendor/psychoscript/package.blood`](../vendor/psychoscript/package.blood): set `Dep { name: "regex", source: .Blood, caps: [] }`.
-   - [`vendor/psychoscript/src/runtime.blood`](../vendor/psychoscript/src/runtime.blood):
+   - [`vendor/psychoscript/package.blood`](../../vendor/psychoscript/package.blood): set `Dep { name: "regex", source: .Blood, caps: [] }`.
+   - [`vendor/psychoscript/src/runtime.blood`](../../vendor/psychoscript/src/runtime.blood):
      - Add `priv use_blood_host: bool = false` to `pub struct Runtime`.
      - Add `pub fn rt_enable_blood_host(mut rt: Runtime)` and `pub fn rt_register_blood_fn(mut rt: Runtime, name: str)`.
      - Propagate `vm.use_blood_host = rt.use_blood_host` in `rt_boot_vm`.
@@ -60,15 +60,15 @@ Hippocompass vendors `blood/psychoscript` in-repo because upstream `blood/psycho
 
 ### Upstream lint baseline
 
-Because [`workspace.blood`](../workspace.blood) includes both `.` and `vendor/psychoscript`, `blood lint .` checks the vendored crate as well. `src/*.blood` currently has **0 warnings and 0 advice**; `vendor/psychoscript/` carries 4 upstream `advice` items left untouched to minimize the local diff:
+Because [`workspace.blood`](../../workspace.blood) includes both `.` and `vendor/psychoscript`, `blood lint .` checks the vendored crate as well. `src/*.blood` currently has **0 warnings and 0 advice**; `vendor/psychoscript/` carries 4 upstream `advice` items left untouched to minimize the local diff:
 
-- [`vendor/psychoscript/src/runtime.blood`](../vendor/psychoscript/src/runtime.blood) (`rt_boot_vm`, line 568): 2× `advice lint[needless_clone]` on `rt.host_fns.clone()` and `rt.host_nss.clone()`.
-- [`vendor/psychoscript/src/vm.blood`](../vendor/psychoscript/src/vm.blood) (`priv struct Frame`, line 110): `advice lint[large_copy_struct]` (72 bytes).
-- [`vendor/psychoscript/src/vm.blood`](../vendor/psychoscript/src/vm.blood) (`priv struct TvCache`, line 8446): `advice lint[large_copy_struct]` (88 bytes).
+- [`vendor/psychoscript/src/runtime.blood`](../../vendor/psychoscript/src/runtime.blood) (`rt_boot_vm`, line 568): 2× `advice lint[needless_clone]` on `rt.host_fns.clone()` and `rt.host_nss.clone()`.
+- [`vendor/psychoscript/src/vm.blood`](../../vendor/psychoscript/src/vm.blood) (`priv struct Frame`, line 110): `advice lint[large_copy_struct]` (72 bytes).
+- [`vendor/psychoscript/src/vm.blood`](../../vendor/psychoscript/src/vm.blood) (`priv struct TvCache`, line 8446): `advice lint[large_copy_struct]` (88 bytes).
 
 ### Condition for retiring `vendor/psychoscript/`
 
-`vendor/psychoscript/` and the extra workspace member in [`workspace.blood`](../workspace.blood) can be removed once upstream `anomalyco/psychoscript` both:
+`vendor/psychoscript/` and the extra workspace member in [`workspace.blood`](../../workspace.blood) can be removed once upstream `anomalyco/psychoscript` both:
 
 1. Exposes pure-Blood `ps.Host` registration on `Runtime` (replacing `rt_enable_blood_host` and `rt_register_blood_fn`).
 2. Structures `blood/psychoscript` so `blood pkg lock` can fetch and lock it directly as a `.Git` dependency.
@@ -79,6 +79,6 @@ Because [`workspace.blood`](../workspace.blood) includes both `.` and `vendor/ps
 - Require the full check, lint, native test suite, and both builds before landing a bump:
   - `blood check .`
   - `blood lint .` (`src/*.blood` stays at 0 warnings and 0 advice)
-  - `blood test 'hippocompass.' --engine native` (currently 58 tests, including [`src/psychoscript_tests.blood`](../src/psychoscript_tests.blood) running unmodified `scripts/proof/init.js` + `card.js` and [`src/perf_tests.blood`](../src/perf_tests.blood))
+  - `blood test 'hippocompass.' --engine native` (currently 58 tests, including [`src/psychoscript_tests.blood`](../../src/psychoscript_tests.blood) running unmodified `scripts/proof/init.js` + `card.js` and [`src/perf_tests.blood`](../../src/perf_tests.blood))
   - `blood build --dev` and `blood build --release`
-- After landing a bump, update the pinned refs in this document and add an entry to [Changelog](changelog.md).
+- After landing a bump, update the pinned refs in this document and add an entry to [Changelog](../history/changelog.md).

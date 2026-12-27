@@ -1,5 +1,5 @@
 ---
-status: archived
+status: implemented
 category: architecture
 topic: Rune lockstep dependency pin
 scope:

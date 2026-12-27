@@ -31,7 +31,7 @@ superseded_by: []
 
 ## Problem
 
-On the `blood` branch, the native host core (`src/*.blood`) ran without an embedded scripting engine. Per [PsychoScript default live tier](../process/2026-12-22-psychoscript-default-live-tier.md) and [docs/promotion.md](../../../../docs/promotion.md), PsychoScript is the default live production tier for script-owned Hippocompass behavior and content (`scripts/proof/init.js`, `scripts/proof/card.js`, and optional direct input hooks), not a prototype to rewrite into native code.
+On the `blood` branch, the native host core (`src/*.blood`) ran without an embedded scripting engine. Per [PsychoScript default live tier](../process/2026-12-22-psychoscript-default-live-tier.md) and [docs/promotion.md](../../../../docs/specs/promotion.md), PsychoScript is the default live production tier for script-owned Hippocompass behavior and content (`scripts/proof/init.js`, `scripts/proof/card.js`, and optional direct input hooks), not a prototype to rewrite into native code.
 
 ## Decision
 

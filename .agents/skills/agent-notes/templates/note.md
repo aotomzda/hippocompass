@@ -6,7 +6,6 @@ scope:
   - "path/or/glob/**"
 decided: yyyy-mm-dd
 supersedes: []
-superseded_by: []
 ---
 
 # <Short decision title>
@@ -17,7 +16,7 @@ superseded_by: []
 
 ## Decision
 
-<What is chosen (proposed) or how the system now works (implemented, present tense).>
+<What is chosen (proposed) or what was decided + key implementation details/invariants (implemented log entry).>
 
 ## Alternatives considered
 
@@ -27,3 +26,4 @@ superseded_by: []
 
 - **Benefit:** <what this buys>.
 - **Cost / trade-off:** <what it costs or gives up>.
+- **Verification:** <checks/tests run once implemented>.

@@ -1,35 +1,44 @@
 # Documentation
 
-Documentation map for Hippocompass (native Blood host with embedded pure-Blood PsychoScript on the `blood` branch). Current behavior is described in present tense; completed milestone history and forward changes are kept separate.
+Documentation map for Hippocompass (native Blood host with embedded pure-Blood PsychoScript on the `blood` branch). `docs/` holds living current-state documentation; `.agents/notes/` holds the immutable dated+categorized engineering decision log.
 
-## Current facts and guides
+## Specs (living contracts)
+
+- [Architecture](specs/architecture.md): ownership boundaries, `src/*.blood` module map, empty-workspace invariant, layered input pipeline, camera/persistence, rendering/ink invariants, and config schema.
+- [Scripting](specs/scripting.md): host/script boundary, pure-Blood PsychoScript sandbox, native wheel default, `@app/*` capability matrix, per-Element node VMs, reload generation transactions, and `scripts/proof/` contract.
+- [Promotion process](specs/promotion.md): PsychoScript-vs-native tier promotion process and applied native wheel policy status.
+
+## Internals (living implementation details)
+
+- [Input pipeline](internals/input-pipeline.md): Layer-1 `PointerGestureRecognizer` (`Raw`/`Managed` lanes, sub-slop replay, immediate `pointer.move`), `InputStateMachine`, `KeymapState`, and Layer-2 `HostState` `ActiveDrag` dispatch.
+- [Ink pipeline](internals/ink-pipeline.md): `DrawingDocument` raw samples/history, Stage-1 streamline filter, Stage-2 midpoint Bézier, prefix-stable streaming LOD (`Detail`/`Fine`/`Medium`/`Coarse`), `InkWorldCache`, and `1024×1024` `InkTile` layout.
+- [Rendering and caching](internals/render-caching.md): `host_draw` order, `Style.scale` O(1) world-ink transform, `InkPrimCache` (`sync_with_diag` + `sync_active_only`), `GridPrimCache` (`View.begin_memo`), `RenderPlanCache`, and `ui.app.Runner` timer arming.
+- [Script runtime](internals/script-runtime.md): `vendor/psychoscript/` bridge (`HippoPsHost`, zero-clone take/return), `@rune/ui` surface/canvas translation, per-Element node VMs with virtual-clock pause/wake, and reload generation transactions.
+
+## Guides
 
 - [README](../README.md): overview, quick start, build/test commands, credits, and license.
-- [Development, diagnostics, and profiling](development.md): Linux GUI (`wgpu-native`) setup, desktop launcher, environment variables, `HIPPOCOMPASS_DRAW_LOG`, `HIPPOCOMPASS_PERF_PROBE`, and `HIPPOCOMPASS_SEED_STROKES`.
-- [AGENTS.md](../AGENTS.md): concise agent-agnostic rules, approval gate, invariants, commands, and skills map.
-- [docs/AGENTS.md](AGENTS.md): docs current-fact editing rules.
-- [Architecture](architecture.md): implemented host structure, ownership boundaries, `RootScene`/nodes/lifecycle/tree-order rendering, empty-workspace invariant, tool layer/menu, input/ink pipelines, camera/grid, content reloads, and persistence.
-- [Scripting](scripting.md): host/script boundary, capabilities, reload generation transactions, errors/limits.
-- [Roadmap](roadmap.md): current status, explicitly deferred/next ideas, and open rationale questions.
-- [Open problems](problems.md): current known problems with area, impact, evidence, mitigations, and next investigations.
-- [Promotion process](promotion.md): implementation tier/promotion process and applied native wheel policy status.
-- [Upstream updates](upstream-updates.md): Blood and PsychoScript pins, update checks, upgrade steps, minimal `vendor/psychoscript/` patches, and verification gate.
-- [Rendering pipeline explainer](reports/render-pipeline.html): static single-page visual walkthrough of the rendering pipeline.
+- [Development, diagnostics, and profiling](guides/development.md): Linux GUI (`wgpu-native`) setup, desktop launcher, env/CLI flags, `HIPPOCOMPASS_DRAW_LOG`, `HIPPOCOMPASS_PERF_PROBE`, and `HIPPOCOMPASS_SEED_STROKES`.
+- [Upstream updates](guides/upstream-updates.md): Blood and PsychoScript pins, update checks, upgrade steps, minimal `vendor/psychoscript/` patches, and verification gate.
+- [AGENTS.md](../AGENTS.md) and [docs/AGENTS.md](AGENTS.md): agent-agnostic workflow rules and docs editing conventions.
+
+## Planning
+
+- [Roadmap](planning/roadmap.md): explicitly deferred/next ideas and open rationale questions.
+- [Open problems](planning/problems.md): current known problems with area, impact, evidence, mitigations, and next investigations.
+
+## History and reports
+
+- [Changelog](history/changelog.md): forward-going changelog.
+- [History](history/history.md): completed Milestone 1 and Milestone 2 record (historical).
+- [Rendering pipeline explainer](reports/render-pipeline.html): static single-page visual walkthrough.
+- [Wheel zoom fix audit](reports/wheel-zoom-fix-audit.html): historical trace-driven audit evidence.
+- [Archived workspace controller](../scripts/archive/workspace-controller/README.md): retired non-live controller record.
 
 ## References
 
 - [Code Mode](references/codemode.md): agent tool-execution reference.
 
-## History and changes
+## Decision log (`.agents/notes/`)
 
-- [History](history.md): completed Milestone 1 and Milestone 2 checklists plus the historical target-design and increment record.
-- [Changelog](changelog.md): forward-going changelog.
-
-## Evidence and historical artifacts
-
-- [Wheel zoom fix audit](reports/wheel-zoom-fix-audit.html): historical trace-driven audit evidence for the symmetric exponential wheel zoom fix.
-- [Archived workspace controller](../scripts/archive/workspace-controller/README.md): archived/non-live provenance and retirement record (never loaded by the host).
-
-## Decision notes
-
-Decisions live under `.agents/notes/` by status (`proposed/`, `implemented/`, `rejected/`, `archived/`) and category (`feature`, `bug-fix`, `simplification`, `architecture`, `process`, `testing`). There is no global note index; frontmatter `scope` and topic are the retrieval index. Use `.agents/skills/agent-notes/SKILL.md` and see [AGENTS.md](../AGENTS.md) and [docs/AGENTS.md](AGENTS.md).
+Dated, categorized engineering decision log under `.agents/notes/<status>/<category>/yyyy-mm-dd-topic.md` (`proposed/`, `implemented/`, `rejected/`). There is no global note index; frontmatter `scope` and topic are the retrieval index (see `.agents/skills/agent-notes/SKILL.md`).

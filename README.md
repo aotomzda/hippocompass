@@ -5,8 +5,8 @@ Hippocompass is a thin, generic native [Blood](https://github.com/anomalyco/bloo
 ## Requirements
 
 - [Blood](https://github.com/anomalyco/blood) (`v0.0.24+`) and Clang 16+.
-- Linux GUI (`wgpu-native` v29 + `-dev` packages), desktop launcher, diagnostics, and profiling setup: [docs/development.md](docs/development.md).
-- Toolchain/package pin & upgrade workflow: [docs/upstream-updates.md](docs/upstream-updates.md).
+- Linux GUI (`wgpu-native` v29 + `-dev` packages), desktop launcher, diagnostics, and profiling setup: [docs/guides/development.md](docs/guides/development.md).
+- Toolchain/package pin & upgrade workflow: [docs/guides/upstream-updates.md](docs/guides/upstream-updates.md).
 
 ## Quick start
 
@@ -35,18 +35,16 @@ blood build --dev
 blood build --release
 ```
 
-`blood lint .` reports 0 warnings and 0 advice in `src/*.blood` (only 4 known upstream `advice` items inside vendored `vendor/psychoscript/`; see [docs/upstream-updates.md](docs/upstream-updates.md#upstream-lint-baseline)).
+`blood lint .` reports 0 warnings and 0 advice in `src/*.blood` (only 4 known upstream `advice` items inside vendored `vendor/psychoscript/`; see [docs/guides/upstream-updates.md](docs/guides/upstream-updates.md#upstream-lint-baseline)).
 
 ## Documentation
 
 - [Documentation map](docs/index.md)
-- [Development, diagnostics, and profiling](docs/development.md)
-- [Architecture](docs/architecture.md) and [Scripting](docs/scripting.md)
-- [Roadmap](docs/roadmap.md), [Open problems](docs/problems.md), and [Promotion process](docs/promotion.md)
-- [Upstream updates (Blood & PsychoScript)](docs/upstream-updates.md)
-- [History](docs/history.md) and [Changelog](docs/changelog.md)
-- [Agent guide](AGENTS.md) and [Docs editing rules](docs/AGENTS.md)
-- Decision notes: `.agents/notes/<status>/<category>/yyyy-mm-dd-topic.md` (frontmatter `scope` is the index; no global index).
+- **Specs:** [Architecture](docs/specs/architecture.md) · [Scripting](docs/specs/scripting.md) · [Promotion](docs/specs/promotion.md)
+- **Internals:** [Input pipeline](docs/internals/input-pipeline.md) · [Ink pipeline](docs/internals/ink-pipeline.md) · [Render & caching](docs/internals/render-caching.md) · [Script runtime](docs/internals/script-runtime.md)
+- **Guides:** [Development, diagnostics, and profiling](docs/guides/development.md) · [Upstream updates](docs/guides/upstream-updates.md)
+- **Planning & history:** [Roadmap](docs/planning/roadmap.md) · [Open problems](docs/planning/problems.md) · [Changelog](docs/history/changelog.md) · [History](docs/history/history.md)
+- **Agent workflow:** [AGENTS.md](AGENTS.md) · [docs/AGENTS.md](docs/AGENTS.md) · immutable decision log under `.agents/notes/<status>/<category>/yyyy-mm-dd-topic.md`.
 
 ## Credits
 

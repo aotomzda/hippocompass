@@ -1,6 +1,6 @@
 # Development, diagnostics, and profiling
 
-Operational guide for building, running, diagnosing, and benchmarking the native Blood host on the `blood` branch. For quick start see [README](../README.md); for Blood and PsychoScript pins/upgrades see [Upstream updates](upstream-updates.md).
+Operational guide for building, running, diagnosing, and benchmarking the native Blood host on the `blood` branch. For quick start see [README](../../README.md); for Blood and PsychoScript pins/upgrades see [Upstream updates](upstream-updates.md).
 
 ## Linux GUI setup
 

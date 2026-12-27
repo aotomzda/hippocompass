@@ -20,7 +20,7 @@ Wheel policy is native Blood in `src/input.blood`:
 
 ## Direct input hooks
 
-Retired in microkernel Phase 4 (`src/input_hooks.blood` and `--hooks`/`HIPPOCOMPASS_HOOKS` were removed; see [extensible microkernel Phase 4](../.agents/notes/implemented/architecture/2026-12-26-extensible-microkernel-phase-4.md)). Input customization now uses `input.keymap` + `@app/commands` + `@app/input` context guards and opt-in `--extensions`.
+Retired in microkernel Phase 4 (`src/input_hooks.blood` and `--hooks`/`HIPPOCOMPASS_HOOKS` were removed; see [extensible microkernel Phase 4](../../.agents/notes/implemented/architecture/2026-12-26-extensible-microkernel-phase-4.md)). Input customization now uses `input.keymap` + `@app/commands` + `@app/input` context guards and opt-in `--extensions`.
 
 ## Capability matrix
 
