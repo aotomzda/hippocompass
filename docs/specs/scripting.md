@@ -22,6 +22,15 @@ Wheel policy is native Blood in `src/input.blood`:
 
 Retired in microkernel Phase 4 (`src/input_hooks.blood` and `--hooks`/`HIPPOCOMPASS_HOOKS` were removed; see [extensible microkernel Phase 4](../../.agents/notes/implemented/architecture/2026-12-26-extensible-microkernel-phase-4.md)). Input customization now uses `input.keymap` + `@app/commands` + `@app/input` context guards and opt-in `--extensions`.
 
+## Rendering UI from scripts (common pitfalls)
+
+- **`Content` nodes do not render a top-level `exports.render(view)`:** the host renders only `.Element` nodes (`@app/nodes.attachElement`) and screen-space overlays (`@app/overlays.open`), plus an error card when a content unit fails to load. To display UI on screen, a content or extension unit **must** either:
+  - **Screen-space HUD / panel / menu:** call `@app/overlays.open(id, { anchorX, anchorY, modal, blocksInput, zOrder, surface })` (and call `overlays.open` / `overlays.update` again whenever state changes; see `scripts/extensions/leader-hud/init.js` and `scripts/extensions/hold-menu/init.js`).
+  - **World-space canvas element:** attach an `Element` via `@app/nodes.attachElement(parentId, "renderExportName", props, { bounds: { x, y, width, height } })` and update it via `nodes.setElement` (see `scripts/proof/init.js`).
+- **String export names vs. JS callbacks:** all `@app/*` calls cross a JSON bridge (`__hc`). `@app/commands.register(id, handlerExportName, opts)`, `@app/tools.register(name, handlerExportName)`, `@app/input.onLeaderChange(handlerExportName)`, and `@app/signals.connect(...)` require a **string export name** that is exported on `module.exports`—passing a JS function reference drops the field during JSON serialization and fails registration. By contrast, `onPress` inside `@rune/ui` `ui.box(...)` *is* a JS function callback (the `@rune/ui` shim registers an action ID for it).
+- **`input.keymap` lives in `config.json`:** registering a command via `@app/commands.register` makes the command ID available, but triggers (`primary.drag`, `pointer.move`, key chords) only fire when bound in `config.json`'s `input.keymap` (with matching `when` context guards).
+- **`pointer.move` vs. `lane: "raw" | "managed"`:** `"pointer.move"` is an unpressed `Idle` hover stream that always fires immediately whenever it resolves in `input.keymap` + context (no slop). `lane: "raw"` vs. `"managed"` governs **button `.drag` triggers** (e.g. `primary.drag` coexisting with `primary.click`/`primary.hold`: `"raw"` enters `RawDragging` at 0 px slop with no hold timer; `"managed"` waits for `6.0` px `LONG_PRESS_CLICK_SLOP` and replays up to 32 buffered sub-slop samples).
+
 ## Capability matrix
 
 | Module | Content / Extension VM | Scripted-Element Node VM | Summary |
@@ -31,13 +40,13 @@ Retired in microkernel Phase 4 (`src/input_hooks.blood` and `--hooks`/`HIPPOCOMP
 | `@app/config` | Yes | Yes | `get()` (full raw valid `config.json`) and `changed` signal |
 | `@app/nodes` | Yes (owned + controllers) | Subtree only | Scene snapshots, `Background`/`Grid` controllers (content only), `Element` CRUD, pause/resume/wake, group queries, `node-event` |
 | `@app/signals` | Yes (owned Elements) | Subtree only | Runtime-only generation-tagged plain-JSON signal declarations, connections, and FIFO queued deliveries |
-| `@app/tools` | Yes | No | `register(name, handler?)`, `session()`, `selectNode(id\|null)`, `focusNode(id\|null)` |
-| `@app/commands` | Yes | No | `register(id, handler, { lane? })`, `unregister(id)`, `run(id, args?)`, `list()` |
+| `@app/tools` | Yes | No | `register(name, handlerExportName?)`, `session()`, `selectNode(id\|null)`, `focusNode(id\|null)` |
+| `@app/commands` | Yes | No | `register(id, handlerExportName, { lane? })`, `unregister(id)`, `run(id, args?)`, `list()` |
 | `@app/slots` | Yes | No | `contribute(entry)`, `remove(slot, id)`, `list(slot, { filterWhen? })` |
 | `@app/overlays` | Yes | No | `open(id, opts)`, `update(id, opts)`, `close(id)`, `list()` — screen-space `editor.overlays` |
 | `@app/ink` | Yes | No | `getStyle`/`setStyle`, `count`, `list`, `hitTest`, `selected`/`select`, `translateStroke`, `restyleStroke`, `removeStroke`, `undo`/`redo`/`canUndo`/`canRedo`, `clear` |
 | `@app/selection` | Yes | No | `get()`, `select(id\|null)`, `focus(id\|null)`, `selectAt(wx, wy)`, `clear()` (owner/visibility-scoped) |
-| `@app/input` | Yes (narrow) | No | `setContext`/`clearContext`/`getContext` (reserved host keys protected), `leader()`, `onLeaderChange(handler)` — never raw global input events |
+| `@app/input` | Yes (narrow) | No | `setContext`/`clearContext`/`getContext` (reserved host keys protected), `leader()`, `onLeaderChange(handlerExportName)` — never raw global input events |
 
 ## Node and tool capabilities (content only)
 
@@ -57,7 +66,7 @@ Retired in microkernel Phase 4 (`src/input_hooks.blood` and `--hooks`/`HIPPOCOMP
 ### `@app/tools`, `@app/commands`, `@app/slots`, and `@app/overlays`
 
 - **`@app/tools`:** registers content-owned scripted tools (e.g. wheel consumers) and exposes `session()`, `selectNode`, and `focusNode`.
-- **`@app/commands`:** registers script commands owned by the unit's generation (`MAX_COMMAND_RUN_DEPTH = 8` bounded re-entrancy). Optional `{ lane: "raw" | "managed" }` declares the command's default Layer-1 `PointerLane` (`"managed"` by default); keymap entries may override `"lane"` per rule. When invoked by `"pointer.move"`, the handler receives plain JSON `{ x, y, dx, dy, worldX, worldY }`.
+- **`@app/commands`:** registers script commands owned by the unit's generation (`MAX_COMMAND_RUN_DEPTH = 8` bounded re-entrancy). The second argument must be a **string export name** present on `module.exports` (not a function reference). Optional `{ lane: "raw" | "managed" }` declares the command's default Layer-1 `PointerLane` (`"managed"` by default) for button `.drag` triggers; keymap entries in `config.json` may override `"lane"` per rule. When invoked by `"pointer.move"`, the handler receives plain JSON `{ x, y, dx, dy, worldX, worldY }`.
 - **`@app/slots`:** contributes menu/UI entries to named slots (e.g. `menu.hold`) with optional `when` context guards and ordering; `list(slot, { filterWhen: true })` returns currently active contributions.
 - **`@app/overlays`:** mounts generation-tagged screen-space surfaces (`anchorX`, `anchorY`, `modal`, `blocksInput`, `zOrder`, `surface`) rendered in `editor.overlays`; `modal` overlays dismiss on `escape` and sync the built-in `overlay` context.
 
