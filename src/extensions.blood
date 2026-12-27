@@ -471,6 +471,8 @@ pub fn extensions_fire_config_changed(mut state: HostState) needs { std.sys.Cloc
 
 test "multi-extension loader isolates VMs, exposes @app/commands/@app/slots/@app/input, and rolls back failed reloads" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("exts/alpha")?
+        std.sys.Fs.make_dir_all("exts/beta")?
         std.sys.write_text("exts/alpha/init.js", """
 const cmds = require("@app/commands");
 const slots = require("@app/slots");

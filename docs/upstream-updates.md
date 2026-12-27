@@ -4,7 +4,7 @@ Guide for checking, upgrading, and verifying the two fast-moving upstream depend
 
 ## Current upstream pins
 
-- **Blood (`anomalyco/blood`):** compiler `v0.0.23` (`blood 0.0.23`, `#304e45c1`, store vintage `#ce5d0f30`). In [`package.blood`](../package.blood), `ui`, `ui.app`, and `ui.tokens` (along with their transitive `ui.*`/`abi` workspace siblings in [`package.lock`](../package.lock)) are pinned via `.Git` to commit `5e1ab940b1607077914d928e74143f8160cd11f0` (43 commits past `v0.0.23`) for cross-host mouse button identity on `EV_DOWN`/`EV_UP` (`#299`, macOS/Wayland/X11/Windows). `regex` in [`vendor/psychoscript/package.blood`](../vendor/psychoscript/package.blood) remains on `source: .Blood` (`refs/tags/v0.0.23`). Revert `ui`, `ui.app`, and `ui.tokens` back to `source: .Blood` once `v0.0.24` ships.
+- **Blood (`anomalyco/blood`):** compiler `v0.0.24` (`blood 0.0.24`, store vintage `#e480e909`, tag commit `41b020de0f8213cccfbd1d538d937ca0eb4b9c1a`). All Blood packages (`ui`, `ui.app`, and `ui.tokens` in [`package.blood`](../package.blood), `regex` in [`vendor/psychoscript/package.blood`](../vendor/psychoscript/package.blood), and their transitive `ui.*`/`abi`/`color`/`gpu`/`motion` siblings in [`package.lock`](../package.lock)) resolve cleanly via `source: .Blood` (`refs/tags/v0.0.24`).
 - **PsychoScript (`anomalyco/psychoscript`):** `vendor/psychoscript/` is vendored from `blood/psychoscript` plus `LICENSE` at commit `a3de80e8f9aaf2bb175ae9dda288ba17108228ab` (MIT, `caps: []`, zero FFI) and wired into the root [`workspace.blood`](../workspace.blood) (`members: [".", "vendor/psychoscript"]`).
 
 ## Checking for updates
@@ -79,6 +79,6 @@ Because [`workspace.blood`](../workspace.blood) includes both `.` and `vendor/ps
 - Require the full check, lint, native test suite, and both builds before landing a bump:
   - `blood check .`
   - `blood lint .` (`src/*.blood` stays at 0 warnings and 0 advice)
-  - `blood test 'hippocompass.' --engine native` (currently 26 tests, including [`src/psychoscript_tests.blood`](../src/psychoscript_tests.blood) running unmodified `scripts/proof/init.js` + `card.js` and [`src/perf_tests.blood`](../src/perf_tests.blood))
+  - `blood test 'hippocompass.' --engine native` (currently 58 tests, including [`src/psychoscript_tests.blood`](../src/psychoscript_tests.blood) running unmodified `scripts/proof/init.js` + `card.js` and [`src/perf_tests.blood`](../src/perf_tests.blood))
   - `blood build --dev` and `blood build --release`
 - After landing a bump, update the pinned refs in this document and add an entry to [Changelog](changelog.md).

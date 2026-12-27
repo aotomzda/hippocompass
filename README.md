@@ -4,7 +4,7 @@ On the `blood` branch, Hippocompass is a **thin, generic native Blood host** (`p
 
 ## Requirements
 
-- [Blood](https://github.com/anomalyco/blood) (`v0.0.23+`) and Clang 16+.
+- [Blood](https://github.com/anomalyco/blood) (`v0.0.24+`) and Clang 16+.
 - Dependency pin & upgrade workflow: [docs/upstream-updates.md](docs/upstream-updates.md).
 
 ### Linux GUI setup
@@ -145,7 +145,7 @@ Legacy Rust/Rune host scripts, desktop launcher, and headless `--tree`/`--snap`/
 
 ### Dependencies and tools
 
-- [Blood](https://github.com/anomalyco/blood) (`v0.0.23`): native host language, compiler, `pkg/ui`, `pkg/ui/app`, `ui.tokens`, and `regex` packages.
+- [Blood](https://github.com/anomalyco/blood) (`v0.0.24`): native host language, compiler, `pkg/ui`, `pkg/ui/app`, `ui.tokens`, and `regex` packages.
 - [PsychoScript](https://github.com/anomalyco/psychoscript): pure-Blood ECMAScript bytecode VM, GC, and compiler vendored from `blood/psychoscript` (`a3de80e8f9aaf2bb175ae9dda288ba17108228ab`, MIT, `caps: []`, zero FFI).
 - Clang 16+: native backend compiler toolchain used by Blood.
 
