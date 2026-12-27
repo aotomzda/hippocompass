@@ -5,7 +5,7 @@ Guide for checking, upgrading, and verifying the two fast-moving upstream depend
 ## Current upstream pins
 
 - **Blood (`anomalyco/blood`):** compiler `v0.0.24` (`blood 0.0.24`, store vintage `#e480e909`, tag commit `41b020de0f8213cccfbd1d538d937ca0eb4b9c1a`). All Blood packages (`ui`, `ui.app`, and `ui.tokens` in [`package.blood`](../package.blood), `regex` in [`vendor/psychoscript/package.blood`](../vendor/psychoscript/package.blood), and their transitive `ui.*`/`abi`/`color`/`gpu`/`motion` siblings in [`package.lock`](../package.lock)) resolve cleanly via `source: .Blood` (`refs/tags/v0.0.24`).
-- **PsychoScript (`anomalyco/psychoscript`):** `vendor/psychoscript/` is vendored from `blood/psychoscript` plus `LICENSE` at commit `a3de80e8f9aaf2bb175ae9dda288ba17108228ab` (MIT, `caps: []`, zero FFI) and wired into the root [`workspace.blood`](../workspace.blood) (`members: [".", "vendor/psychoscript"]`).
+- **PsychoScript (`anomalyco/psychoscript`):** `vendor/psychoscript/` is vendored from `blood/psychoscript` plus `LICENSE` at commit `0b43902dda87c2b30e4f56b0902af842dc6421d5` (MIT, `caps: []`, zero FFI) and wired into the root [`workspace.blood`](../workspace.blood) (`members: [".", "vendor/psychoscript"]`).
 
 ## Checking for updates
 
@@ -62,7 +62,7 @@ Hippocompass vendors `blood/psychoscript` in-repo because upstream `blood/psycho
 
 Because [`workspace.blood`](../workspace.blood) includes both `.` and `vendor/psychoscript`, `blood lint .` checks the vendored crate as well. `src/*.blood` currently has **0 warnings and 0 advice**; `vendor/psychoscript/` carries 4 upstream `advice` items left untouched to minimize the local diff:
 
-- [`vendor/psychoscript/src/runtime.blood`](../vendor/psychoscript/src/runtime.blood) (`rt_boot_vm`, line 565): 2× `advice lint[needless_clone]` on `rt.host_fns.clone()` and `rt.host_nss.clone()`.
+- [`vendor/psychoscript/src/runtime.blood`](../vendor/psychoscript/src/runtime.blood) (`rt_boot_vm`, line 568): 2× `advice lint[needless_clone]` on `rt.host_fns.clone()` and `rt.host_nss.clone()`.
 - [`vendor/psychoscript/src/vm.blood`](../vendor/psychoscript/src/vm.blood) (`priv struct Frame`, line 110): `advice lint[large_copy_struct]` (72 bytes).
 - [`vendor/psychoscript/src/vm.blood`](../vendor/psychoscript/src/vm.blood) (`priv struct TvCache`, line 8446): `advice lint[large_copy_struct]` (88 bytes).
 

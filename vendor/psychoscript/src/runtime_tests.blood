@@ -884,3 +884,56 @@ test "runtime: rejections left un-awaited after rt_resume_call become warnings" 
         assert e_done.warnings.len() == 0u64
     }
 }
+
+test "runtime: a fatal limit during rt_resume_call permanently kills a session" {
+    provide { ps.NoHost, ps.InternalSecrets, ps.NoCodeStore, TrtSuspendOs, std.sys.Clock.Live } {
+        let src: str = """
+return {
+    async both() { const a = job(1); const b = job(2); await a; while (true) {} return await b },
+    async spin() { await job(1); while (true) {} },
+    async boom() { await job(1); throw new Error("nope") },
+    status() { return "alive" }
+}
+"""
+        // Step limit hit while resuming a suspended session call kills the session for later
+        // calls, remaining pending resumes, and snapshots.
+        let rt: Runtime = trt_job_runtime()
+        let step_lim: VmLimits = diag_limits_default()
+        step_lim.has_max_steps = true
+        step_lim.max_steps = 5000u64
+        assert rt_set_limits(mut rt, step_lim) is .None
+        assert rt_session_start(mut rt, src).ok
+        assert rt_session_call(mut rt, "both", "[]").ok
+        let killed: OutcomeData = rt_resume_call(mut rt, 1u64, false, "", "1")
+        assert !killed.ok && killed.error.kind == DIAG_STEP_EXCEEDED
+        assert rt.session_failed
+        let after_call: OutcomeData = rt_session_call(mut rt, "status", "[]")
+        assert !after_call.ok && after_call.error.kind == DIAG_STEP_EXCEEDED
+        let after_resume: OutcomeData = rt_resume_call(mut rt, 2u64, false, "", "2")
+        assert !after_resume.ok && after_resume.error.kind == DIAG_STEP_EXCEEDED
+        assert rt_snapshot_to_bytes(rt) is .Err(_)
+
+        // Wall-clock timeout_ms hit while resuming also kills the session permanently.
+        let rt2: Runtime = trt_job_runtime()
+        let time_lim: VmLimits = diag_limits_default()
+        time_lim.has_timeout_ms = true
+        time_lim.timeout_ms = 20u64
+        assert rt_set_limits(mut rt2, time_lim) is .None
+        assert rt_session_start(mut rt2, src).ok
+        assert rt_session_call(mut rt2, "spin", "[]").ok
+        let timed: OutcomeData = rt_resume_call(mut rt2, 1u64, false, "", "1")
+        assert !timed.ok && timed.error.kind == DIAG_TIMEOUT_EXCEEDED
+        assert rt2.session_failed
+        let after_time: OutcomeData = rt_session_call(mut rt2, "status", "[]")
+        assert !after_time.ok && after_time.error.kind == DIAG_TIMEOUT_EXCEEDED
+
+        // An ordinary exception thrown after resume still leaves the session alive.
+        let rt3: Runtime = trt_job_runtime()
+        assert rt_session_start(mut rt3, src).ok
+        assert rt_session_call(mut rt3, "boom", "[]").ok
+        let threw: OutcomeData = rt_resume_call(mut rt3, 1u64, false, "", "1")
+        assert !threw.ok && threw.error.kind == DIAG_EXECUTION_FAILURE
+        assert !rt3.session_failed
+        assert trt_result(mut rt3, "status", "[]") == "\"alive\""
+    }
+}
