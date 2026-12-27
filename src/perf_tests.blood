@@ -420,7 +420,7 @@ test "RDP simplification preserves anchors, bounds error, and reduces segments a
     assert InkLod.for_zoom(0.1) == .Coarse
 
     let two: [Vec2] = [Vec2.new(1.0, 2.0), Vec2.new(9.0, 4.0)]
-    assert simplify_centerline_rdp(two, 10.0) == two
+    assert simplify_centerline_streaming(two, 10.0) == two
 
     // Build a dense 64-point smooth curve (width 2.0).
     let raw: Vec<Vec2> = []
@@ -440,13 +440,42 @@ test "RDP simplification preserves anchors, bounds error, and reduces segments a
     let filtered = filter_centerline(raw, width)
     for lod in [InkLod.Detail, InkLod.Fine, InkLod.Medium, InkLod.Coarse] {
         let tol = lod.tolerance(width)
-        let simp = simplify_centerline_rdp(filtered, tol)
+        let simp = simplify_centerline_streaming(filtered, tol)
         assert simp.len() >= 2u64
         assert simp[0u64] == filtered[0u64]
         assert simp[simp.len() - 1u64] == filtered[filtered.len() - 1u64]
         let err = max_polyline_error(filtered, simp)
         std.test.assert_msg(err <= tol + 1.0e-6, "lod=${lod.tag()} err=$err tol=$tol")
     }
+
+    // Prefix stability at Coarse (zoom = 0.1): once a segment is committed, extending the stroke
+    // never modifies earlier committed primitives in active_prims.
+    let cstate = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    cstate.camera.camera = Camera { center: Vec2.new(0.0, 0.0), zoom: MIN_ZOOM }
+    let cstyle = StrokeStyle.theme_default(true)
+    assert cstate.drawing.begin(Vec2.new(0.0, 0.0), cstyle)
+    let committed_prefix: Vec<CanvasPrim> = []
+    let si: u64 = 1u64
+    while si < 80u64 {
+        let f = si.to_f32()
+        let _ = cstate.drawing.extend(Vec2.new(f * 25.0, std.f32.sin(f * 0.25) * 140.0))
+        cstate.ink_prim_cache.sync_active_only(cstate.drawing, MIN_ZOOM)
+        let prims = cstate.ink_prim_cache.active_prims.view_of()
+        // Every previously committed prefix primitive must remain bit-for-bit identical.
+        for j in 0u64..committed_prefix.len() {
+            assert j < prims.len()
+            std.test.assert_msg(prim_eq(committed_prefix[j], prims[j]), "coarse active prefix shifted at step=$si idx=$j")
+        }
+        // Keep everything except the trailing 2 segments (the active smoothing/simplification tail) as committed prefix.
+        if prims.len() > 2u64 {
+            let stable_end = prims.len() - 2u64
+            while committed_prefix.len() < stable_end {
+                committed_prefix.push(prims[committed_prefix.len()])
+            }
+        }
+        si += 1u64
+    }
+    assert committed_prefix.len() >= 4u64
 
     let (_, _, fine_segs) = stroke_centerline_lod_stats(raw, width, .Fine)
     let (_, _, med_segs) = stroke_centerline_lod_stats(raw, width, .Medium)

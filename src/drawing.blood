@@ -280,9 +280,10 @@ priv fn point_segment_dist_sq(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     ex * ex + ey * ey
 }
 
-/// Deterministic iterative Ramer-Douglas-Peucker simplification preserving exact first and last
-/// anchors and point order.
-pub fn simplify_centerline_rdp(points: [Vec2], tolerance: f64) -> Vec<Vec2> {
+/// Deterministic prefix-stable left-to-right streaming chord-error simplification.
+/// Preserves exact first and last anchors, point order, and `<= tolerance` error bound
+/// while keeping every already-committed prefix segment immutable as new points arrive.
+pub fn simplify_centerline_streaming(points: [Vec2], tolerance: f64) -> Vec<Vec2> {
     let n = points.len()
     if n <= 2u64 || tolerance <= 0.0 {
         let copy: Vec<Vec2> = Vec.with_capacity(n)
@@ -290,35 +291,22 @@ pub fn simplify_centerline_rdp(points: [Vec2], tolerance: f64) -> Vec<Vec2> {
         return copy
     }
     let tol_sq = tolerance * tolerance
-    let keep: Vec<bool> = Vec.with_capacity(n)
-    for _ in 0u64..n { keep.push(false) }
-    keep[0u64] = true
-    keep[n - 1u64] = true
-    let stack: Vec<(u64, u64)> = [(0u64, n - 1u64)]
-    while !stack.is_empty() {
-        let .Some((start, end)) = (try stack.pop()).ok() else { break }
-        if end <= start + 1u64 { continue }
-        let a = points[start]
+    let out: Vec<Vec2> = [points[0u64]]
+    let anchor: u64 = 0u64
+    for end in 2u64..n {
+        let a = points[anchor]
         let b = points[end]
-        let max_dist_sq: f64 = -1.0
-        let max_idx: u64 = start
-        for i in (start + 1u64)..end {
-            let d_sq = point_segment_dist_sq(points[i], a, b)
-            if d_sq > max_dist_sq {
-                max_dist_sq = d_sq
-                max_idx = i
+        let exceeds = for k in (anchor + 1u64)..end {
+            if point_segment_dist_sq(points[k], a, b) > tol_sq {
+                break true
             }
-        }
-        if max_dist_sq > tol_sq && max_idx > start && max_idx < end {
-            keep[max_idx] = true
-            stack.push((start, max_idx))
-            stack.push((max_idx, end))
+        } else { false }
+        if exceeds {
+            anchor = end - 1u64
+            out.push(points[anchor])
         }
     }
-    let out: Vec<Vec2> = []
-    for i in 0u64..n {
-        if keep[i] { out.push(points[i]) }
-    }
+    out.push(points[n - 1u64])
     out
 }
 
@@ -405,7 +393,7 @@ priv fn polyline_centerline(pts: [Vec2]) -> Option<SmoothedCenterline> {
 }
 
 /// Simplify an already-smoothed Stage-2 centerline for `lod` by flattening quadratic Béziers
-/// before running iterative RDP, avoiding midpoint-Bézier corner cutting across uneven spans.
+/// before running prefix-stable streaming chord-error simplification.
 pub fn simplify_centerline_lod(base: SmoothedCenterline, width: f32, lod: InkLod) -> Option<SmoothedCenterline> {
     let tol = lod.tolerance(width)
     if tol <= 0.0 || base.segments.len() <= 1u64 {
@@ -414,7 +402,7 @@ pub fn simplify_centerline_lod(base: SmoothedCenterline, width: f32, lod: InkLod
         return .Some(SmoothedCenterline { start: base.start, segments: move copy })
     }
     let flat = flatten_centerline(base, tol * 0.2)
-    let simp = simplify_centerline_rdp(flat, tol * 0.8)
+    let simp = simplify_centerline_streaming(flat, tol * 0.8)
     polyline_centerline(simp)
 }
 
@@ -426,7 +414,7 @@ pub fn simplify_filtered_lod(filtered: [Vec2], width: f32, lod: InkLod) -> Optio
         return .Some(move base)
     }
     let flat = flatten_centerline(base, tol * 0.2)
-    let simp = simplify_centerline_rdp(flat, tol * 0.8)
+    let simp = simplify_centerline_streaming(flat, tol * 0.8)
     polyline_centerline(simp)
 }
 
