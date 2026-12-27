@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Launch the exp/thin-host Hippocompass Rune host from this source checkout.
+# Launch the native Blood Hippocompass host from this source checkout.
 # Intended for a per-user desktop entry; install with
 # packaging/install-dev-desktop.sh.
 set -euo pipefail
@@ -11,8 +11,8 @@ notify() {
 }
 
 # Desktop-launched shells often lack user tool directories. Keep existing PATH
-# precedence and append these as fallbacks for cargo and user-local tools.
-for dir in "$HOME/.cargo/bin" "$HOME/.local/share/mise/shims" "$HOME/.local/bin"; do
+# precedence and append these as fallbacks for blood and user-local tools.
+for dir in "$HOME/.local/bin" "$HOME/.local/share/mise/shims" "$HOME/.cargo/bin"; do
   if [[ -d "$dir" ]]; then
     case ":$PATH:" in
       *":$dir:"*) ;;
@@ -46,14 +46,14 @@ ROOT="$(cd "$(dirname "$SELF")/.." && pwd)"
 
 valid_root() {
   local dir="$1"
-  [[ -f "$dir/Cargo.toml" && -f "$dir/crates/host/Cargo.toml" ]]
+  [[ -f "$dir/package.blood" && -f "$dir/workspace.blood" ]]
 }
 
 if ! valid_root "$ROOT"; then
   if [[ -n "${HIPPOCOMPASS_ROOT:-}" ]] && valid_root "$HIPPOCOMPASS_ROOT"; then
     ROOT="$(cd "$HIPPOCOMPASS_ROOT" && pwd)"
   else
-    fail 1 "cannot locate the Hippocompass source checkout from $SELF (set HIPPOCOMPASS_ROOT to a checkout with Cargo.toml and crates/host/Cargo.toml)"
+    fail 1 "cannot locate the Hippocompass Blood checkout from $SELF (set HIPPOCOMPASS_ROOT to a checkout with package.blood and workspace.blood)"
   fi
 fi
 
@@ -104,8 +104,8 @@ run_host() {
   fi
 }
 
-if command -v cargo >/dev/null 2>&1; then
-  if run_host "run" cargo run --quiet -p hippocompass-host -- "${args[@]}"; then
+if command -v blood >/dev/null 2>&1; then
+  if run_host "run" blood run --release -- "${args[@]}"; then
     status=0
   else
     status=$?
@@ -114,14 +114,14 @@ else
   host_bin=""
   if [[ -n "${HIPPOCOMPASS_HOST_BIN:-}" && -x "$HIPPOCOMPASS_HOST_BIN" ]]; then
     host_bin="$HIPPOCOMPASS_HOST_BIN"
-  elif [[ -x "$ROOT/target/debug/hippocompass-host" ]]; then
-    host_bin="$ROOT/target/debug/hippocompass-host"
+  elif [[ -x "$ROOT/hippocompass" ]]; then
+    host_bin="$ROOT/hippocompass"
   fi
   if [[ -z "$host_bin" ]]; then
     if [[ -n "${HIPPOCOMPASS_HOST_BIN:-}" ]]; then
-      fail 127 "cargo not found and HIPPOCOMPASS_HOST_BIN is not executable: $HIPPOCOMPASS_HOST_BIN"
+      fail 127 "blood not found and HIPPOCOMPASS_HOST_BIN is not executable: $HIPPOCOMPASS_HOST_BIN"
     fi
-    fail 127 "cargo not found and $ROOT/target/debug/hippocompass-host is not executable; build with: cargo build -p hippocompass-host"
+    fail 127 "blood not found and $ROOT/hippocompass is not executable; build with: blood build --release"
   fi
   if run_host "run" "$host_bin" "${args[@]}"; then
     status=0

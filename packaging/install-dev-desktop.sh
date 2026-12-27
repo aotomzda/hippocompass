@@ -13,8 +13,8 @@ HERE="$(cd "$(dirname "$SELF")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 
 [[ -n "${HOME:-}" ]] || die "HOME is not set"
-[[ -f "$ROOT/Cargo.toml" && -f "$ROOT/crates/host/Cargo.toml" ]] || \
-  die "cannot locate the Hippocompass source checkout from $SELF"
+[[ -f "$ROOT/package.blood" && -f "$ROOT/workspace.blood" ]] || \
+  die "cannot locate the Hippocompass Blood source checkout from $SELF"
 
 TEMPLATE="$HERE/hippocompass-dev.desktop"
 LAUNCH_SRC="$HERE/hippocompass-dev-launch"

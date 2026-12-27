@@ -48,7 +48,7 @@ Unchecked items are explicitly deferred or next-idea candidates, not commitments
 
 ### Capabilities and scale
 
-- [ ] OpenCode capability.
+- [ ] Coding-agent capability.
 - [ ] File capabilities.
 - [ ] Spatial culling/virtualization beyond per-Element bounds visibility, render culling, and viewport stroke clipping.
 
