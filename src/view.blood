@@ -1852,7 +1852,7 @@ test "headless ui.input focus syncs text context, suppresses canvas shortcuts, a
         anchor_x: 240.0
         anchor_y: 440.0
         modal: false
-        blocks_input: true
+        blocks_input: false
         z_order: 60i64
         surface: .Some(move panel_surf)
     })
@@ -1883,4 +1883,12 @@ test "headless ui.input focus syncs text context, suppresses canvas shortcuts, a
     // Linux Ctrl maps to MOD_PRIMARY (bit 0 -> ev.mods.cmd): Ctrl+Enter submits (does NOT insert a newline).
     let _ = ui.engine.dispatch_host_event_with(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 13, b: 0, t_ns: 5000u64 }, mut sc2, mut state, host_draw, host_on_scene)
     assert state.focused_text_input is .Some(fi_sub) && fi_sub.value == ""
+
+    // Middle-drag pan on the canvas works while the non-modal floating composer overlay is open (and blurs the input).
+    let cam_before = state.camera.camera.center
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_DOWN, 2u32, 80.0, 80.0), mut sc2, mut state, host_draw, host_on_scene)
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_MOVE, 0u32, 140.0, 120.0), mut sc2, mut state, host_draw, host_on_scene)
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_UP, 2u32, 140.0, 120.0), mut sc2, mut state, host_draw, host_on_scene)
+    assert state.focused_text_input is .None
+    assert state.camera.camera.center != cam_before
 }

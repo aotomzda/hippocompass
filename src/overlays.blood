@@ -38,6 +38,16 @@ pub fn OverlayRegistry.has_active(reg: OverlayRegistry) -> bool {
     !reg.entries.is_empty()
 }
 
+/// True when any active overlay is modal or blocks canvas input.
+pub fn OverlayRegistry.has_blocking_or_modal(reg: OverlayRegistry) -> bool {
+    for e in reg.entries {
+        if e.modal || e.blocks_input {
+            return true
+        }
+    }
+    false
+}
+
 /// Open or update an overlay owned by `entry.owner_content`.
 /// Rejects empty `id` or collisions with a foreign owner's overlay.
 pub fn OverlayRegistry.open(mut reg: OverlayRegistry, entry: OverlayEntry) -> bool {
