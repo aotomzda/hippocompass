@@ -84,88 +84,60 @@ pub enum CanvasPrim {
 pub struct TransformKey {
     pub vw: u32
     pub vh: u32
-    pub cx: u32
-    pub cy: u32
+    pub cx: u64
+    pub cy: u64
     pub zoom: u32
 }
 
 pub fn TransformKey.from_vt(vt: ViewTransform) -> TransformKey {
+    let c = vt.center_d()
     TransformKey {
         vw: vt.viewport_width.to_bits()
         vh: vt.viewport_height.to_bits()
-        cx: vt.center.x.to_bits()
-        cy: vt.center.y.to_bits()
+        cx: c.x.to_bits()
+        cy: c.y.to_bits()
         zoom: vt.zoom.to_bits()
     }
 }
 
 pub const INK_TILE_WORLD_SIZE: f32 = 1024.0
 
-/// World-space tile size for each zoom LOD layer so extreme zoom-out does not fragment strokes.
+/// World-space tile size for each zoom LOD layer:
+/// - `Detail` uses `256` so tile-local `f32` coords stay sub-pixel accurate even at `zoom = 1000.0`
+/// - `Coarse` uses `131072` so extreme zoom-out (`0.001`) does not fragment strokes into hundreds of tiles
 pub fn ink_tile_world_size(lod: InkLod) -> f32 {
     match lod {
-        .Detail => INK_TILE_WORLD_SIZE
+        .Detail => 256.0
         .Fine => INK_TILE_WORLD_SIZE
         .Medium => 4096.0
         .Coarse => 131072.0
     }
 }
 
-priv fn ink_tile_coord(v: f32, tile_size: f32) -> i64 {
-    std.f64.floor(v.to_f64() / tile_size.to_f64()).to_i64()
+priv fn ink_tile_coord_f64(v: f64, tile_size: f32) -> i64 {
+    std.f64.floor(v / tile_size.to_f64()).to_i64()
 }
 
-priv fn prim_tile_and_bounds(prim: CanvasPrim, tile_size: f32) -> (i64, i64, f32, f32, f32, f32) {
-    match prim {
-        .Line { a, b, style } => {
-            let hw = if is_finite_f32(style.width) && style.width > 0.0 { style.width * 0.5 } else { 0.0 }
-            let mx = (a.x + b.x) * 0.5
-            let my = (a.y + b.y) * 0.5
-            let min_x = if a.x < b.x { a.x } else { b.x }
-            let max_x = if a.x > b.x { a.x } else { b.x }
-            let min_y = if a.y < b.y { a.y } else { b.y }
-            let max_y = if a.y > b.y { a.y } else { b.y }
-            (ink_tile_coord(mx, tile_size), ink_tile_coord(my, tile_size), min_x - hw, min_y - hw, max_x + hw, max_y + hw)
-        }
-        .Quad { p0, ctrl, p1, style } => {
-            let hw = if is_finite_f32(style.width) && style.width > 0.0 { style.width * 0.5 } else { 0.0 }
-            let mx = (p0.x + p1.x) * 0.5
-            let my = (p0.y + p1.y) * 0.5
-            let min_x = p0.x
-            if ctrl.x < min_x { min_x = ctrl.x }
-            if p1.x < min_x { min_x = p1.x }
-            let max_x = p0.x
-            if ctrl.x > max_x { max_x = ctrl.x }
-            if p1.x > max_x { max_x = p1.x }
-            let min_y = p0.y
-            if ctrl.y < min_y { min_y = ctrl.y }
-            if p1.y < min_y { min_y = p1.y }
-            let max_y = p0.y
-            if ctrl.y > max_y { max_y = ctrl.y }
-            if p1.y > max_y { max_y = p1.y }
-            (ink_tile_coord(mx, tile_size), ink_tile_coord(my, tile_size), min_x - hw, min_y - hw, max_x + hw, max_y + hw)
-        }
-    }
-}
-
-/// One fixed world-space tile holding completed ink primitives whose midpoints fall inside `(tx, ty)`.
+/// One fixed world-space tile holding tile-local completed ink primitives whose midpoints fall inside `(tx, ty)`.
 pub struct InkTile {
     pub tx: i64
     pub ty: i64
+    pub origin_x: f64 = 0.0
+    pub origin_y: f64 = 0.0
     pub rev: u64 = 0u64
-    pub min_x: f32 = 0.0
-    pub min_y: f32 = 0.0
-    pub max_x: f32 = 0.0
-    pub max_y: f32 = 0.0
+    pub min_x: f64 = 0.0
+    pub min_y: f64 = 0.0
+    pub max_x: f64 = 0.0
+    pub max_y: f64 = 0.0
     pub has_bounds: bool = false
     pub prims: Vec<CanvasPrim> = []
 }
 
-pub fn InkTile.bounds(t: InkTile) -> Rect {
-    Rect.new(t.min_x, t.min_y, t.max_x - t.min_x, t.max_y - t.min_y)
+pub fn InkTile.intersects_bounds_f64(t: InkTile, left: f64, top: f64, right: f64, bottom: f64) -> bool {
+    t.has_bounds && t.min_x <= right && t.max_x >= left && t.min_y <= bottom && t.max_y >= top
 }
 
-pub fn InkTile.append_prim(mut t: InkTile, prim: CanvasPrim, min_x: f32, min_y: f32, max_x: f32, max_y: f32, rev: u64) {
+pub fn InkTile.append_prim(mut t: InkTile, prim: CanvasPrim, min_x: f64, min_y: f64, max_x: f64, max_y: f64, rev: u64) {
     if !t.has_bounds {
         t.min_x = min_x
         t.min_y = min_y
@@ -218,7 +190,7 @@ priv fn lod_prim_count(layer: InkLodLayer) -> u64 {
     total
 }
 
-priv fn find_or_insert_tile(mut tiles: Vec<InkTile>, tx: i64, ty: i64) -> u64 {
+priv fn find_or_insert_tile(mut tiles: Vec<InkTile>, tx: i64, ty: i64, tile_size: f32) -> u64 {
     let lo: u64 = 0u64
     let hi: u64 = tiles.len()
     while lo < hi {
@@ -232,7 +204,13 @@ priv fn find_or_insert_tile(mut tiles: Vec<InkTile>, tx: i64, ty: i64) -> u64 {
             return mid
         }
     }
-    let nt = InkTile { tx, ty }
+    let ts = tile_size.to_f64()
+    let nt = InkTile {
+        tx
+        ty
+        origin_x: tx.to_f64() * ts
+        origin_y: ty.to_f64() * ts
+    }
     let _ = (try tiles.insert(lo, move nt)).ok()
     lo
 }
@@ -246,41 +224,85 @@ priv fn append_centerline_to_tiles(
 ) {
     let width = style.width
     if !is_finite_f32(width) || width <= 0.0 { return }
+    let hw = width.to_f64() * 0.5
+    let ts = tile_size.to_f64()
     let ink = style.effective_color()
     let st = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
-    let cur = ui.canvas.Pt.new(cl.start.x, cl.start.y)
+    let cur = cl.start
     let last_tx: i64 = 0i64
     let last_ty: i64 = 0i64
     let last_idx: u64 = 0u64
     let has_last = false
     for seg in cl.segments {
-        let prim = match seg {
+        match seg {
             .Line { to } => {
-                let next = ui.canvas.Pt.new(to.x, to.y)
-                let p = CanvasPrim.Line { a: cur, b: next, style: st }
-                cur = next
-                p
+                let mx = (cur.x + to.x) * 0.5
+                let my = (cur.y + to.y) * 0.5
+                let tx = ink_tile_coord_f64(mx, tile_size)
+                let ty = ink_tile_coord_f64(my, tile_size)
+                let ox = tx.to_f64() * ts
+                let oy = ty.to_f64() * ts
+                let prim = CanvasPrim.Line {
+                    a: ui.canvas.Pt.new((cur.x - ox).to_f32(), (cur.y - oy).to_f32())
+                    b: ui.canvas.Pt.new((to.x - ox).to_f32(), (to.y - oy).to_f32())
+                    style: st
+                }
+                let min_x = (if cur.x < to.x { cur.x } else { to.x }) - hw
+                let max_x = (if cur.x > to.x { cur.x } else { to.x }) + hw
+                let min_y = (if cur.y < to.y { cur.y } else { to.y }) - hw
+                let max_y = (if cur.y > to.y { cur.y } else { to.y }) + hw
+                let idx = if has_last && tx == last_tx && ty == last_ty {
+                    last_idx
+                } else {
+                    let found = find_or_insert_tile(mut layer.tiles, tx, ty, tile_size)
+                    last_tx = tx
+                    last_ty = ty
+                    last_idx = found
+                    has_last = true
+                    found
+                }
+                layer.tiles[idx].append_prim(prim, min_x, min_y, max_x, max_y, rev)
+                cur = to
             }
             .Quad { control, to } => {
-                let ctrl = ui.canvas.Pt.new(control.x, control.y)
-                let next = ui.canvas.Pt.new(to.x, to.y)
-                let p = CanvasPrim.Quad { p0: cur, ctrl, p1: next, style: st }
-                cur = next
-                p
+                let mx = (cur.x + to.x) * 0.5
+                let my = (cur.y + to.y) * 0.5
+                let tx = ink_tile_coord_f64(mx, tile_size)
+                let ty = ink_tile_coord_f64(my, tile_size)
+                let ox = tx.to_f64() * ts
+                let oy = ty.to_f64() * ts
+                let prim = CanvasPrim.Quad {
+                    p0: ui.canvas.Pt.new((cur.x - ox).to_f32(), (cur.y - oy).to_f32())
+                    ctrl: ui.canvas.Pt.new((control.x - ox).to_f32(), (control.y - oy).to_f32())
+                    p1: ui.canvas.Pt.new((to.x - ox).to_f32(), (to.y - oy).to_f32())
+                    style: st
+                }
+                let min_x = cur.x
+                if control.x < min_x { min_x = control.x }
+                if to.x < min_x { min_x = to.x }
+                let max_x = cur.x
+                if control.x > max_x { max_x = control.x }
+                if to.x > max_x { max_x = to.x }
+                let min_y = cur.y
+                if control.y < min_y { min_y = control.y }
+                if to.y < min_y { min_y = to.y }
+                let max_y = cur.y
+                if control.y > max_y { max_y = control.y }
+                if to.y > max_y { max_y = to.y }
+                let idx = if has_last && tx == last_tx && ty == last_ty {
+                    last_idx
+                } else {
+                    let found = find_or_insert_tile(mut layer.tiles, tx, ty, tile_size)
+                    last_tx = tx
+                    last_ty = ty
+                    last_idx = found
+                    has_last = true
+                    found
+                }
+                layer.tiles[idx].append_prim(prim, min_x - hw, min_y - hw, max_x + hw, max_y + hw, rev)
+                cur = to
             }
         }
-        let (tx, ty, min_x, min_y, max_x, max_y) = prim_tile_and_bounds(prim, tile_size)
-        let idx = if has_last && tx == last_tx && ty == last_ty {
-            last_idx
-        } else {
-            let found = find_or_insert_tile(mut layer.tiles, tx, ty)
-            last_tx = tx
-            last_ty = ty
-            last_idx = found
-            has_last = true
-            found
-        }
-        layer.tiles[idx].append_prim(prim, min_x, min_y, max_x, max_y, rev)
     }
 }
 
@@ -369,6 +391,7 @@ pub struct InkPrimCache {
     priv active_rev: Option<u64> = .None
     priv active_built_lod: Option<InkLod> = .None
     pub active_prims_rev: u64 = 0u64
+    pub active_origin: Vec2d = Vec2d.zero()
     pub active_prims: Vec<CanvasPrim> = []
     pub active_hits: u64 = 0u64
     pub active_misses: u64 = 0u64
@@ -422,7 +445,7 @@ pub fn InkPrimCache.sync_base(mut cache: InkPrimCache, doc: DrawingDocument) {
     let start_i = cache.base_entries.len()
     for i in start_i..doc.strokes.len() {
         let st = doc.strokes[i]
-        let (cl_opt, flen, _) = stroke_centerline_stats_at_zoom(st.points, st.style.width, st.capture_zoom)
+        let (cl_opt, flen, _) = stroke_centerline_stats_for_stroke(st)
         cache.base_entries.push(BaseStrokeCache {
             stroke_id: st.id
             filtered_len: flen
@@ -441,6 +464,7 @@ priv fn InkPrimCache.sync_active_layer(mut cache: InkPrimCache, doc: DrawingDocu
         return true
     }
     cache.active_prims.clear()
+    cache.active_origin = Vec2d.zero()
     cache.active_raw_points = 0u64
     cache.active_filtered_points = 0u64
     cache.active_segments = 0u64
@@ -454,8 +478,13 @@ priv fn InkPrimCache.sync_active_layer(mut cache: InkPrimCache, doc: DrawingDocu
                     .Detail => cl
                     _ => simplify_centerline_lod_at_zoom(cl, active_stroke.style.width, active_stroke.capture_zoom, lod) ?? cl
                 }
+                let tile_size = ink_tile_world_size(lod)
+                let ts = tile_size.to_f64()
+                let otx = ink_tile_coord_f64(render_cl.start.x, tile_size)
+                let oty = ink_tile_coord_f64(render_cl.start.y, tile_size)
+                cache.active_origin = Vec2d.new(otx.to_f64() * ts, oty.to_f64() * ts)
                 cache.active_segments = render_cl.segments.len()
-                append_world_centerline_prims(render_cl, active_stroke.style, mut cache.active_prims)
+                append_world_centerline_prims(render_cl, cache.active_origin, active_stroke.style, mut cache.active_prims)
             }
         }
         .None => {
@@ -613,6 +642,7 @@ pub fn GridPrimCache.sync(
 
 priv fn append_world_centerline_prims(
     cl: SmoothedCenterline,
+    origin: Vec2d,
     style: StrokeStyle,
     mut out: Vec<CanvasPrim>,
 ) {
@@ -620,17 +650,17 @@ priv fn append_world_centerline_prims(
     if !is_finite_f32(width) || width <= 0.0 { return }
     let ink = style.effective_color()
     let st = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
-    let cur = ui.canvas.Pt.new(cl.start.x, cl.start.y)
+    let cur = ui.canvas.Pt.new((cl.start.x - origin.x).to_f32(), (cl.start.y - origin.y).to_f32())
     for seg in cl.segments {
         match seg {
             .Line { to } => {
-                let next = ui.canvas.Pt.new(to.x, to.y)
+                let next = ui.canvas.Pt.new((to.x - origin.x).to_f32(), (to.y - origin.y).to_f32())
                 out.push(.Line { a: cur, b: next, style: st })
                 cur = next
             }
             .Quad { control, to } => {
-                let ctrl = ui.canvas.Pt.new(control.x, control.y)
-                let next = ui.canvas.Pt.new(to.x, to.y)
+                let ctrl = ui.canvas.Pt.new((control.x - origin.x).to_f32(), (control.y - origin.y).to_f32())
+                let next = ui.canvas.Pt.new((to.x - origin.x).to_f32(), (to.y - origin.y).to_f32())
                 out.push(.Quad { p0: cur, ctrl, p1: next, style: st })
                 cur = next
             }
@@ -2417,9 +2447,11 @@ priv struct WorldInkTransform {
     zoom_scale: f32
 }
 
-priv fn world_ink_transform(vt: ViewTransform) -> WorldInkTransform {
-    let tx_f64 = vt.viewport_width.to_f64() * 0.5 - vt.center.x.to_f64() * vt.zoom.to_f64()
-    let ty_f64 = vt.viewport_height.to_f64() * 0.5 - vt.center.y.to_f64() * vt.zoom.to_f64()
+priv fn world_ink_transform_at(vt: ViewTransform, origin_x: f64, origin_y: f64) -> WorldInkTransform {
+    let c = vt.center_d()
+    let z = vt.zoom.to_f64()
+    let tx_f64 = vt.viewport_width.to_f64() * 0.5 + (origin_x - c.x) * z
+    let ty_f64 = vt.viewport_height.to_f64() * 0.5 + (origin_y - c.y) * z
     let pos_x = (if tx_f64 >= 0.0 { tx_f64 } else { 0.0 }).to_f32()
     let neg_x = (if tx_f64 < 0.0 { 0.0 - tx_f64 } else { 0.0 }).to_f32()
     let pos_y = (if ty_f64 >= 0.0 { ty_f64 } else { 0.0 }).to_f32()
@@ -2428,7 +2460,7 @@ priv fn world_ink_transform(vt: ViewTransform) -> WorldInkTransform {
         pad: ui.Insets { left: pos_x, top: pos_y, right: 0.0, bottom: 0.0, specified: true }
         neg_x
         neg_y
-        zoom_scale: (vt.zoom.to_f64() * 0.5).to_f32()
+        zoom_scale: (z * 0.5).to_f32()
     }
 }
 
@@ -2458,12 +2490,12 @@ priv fn emit_world_ink_tiles(
     mut v: ui.View<HostMsg>,
     layer_key: str,
     lod: InkLod,
-    wt: WorldInkTransform,
+    vt: ViewTransform,
     layer: InkLodLayer,
-    vis: Rect,
+    vis_f64: (f64, f64, f64, f64),
 ) {
     let any_visible = for tile in layer.tiles {
-        if !tile.prims.is_empty() && tile.has_bounds && tile.bounds().intersects(vis) {
+        if !tile.prims.is_empty() && tile.intersects_bounds_f64(vis_f64.0, vis_f64.1, vis_f64.2, vis_f64.3) {
             break true
         }
     } else {
@@ -2471,20 +2503,23 @@ priv fn emit_world_ink_tiles(
     }
     if !any_visible { return }
     let shift_st = v.style(ui.Style { scale: 2.0, anchor_x: 1.0, anchor_y: 1.0, transition: .Snap })
-    let zoom_st = v.style(ui.Style { scale: wt.zoom_scale, anchor_x: 0.0, anchor_y: 0.0, transition: .Snap })
     let unit = ui.Size { w: 1.0, h: 1.0 }
     let lod_tag = lod.tag()
-    v.stack(layer_key, ui.Box { w: .Fill, h: .Fill, pad: wt.pad }) { mut v =>
-        v.stack("shift", ui.Box { w: .Fixed(wt.neg_x), h: .Fixed(wt.neg_y), style: shift_st }) { mut v =>
-            v.stack("zoom", ui.Box { w: .Fixed(0.0), h: .Fixed(0.0), style: zoom_st }) { mut v =>
-                for tile in layer.tiles {
-                    if tile.prims.is_empty() || !tile.has_bounds || !tile.bounds().intersects(vis) {
-                        continue
-                    }
-                    let tkey = "t_${lod_tag}_${tile.tx}_${tile.ty}"
-                    if v.begin_memo(tkey, tile.rev) is .Some(m) {
-                        emit_chunked_canvas(mut v, tkey, unit, tile.prims)
-                        v.end_memo(move m)
+    v.stack(layer_key, ui.Box.fill()) { mut v =>
+        for tile in layer.tiles {
+            if tile.prims.is_empty() || !tile.intersects_bounds_f64(vis_f64.0, vis_f64.1, vis_f64.2, vis_f64.3) {
+                continue
+            }
+            let twt = world_ink_transform_at(vt, tile.origin_x, tile.origin_y)
+            let zoom_st = v.style(ui.Style { scale: twt.zoom_scale, anchor_x: 0.0, anchor_y: 0.0, transition: .Snap })
+            let tkey = "t_${lod_tag}_${tile.tx}_${tile.ty}"
+            v.stack(tkey, ui.Box { w: .Fill, h: .Fill, pad: twt.pad }) { mut v =>
+                v.stack("shift", ui.Box { w: .Fixed(twt.neg_x), h: .Fixed(twt.neg_y), style: shift_st }) { mut v =>
+                    v.stack("zoom", ui.Box { w: .Fixed(0.0), h: .Fixed(0.0), style: zoom_st }) { mut v =>
+                        if v.begin_memo("m", tile.rev) is .Some(m) {
+                            emit_chunked_canvas(mut v, "c", unit, tile.prims)
+                            v.end_memo(move m)
+                        }
                     }
                 }
             }
@@ -2494,13 +2529,13 @@ priv fn emit_world_ink_tiles(
 
 priv fn draw_ink_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransform, _size: ui.Size) {
     if !s.drawing.has_ink() { return }
-    let vis = vt.visible_world_rect(0.0)
-    let wt = world_ink_transform(vt)
+    let vis_f64 = vt.visible_world_bounds_f64(0.0)
     let lod = s.ink_prim_cache.active_lod
     v.stack(INK_KEY, ui.Box.fill()) { mut v =>
-        emit_world_ink_tiles(mut v, INK_COMPLETED_KEY, lod, wt, s.ink_prim_cache.active_layer(), vis)
+        emit_world_ink_tiles(mut v, INK_COMPLETED_KEY, lod, vt, s.ink_prim_cache.active_layer(), vis_f64)
         if !s.ink_prim_cache.active_prims.is_empty() {
-            emit_world_ink_layer(mut v, INK_ACTIVE_KEY, s.ink_prim_cache.active_prims_rev, wt, s.ink_prim_cache.active_prims)
+            let awt = world_ink_transform_at(vt, s.ink_prim_cache.active_origin.x, s.ink_prim_cache.active_origin.y)
+            emit_world_ink_layer(mut v, INK_ACTIVE_KEY, s.ink_prim_cache.active_prims_rev, awt, s.ink_prim_cache.active_prims)
         }
     }
 }

@@ -116,11 +116,16 @@ priv fn push_json_stroke(mut buf: std.bytes.Bytes, s: Stroke) {
     buf.push_str("{\"id\":${s.id},\"captureZoom\":$cz,\"simulatePressure\":$sim,\"style\":{\"color\":")
     push_json_color(mut buf, s.style.color)
     buf.push_str(",\"width\":$w,\"opacity\":$op,\"variability\":\"$var_s\",\"streamline\":$sl},\"points\":[")
+    let has_f64 = s.points_f64.len() == s.points.len()
     for i in 0u64..s.points.len() {
         if i > 0u64 { buf.push_byte(',') }
-        let p = s.points[i]
-        let px = finite_or_f32(p.x, 0.0)
-        let py = finite_or_f32(p.y, 0.0)
+        let (px, py) = if has_f64 {
+            let pd = s.points_f64[i]
+            (finite_or_f64(pd.x, 0.0), finite_or_f64(pd.y, 0.0))
+        } else {
+            let p = s.points[i]
+            (finite_or_f32(p.x, 0.0).to_f64(), finite_or_f32(p.y, 0.0).to_f64())
+        }
         buf.push_str("[$px,$py]")
     }
     buf.push_str("],\"pressures\":[")
@@ -344,6 +349,7 @@ priv fn decode_stroke(v: std.json.Value) -> Stroke fails { WorkspaceDecodeError 
     let .Some(ptv) = v.get_view("points") else { fail WorkspaceDecodeError { message: "stroke missing points" } }
     if !ptv.is_array() { fail WorkspaceDecodeError { message: "stroke points must be array" } }
     let points: Vec<Vec2> = Vec.with_capacity(ptv.len())
+    let points_f64: Vec<Vec2d> = Vec.with_capacity(ptv.len())
     for i in 0u64..ptv.len() {
         let .Some(pv) = ptv.at_view(i) else { fail WorkspaceDecodeError { message: "invalid stroke point" } }
         if !pv.is_array() || pv.len() != 2u64 {
@@ -355,10 +361,11 @@ priv fn decode_stroke(v: std.json.Value) -> Stroke fails { WorkspaceDecodeError 
         let .Some(yf) = yv.as_f64() else { fail WorkspaceDecodeError { message: "point y must be number" } }
         let px = xf.to_f32()
         let py = yf.to_f32()
-        if !is_finite_f32(px) || !is_finite_f32(py) {
+        if !is_finite_f64(xf) || !is_finite_f64(yf) || !is_finite_f32(px) || !is_finite_f32(py) {
             fail WorkspaceDecodeError { message: "stroke point coordinates must be finite" }
         }
         points.push(Vec2.new(px, py))
+        points_f64.push(Vec2d.new(xf, yf))
     }
     let pressures: Vec<f32> = []
     if v.get_view("pressures") is .Some(prv) {
@@ -374,6 +381,7 @@ priv fn decode_stroke(v: std.json.Value) -> Stroke fails { WorkspaceDecodeError 
     Stroke {
         id
         points
+        points_f64
         pressures
         simulate_pressure: sim
         capture_zoom: cz

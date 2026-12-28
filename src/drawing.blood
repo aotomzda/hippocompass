@@ -89,28 +89,41 @@ pub fn StrokeStyle.effective_color(style: StrokeStyle) -> ui.Color {
 pub struct Stroke {
     pub id: u64
     pub points: Vec<Vec2>
+    pub points_f64: Vec<Vec2d> = []
     pub pressures: Vec<f32> = []
     pub simulate_pressure: bool = true
     pub capture_zoom: f32 = DEFAULT_ZOOM
     pub style: StrokeStyle
 }
 
-priv fn point_dist(a: Vec2, b: Vec2) -> f64 {
-    std.f64.hypot(a.x.to_f64() - b.x.to_f64(), a.y.to_f64() - b.y.to_f64())
-}
-
-priv fn point_lerp(a: Vec2, b: Vec2, t: f32) -> Vec2 {
-    let tf = t.to_f64()
-    Vec2 {
-        x: (a.x.to_f64() + (b.x.to_f64() - a.x.to_f64()) * tf).to_f32()
-        y: (a.y.to_f64() + (b.y.to_f64() - a.y.to_f64()) * tf).to_f32()
+pub fn stroke_points_d(stroke: Stroke) -> Vec<Vec2d> {
+    if stroke.points_f64.len() == stroke.points.len() && !stroke.points_f64.is_empty() {
+        let out: Vec<Vec2d> = Vec.with_capacity(stroke.points_f64.len())
+        for p in stroke.points_f64 { out.push(p) }
+        out
+    } else {
+        let out: Vec<Vec2d> = Vec.with_capacity(stroke.points.len())
+        for p in stroke.points { out.push(Vec2d.from_vec2(p)) }
+        out
     }
 }
 
-priv fn point_mid(a: Vec2, b: Vec2) -> Vec2 {
-    Vec2 {
-        x: ((a.x.to_f64() + b.x.to_f64()) * 0.5).to_f32()
-        y: ((a.y.to_f64() + b.y.to_f64()) * 0.5).to_f32()
+priv fn point_dist(a: Vec2d, b: Vec2d) -> f64 {
+    std.f64.hypot(a.x - b.x, a.y - b.y)
+}
+
+priv fn point_lerp(a: Vec2d, b: Vec2d, t: f32) -> Vec2d {
+    let tf = t.to_f64()
+    Vec2d {
+        x: a.x + (b.x - a.x) * tf
+        y: a.y + (b.y - a.y) * tf
+    }
+}
+
+priv fn point_mid(a: Vec2d, b: Vec2d) -> Vec2d {
+    Vec2d {
+        x: (a.x + b.x) * 0.5
+        y: (a.y + b.y) * 0.5
     }
 }
 
@@ -125,14 +138,14 @@ priv fn micro_move_threshold_at_zoom(width: f32, capture_zoom: f32) -> f64 {
     if w_th < px_cap { w_th } else { px_cap }
 }
 
-priv fn is_sharp_corner(prev: Vec2, cur: Vec2, next: Vec2) -> bool {
-    let ux = cur.x.to_f64() - prev.x.to_f64()
-    let uy = cur.y.to_f64() - prev.y.to_f64()
-    let vx = next.x.to_f64() - cur.x.to_f64()
-    let vy = next.y.to_f64() - cur.y.to_f64()
+priv fn is_sharp_corner(prev: Vec2d, cur: Vec2d, next: Vec2d) -> bool {
+    let ux = cur.x - prev.x
+    let uy = cur.y - prev.y
+    let vx = next.x - cur.x
+    let vy = next.y - cur.y
     let lu = std.f64.hypot(ux, uy)
     let lv = std.f64.hypot(vx, vy)
-    if lu <= 1.0e-6 || lv <= 1.0e-6 {
+    if lu <= 1.0e-9 || lv <= 1.0e-9 {
         return true
     }
     (ux * vx + uy * vy) < CORNER_DEFLECT_COS * lu * lv
@@ -147,16 +160,16 @@ priv fn normalize_capture_zoom(zoom: f32) -> f32 {
 }
 
 priv fn filter_step_point(
-    prev: Vec2,
-    cur: Vec2,
-    next_raw: Vec2,
+    prev: Vec2d,
+    cur: Vec2d,
+    next_raw: Vec2d,
     threshold: f64,
     capture_zoom: f32,
-) -> Vec2 {
-    let ux = cur.x.to_f64() - prev.x.to_f64()
-    let uy = cur.y.to_f64() - prev.y.to_f64()
-    let vx = next_raw.x.to_f64() - cur.x.to_f64()
-    let vy = next_raw.y.to_f64() - cur.y.to_f64()
+) -> Vec2d {
+    let ux = cur.x - prev.x
+    let uy = cur.y - prev.y
+    let vx = next_raw.x - cur.x
+    let vy = next_raw.y - cur.y
     let lu = std.f64.hypot(ux, uy)
     let lv = std.f64.hypot(vx, vy)
     let cz = normalize_capture_zoom(capture_zoom)
@@ -176,11 +189,11 @@ priv fn filter_step_point(
     }
 }
 
-/// Stage 1 of constant-width ink smoothing with unified capture-pixel-normalized corner guards,
-/// micro-move threshold cap, and quantization-step midpoint pre-averaging across all zoom levels.
-pub fn filter_centerline_at_zoom(points: [Vec2], width: f32, capture_zoom: f32) -> Vec<Vec2> {
+/// Stage 1 of constant-width ink smoothing in full `f64` precision with capture-pixel-normalized
+/// corner guards, micro-move threshold cap, and quantization-step midpoint pre-averaging.
+pub fn filter_centerline_at_zoom_d(points: [Vec2d], width: f32, capture_zoom: f32) -> Vec<Vec2d> {
     let cz = normalize_capture_zoom(capture_zoom)
-    let finite: Vec<Vec2> = []
+    let finite: Vec<Vec2d> = []
     for p in points {
         if p.is_finite() { finite.push(p) }
     }
@@ -189,7 +202,7 @@ pub fn filter_centerline_at_zoom(points: [Vec2], width: f32, capture_zoom: f32) 
     if finite.len() == 1u64 { return [first] }
     let last = finite[finite.len() - 1u64]
     let threshold = micro_move_threshold_at_zoom(width, cz)
-    let filtered: Vec<Vec2> = Vec.with_capacity(finite.len())
+    let filtered: Vec<Vec2d> = Vec.with_capacity(finite.len())
     filtered.push(first)
     let mid_end = finite.len() - 1u64
     for i in 1u64..mid_end {
@@ -217,24 +230,36 @@ pub fn filter_centerline_at_zoom(points: [Vec2], width: f32, capture_zoom: f32) 
     filtered
 }
 
+/// Stage 1 of constant-width ink smoothing (`f32` wrapper over `filter_centerline_at_zoom_d`).
+pub fn filter_centerline_at_zoom(points: [Vec2], width: f32, capture_zoom: f32) -> Vec<Vec2> {
+    let pts_d: Vec<Vec2d> = Vec.with_capacity(points.len())
+    for p in points { pts_d.push(Vec2d.from_vec2(p)) }
+    let filt_d = filter_centerline_at_zoom_d(pts_d, width, capture_zoom)
+    let out: Vec<Vec2> = Vec.with_capacity(filt_d.len())
+    for p in filt_d { out.push(p.to_vec2()) }
+    out
+}
+
 /// Stage 1 of constant-width ink smoothing: Hex-style exponential streamline low-pass filter
 /// in world coordinates with fixed alpha `0.45`, exact first/last finite anchors, sharp corner
 /// apex preservation, and width-relative micro-move dropping (at `DEFAULT_ZOOM`).
-priv fn filter_centerline(points: [Vec2], width: f32) -> Vec<Vec2> {
-    filter_centerline_at_zoom(points, width, DEFAULT_ZOOM)
+priv fn filter_centerline(points: [Vec2], width: f32) -> Vec<Vec2d> {
+    let pts_d: Vec<Vec2d> = Vec.with_capacity(points.len())
+    for p in points { pts_d.push(Vec2d.from_vec2(p)) }
+    filter_centerline_at_zoom_d(pts_d, width, DEFAULT_ZOOM)
 }
 
-/// One segment of a smoothed world-space centerline.
+/// One segment of a smoothed double-precision world-space centerline.
 @derive(Copy, Eq, Show)
 pub enum CenterlineSegment {
-    Line { to: Vec2 }
-    Quad { control: Vec2, to: Vec2 }
+    Line { to: Vec2d }
+    Quad { control: Vec2d, to: Vec2d }
 }
 
-/// Two-stage smoothed world-space centerline derived at render time from raw samples.
+/// Two-stage smoothed double-precision world-space centerline derived at render time from raw samples.
 @derive(Eq)
 pub struct SmoothedCenterline {
-    pub start: Vec2
+    pub start: Vec2d
     pub segments: Vec<CenterlineSegment>
 }
 
@@ -279,45 +304,41 @@ pub fn InkLod.tag(lod: InkLod) -> str {
     }
 }
 
-priv fn point_segment_dist_sq(p: Vec2, a: Vec2, b: Vec2) -> f64 {
-    let ax = a.x.to_f64()
-    let ay = a.y.to_f64()
-    let bx = b.x.to_f64()
-    let by = b.y.to_f64()
-    let px = p.x.to_f64()
-    let py = p.y.to_f64()
-    let dx = bx - ax
-    let dy = by - ay
+priv fn point_segment_dist_sq_d(p: Vec2d, a: Vec2d, b: Vec2d) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
     let len_sq = dx * dx + dy * dy
-    if len_sq <= 1.0e-12 {
-        let ex = px - ax
-        let ey = py - ay
+    if len_sq <= 1.0e-18 {
+        let ex = p.x - a.x
+        let ey = p.y - a.y
         return ex * ex + ey * ey
     }
-    let t = ((px - ax) * dx + (py - ay) * dy) / len_sq
+    let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len_sq
     let ct = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
-    let proj_x = ax + dx * ct
-    let proj_y = ay + dy * ct
-    let ex = px - proj_x
-    let ey = py - proj_y
+    let proj_x = a.x + dx * ct
+    let proj_y = a.y + dy * ct
+    let ex = p.x - proj_x
+    let ey = p.y - proj_y
     ex * ex + ey * ey
+}
+
+priv fn point_segment_dist_sq(p: Vec2, a: Vec2, b: Vec2) -> f64 {
+    point_segment_dist_sq_d(Vec2d.from_vec2(p), Vec2d.from_vec2(a), Vec2d.from_vec2(b))
 }
 
 priv const MAX_STREAM_SIMPLIFY_SPAN: u64 = 32u64
 
-/// Deterministic prefix-stable left-to-right streaming chord-error simplification.
-/// Preserves exact first and last anchors, point order, and `<= tolerance` error bound
-/// while keeping every already-committed prefix segment immutable as new points arrive.
+/// Deterministic prefix-stable left-to-right streaming chord-error simplification (`f64`).
 /// Caps un-committed spans at `MAX_STREAM_SIMPLIFY_SPAN` for strictly O(N) worst-case runtime.
-pub fn simplify_centerline_streaming(points: [Vec2], tolerance: f64) -> Vec<Vec2> {
+pub fn simplify_centerline_streaming_d(points: [Vec2d], tolerance: f64) -> Vec<Vec2d> {
     let n = points.len()
     if n <= 2u64 || tolerance <= 0.0 {
-        let copy: Vec<Vec2> = Vec.with_capacity(n)
+        let copy: Vec<Vec2d> = Vec.with_capacity(n)
         for p in points { copy.push(p) }
         return copy
     }
     let tol_sq = tolerance * tolerance
-    let out: Vec<Vec2> = [points[0u64]]
+    let out: Vec<Vec2d> = [points[0u64]]
     let anchor: u64 = 0u64
     for end in 2u64..n {
         if end - anchor >= MAX_STREAM_SIMPLIFY_SPAN {
@@ -328,7 +349,7 @@ pub fn simplify_centerline_streaming(points: [Vec2], tolerance: f64) -> Vec<Vec2
         let a = points[anchor]
         let b = points[end]
         let exceeds = for k in (anchor + 1u64)..end {
-            if point_segment_dist_sq(points[k], a, b) > tol_sq {
+            if point_segment_dist_sq_d(points[k], a, b) > tol_sq {
                 break true
             }
         } else { false }
@@ -341,8 +362,8 @@ pub fn simplify_centerline_streaming(points: [Vec2], tolerance: f64) -> Vec<Vec2
     out
 }
 
-/// Stage 2 of constant-width ink smoothing: midpoint quadratic Bézier segments from filtered points.
-pub fn centerline_from_filtered(pts: [Vec2]) -> Option<SmoothedCenterline> {
+/// Stage 2 of constant-width ink smoothing: midpoint quadratic Bézier segments from filtered `Vec2d` points.
+pub fn centerline_from_filtered_d(pts: [Vec2d]) -> Option<SmoothedCenterline> {
     let flen = pts.len()
     if flen < 2u64 { return .None }
     let last = flen - 1u64
@@ -372,13 +393,20 @@ pub fn centerline_from_filtered(pts: [Vec2]) -> Option<SmoothedCenterline> {
     .Some(SmoothedCenterline { start, segments: move segments })
 }
 
-priv fn flatten_quad_into(p0: Vec2, ctrl: Vec2, p1: Vec2, flat_tol: f64, mut out: Vec<Vec2>) {
-    let stack: Vec<(Vec2, Vec2, Vec2, u8)> = [(p0, ctrl, p1, 0u8)]
+/// Stage 2 wrapper accepting `[Vec2]`.
+pub fn centerline_from_filtered(pts: [Vec2]) -> Option<SmoothedCenterline> {
+    let pts_d: Vec<Vec2d> = Vec.with_capacity(pts.len())
+    for p in pts { pts_d.push(Vec2d.from_vec2(p)) }
+    centerline_from_filtered_d(pts_d)
+}
+
+priv fn flatten_quad_into(p0: Vec2d, ctrl: Vec2d, p1: Vec2d, flat_tol: f64, mut out: Vec<Vec2d>) {
+    let stack: Vec<(Vec2d, Vec2d, Vec2d, u8)> = [(p0, ctrl, p1, 0u8)]
     while !stack.is_empty() {
         let .Some((a, c, b, depth)) = (try stack.pop()).ok() else { break }
-        let mx = (a.x.to_f64() + b.x.to_f64()) * 0.5
-        let my = (a.y.to_f64() + b.y.to_f64()) * 0.5
-        let sag = 0.5 * std.f64.hypot(c.x.to_f64() - mx, c.y.to_f64() - my)
+        let mx = (a.x + b.x) * 0.5
+        let my = (a.y + b.y) * 0.5
+        let sag = 0.5 * std.f64.hypot(c.x - mx, c.y - my)
         if sag <= flat_tol || depth >= 6u8 {
             if out.is_empty() || out[out.len() - 1u64] != b {
                 out.push(b)
@@ -393,8 +421,8 @@ priv fn flatten_quad_into(p0: Vec2, ctrl: Vec2, p1: Vec2, flat_tol: f64, mut out
     }
 }
 
-priv fn flatten_centerline(cl: SmoothedCenterline, flat_tol: f64) -> Vec<Vec2> {
-    let out: Vec<Vec2> = [cl.start]
+priv fn flatten_centerline(cl: SmoothedCenterline, flat_tol: f64) -> Vec<Vec2d> {
+    let out: Vec<Vec2d> = [cl.start]
     let cur = cl.start
     for seg in cl.segments {
         match seg {
@@ -413,7 +441,7 @@ priv fn flatten_centerline(cl: SmoothedCenterline, flat_tol: f64) -> Vec<Vec2> {
     out
 }
 
-priv fn smooth_polyline_centerline(pts: [Vec2], max_dev: f64) -> Option<SmoothedCenterline> {
+priv fn smooth_polyline_centerline(pts: [Vec2d], max_dev: f64) -> Option<SmoothedCenterline> {
     let n = pts.len()
     if n < 2u64 { return .None }
     if n == 2u64 {
@@ -437,23 +465,23 @@ priv fn smooth_polyline_centerline(pts: [Vec2], max_dev: f64) -> Option<Smoothed
         }
         let m_prev = point_mid(prev, ctrl)
         let m_next = point_mid(ctrl, next)
-        let ux = m_prev.x.to_f64() - ctrl.x.to_f64()
-        let uy = m_prev.y.to_f64() - ctrl.y.to_f64()
-        let vx = m_next.x.to_f64() - ctrl.x.to_f64()
-        let vy = m_next.y.to_f64() - ctrl.y.to_f64()
+        let ux = m_prev.x - ctrl.x
+        let uy = m_prev.y - ctrl.y
+        let vx = m_next.x - ctrl.x
+        let vy = m_next.y - ctrl.y
         let g = std.f64.sqrt(std.f64.hypot(ux, uy) * std.f64.hypot(vx, vy))
-        let dev = if g > 1.0e-9 {
+        let dev = if g > 1.0e-12 {
             0.25 * std.f64.abs(ux * vy - uy * vx) / g
         } else {
             0.0
         }
-        let (q_start, q_end) = if dev <= max_dev || dev <= 1.0e-9 {
+        let (q_start, q_end) = if dev <= max_dev || dev <= 1.0e-12 {
             (m_prev, m_next)
         } else {
             let r = (max_dev / dev).to_f32()
             (point_lerp(ctrl, m_prev, r), point_lerp(ctrl, m_next, r))
         }
-        if point_dist(cur, q_start) > 1.0e-5 {
+        if point_dist(cur, q_start) > 1.0e-9 {
             segments.push(.Line { to: q_start })
         }
         segments.push(.Quad { control: ctrl, to: q_end })
@@ -483,7 +511,7 @@ pub fn simplify_centerline_lod_at_zoom(
         return .Some(SmoothedCenterline { start: base.start, segments: move copy })
     }
     let flat = flatten_centerline(base, tol * 0.15)
-    let simp = simplify_centerline_streaming(flat, tol * 0.65)
+    let simp = simplify_centerline_streaming_d(flat, tol * 0.65)
     smooth_polyline_centerline(simp, tol * 0.65)
 }
 
@@ -492,24 +520,40 @@ pub fn simplify_centerline_lod(base: SmoothedCenterline, width: f32, lod: InkLod
     simplify_centerline_lod_at_zoom(base, width, DEFAULT_ZOOM, lod)
 }
 
-/// Build Stage-2 smoothed segments from Stage-1 filtered points and simplify for `lod`.
-priv fn simplify_filtered_lod(filtered: [Vec2], width: f32, capture_zoom: f32, lod: InkLod) -> Option<SmoothedCenterline> {
-    let .Some(base) = centerline_from_filtered(filtered) else { return .None }
+/// Build Stage-2 smoothed segments from Stage-1 filtered `Vec2d` points and simplify for `lod`.
+priv fn simplify_filtered_lod_d(filtered: [Vec2d], width: f32, capture_zoom: f32, lod: InkLod) -> Option<SmoothedCenterline> {
+    let .Some(base) = centerline_from_filtered_d(filtered) else { return .None }
     simplify_centerline_lod_at_zoom(base, width, capture_zoom, lod)
 }
 
-/// Stages 1 and 2 of constant-width ink smoothing returning `(centerline, filtered_points, segments)`.
-/// Unsimplified so it matches `ActiveStrokeFilter` bit-for-bit.
-pub fn stroke_centerline_stats_at_zoom(points: [Vec2], width: f32, capture_zoom: f32) -> (Option<SmoothedCenterline>, u64, u64) {
-    let filtered = filter_centerline_at_zoom(points, width, capture_zoom)
+/// Stages 1 and 2 of constant-width ink smoothing in `f64`, returning `(centerline, filtered_points, segments)`.
+pub fn stroke_centerline_stats_d(points: [Vec2d], width: f32, capture_zoom: f32) -> (Option<SmoothedCenterline>, u64, u64) {
+    let filtered = filter_centerline_at_zoom_d(points, width, capture_zoom)
     let flen = filtered.len()
-    match centerline_from_filtered(filtered) {
+    match centerline_from_filtered_d(filtered) {
         .Some(cl) => {
             let slen = cl.segments.len()
             (.Some(move cl), flen, slen)
         }
         .None => (.None, flen, 0u64)
     }
+}
+
+/// Stages 1 and 2 directly on a `Stroke`, using `stroke.points_f64` without copying when populated.
+pub fn stroke_centerline_stats_for_stroke(stroke: Stroke) -> (Option<SmoothedCenterline>, u64, u64) {
+    if stroke.points_f64.len() == stroke.points.len() && !stroke.points_f64.is_empty() {
+        stroke_centerline_stats_d(stroke.points_f64, stroke.style.width, stroke.capture_zoom)
+    } else {
+        stroke_centerline_stats_at_zoom(stroke.points, stroke.style.width, stroke.capture_zoom)
+    }
+}
+
+/// Stages 1 and 2 of constant-width ink smoothing returning `(centerline, filtered_points, segments)`.
+/// Unsimplified so it matches `ActiveStrokeFilter` bit-for-bit.
+pub fn stroke_centerline_stats_at_zoom(points: [Vec2], width: f32, capture_zoom: f32) -> (Option<SmoothedCenterline>, u64, u64) {
+    let pts_d: Vec<Vec2d> = Vec.with_capacity(points.len())
+    for p in points { pts_d.push(Vec2d.from_vec2(p)) }
+    stroke_centerline_stats_d(pts_d, width, capture_zoom)
 }
 
 /// Stages 1 and 2 of constant-width ink smoothing returning `(centerline, filtered_points, segments)`.
@@ -521,9 +565,11 @@ priv fn stroke_centerline_stats(points: [Vec2], width: f32) -> (Option<SmoothedC
 /// Stages 1 (capture-zoom-aware streamline filter), streaming simplification at `lod`, and Stage 2.
 /// Returns `(centerline, filtered_points, segments)`.
 priv fn stroke_centerline_lod_stats_at_zoom(points: [Vec2], width: f32, capture_zoom: f32, lod: InkLod) -> (Option<SmoothedCenterline>, u64, u64) {
-    let filtered = filter_centerline_at_zoom(points, width, capture_zoom)
+    let pts_d: Vec<Vec2d> = Vec.with_capacity(points.len())
+    for p in points { pts_d.push(Vec2d.from_vec2(p)) }
+    let filtered = filter_centerline_at_zoom_d(pts_d, width, capture_zoom)
     let flen = filtered.len()
-    match simplify_filtered_lod(filtered, width, capture_zoom, lod) {
+    match simplify_filtered_lod_d(filtered, width, capture_zoom, lod) {
         .Some(cl) => {
             let slen = cl.segments.len()
             (.Some(move cl), flen, slen)
@@ -596,11 +642,14 @@ pub enum InkOp {
 priv fn clone_stroke(s: Stroke) -> Stroke {
     let pts: Vec<Vec2> = []
     for p in s.points { pts.push(p) }
+    let pts_d: Vec<Vec2d> = []
+    for pd in s.points_f64 { pts_d.push(pd) }
     let prs: Vec<f32> = []
     for pr in s.pressures { prs.push(pr) }
     Stroke {
         id: s.id
         points: move pts
+        points_f64: move pts_d
         pressures: move prs
         simulate_pressure: s.simulate_pressure
         capture_zoom: s.capture_zoom
@@ -737,12 +786,21 @@ pub fn DrawingDocument.translate_stroke_raw(mut doc: DrawingDocument, id: u64, d
     let found = for i in 0u64..doc.strokes.len() {
         if doc.strokes[i].id == id {
             let n = doc.strokes[i].points.len()
+            let has_f64 = doc.strokes[i].points_f64.len() == n
+            if !has_f64 {
+                let init_d: Vec<Vec2d> = Vec.with_capacity(n)
+                for j in 0u64..n {
+                    init_d.push(Vec2d.from_vec2(doc.strokes[i].points[j]))
+                }
+                doc.strokes[i].points_f64 = move init_d
+            }
             for j in 0u64..n {
-                let p = doc.strokes[i].points[j]
-                let nx = p.x + dx
-                let ny = p.y + dy
-                if is_finite_f32(nx) && is_finite_f32(ny) {
-                    doc.strokes[i].points[j] = Vec2.new(nx, ny)
+                let pd = doc.strokes[i].points_f64[j]
+                let nx = pd.x + dx.to_f64()
+                let ny = pd.y + dy.to_f64()
+                if is_finite_f64(nx) && is_finite_f64(ny) && is_finite_f32(nx.to_f32()) && is_finite_f32(ny.to_f32()) {
+                    doc.strokes[i].points_f64[j] = Vec2d.new(nx, ny)
+                    doc.strokes[i].points[j] = Vec2.new(nx.to_f32(), ny.to_f32())
                 }
             }
             sync_stroke_spatial(mut doc, doc.strokes[i])
@@ -1157,12 +1215,13 @@ pub fn DrawingDocument.to_svg(doc: DrawingDocument, padding: f32) -> str {
         let b = (clamp_f32(finite_or_f32(s.style.color.b, 0.0), 0.0, 1.0) * 255.0 + 0.5).to_u8()
         let eff_a = clamp_f32(finite_or_f32(s.style.color.a, 1.0) * finite_or_f32(s.style.opacity, 1.0), 0.0, 1.0)
         let sw = finite_or_f32(s.style.width, DEFAULT_STROKE_WIDTH)
+        let has_f64 = s.points_f64.len() == pn
         if pn == 1u64 {
-            let p = s.points[0]
+            let (px, py) = if has_f64 { (s.points_f64[0].x, s.points_f64[0].y) } else { (s.points[0].x.to_f64(), s.points[0].y.to_f64()) }
             let rad = sw * 0.5
-            buf.push_str("<circle cx=\"${p.x}\" cy=\"${p.y}\" r=\"$rad\" fill=\"rgb($r,$g,$b)\" fill-opacity=\"$eff_a\"/>")
+            buf.push_str("<circle cx=\"$px\" cy=\"$py\" r=\"$rad\" fill=\"rgb($r,$g,$b)\" fill-opacity=\"$eff_a\"/>")
         } else {
-            let cl_opt = smoothed_centerline_at_zoom(s.points.view_of(), sw, s.capture_zoom)
+            let (cl_opt, _, _) = stroke_centerline_stats_for_stroke(s)
             buf.push_str("<path d=\"")
             match cl_opt {
                 .Some(cl) => {
@@ -1175,11 +1234,11 @@ pub fn DrawingDocument.to_svg(doc: DrawingDocument, padding: f32) -> str {
                     }
                 }
                 .None => {
-                    let p0 = s.points[0]
-                    buf.push_str("M ${p0.x} ${p0.y}")
+                    let (p0x, p0y) = if has_f64 { (s.points_f64[0].x, s.points_f64[0].y) } else { (s.points[0].x.to_f64(), s.points[0].y.to_f64()) }
+                    buf.push_str("M $p0x $p0y")
                     for pi in 1u64..pn {
-                        let p = s.points[pi]
-                        buf.push_str(" L ${p.x} ${p.y}")
+                        let (px, py) = if has_f64 { (s.points_f64[pi].x, s.points_f64[pi].y) } else { (s.points[pi].x.to_f64(), s.points[pi].y.to_f64()) }
+                        buf.push_str(" L $px $py")
                     }
                 }
             }
@@ -1221,14 +1280,15 @@ pub fn DrawingDocument.is_empty(doc: DrawingDocument) -> bool {
     doc.strokes.is_empty() && doc.active is .None
 }
 
-/// Begin an in-progress stroke at a finite world point with the camera zoom active at capture.
-pub fn DrawingDocument.begin_at_zoom(mut doc: DrawingDocument, world_point: Vec2, style: StrokeStyle, capture_zoom: f32) -> bool {
-    if doc.active is .Some(_) || !world_point.is_finite() { return false }
+/// Begin an in-progress stroke at a finite double-precision world point with the capture zoom.
+pub fn DrawingDocument.begin_at_zoom_d(mut doc: DrawingDocument, world_point: Vec2d, style: StrokeStyle, capture_zoom: f32) -> bool {
+    if doc.active is .Some(_) || !world_point.is_finite() || !world_point.to_vec2().is_finite() { return false }
     let id = doc.next_id
     doc.next_id += 1u64
     doc.active = .Some(Stroke {
         id
-        points: [world_point]
+        points: [world_point.to_vec2()]
+        points_f64: [world_point]
         capture_zoom: normalize_capture_zoom(capture_zoom)
         style
     })
@@ -1236,24 +1296,44 @@ pub fn DrawingDocument.begin_at_zoom(mut doc: DrawingDocument, world_point: Vec2
     true
 }
 
+/// Begin an in-progress stroke at a finite world point with the camera zoom active at capture.
+pub fn DrawingDocument.begin_at_zoom(mut doc: DrawingDocument, world_point: Vec2, style: StrokeStyle, capture_zoom: f32) -> bool {
+    doc.begin_at_zoom_d(Vec2d.from_vec2(world_point), style, capture_zoom)
+}
+
 /// Begin an in-progress stroke at a finite world point. Monotonic ids are never reused.
 pub fn DrawingDocument.begin(mut doc: DrawingDocument, world_point: Vec2, style: StrokeStyle) -> bool {
     doc.begin_at_zoom(world_point, style, DEFAULT_ZOOM)
 }
 
-/// Append a finite world point if distinct from the last sample.
-pub fn DrawingDocument.extend(mut doc: DrawingDocument, world_point: Vec2) -> bool {
-    if !world_point.is_finite() { return false }
+/// Append a finite double-precision world point if distinct from the last sample.
+pub fn DrawingDocument.extend_d(mut doc: DrawingDocument, world_point: Vec2d) -> bool {
+    if !world_point.is_finite() || !world_point.to_vec2().is_finite() { return false }
     let .Some(active) = std.mem.take(mut doc.active) else { return false }
     let n = active.points.len()
-    if n > 0u64 && active.points[n - 1u64] == world_point {
-        doc.active = .Some(move active)
-        return false
+    let has_f64 = active.points_f64.len() == n
+    if n > 0u64 {
+        let last_d = if has_f64 { active.points_f64[n - 1u64] } else { Vec2d.from_vec2(active.points[n - 1u64]) }
+        if last_d == world_point {
+            doc.active = .Some(move active)
+            return false
+        }
     }
-    active.points.push(world_point)
+    if !has_f64 {
+        let init_d: Vec<Vec2d> = Vec.with_capacity(n + 1u64)
+        for j in 0u64..n { init_d.push(Vec2d.from_vec2(active.points[j])) }
+        active.points_f64 = move init_d
+    }
+    active.points_f64.push(world_point)
+    active.points.push(world_point.to_vec2())
     doc.active = .Some(move active)
     doc.revision += 1u64
     true
+}
+
+/// Append a finite world point if distinct from the last sample.
+pub fn DrawingDocument.extend(mut doc: DrawingDocument, world_point: Vec2) -> bool {
+    doc.extend_d(Vec2d.from_vec2(world_point))
 }
 
 /// Atomically commit the active stroke as one completed stroke record.
@@ -1288,17 +1368,17 @@ pub fn DrawingDocument.cancel(mut doc: DrawingDocument) -> bool {
     }
 }
 
-/// Incremental Stage-1 filter for the active freehand stroke.
+/// Incremental Stage-1 filter for the active freehand stroke in `f64`.
 /// Processes each newly finalized interior point in O(1) while producing bit-exact identical
-/// output to `smoothed_centerline_at_zoom(stroke.points, stroke.style.width, stroke.capture_zoom)`.
+/// output to `stroke_centerline_stats_for_stroke(stroke)`.
 pub struct ActiveStrokeFilter {
     priv stroke_id: u64 = 0u64
     priv width: f32 = 0.0
     priv capture_zoom: f32 = DEFAULT_ZOOM
     priv threshold: f64 = 0.0
     priv scanned_raw: u64 = 0u64
-    priv prefix: Vec<Vec2> = []
-    priv pending_last: Option<Vec2> = .None
+    priv prefix: Vec<Vec2d> = []
+    priv pending_last: Option<Vec2d> = .None
 }
 
 pub fn ActiveStrokeFilter.new() -> ActiveStrokeFilter { ActiveStrokeFilter {} }
@@ -1315,6 +1395,7 @@ pub fn ActiveStrokeFilter.reset(mut f: ActiveStrokeFilter) {
 
 pub fn ActiveStrokeFilter.centerline_with_stats(mut f: ActiveStrokeFilter, stroke: Stroke) -> (Option<SmoothedCenterline>, u64, u64) {
     let n = stroke.points.len()
+    let has_f64 = stroke.points_f64.len() == n && !stroke.points_f64.is_empty()
     let cz = normalize_capture_zoom(stroke.capture_zoom)
     if stroke.id != f.stroke_id || stroke.style.width != f.width || cz != f.capture_zoom || n < f.scanned_raw {
         f.stroke_id = stroke.id
@@ -1326,7 +1407,7 @@ pub fn ActiveStrokeFilter.centerline_with_stats(mut f: ActiveStrokeFilter, strok
         f.pending_last = .None
     }
     while f.scanned_raw < n {
-        let p = stroke.points[f.scanned_raw]
+        let p = if has_f64 { stroke.points_f64[f.scanned_raw] } else { Vec2d.from_vec2(stroke.points[f.scanned_raw]) }
         f.scanned_raw += 1u64
         if !p.is_finite() { continue }
         if f.prefix.is_empty() {
@@ -1364,7 +1445,7 @@ pub fn ActiveStrokeFilter.centerline_with_stats(mut f: ActiveStrokeFilter, strok
         restore_kind = 2u8
     }
     let flen = f.prefix.len()
-    let cl_opt = centerline_from_filtered(f.prefix)
+    let cl_opt = centerline_from_filtered_d(f.prefix)
     if restore_kind == 1u8 {
         f.prefix.truncate(plen)
     } else if restore_kind == 2u8 {

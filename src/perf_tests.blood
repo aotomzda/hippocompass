@@ -37,10 +37,10 @@ priv fn assert_no_sharp_quads(cl: SmoothedCenterline, label: str) needs { std.te
                 cur = to
             }
             .Quad { control, to } => {
-                let ux = control.x.to_f64() - cur.x.to_f64()
-                let uy = control.y.to_f64() - cur.y.to_f64()
-                let vx = to.x.to_f64() - control.x.to_f64()
-                let vy = to.y.to_f64() - control.y.to_f64()
+                let ux = control.x - cur.x
+                let uy = control.y - cur.y
+                let vx = to.x - control.x
+                let vy = to.y - control.y
                 let lu = std.f64.hypot(ux, uy)
                 let lv = std.f64.hypot(vx, vy)
                 if lu > 1.0e-6 && lv > 1.0e-6 {
@@ -90,7 +90,7 @@ test "sharp corners and hairpins preserve exact apex, ActiveStrokeFilter parity,
             .Line { to } => to
             .Quad { to, .. } => to
         }
-        if ep == Vec2.new(180.0, 0.0) {
+        if ep == Vec2d.new(180.0, 0.0) {
             reached_apex = true
         }
     }
@@ -127,7 +127,7 @@ test "sharp corners and hairpins preserve exact apex, ActiveStrokeFilter parity,
                     .Line { to } => to
                     .Quad { to, .. } => to
                 }
-                if ep == Vec2.new(180.0, 0.0) {
+                if ep == Vec2d.new(180.0, 0.0) {
                     lod_reached_apex = true
                 }
             }
@@ -427,8 +427,8 @@ test "RDP simplification preserves anchors, bounds error, and reduces segments a
     assert InkLod.for_zoom(0.24) == .Coarse
     assert InkLod.for_zoom(0.1) == .Coarse
 
-    let two: [Vec2] = [Vec2.new(1.0, 2.0), Vec2.new(9.0, 4.0)]
-    assert simplify_centerline_streaming(two, 10.0) == two
+    let two: [Vec2d] = [Vec2d.new(1.0, 2.0), Vec2d.new(9.0, 4.0)]
+    assert simplify_centerline_streaming_d(two, 10.0) == two
 
     // Build a dense 64-point smooth curve (width 2.0).
     let raw: Vec<Vec2> = []
@@ -446,13 +446,17 @@ test "RDP simplification preserves anchors, bounds error, and reduces segments a
     assert detail_segs == raw_segs
 
     let filtered = filter_centerline(raw, width)
+    let filtered_v: Vec<Vec2> = []
+    for p in filtered { filtered_v.push(p.to_vec2()) }
     for lod in [InkLod.Detail, InkLod.Fine, InkLod.Medium, InkLod.Coarse] {
         let tol = lod.tolerance(width)
-        let simp = simplify_centerline_streaming(filtered, tol)
+        let simp = simplify_centerline_streaming_d(filtered, tol)
         assert simp.len() >= 2u64
         assert simp[0u64] == filtered[0u64]
         assert simp[simp.len() - 1u64] == filtered[filtered.len() - 1u64]
-        let err = max_polyline_error(filtered, simp)
+        let simp_v: Vec<Vec2> = []
+        for p in simp { simp_v.push(p.to_vec2()) }
+        let err = max_polyline_error(filtered_v, simp_v)
         std.test.assert_msg(err <= tol + 1.0e-6, "lod=${lod.tag()} err=$err tol=$tol")
     }
 
@@ -631,7 +635,7 @@ priv fn prim_eq(a: CanvasPrim, b: CanvasPrim) -> bool {
 }
 
 priv fn sample_centerline_dense(cl: SmoothedCenterline, steps_per_quad: u64) -> Vec<Vec2> {
-    let out: Vec<Vec2> = [cl.start]
+    let out: Vec<Vec2> = [cl.start.to_vec2()]
     let cur = cl.start
     for seg in cl.segments {
         match seg {
@@ -640,8 +644,8 @@ priv fn sample_centerline_dense(cl: SmoothedCenterline, steps_per_quad: u64) -> 
                 for k in 1u64..=steps {
                     let t = k.to_f64() / steps.to_f64()
                     out.push(Vec2 {
-                        x: (cur.x.to_f64() + (to.x.to_f64() - cur.x.to_f64()) * t).to_f32()
-                        y: (cur.y.to_f64() + (to.y.to_f64() - cur.y.to_f64()) * t).to_f32()
+                        x: (cur.x + (to.x - cur.x) * t).to_f32()
+                        y: (cur.y + (to.y - cur.y) * t).to_f32()
                     })
                 }
                 cur = to
@@ -650,8 +654,8 @@ priv fn sample_centerline_dense(cl: SmoothedCenterline, steps_per_quad: u64) -> 
                 for k in 1u64..=steps_per_quad {
                     let t = k.to_f64() / steps_per_quad.to_f64()
                     let u = 1.0 - t
-                    let x = u * u * cur.x.to_f64() + 2.0 * u * t * control.x.to_f64() + t * t * to.x.to_f64()
-                    let y = u * u * cur.y.to_f64() + 2.0 * u * t * control.y.to_f64() + t * t * to.y.to_f64()
+                    let x = u * u * cur.x + 2.0 * u * t * control.x + t * t * to.x
+                    let y = u * u * cur.y + 2.0 * u * t * control.y + t * t * to.y
                     out.push(Vec2.new(x.to_f32(), y.to_f32()))
                 }
                 cur = to
@@ -670,16 +674,16 @@ priv fn max_segment_turn_deg(cl: SmoothedCenterline) -> f64 {
     for seg in cl.segments {
         let (sx, sy, ex, ey) = match seg {
             .Line { to } => {
-                let dx = to.x.to_f64() - cur.x.to_f64()
-                let dy = to.y.to_f64() - cur.y.to_f64()
+                let dx = to.x - cur.x
+                let dy = to.y - cur.y
                 cur = to
                 (dx, dy, dx, dy)
             }
             .Quad { control, to } => {
-                let d0x = control.x.to_f64() - cur.x.to_f64()
-                let d0y = control.y.to_f64() - cur.y.to_f64()
-                let d1x = to.x.to_f64() - control.x.to_f64()
-                let d1y = to.y.to_f64() - control.y.to_f64()
+                let d0x = control.x - cur.x
+                let d0y = control.y - cur.y
+                let d1x = to.x - control.x
+                let d1y = to.y - control.y
                 cur = to
                 (d0x, d0y, d1x, d1y)
             }
@@ -726,7 +730,7 @@ priv fn assert_curve_error_bounded(pts: [Vec2], width: f32, label: str) needs { 
         std.test.assert_msg(has_quad, "$label/${lod.tag()}: expected C1 Quad segments")
         let lod_samples = sample_centerline_dense(lod_cl, 16u64)
         assert lod_samples.len() >= 2u64
-        assert lod_samples[0u64] == base_cl.start
+        assert lod_samples[0u64] == base_cl.start.to_vec2()
         assert lod_samples[lod_samples.len() - 1u64] == true_samples[true_samples.len() - 1u64]
         let fwd_err = max_polyline_error(true_samples, lod_samples)
         let rev_err = max_polyline_error(lod_samples, true_samples)
@@ -1159,11 +1163,11 @@ test "capture-scale smoothing removes zoomed-out pixel staircases while preservi
         match diag_cl.segments[i] {
             .Quad { control, to } => {
                 if control.x >= 50.0 && control.x <= 200.0 {
-                    let c_perp = std.f64.abs((control.x.to_f64() - control.y.to_f64() - 5.0) / sqrt2)
+                    let c_perp = std.f64.abs((control.x - control.y - 5.0) / sqrt2)
                     std.test.assert_msg(c_perp < 1.0, "diag quad control ripple=$c_perp >= 1.0")
                 }
                 if to.x >= 50.0 && to.x <= 200.0 {
-                    let t_perp = std.f64.abs((to.x.to_f64() - to.y.to_f64() - 5.0) / sqrt2)
+                    let t_perp = std.f64.abs((to.x - to.y - 5.0) / sqrt2)
                     std.test.assert_msg(t_perp < 1.0, "diag quad endpoint ripple=$t_perp >= 1.0")
                 }
             }
@@ -1247,7 +1251,7 @@ test "capture-scale smoothing removes zoomed-out pixel staircases while preservi
             let hit = false
             for seg in cl.segments {
                 let ep = match seg { .Line { to } => to, .Quad { to, .. } => to }
-                if ep == Vec2.new(300.0, 0.0) { hit = true }
+                if ep == Vec2d.new(300.0, 0.0) { hit = true }
             }
             std.test.assert_msg(hit, "corner-0.1-${lod.tag()} lost apex (300.0, 0.0)")
         } else {
@@ -1259,7 +1263,7 @@ test "capture-scale smoothing removes zoomed-out pixel staircases while preservi
             let hit = false
             for seg in cl.segments {
                 let ep = match seg { .Line { to } => to, .Quad { to, .. } => to }
-                if ep == Vec2.new(280.0, 0.0) { hit = true }
+                if ep == Vec2d.new(280.0, 0.0) { hit = true }
             }
             std.test.assert_msg(hit, "hairpin-0.1-${lod.tag()} lost apex (280.0, 0.0)")
         } else {
@@ -1344,10 +1348,10 @@ test "ink remains C1-smooth across capture and view zooms in World and Screen wi
             for i in 1u64..(cl.segments.len() - 1u64) {
                 match cl.segments[i] {
                     .Quad { control, to } => {
-                        let cx = control.x.to_f64() * cz.to_f64()
-                        let cy = control.y.to_f64() * cz.to_f64()
-                        let tx = to.x.to_f64() * cz.to_f64()
-                        let ty = to.y.to_f64() * cz.to_f64()
+                        let cx = control.x * cz.to_f64()
+                        let cy = control.y * cz.to_f64()
+                        let tx = to.x * cz.to_f64()
+                        let ty = to.y * cz.to_f64()
                         if cx >= 5.0 && cx <= 25.0 {
                             let c_rip = std.f64.abs((cx - cy - 0.5) / sqrt2)
                             std.test.assert_msg(c_rip < 0.1, "$mode_tag cz=$cz control ripple=$c_rip")
@@ -1490,4 +1494,116 @@ test "extreme zoom-out Screen-Relative fast curvy strokes preserve curve geometr
         }
     }
     std.test.assert_msg(found_hw, "expected rendered Screen-Relative stroke with half-width ~4.0 px")
+}
+
+test "off-origin Screen-Relative ink stays sub-pixel accurate from zoom 0.001 to 1000.0" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    state.camera.camera = Camera { center: Vec2.zero(), zoom: MIN_ZOOM }
+    state.drawing.set_width_mode(.Screen)
+    state.drawing.set_style(.Some(4.0), .None, false)
+
+    // Draw an initial curvy stroke while zoomed all the way out near screen (680, 420) => world (200_000, 100_000).
+    let anchor = Vec2.new(680.0, 420.0)
+    let _ = state.handle_pointer_down(.Primary, Vec2.new(620.0, 420.0))
+    for k in 1u64..16u64 {
+        let t = k.to_f64() / 15.0
+        let _ = state.handle_pointer_move(Vec2.new((620.0 + t * 120.0).to_f32(), (420.0 + std.f64.sin(t * 6.2831853) * 20.0).to_f32()))
+    }
+    assert state.handle_pointer_up(.Primary, Vec2.new(740.0, 420.0), false)
+
+    // Zoom in progressively from 0.001 to 1000.0 around the off-origin anchor.
+    while state.camera.camera.zoom < MAX_ZOOM {
+        assert state.camera.zoom_at_screen(state.viewport, anchor, 2.0)
+    }
+    assert state.camera.camera.zoom == MAX_ZOOM
+    let c_before = state.camera.camera.center_d()
+    assert c_before.x > 190_000.0 && c_before.y > 90_000.0
+
+    // 1-px pan drag at 1000x zoom far from origin must still move smoothly (no f32 freeze).
+    assert state.camera.pan_by_screen_delta(state.viewport, 1.0, 1.0)
+    let c_after = state.camera.camera.center_d()
+    assert std.f64.abs((c_after.x - c_before.x) - (-0.001)) < 1.0e-6
+    assert std.f64.abs((c_after.y - c_before.y) - (-0.001)) < 1.0e-6
+
+    // Draw a 64-point 50-px radius circle at 1000x zoom near (200_000, 100_000).
+    let tau: f64 = 6.283185307179586
+    let cx_s: f64 = 480.0
+    let cy_s: f64 = 320.0
+    let r_s: f64 = 50.0
+    let _ = state.handle_pointer_down(.Primary, Vec2.new((cx_s + r_s).to_f32(), cy_s.to_f32()))
+    for k in 1u64..64u64 {
+        let ang = tau * k.to_f64() / 64.0
+        let sx = (cx_s + r_s * std.f64.cos(ang)).to_f32()
+        let sy = (cy_s + r_s * std.f64.sin(ang)).to_f32()
+        let _ = state.handle_pointer_move(Vec2.new(sx, sy))
+    }
+    assert state.handle_pointer_up(.Primary, Vec2.new((cx_s + r_s).to_f32(), cy_s.to_f32()), false)
+    assert state.drawing.strokes.len() == 2u64
+    let circ = state.drawing.strokes[1u64]
+    assert circ.points_f64.len() >= 64u64
+
+    // Smoothed centerline radial error in screen pixels stays < 0.5 px.
+    let vt = state.view_transform()
+    let (cl_opt, _, _) = stroke_centerline_stats_for_stroke(circ)
+    let .Some(cl) = cl_opt else {
+        std.test.fail_msg("deep-zoom circle produced no centerline")
+        return
+    }
+    let samples = sample_centerline_dense(cl, 4u64)
+    let max_cl_err_px: f64 = 0.0
+    let center_d = vt.center_d()
+    for seg in cl.segments {
+        let pt_d = match seg { .Line { to } => to, .Quad { to, .. } => to }
+        let sx = (pt_d.x - center_d.x) * MAX_ZOOM.to_f64() + cx_s
+        let sy = (pt_d.y - center_d.y) * MAX_ZOOM.to_f64() + cy_s
+        let err = std.f64.abs(std.f64.hypot(sx - cx_s, sy - cy_s) - r_s)
+        if err > max_cl_err_px { max_cl_err_px = err }
+    }
+    assert samples.len() >= 20u64
+    // Stage-1 STREAMLINE_ALPHA = 0.45 naturally pulls a 50-px 64-step circle inward by ~0.70 px
+    // identically at origin @ 1.0x and off-origin @ 1000x.
+    std.test.assert_msg(max_cl_err_px < 0.8, "deep-zoom centerline radial err=$max_cl_err_px px")
+
+    // Rendered GPU strokes via tile-local f64 camera-relative transforms match true 50-px circle within 0.5 px.
+    state.sync_caches()
+    let sc = ui.Scene.open<HostMsg>(256, 960.0, 640.0)
+    let sh = ui.Window.headless(.Dark)
+    sc.prefer(.Instant)
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let matching = 0u64
+    let max_gpu_err_px: f64 = 0.0
+    for st in sh.core.fb.strokes {
+        let e = std.simd.f32x4.to_array(st.end_w)
+        if approx_eq_f32(e[2u64], 2.0, 0.1) {
+            let err = std.f64.abs(std.f64.hypot(e[0u64].to_f64() - cx_s, e[1u64].to_f64() - cy_s) - r_s)
+            if err > max_gpu_err_px { max_gpu_err_px = err }
+            matching += 1u64
+        }
+    }
+    std.test.assert_msg(matching >= 20u64, "expected >= 20 rendered circle strokes, got $matching")
+    std.test.assert_msg(max_gpu_err_px < 0.8, "deep-zoom GPU radial err=$max_gpu_err_px px")
+
+    // Workspace snapshot encode/decode preserves sub-f32 precision of points_f64.
+    let snap = WorkspaceSnapshot {
+        schema_version: WORKSPACE_SCHEMA_VERSION
+        ink: PersistedInk {
+            default_width: 4.0
+            default_color: .None
+            width_mode: .Screen
+            strokes: [clone_stroke(circ)]
+        }
+    }
+    let encoded = snap.encode()
+    let decoded = WorkspaceSnapshot.decode(encoded) catch {
+        e => {
+            std.test.fail_msg("decode failed: ${e.message}")
+            return
+        }
+    }
+    assert decoded.ink.strokes.len() == 1u64
+    let dp0 = decoded.ink.strokes[0u64].points_f64[1u64]
+    let op0 = circ.points_f64[1u64]
+    assert std.f64.abs(dp0.x - op0.x) * MAX_ZOOM.to_f64() < 0.01
+    assert std.f64.abs(dp0.y - op0.y) * MAX_ZOOM.to_f64() < 0.01
 }

@@ -20,12 +20,25 @@ pub fn sanitize_zoom(zoom: f32) -> f32 {
     }
 }
 
+priv fn opt_center_f64(x: f64, y: f64) -> Option<Vec2d> {
+    if x == x.to_f32().to_f64() && y == y.to_f32().to_f64() {
+        .None
+    } else {
+        .Some(Vec2d.new(x, y))
+    }
+}
+
 /// Persisted camera view state (center + zoom + schema version; never viewport size).
 @derive(Copy, Eq, Show)
 pub struct ViewState {
     pub schema_version: u64 = VIEW_STATE_SCHEMA_VERSION
     pub center: Vec2 = DEFAULT_CENTER
+    pub center_f64: Option<Vec2d> = .None
     pub zoom: f32 = DEFAULT_ZOOM
+}
+
+pub fn ViewState.center_d(state: ViewState) -> Vec2d {
+    state.center_f64 ?? Vec2d.from_vec2(state.center)
 }
 
 /// Error decoding a `ViewState` JSON document.
@@ -36,8 +49,9 @@ pub struct ViewStateDecodeError {
 
 /// Encode `ViewState` as pretty JSON `{"schema_version":1,"center":[x,y],"zoom":z}\n`.
 pub fn ViewState.encode(state: ViewState) -> str {
-    let cx = finite_or_f32(state.center.x, DEFAULT_CENTER.x)
-    let cy = finite_or_f32(state.center.y, DEFAULT_CENTER.y)
+    let c = state.center_d()
+    let cx = finite_or_f64(c.x, DEFAULT_CENTER.x.to_f64())
+    let cy = finite_or_f64(c.y, DEFAULT_CENTER.y.to_f64())
     let z = sanitize_zoom(state.zoom)
     let raw = "{\"schema_version\":${state.schema_version},\"center\":[$cx,$cy],\"zoom\":$z}"
     let pretty = std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
@@ -71,16 +85,16 @@ pub fn ViewState.decode(text: str) -> ViewState fails { ViewStateDecodeError } {
     if !center_val.is_array() || center_val.len() != 2u64 {
         fail ViewStateDecodeError { message: "center must contain exactly two numbers" }
     }
-    let cx = match center_val.at_view(0u64) {
+    let cx64 = match center_val.at_view(0u64) {
         .Some(v) => match v.as_f64() {
-            .Some(n) => n.to_f32()
+            .Some(n) => n
             .None => fail ViewStateDecodeError { message: "center[0] must be a number" }
         }
         .None => fail ViewStateDecodeError { message: "center[0] must be a number" }
     }
-    let cy = match center_val.at_view(1u64) {
+    let cy64 = match center_val.at_view(1u64) {
         .Some(v) => match v.as_f64() {
-            .Some(n) => n.to_f32()
+            .Some(n) => n
             .None => fail ViewStateDecodeError { message: "center[1] must be a number" }
         }
         .None => fail ViewStateDecodeError { message: "center[1] must be a number" }
@@ -92,7 +106,14 @@ pub fn ViewState.decode(text: str) -> ViewState fails { ViewStateDecodeError } {
         }
         .None => fail ViewStateDecodeError { message: "missing numeric zoom" }
     }
-    if !is_finite_f32(cx) || !is_finite_f32(cy) || !is_finite_f32(zoom) || zoom <= 0.0 {
+    if !is_finite_f64(cx64) || !is_finite_f64(cy64) || !is_finite_f32(zoom) || zoom <= 0.0 {
+        fail ViewStateDecodeError {
+            message: "view state values must be finite with a positive zoom"
+        }
+    }
+    let cx = cx64.to_f32()
+    let cy = cy64.to_f32()
+    if !is_finite_f32(cx) || !is_finite_f32(cy) {
         fail ViewStateDecodeError {
             message: "view state values must be finite with a positive zoom"
         }
@@ -100,6 +121,7 @@ pub fn ViewState.decode(text: str) -> ViewState fails { ViewStateDecodeError } {
     ViewState {
         schema_version: VIEW_STATE_SCHEMA_VERSION
         center: Vec2 { x: cx, y: cy }
+        center_f64: opt_center_f64(cx64, cy64)
         zoom: sanitize_zoom(zoom)
     }
 }
@@ -151,17 +173,28 @@ pub fn ViewStore.save(store: ViewStore, state: ViewState) needs { std.sys.Fs } f
 @derive(Copy, Eq, Show)
 pub struct Camera {
     pub center: Vec2 = DEFAULT_CENTER
+    pub center_f64: Option<Vec2d> = .None
     pub zoom: f32 = DEFAULT_ZOOM
+}
+
+pub fn Camera.center_d(cam: Camera) -> Vec2d {
+    cam.center_f64 ?? Vec2d.from_vec2(cam.center)
+}
+
+pub fn Camera.set_center_d(mut cam: Camera, p: Vec2d) {
+    cam.center = p.to_vec2()
+    cam.center_f64 = opt_center_f64(p.x, p.y)
 }
 
 pub fn Camera.new() -> Camera { Camera {} }
 
 pub fn Camera.from_view_state(state: ViewState) -> Camera {
+    let c = state.center_d()
+    let cx = finite_or_f64(c.x, DEFAULT_CENTER.x.to_f64())
+    let cy = finite_or_f64(c.y, DEFAULT_CENTER.y.to_f64())
     Camera {
-        center: Vec2 {
-            x: finite_or_f32(state.center.x, DEFAULT_CENTER.x)
-            y: finite_or_f32(state.center.y, DEFAULT_CENTER.y)
-        }
+        center: Vec2 { x: cx.to_f32(), y: cy.to_f32() }
+        center_f64: opt_center_f64(cx, cy)
         zoom: sanitize_zoom(state.zoom)
     }
 }
@@ -170,6 +203,7 @@ pub fn Camera.to_view_state(cam: Camera) -> ViewState {
     ViewState {
         schema_version: VIEW_STATE_SCHEMA_VERSION
         center: cam.center
+        center_f64: cam.center_f64
         zoom: cam.zoom
     }
 }
@@ -182,6 +216,7 @@ pub struct CameraController {
     pub dirty: bool = false
     pub drag_active: bool = false
     priv last_drag_delta: Vec2 = Vec2.zero()
+    priv drag_start_f64: Vec2d = Vec2d.zero()
     priv continuous_depth: u32 = 0u32
 }
 
@@ -199,7 +234,10 @@ pub fn CameraController.from_store(store: Option<ViewStore>, mut logs: Vec<str>)
 
 /// Canonical `ViewTransform` combining this camera pose with the current runtime viewport.
 pub fn CameraController.view_transform(ctrl: CameraController, viewport: Viewport) -> ViewTransform {
-    ViewTransform.new(viewport, ctrl.camera.center, ctrl.camera.zoom)
+    match ctrl.camera.center_f64 {
+        .Some(cd) => ViewTransform.new_f64(viewport, cd, ctrl.camera.zoom)
+        .None => ViewTransform.new(viewport, ctrl.camera.center, ctrl.camera.zoom)
+    }
 }
 
 pub fn CameraController.begin_continuous_input(mut ctrl: CameraController) {
@@ -239,11 +277,13 @@ pub fn CameraController.pan_by_screen_delta(mut ctrl: CameraController, viewport
     if !is_finite_f32(dx) || !is_finite_f32(dy) { return false }
     let vt = ctrl.view_transform(viewport)
     let zoom = vt.zoom.to_f64()
-    let next_x = (ctrl.camera.center.x.to_f64() - dx.to_f64() / zoom).to_f32()
-    let next_y = (ctrl.camera.center.y.to_f64() - dy.to_f64() / zoom).to_f32()
-    if !is_finite_f32(next_x) || !is_finite_f32(next_y) { return false }
-    if next_x == ctrl.camera.center.x && next_y == ctrl.camera.center.y { return false }
-    ctrl.camera.center = Vec2 { x: next_x, y: next_y }
+    let cur = ctrl.camera.center_d()
+    let next_x = cur.x - dx.to_f64() / zoom
+    let next_y = cur.y - dy.to_f64() / zoom
+    if !is_finite_f64(next_x) || !is_finite_f64(next_y) { return false }
+    if !is_finite_f32(next_x.to_f32()) || !is_finite_f32(next_y.to_f32()) { return false }
+    if next_x == cur.x && next_y == cur.y { return false }
+    ctrl.camera.set_center_d(Vec2d.new(next_x, next_y))
     ctrl.mark_changed(false)
     true
 }
@@ -258,14 +298,13 @@ pub fn CameraController.zoom_at_screen(mut ctrl: CameraController, viewport: Vie
         x: finite_or_f32(anchor.x, vt.viewport_width * 0.5)
         y: finite_or_f32(anchor.y, vt.viewport_height * 0.5)
     }
-    let world_anchor = vt.viewport_to_world(safe_anchor)
+    let world_anchor = vt.viewport_to_world_d(safe_anchor)
     let next_zoom = clamped_zoom.to_f64()
-    let next_cx = world_anchor.x.to_f64() - (safe_anchor.x.to_f64() - vt.viewport_width.to_f64() * 0.5) / next_zoom
-    let next_cy = world_anchor.y.to_f64() - (safe_anchor.y.to_f64() - vt.viewport_height.to_f64() * 0.5) / next_zoom
-    let cx = next_cx.to_f32()
-    let cy = next_cy.to_f32()
-    if !is_finite_f32(cx) || !is_finite_f32(cy) { return false }
-    ctrl.camera.center = Vec2 { x: cx, y: cy }
+    let next_cx = world_anchor.x - (safe_anchor.x.to_f64() - vt.viewport_width.to_f64() * 0.5) / next_zoom
+    let next_cy = world_anchor.y - (safe_anchor.y.to_f64() - vt.viewport_height.to_f64() * 0.5) / next_zoom
+    if !is_finite_f64(next_cx) || !is_finite_f64(next_cy) { return false }
+    if !is_finite_f32(next_cx.to_f32()) || !is_finite_f32(next_cy.to_f32()) { return false }
+    ctrl.camera.set_center_d(Vec2d.new(next_cx, next_cy))
     ctrl.camera.zoom = clamped_zoom
     ctrl.mark_changed(false)
     true
@@ -287,8 +326,8 @@ pub fn CameraController.fit_bounds(mut ctrl: CameraController, viewport: Viewpor
     } else {
         ctrl.camera.zoom
     }
-    if center == ctrl.camera.center && next_zoom == ctrl.camera.zoom { return false }
-    ctrl.camera.center = center
+    if center == ctrl.camera.center && ctrl.camera.center_f64 is .None && next_zoom == ctrl.camera.zoom { return false }
+    ctrl.camera.set_center_d(Vec2d.from_vec2(center))
     ctrl.camera.zoom = next_zoom
     ctrl.mark_changed(false)
     true
@@ -301,8 +340,8 @@ pub fn CameraController.focus_point(mut ctrl: CameraController, point: Vec2, zoo
         .Some(z) if is_finite_f32(z) && z > 0.0 => sanitize_zoom(z)
         _ => ctrl.camera.zoom
     }
-    if point == ctrl.camera.center && next_zoom == ctrl.camera.zoom { return false }
-    ctrl.camera.center = point
+    if point == ctrl.camera.center && ctrl.camera.center_f64 is .None && next_zoom == ctrl.camera.zoom { return false }
+    ctrl.camera.set_center_d(Vec2d.from_vec2(point))
     ctrl.camera.zoom = next_zoom
     ctrl.mark_changed(false)
     true
@@ -310,7 +349,7 @@ pub fn CameraController.focus_point(mut ctrl: CameraController, point: Vec2, zoo
 
 /// Reset camera to world origin and zoom `1.0`.
 pub fn CameraController.reset(mut ctrl: CameraController) -> bool {
-    if ctrl.camera.center == DEFAULT_CENTER && ctrl.camera.zoom == DEFAULT_ZOOM {
+    if ctrl.camera.center == DEFAULT_CENTER && ctrl.camera.center_f64 is .None && ctrl.camera.zoom == DEFAULT_ZOOM {
         return false
     }
     ctrl.camera = Camera.new()
@@ -322,6 +361,7 @@ pub fn CameraController.reset(mut ctrl: CameraController) -> bool {
 pub fn CameraController.begin_drag(mut ctrl: CameraController) -> Vec2 {
     ctrl.drag_active = true
     ctrl.last_drag_delta = Vec2.zero()
+    ctrl.drag_start_f64 = ctrl.camera.center_d()
     ctrl.camera.center
 }
 
@@ -334,11 +374,13 @@ pub fn CameraController.drag_to(mut ctrl: CameraController, viewport: Viewport, 
     if step_x == 0.0 && step_y == 0.0 { return false }
     let vt = ctrl.view_transform(viewport)
     let zoom = vt.zoom.to_f64()
-    let next_x = (ctrl.camera.center.x.to_f64() - step_x.to_f64() / zoom).to_f32()
-    let next_y = (ctrl.camera.center.y.to_f64() - step_y.to_f64() / zoom).to_f32()
-    if !is_finite_f32(next_x) || !is_finite_f32(next_y) { return false }
-    if next_x == ctrl.camera.center.x && next_y == ctrl.camera.center.y { return false }
-    ctrl.camera.center = Vec2 { x: next_x, y: next_y }
+    let cur = ctrl.camera.center_d()
+    let next_x = cur.x - step_x.to_f64() / zoom
+    let next_y = cur.y - step_y.to_f64() / zoom
+    if !is_finite_f64(next_x) || !is_finite_f64(next_y) { return false }
+    if !is_finite_f32(next_x.to_f32()) || !is_finite_f32(next_y.to_f32()) { return false }
+    if next_x == cur.x && next_y == cur.y { return false }
+    ctrl.camera.set_center_d(Vec2d.new(next_x, next_y))
     ctrl.mark_changed(true)
     true
 }
@@ -346,9 +388,14 @@ pub fn CameraController.drag_to(mut ctrl: CameraController, viewport: Viewport, 
 /// End an incremental pan drag. Cancelled drags restore `start_center`.
 pub fn CameraController.end_drag(mut ctrl: CameraController, viewport: Viewport, start_center: Vec2, dx: f32, dy: f32, cancelled: bool) -> bool {
     let changed = if cancelled {
-        let was = ctrl.camera.center
-        ctrl.camera.center = start_center
-        if was != start_center {
+        let was = ctrl.camera.center_d()
+        let restore = if start_center == ctrl.drag_start_f64.to_vec2() {
+            ctrl.drag_start_f64
+        } else {
+            Vec2d.from_vec2(start_center)
+        }
+        ctrl.camera.set_center_d(restore)
+        if was != restore {
             ctrl.dirty = true
             true
         } else {

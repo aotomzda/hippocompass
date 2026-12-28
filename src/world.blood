@@ -20,6 +20,19 @@ pub fn Vec2.is_finite(p: Vec2) -> bool {
     is_finite_f32(p.x) && is_finite_f32(p.y)
 }
 
+/// Double-precision 2D point in world coordinates (preserves sub-pixel accuracy across `0.001..=1000.0` zoom).
+@derive(Copy, Eq, Show)
+pub struct Vec2d {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+}
+
+pub fn Vec2d.new(x: f64, y: f64) -> Vec2d { Vec2d { x, y } }
+pub fn Vec2d.zero() -> Vec2d { Vec2d { x: 0.0, y: 0.0 } }
+pub fn Vec2d.from_vec2(p: Vec2) -> Vec2d { Vec2d { x: p.x.to_f64(), y: p.y.to_f64() } }
+pub fn Vec2d.to_vec2(p: Vec2d) -> Vec2 { Vec2 { x: p.x.to_f32(), y: p.y.to_f32() } }
+pub fn Vec2d.is_finite(p: Vec2d) -> bool { is_finite_f64(p.x) && is_finite_f64(p.y) }
+
 /// Helper: whether an f32 is finite (neither NaN nor +/-Inf).
 pub fn is_finite_f32(v: f32) -> bool {
     v == v && v - v == 0.0
@@ -32,6 +45,10 @@ pub fn is_finite_f64(v: f64) -> bool {
 
 pub fn finite_or_f32(v: f32, fallback: f32) -> f32 {
     if is_finite_f32(v) { v } else { fallback }
+}
+
+pub fn finite_or_f64(v: f64, fallback: f64) -> f64 {
+    if is_finite_f64(v) { v } else { fallback }
 }
 
 pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {

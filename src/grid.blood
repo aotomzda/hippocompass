@@ -73,10 +73,11 @@ priv fn collect_grid_axis(
         let world_f64 = k * step
         let world_f32 = world_f64.to_f32()
         if !is_finite_f32(world_f32) { continue }
+        let c = vt.center_d()
         let screen_f64 = if vertical {
-            (world_f64 - vt.center.x.to_f64()) * vt.zoom.to_f64() + vt.viewport_width.to_f64() * 0.5
+            (world_f64 - c.x) * vt.zoom.to_f64() + vt.viewport_width.to_f64() * 0.5
         } else {
-            (world_f64 - vt.center.y.to_f64()) * vt.zoom.to_f64() + vt.viewport_height.to_f64() * 0.5
+            (world_f64 - c.y) * vt.zoom.to_f64() + vt.viewport_height.to_f64() * 0.5
         }
         let screen = screen_f64.to_f32()
         if !is_finite_f32(screen) { continue }

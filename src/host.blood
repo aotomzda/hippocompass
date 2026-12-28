@@ -380,7 +380,7 @@ pub fn HostState.sync_caches_timed(mut state: HostState, view_start_ns: u64) nee
 priv fn active_stroke_diag_geom(doc: DrawingDocument) -> (u64, u64, DrawStrokeGeom) {
     match doc.active {
         .Some(st) => {
-            let (_, flen, slen) = stroke_centerline_stats_at_zoom(st.points, st.style.width, st.capture_zoom)
+            let (_, flen, slen) = stroke_centerline_stats_for_stroke(st)
             (st.id, st.points.len(), DrawStrokeGeom { id: st.id, filtered: flen, segments: slen })
         }
         .None => (0u64, 0u64, DrawStrokeGeom {})
@@ -591,8 +591,10 @@ priv fn HostState.begin_active_drag(
 
     // Bound mouse drag drawing takes precedence over native pan, move, and erase.
     if drag_cmd == .Some(CMD_INK_DRAW) {
+        let start_world_d = vt.viewport_to_world_d(start_screen)
+        let cur_world_d = vt.viewport_to_world_d(current_screen)
         let style = state.drawing.effective_style_at_zoom(state.system_dark, vt.zoom)
-        if state.drawing.begin_at_zoom(start_world, style, vt.zoom) {
+        if state.drawing.begin_at_zoom_d(start_world_d, style, vt.zoom) {
             state.active_drag = .Some(.Draw)
             state.input_state.begin_gesture(drag_trigger, CMD_INK_DRAW, now_ns / 1_000_000u64)
             if state.draw_diag.enabled {
@@ -603,8 +605,8 @@ priv fn HostState.begin_active_drag(
             }
             for pt in replay {
                 if state.draw_diag.enabled { state.draw_diag.note_pointer_event() }
-                let wp = vt.viewport_to_world(pt)
-                if state.drawing.extend(wp) {
+                let wp = vt.viewport_to_world_d(pt)
+                if state.drawing.extend_d(wp) {
                     if state.draw_diag.enabled {
                         state.draw_diag.note_accepted()
                         state.draw_diag.note_drag_input()
@@ -615,7 +617,7 @@ priv fn HostState.begin_active_drag(
             }
             if current_screen != start_screen {
                 if state.draw_diag.enabled { state.draw_diag.note_pointer_event() }
-                if state.drawing.extend(cur_world) {
+                if state.drawing.extend_d(cur_world_d) {
                     if state.draw_diag.enabled {
                         state.draw_diag.note_accepted()
                         state.draw_diag.note_drag_input()
@@ -698,8 +700,8 @@ priv fn HostState.update_active_drag(
     match drag {
         .Draw => {
             if state.draw_diag.enabled { state.draw_diag.note_pointer_event() }
-            let world_point = state.view_transform().viewport_to_world(current_screen)
-            if state.drawing.extend(world_point) {
+            let world_point = state.view_transform().viewport_to_world_d(current_screen)
+            if state.drawing.extend_d(world_point) {
                 if state.draw_diag.enabled {
                     state.draw_diag.note_accepted()
                     state.draw_diag.note_drag_input()
@@ -784,8 +786,8 @@ priv fn HostState.end_active_drag(
                 }
             } else {
                 if state.draw_diag.enabled { state.draw_diag.note_pointer_event() }
-                let world_point = state.view_transform().viewport_to_world(current_screen)
-                let extended = state.drawing.extend(world_point)
+                let world_point = state.view_transform().viewport_to_world_d(current_screen)
+                let extended = state.drawing.extend_d(world_point)
                 if state.draw_diag.enabled {
                     if extended { state.draw_diag.note_accepted() } else { state.draw_diag.note_ignored() }
                 }
