@@ -172,6 +172,13 @@ pub fn InkTile.append_prim(mut t: InkTile, prim: CanvasPrim, min_x: f32, min_y: 
     t.rev = rev
 }
 
+/// Cached Stage-1/Stage-2 centerline for one completed stroke, reused across all 4 zoom LODs.
+pub struct BaseStrokeCache {
+    pub stroke_id: u64
+    pub filtered_len: u64 = 0u64
+    pub centerline: Option<SmoothedCenterline> = .None
+}
+
 /// One lazily built zoom-LOD completed-ink layer partitioned into sorted world-space tiles.
 pub struct InkLodLayer {
     pub completed_rev: Option<u64> = .None
@@ -269,7 +276,7 @@ priv fn append_centerline_to_tiles(
 priv fn sync_lod_layer(
     mut layer: InkLodLayer,
     doc: DrawingDocument,
-    world_cache: InkWorldCache,
+    base_entries: [BaseStrokeCache],
     lod: InkLod,
     collect_diag: bool,
 ) -> (bool, u64, Vec<DrawStrokeGeom>) {
@@ -293,33 +300,20 @@ priv fn sync_lod_layer(
     let appends = 0u64
     for i in start_i..doc.strokes.len() {
         let st = doc.strokes[i]
-        let reused = i < world_cache.entries.len()
-            && world_cache.entries[i].stroke_id == st.id
-            && world_cache.entries[i].computed
-        let filtered_pts: u64 = 0u64
+        let filtered_pts = base_entries[i].filtered_len
         let seg_count: u64 = 0u64
-        if reused && !collect_diag {
-            filtered_pts = world_cache.entries[i].filtered.len()
-            if world_cache.entries[i].centerline is .Some(base_cl) {
-                match lod {
-                    .Detail => {
-                        seg_count = base_cl.segments.len()
-                        append_centerline_to_tiles(mut layer, base_cl, st.style, doc.completed_revision)
-                    }
-                    _ => {
-                        if simplify_centerline_lod(base_cl, st.style.width, lod) is .Some(cl) {
-                            seg_count = cl.segments.len()
-                            append_centerline_to_tiles(mut layer, cl, st.style, doc.completed_revision)
-                        }
+        if base_entries[i].centerline is .Some(base_cl) {
+            match lod {
+                .Detail => {
+                    seg_count = base_cl.segments.len()
+                    append_centerline_to_tiles(mut layer, base_cl, st.style, doc.completed_revision)
+                }
+                _ => {
+                    if simplify_centerline_lod(base_cl, st.style.width, lod) is .Some(cl) {
+                        seg_count = cl.segments.len()
+                        append_centerline_to_tiles(mut layer, cl, st.style, doc.completed_revision)
                     }
                 }
-            }
-        } else {
-            let (cl_opt, flen, slen) = stroke_centerline_lod_stats_at_zoom(st.points, st.style.width, st.capture_zoom, lod)
-            filtered_pts = flen
-            seg_count = slen
-            if cl_opt is .Some(cl) {
-                append_centerline_to_tiles(mut layer, cl, st.style, doc.completed_revision)
             }
         }
         layer.stroke_ids.push(st.id)
@@ -340,10 +334,15 @@ priv fn sync_lod_layer(
     (false, appends, committed_geom)
 }
 
-/// World-space completed/active ink primitive cache with 4 lazy zoom-LOD tiled layers.
-/// Pan, zoom within an LOD, and viewport resize never rebuild completed or active ink primitives;
-/// committing a stroke appends only to the touched tile(s) and bumps only their `rev`.
+/// World-space completed/active ink primitive cache with a unified per-stroke base centerline
+/// cache and 4 lazy zoom-LOD tiled layers. Pan, zoom within an LOD, and viewport resize never
+/// rebuild completed or active ink primitives; committing a stroke smooths it once and appends
+/// only to the touched tile(s).
 pub struct InkPrimCache {
+    pub base_entries: Vec<BaseStrokeCache> = []
+    pub base_completed_rev: u64 = 0u64
+    pub base_mutated_rev: u64 = 0u64
+    pub smoothed_count: u64 = 0u64
     pub detail: InkLodLayer = InkLodLayer.new()
     pub fine: InkLodLayer = InkLodLayer.new()
     pub medium: InkLodLayer = InkLodLayer.new()
@@ -378,15 +377,97 @@ pub fn InkPrimCache.active_layer(cache: InkPrimCache) -> view InkLodLayer {
     }
 }
 
+/// Incrementally smooth newly committed strokes once into `base_entries` (reused across all LODs).
+pub fn InkPrimCache.sync_base(mut cache: InkPrimCache, doc: DrawingDocument) {
+    if !doc.has_ink() {
+        if !cache.base_entries.is_empty() {
+            cache.base_entries.clear()
+        }
+        cache.base_completed_rev = doc.completed_revision
+        cache.base_mutated_rev = doc.mutated_revision
+        return
+    }
+    if cache.base_completed_rev == doc.completed_revision
+        && cache.base_mutated_rev == doc.mutated_revision
+        && cache.base_entries.len() == doc.strokes.len()
+    {
+        return
+    }
+    let prefix_ok = cache.base_mutated_rev == doc.mutated_revision
+        && cache.base_entries.len() <= doc.strokes.len()
+        && cache.base_completed_rev <= doc.completed_revision
+    if prefix_ok {
+        for i in 0..cache.base_entries.len() {
+            if cache.base_entries[i].stroke_id != doc.strokes[i].id {
+                prefix_ok = false
+                break
+            }
+        }
+    }
+    if !prefix_ok {
+        cache.base_entries.clear()
+    }
+    let start_i = cache.base_entries.len()
+    for i in start_i..doc.strokes.len() {
+        let st = doc.strokes[i]
+        let (cl_opt, flen, _) = stroke_centerline_stats_at_zoom(st.points, st.style.width, st.capture_zoom)
+        cache.base_entries.push(BaseStrokeCache {
+            stroke_id: st.id
+            filtered_len: flen
+            centerline: move cl_opt
+        })
+        cache.smoothed_count += 1u64
+    }
+    cache.base_completed_rev = doc.completed_revision
+    cache.base_mutated_rev = doc.mutated_revision
+}
+
+priv fn InkPrimCache.sync_active_layer(mut cache: InkPrimCache, doc: DrawingDocument, lod: InkLod) -> bool {
+    let active_hit = cache.active_rev == .Some(doc.revision) && cache.active_built_lod == .Some(lod)
+    if active_hit {
+        cache.active_hits += 1u64
+        return true
+    }
+    cache.active_prims.clear()
+    cache.active_raw_points = 0u64
+    cache.active_filtered_points = 0u64
+    cache.active_segments = 0u64
+    match doc.active {
+        .Some(active_stroke) => {
+            cache.active_raw_points = active_stroke.points.len()
+            let (cl_opt, flen, _slen) = cache.active_filter.centerline_with_stats(active_stroke)
+            cache.active_filtered_points = flen
+            if cl_opt is .Some(cl) {
+                let render_cl = match lod {
+                    .Detail => cl
+                    _ => simplify_centerline_lod(cl, active_stroke.style.width, lod) ?? cl
+                }
+                cache.active_segments = render_cl.segments.len()
+                append_world_centerline_prims(render_cl, active_stroke.style, mut cache.active_prims)
+            }
+        }
+        .None => {
+            cache.active_filter.reset()
+        }
+    }
+    cache.active_rev = .Some(doc.revision)
+    cache.active_built_lod = .Some(lod)
+    cache.active_prims_rev += 1u64
+    cache.active_misses += 1u64
+    false
+}
+
 pub fn InkPrimCache.sync_with_diag(
     mut cache: InkPrimCache,
     doc: DrawingDocument,
-    world_cache: InkWorldCache,
     zoom: f32,
     collect_diag: bool,
 ) -> (bool, bool, Vec<DrawStrokeGeom>) {
     let committed_geom: Vec<DrawStrokeGeom> = []
     if !doc.has_ink() {
+        cache.base_entries.clear()
+        cache.base_completed_rev = doc.completed_revision
+        cache.base_mutated_rev = doc.mutated_revision
         cache.detail.clear()
         cache.fine.clear()
         cache.medium.clear()
@@ -404,13 +485,14 @@ pub fn InkPrimCache.sync_with_diag(
         return (true, true, committed_geom)
     }
 
+    cache.sync_base(doc)
     let lod = InkLod.for_zoom(zoom)
     cache.active_lod = lod
     let (completed_hit, appends, geom_out) = match lod {
-        .Detail => sync_lod_layer(mut cache.detail, doc, world_cache, lod, collect_diag)
-        .Fine => sync_lod_layer(mut cache.fine, doc, world_cache, lod, collect_diag)
-        .Medium => sync_lod_layer(mut cache.medium, doc, world_cache, lod, collect_diag)
-        .Coarse => sync_lod_layer(mut cache.coarse, doc, world_cache, lod, collect_diag)
+        .Detail => sync_lod_layer(mut cache.detail, doc, cache.base_entries, lod, collect_diag)
+        .Fine => sync_lod_layer(mut cache.fine, doc, cache.base_entries, lod, collect_diag)
+        .Medium => sync_lod_layer(mut cache.medium, doc, cache.base_entries, lod, collect_diag)
+        .Coarse => sync_lod_layer(mut cache.coarse, doc, cache.base_entries, lod, collect_diag)
     }
     if completed_hit {
         cache.completed_hits += 1u64
@@ -442,42 +524,12 @@ pub fn InkPrimCache.sync_with_diag(
         }
     }
 
-    let active_hit = cache.active_rev == .Some(doc.revision) && cache.active_built_lod == .Some(lod)
-    if active_hit {
-        cache.active_hits += 1u64
-    } else {
-        cache.active_prims.clear()
-        cache.active_raw_points = 0u64
-        cache.active_filtered_points = 0u64
-        cache.active_segments = 0u64
-        match doc.active {
-            .Some(active_stroke) => {
-                cache.active_raw_points = active_stroke.points.len()
-                let (cl_opt, flen, _slen) = cache.active_filter.centerline_with_stats(active_stroke)
-                cache.active_filtered_points = flen
-                if cl_opt is .Some(cl) {
-                    let render_cl = match lod {
-                        .Detail => cl
-                        _ => simplify_centerline_lod(cl, active_stroke.style.width, lod) ?? cl
-                    }
-                    cache.active_segments = render_cl.segments.len()
-                    append_world_centerline_prims(render_cl, active_stroke.style, mut cache.active_prims)
-                }
-            }
-            .None => {
-                cache.active_filter.reset()
-            }
-        }
-        cache.active_rev = .Some(doc.revision)
-        cache.active_built_lod = .Some(lod)
-        cache.active_prims_rev += 1u64
-        cache.active_misses += 1u64
-    }
+    let active_hit = cache.sync_active_layer(doc, lod)
     (completed_hit, active_hit, committed_geom)
 }
 
 /// Fast path for active freehand drawing: updates only `active_prims` for `doc.active`
-/// at the current zoom LOD without touching completed LOD layers or `InkWorldCache`.
+/// at the current zoom LOD without touching completed LOD layers or `base_entries`.
 pub fn InkPrimCache.sync_active_only(
     mut cache: InkPrimCache,
     doc: DrawingDocument,
@@ -485,46 +537,15 @@ pub fn InkPrimCache.sync_active_only(
 ) {
     let lod = InkLod.for_zoom(zoom)
     cache.active_lod = lod
-    let active_hit = cache.active_rev == .Some(doc.revision) && cache.active_built_lod == .Some(lod)
-    if active_hit {
-        cache.active_hits += 1u64
-        return
-    }
-    cache.active_prims.clear()
-    cache.active_raw_points = 0u64
-    cache.active_filtered_points = 0u64
-    cache.active_segments = 0u64
-    match doc.active {
-        .Some(active_stroke) => {
-            cache.active_raw_points = active_stroke.points.len()
-            let (cl_opt, flen, _slen) = cache.active_filter.centerline_with_stats(active_stroke)
-            cache.active_filtered_points = flen
-            if cl_opt is .Some(cl) {
-                let render_cl = match lod {
-                    .Detail => cl
-                    _ => simplify_centerline_lod(cl, active_stroke.style.width, lod) ?? cl
-                }
-                cache.active_segments = render_cl.segments.len()
-                append_world_centerline_prims(render_cl, active_stroke.style, mut cache.active_prims)
-            }
-        }
-        .None => {
-            cache.active_filter.reset()
-        }
-    }
-    cache.active_rev = .Some(doc.revision)
-    cache.active_built_lod = .Some(lod)
-    cache.active_prims_rev += 1u64
-    cache.active_misses += 1u64
+    let _ = cache.sync_active_layer(doc, lod)
 }
 
 pub fn InkPrimCache.sync(
     mut cache: InkPrimCache,
     doc: DrawingDocument,
-    world_cache: InkWorldCache,
     vt: ViewTransform,
 ) {
-    let (_, _, _) = cache.sync_with_diag(doc, world_cache, vt.zoom, false)
+    let (_, _, _) = cache.sync_with_diag(doc, vt.zoom, false)
 }
 
 /// Projected adaptive grid primitive cache keyed by `(TransformKey, minor, major)`.
@@ -2062,25 +2083,41 @@ priv fn draw_element_node(
     }
 }
 
-priv fn emit_world_ink_layer(
-    mut v: ui.View<HostMsg>,
-    layer_key: str,
-    memo_stamp: u64,
-    vt: ViewTransform,
-    prims: [CanvasPrim],
-) {
+@derive(Copy)
+priv struct WorldInkTransform {
+    pad: ui.Insets
+    neg_x: f32
+    neg_y: f32
+    zoom_scale: f32
+}
+
+priv fn world_ink_transform(vt: ViewTransform) -> WorldInkTransform {
     let tx = vt.viewport_width * 0.5 - vt.center.x * vt.zoom
     let ty = vt.viewport_height * 0.5 - vt.center.y * vt.zoom
     let pos_x = if tx >= 0.0 { tx } else { 0.0 }
     let neg_x = if tx < 0.0 { 0.0 - tx } else { 0.0 }
     let pos_y = if ty >= 0.0 { ty } else { 0.0 }
     let neg_y = if ty < 0.0 { 0.0 - ty } else { 0.0 }
-    let pad = ui.Insets { left: pos_x, top: pos_y, right: 0.0, bottom: 0.0, specified: true }
+    WorldInkTransform {
+        pad: ui.Insets { left: pos_x, top: pos_y, right: 0.0, bottom: 0.0, specified: true }
+        neg_x
+        neg_y
+        zoom_scale: vt.zoom * 0.5
+    }
+}
+
+priv fn emit_world_ink_layer(
+    mut v: ui.View<HostMsg>,
+    layer_key: str,
+    memo_stamp: u64,
+    wt: WorldInkTransform,
+    prims: [CanvasPrim],
+) {
     let shift_st = v.style(ui.Style { scale: 2.0, anchor_x: 1.0, anchor_y: 1.0, transition: .Snap })
-    let zoom_st = v.style(ui.Style { scale: vt.zoom * 0.5, anchor_x: 0.0, anchor_y: 0.0, transition: .Snap })
+    let zoom_st = v.style(ui.Style { scale: wt.zoom_scale, anchor_x: 0.0, anchor_y: 0.0, transition: .Snap })
     let unit = ui.Size { w: 1.0, h: 1.0 }
-    v.stack(layer_key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
-        v.stack("shift", ui.Box { w: .Fixed(neg_x), h: .Fixed(neg_y), style: shift_st }) { mut v =>
+    v.stack(layer_key, ui.Box { w: .Fill, h: .Fill, pad: wt.pad }) { mut v =>
+        v.stack("shift", ui.Box { w: .Fixed(wt.neg_x), h: .Fixed(wt.neg_y), style: shift_st }) { mut v =>
             v.stack("zoom", ui.Box { w: .Fixed(0.0), h: .Fixed(0.0), style: zoom_st }) { mut v =>
                 if v.begin_memo("world", memo_stamp) is .Some(m) {
                     emit_chunked_canvas(mut v, "chunk", unit, prims)
@@ -2095,7 +2132,7 @@ priv fn emit_world_ink_tiles(
     mut v: ui.View<HostMsg>,
     layer_key: str,
     lod: InkLod,
-    vt: ViewTransform,
+    wt: WorldInkTransform,
     layer: InkLodLayer,
     vis: Rect,
 ) {
@@ -2107,19 +2144,12 @@ priv fn emit_world_ink_tiles(
         false
     }
     if !any_visible { return }
-    let tx = vt.viewport_width * 0.5 - vt.center.x * vt.zoom
-    let ty = vt.viewport_height * 0.5 - vt.center.y * vt.zoom
-    let pos_x = if tx >= 0.0 { tx } else { 0.0 }
-    let neg_x = if tx < 0.0 { 0.0 - tx } else { 0.0 }
-    let pos_y = if ty >= 0.0 { ty } else { 0.0 }
-    let neg_y = if ty < 0.0 { 0.0 - ty } else { 0.0 }
-    let pad = ui.Insets { left: pos_x, top: pos_y, right: 0.0, bottom: 0.0, specified: true }
     let shift_st = v.style(ui.Style { scale: 2.0, anchor_x: 1.0, anchor_y: 1.0, transition: .Snap })
-    let zoom_st = v.style(ui.Style { scale: vt.zoom * 0.5, anchor_x: 0.0, anchor_y: 0.0, transition: .Snap })
+    let zoom_st = v.style(ui.Style { scale: wt.zoom_scale, anchor_x: 0.0, anchor_y: 0.0, transition: .Snap })
     let unit = ui.Size { w: 1.0, h: 1.0 }
     let lod_tag = lod.tag()
-    v.stack(layer_key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
-        v.stack("shift", ui.Box { w: .Fixed(neg_x), h: .Fixed(neg_y), style: shift_st }) { mut v =>
+    v.stack(layer_key, ui.Box { w: .Fill, h: .Fill, pad: wt.pad }) { mut v =>
+        v.stack("shift", ui.Box { w: .Fixed(wt.neg_x), h: .Fixed(wt.neg_y), style: shift_st }) { mut v =>
             v.stack("zoom", ui.Box { w: .Fixed(0.0), h: .Fixed(0.0), style: zoom_st }) { mut v =>
                 for tile in layer.tiles {
                     if tile.prims.is_empty() || !tile.has_bounds || !tile.bounds().intersects(vis) {
@@ -2139,11 +2169,12 @@ priv fn emit_world_ink_tiles(
 priv fn draw_ink_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransform, _size: ui.Size) {
     if !s.drawing.has_ink() { return }
     let vis = vt.visible_world_rect(0.0)
+    let wt = world_ink_transform(vt)
     let lod = s.ink_prim_cache.active_lod
     v.stack(INK_KEY, ui.Box.fill()) { mut v =>
-        emit_world_ink_tiles(mut v, INK_COMPLETED_KEY, lod, vt, s.ink_prim_cache.active_layer(), vis)
+        emit_world_ink_tiles(mut v, INK_COMPLETED_KEY, lod, wt, s.ink_prim_cache.active_layer(), vis)
         if !s.ink_prim_cache.active_prims.is_empty() {
-            emit_world_ink_layer(mut v, INK_ACTIVE_KEY, s.ink_prim_cache.active_prims_rev, vt, s.ink_prim_cache.active_prims)
+            emit_world_ink_layer(mut v, INK_ACTIVE_KEY, s.ink_prim_cache.active_prims_rev, wt, s.ink_prim_cache.active_prims)
         }
     }
 }

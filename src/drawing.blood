@@ -1,5 +1,5 @@
-/// Host-owned session-only freehand drawing document, two-stage world-space constant-width
-/// smoother, and per-stroke lazy padded-bounds culling cache.
+/// Host-owned session-only freehand drawing document and two-stage world-space constant-width
+/// smoother.
 ///
 /// Strokes live in memory only (never persisted to disk). Each stroke stores raw world samples
 /// and its concrete style captured at stroke start; smoothed centerlines are derived at render
@@ -10,7 +10,6 @@ pub const DEFAULT_STROKE_WIDTH: f32 = 2.0
 pub const MIN_PEN_WIDTH: f32 = 0.5
 pub const MAX_PEN_WIDTH: f32 = 64.0
 pub const DEFAULT_ERASE_RADIUS: f32 = 10.0
-pub const MAX_INK_HISTORY: u64 = 128u64
 pub const DEFAULT_STROKE_OPACITY: f32 = 1.0
 pub const DEFAULT_STREAMLINE: f32 = 0.5
 pub const STREAMLINE_ALPHA: f32 = 0.45
@@ -28,13 +27,6 @@ pub const INK_BOUNDS_EXTRA_MARGIN: f32 = 1.25
 pub enum StrokeVariability {
     Constant
     Variable
-}
-
-priv fn StrokeVariability.as_str(v: StrokeVariability) -> str {
-    match v {
-        .Constant => "constant"
-        .Variable => "variable"
-    }
 }
 
 /// Concrete style captured on a stroke record at stroke start.
@@ -77,27 +69,6 @@ pub struct Stroke {
     pub simulate_pressure: bool = true
     pub capture_zoom: f32 = DEFAULT_ZOOM
     pub style: StrokeStyle
-}
-
-/// Plain JSON representation of one stroke (raw samples + style, no derived geometry).
-priv fn Stroke.to_json(s: Stroke) -> str {
-    let buf = std.bytes.Bytes.new()
-    buf.push_str("{\"id\":")
-    buf.push_u64(s.id)
-    buf.push_str(",\"points\":[")
-    for i in 0..s.points.len() {
-        if i > 0u64 { buf.push_byte(',') }
-        let p = s.points[i]
-        buf.push_str("[${p.x},${p.y}]")
-    }
-    buf.push_str("],\"pressures\":[")
-    for i in 0..s.pressures.len() {
-        if i > 0u64 { buf.push_byte(',') }
-        buf.push_str("${s.pressures[i]}")
-    }
-    let sim = if s.simulate_pressure { "true" } else { "false" }
-    buf.push_str("],\"simulatePressure\":$sim,\"captureZoom\":${s.capture_zoom},\"style\":{\"color\":{\"r\":${s.style.color.r},\"g\":${s.style.color.g},\"b\":${s.style.color.b},\"a\":${s.style.color.a}},\"width\":${s.style.width},\"opacity\":${s.style.opacity},\"variability\":\"${s.style.variability.as_str()}\",\"streamline\":${s.style.streamline}}}")
-    buf.to_str() catch { std.Malformed { .. } => "{}" }
 }
 
 priv fn point_dist(a: Vec2, b: Vec2) -> f64 {
@@ -312,7 +283,7 @@ priv fn point_segment_dist_sq(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     let dx = bx - ax
     let dy = by - ay
     let len_sq = dx * dx + dy * dy
-    if len_sq <= 0.0 {
+    if len_sq <= 1.0e-12 {
         let ex = px - ax
         let ey = py - ay
         return ex * ex + ey * ey
@@ -453,15 +424,9 @@ pub fn simplify_centerline_lod(base: SmoothedCenterline, width: f32, lod: InkLod
 }
 
 /// Build Stage-2 smoothed segments from Stage-1 filtered points and simplify for `lod`.
-pub fn simplify_filtered_lod(filtered: [Vec2], width: f32, lod: InkLod) -> Option<SmoothedCenterline> {
+priv fn simplify_filtered_lod(filtered: [Vec2], width: f32, lod: InkLod) -> Option<SmoothedCenterline> {
     let .Some(base) = centerline_from_filtered(filtered) else { return .None }
-    let tol = lod.tolerance(width)
-    if tol <= 0.0 || base.segments.len() <= 1u64 {
-        return .Some(move base)
-    }
-    let flat = flatten_centerline(base, tol * 0.2)
-    let simp = simplify_centerline_streaming(flat, tol * 0.8)
-    polyline_centerline(simp)
+    simplify_centerline_lod(base, width, lod)
 }
 
 /// Stages 1 and 2 of constant-width ink smoothing returning `(centerline, filtered_points, segments)`.
@@ -486,7 +451,7 @@ priv fn stroke_centerline_stats(points: [Vec2], width: f32) -> (Option<SmoothedC
 
 /// Stages 1 (capture-zoom-aware streamline filter), streaming simplification at `lod`, and Stage 2.
 /// Returns `(centerline, filtered_points, segments)`.
-pub fn stroke_centerline_lod_stats_at_zoom(points: [Vec2], width: f32, capture_zoom: f32, lod: InkLod) -> (Option<SmoothedCenterline>, u64, u64) {
+priv fn stroke_centerline_lod_stats_at_zoom(points: [Vec2], width: f32, capture_zoom: f32, lod: InkLod) -> (Option<SmoothedCenterline>, u64, u64) {
     let filtered = filter_centerline_at_zoom(points, width, capture_zoom)
     let flen = filtered.len()
     match simplify_filtered_lod(filtered, width, lod) {
@@ -943,27 +908,11 @@ pub fn DrawingDocument.clear(mut doc: DrawingDocument) -> u64 {
     n
 }
 
-priv fn point_to_seg_dist_sq(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
-    let dx = bx - ax
-    let dy = by - ay
-    let len_sq = dx * dx + dy * dy
-    if len_sq <= 1.0e-12 {
-        let ex = px - ax
-        let ey = py - ay
-        return ex * ex + ey * ey
-    }
-    let t = clamp_f64(((px - ax) * dx + (py - ay) * dy) / len_sq, 0.0, 1.0)
-    let cx = ax + t * dx
-    let cy = ay + t * dy
-    let ex = px - cx
-    let ey = py - cy
-    ex * ex + ey * ey
-}
-
 /// Hit-test completed strokes in reverse draw order (topmost first) within `radius` world units.
 pub fn DrawingDocument.hit_test(doc: DrawingDocument, world_x: f32, world_y: f32, radius: f32) -> Option<u64> {
     if !is_finite_f32(world_x) || !is_finite_f32(world_y) { return .None }
     let r = if is_finite_f32(radius) && radius >= 0.0 { radius } else { 6.0 }
+    let query = Vec2.new(world_x, world_y)
     let px = world_x.to_f64()
     let py = world_y.to_f64()
     let n = doc.strokes.len()
@@ -987,7 +936,7 @@ pub fn DrawingDocument.hit_test(doc: DrawingDocument, world_x: f32, world_y: f32
             for j in 0u64..(pn - 1u64) {
                 let a = s.points[j]
                 let c = s.points[j + 1u64]
-                if point_to_seg_dist_sq(px, py, a.x.to_f64(), a.y.to_f64(), c.x.to_f64(), c.y.to_f64()) <= tol_sq {
+                if point_segment_dist_sq(query, a, c) <= tol_sq {
                     return .Some(s.id)
                 }
             }
@@ -1093,28 +1042,6 @@ pub fn DrawingDocument.cancel(mut doc: DrawingDocument) -> bool {
     }
 }
 
-/// Plain JSON representation of completed strokes.
-pub fn DrawingDocument.to_json(doc: DrawingDocument) -> str {
-    let buf = std.bytes.Bytes.new()
-    buf.push_str("{\"strokes\":[")
-    for i in 0..doc.strokes.len() {
-        if i > 0u64 { buf.push_byte(',') }
-        buf.push_str(doc.strokes[i].to_json())
-    }
-    buf.push_str("]}")
-    buf.to_str() catch { std.Malformed { .. } => "{\"strokes\":[]}" }
-}
-
-/// Per-completed-stroke world-space cache entry (lazy filtered points, unsimplified centerline, and bounds).
-pub struct CachedStrokeWorld {
-    pub stroke_id: u64
-    pub bounds: Option<Rect>
-    pub computed: bool = false
-    pub filtered: Vec<Vec2> = []
-    pub centerline: Option<SmoothedCenterline> = .None
-    pub style: StrokeStyle
-}
-
 /// Incremental Stage-1 filter for the active freehand stroke.
 /// Processes each newly finalized interior point in O(1) while producing bit-exact identical
 /// output to `smoothed_centerline_at_zoom(stroke.points, stroke.style.width, stroke.capture_zoom)`.
@@ -1172,141 +1099,43 @@ pub fn ActiveStrokeFilter.centerline_with_stats(mut f: ActiveStrokeFilter, strok
     let plen = f.prefix.len()
     if plen == 0u64 { return (.None, 0u64, 0u64) }
     let .Some(last) = f.pending_last else { return (.None, plen, 0u64) }
-    let tail_len = plen
-    let replace_last = false
-    let push_last = false
     let prev = f.prefix[plen - 1u64]
+    let restore_kind: u8 = 0u8
     if plen == 1u64 {
         if last == prev { return (.None, 1u64, 0u64) }
-        push_last = true
-        tail_len = 2u64
+        f.prefix.push(last)
+        restore_kind = 1u8
     } else if last == prev {
         // Exact last sample already coincides with prefix tail.
     } else if point_dist(prev, last) >= f.threshold {
-        push_last = true
-        tail_len = plen + 1u64
+        f.prefix.push(last)
+        restore_kind = 1u8
+    } else if f.prefix[plen - 2u64] == last {
+        f.prefix.truncate(plen - 1u64)
+        restore_kind = 3u8
     } else {
-        replace_last = true
-        if plen >= 2u64 && f.prefix[plen - 2u64] == last {
-            tail_len = plen - 1u64
-            replace_last = false
+        f.prefix[plen - 1u64] = last
+        restore_kind = 2u8
+    }
+    let flen = f.prefix.len()
+    let cl_opt = centerline_from_filtered(f.prefix)
+    if restore_kind == 1u8 {
+        f.prefix.truncate(plen)
+    } else if restore_kind == 2u8 {
+        f.prefix[plen - 1u64] = prev
+    } else if restore_kind == 3u8 {
+        f.prefix.push(prev)
+    }
+    match cl_opt {
+        .Some(cl) => {
+            let slen = cl.segments.len()
+            (.Some(move cl), flen, slen)
         }
+        .None => (.None, flen, 0u64)
     }
-    if tail_len < 2u64 { return (.None, tail_len, 0u64) }
-    let last_idx = tail_len - 1u64
-    let start = f.prefix[0u64]
-    if last_idx == 1u64 {
-        let p1 = if push_last || replace_last { last } else { f.prefix[1u64] }
-        return (.Some(SmoothedCenterline {
-            start
-            segments: [.Line { to: p1 }]
-        }), tail_len, 1u64)
-    }
-    let segments: Vec<CenterlineSegment> = Vec.with_capacity((last_idx - 1u64) + 2u64)
-    let p1 = if replace_last && 1u64 == last_idx { last } else { f.prefix[1u64] }
-    segments.push(.Line { to: point_mid(start, p1) })
-    for i in 1u64..last_idx {
-        let pi = f.prefix[i - 1u64]
-        let ci = if replace_last && i == last_idx { last } else { f.prefix[i] }
-        let ni = if (push_last || replace_last) && (i + 1u64) == last_idx { last } else { f.prefix[i + 1u64] }
-        let next_mid = point_mid(ci, ni)
-        if is_sharp_corner(pi, ci, ni) {
-            segments.push(.Line { to: ci })
-            segments.push(.Line { to: next_mid })
-        } else {
-            segments.push(.Quad { control: ci, to: next_mid })
-        }
-    }
-    let end_pt = if push_last || replace_last { last } else { f.prefix[last_idx] }
-    segments.push(.Line { to: end_pt })
-    let slen = segments.len()
-    (.Some(SmoothedCenterline { start, segments: move segments }), tail_len, slen)
 }
 
-/// Session-only world-space ink cache keyed by `completed_revision`.
-/// Completed strokes are append-only after commit, so active strokes never re-smooth completed ones.
-pub struct InkWorldCache {
-    pub synced_completed_revision: u64 = 0u64
-    pub synced_mutated_revision: u64 = 0u64
-    pub entries: Vec<CachedStrokeWorld> = []
-    pub smoothed_count: u64 = 0u64
-    priv last_visible: Option<Rect> = .None
-    priv uncomputed_count: u64 = 0u64
-}
-
-pub fn InkWorldCache.new() -> InkWorldCache { InkWorldCache {} }
-
-/// Synchronize metadata entries with `doc.strokes` and lazily smooth only strokes intersecting `visible`.
-/// Early-returns in O(1) when `completed_revision` and `mutated_revision` are unchanged and either
-/// all strokes are already smoothed or `visible` matches the last sync rect.
-pub fn InkWorldCache.sync_visible(mut cache: InkWorldCache, doc: DrawingDocument, visible: Rect) {
-    if !doc.has_ink() {
-        if !cache.entries.is_empty() {
-            cache.entries.clear()
-        }
-        cache.synced_completed_revision = doc.completed_revision
-        cache.synced_mutated_revision = doc.mutated_revision
-        cache.last_visible = .Some(visible)
-        cache.uncomputed_count = 0u64
-        return
-    }
-    if cache.synced_completed_revision == doc.completed_revision
-        && cache.synced_mutated_revision == doc.mutated_revision
-        && (cache.uncomputed_count == 0u64 || cache.last_visible == .Some(visible))
-    {
-        return
-    }
-    let prefix_ok = cache.synced_mutated_revision == doc.mutated_revision
-        && cache.entries.len() <= doc.strokes.len()
-        && cache.synced_completed_revision <= doc.completed_revision
-    if prefix_ok {
-        for i in 0..cache.entries.len() {
-            if cache.entries[i].stroke_id != doc.strokes[i].id {
-                prefix_ok = false
-                break
-            }
-        }
-    }
-    if !prefix_ok {
-        cache.entries.clear()
-        cache.uncomputed_count = 0u64
-    }
-    let start_i = cache.entries.len()
-    for i in start_i..doc.strokes.len() {
-        let st = doc.strokes[i]
-        cache.entries.push(CachedStrokeWorld {
-            stroke_id: st.id
-            bounds: stroke_padded_bounds(st)
-            computed: false
-            centerline: .None
-            style: st.style
-        })
-        cache.uncomputed_count += 1u64
-    }
-    cache.synced_completed_revision = doc.completed_revision
-    cache.synced_mutated_revision = doc.mutated_revision
-
-    for i in 0..cache.entries.len() {
-        if cache.entries[i].computed { continue }
-        let .Some(b) = cache.entries[i].bounds else {
-            cache.entries[i].computed = true
-            if cache.uncomputed_count > 0u64 { cache.uncomputed_count -= 1u64 }
-            continue
-        }
-        if !b.intersects(visible) { continue }
-        let st = doc.strokes[i]
-        let filt = filter_centerline_at_zoom(st.points, st.style.width, st.capture_zoom)
-        let cl = centerline_from_filtered(filt)
-        cache.entries[i].filtered = move filt
-        cache.entries[i].centerline = move cl
-        cache.entries[i].computed = true
-        if cache.uncomputed_count > 0u64 { cache.uncomputed_count -= 1u64 }
-        cache.smoothed_count += 1u64
-    }
-    cache.last_visible = .Some(visible)
-}
-
-test "drawing lifecycle, revisions, smoothing, and lazy culling cache" {
+test "drawing lifecycle, revisions, and InkPrimCache single-smooth caching" {
     let doc = DrawingDocument.new()
     let style = StrokeStyle.theme_default(true)
     assert doc.is_empty()
@@ -1326,30 +1155,29 @@ test "drawing lifecycle, revisions, smoothing, and lazy culling cache" {
     assert id1 == .Some(1u64)
     assert doc.completed_revision == 1u64
 
-    // Off-screen stroke stays un-smoothed until visible
     assert doc.begin(Vec2.new(5000.0, 5000.0), style)
     assert doc.extend(Vec2.new(5040.0, 5020.0))
     let id2 = doc.finish()
     assert id2 == .Some(2u64)
 
-    let cache = InkWorldCache.new()
-    let vis = Rect.new(-100.0, -100.0, 200.0, 200.0)
-    cache.sync_visible(doc, vis)
-    assert cache.entries.len() == 2u64
-    assert cache.entries[0u64].computed
-    assert cache.entries[0u64].centerline is .Some(_)
-    assert !cache.entries[1u64].computed
-    assert cache.smoothed_count == 1u64
+    let cache = InkPrimCache.new()
+    let vp = Viewport.new(960.0, 640.0)
+    let vt_fine = ViewTransform.new(vp, Vec2.zero(), 1.0)
+    cache.sync(doc, vt_fine)
+    assert cache.base_entries.len() == 2u64
+    assert cache.base_entries[0u64].centerline is .Some(_)
+    assert cache.base_entries[1u64].centerline is .Some(_)
+    assert cache.smoothed_count == 2u64
 
-    // Active stroke cancel keeps completed strokes intact and never re-smooths stroke 1
+    // Active stroke cancel keeps completed strokes intact and never re-smooths them.
     assert doc.begin(Vec2.new(5.0, 5.0), style)
     assert doc.cancel()
-    cache.sync_visible(doc, vis)
-    assert cache.smoothed_count == 1u64
+    cache.sync(doc, vt_fine)
+    assert cache.smoothed_count == 2u64
 
-    // Panning to stroke 2 lazily smooths it
-    cache.sync_visible(doc, Rect.new(4900.0, 4900.0, 300.0, 300.0))
-    assert cache.entries[1u64].computed
+    // Switching zoom LODs reuses cached base centerlines with zero extra Stage-1/Stage-2 smoothing.
+    cache.sync(doc, ViewTransform.new(vp, Vec2.zero(), 8.0))
+    cache.sync(doc, ViewTransform.new(vp, Vec2.zero(), 0.1))
     assert cache.smoothed_count == 2u64
 }
 
@@ -1497,14 +1325,16 @@ test "drawing document pen style, hit_test, remove_stroke, undo, clear, and list
     let .Some(op_re) = doc.restyle_stroke_op(id1, .Some(10.0), .Some(blue)) else { assert false; return }
     assert doc.strokes[0].style.width == 10.0 && doc.strokes[0].style.color == blue
 
-    // InkWorldCache invalidates on mutated_revision.
-    let wc = InkWorldCache.new()
-    wc.sync_visible(doc, Rect.new(-200.0, -200.0, 400.0, 400.0))
-    assert wc.entries.len() == 2u64 && wc.entries[0].style.width == 10.0
+    // InkPrimCache invalidates on mutated_revision.
+    let pc = InkPrimCache.new()
+    let vt = ViewTransform.new(Viewport.new(960.0, 640.0), Vec2.zero(), 1.0)
+    pc.sync(doc, vt)
+    assert pc.base_entries.len() == 2u64
+    let smoothed_before = pc.smoothed_count
     doc.apply_ink_op_backward(clone_ink_op(op_re))
     assert doc.strokes[0].style.width == 6.0
-    wc.sync_visible(doc, Rect.new(-200.0, -200.0, 400.0, 400.0))
-    assert wc.entries[0].style.width == 6.0
+    pc.sync(doc, vt)
+    assert pc.base_entries.len() == 2u64 && pc.smoothed_count > smoothed_before
 
     // Undo translate restores original position.
     doc.apply_ink_op_backward(clone_ink_op(op_tr))
@@ -1527,7 +1357,7 @@ test "drawing document pen style, hit_test, remove_stroke, undo, clear, and list
     assert doc.strokes.len() == 2u64
 }
 
-test "stroke capture_zoom normalizes invalid inputs, serializes, and survives undo/redo" {
+test "stroke capture_zoom normalizes invalid inputs and survives undo/redo" {
     let doc = DrawingDocument.new()
     let style = StrokeStyle.theme_default(true)
 
@@ -1535,7 +1365,6 @@ test "stroke capture_zoom normalizes invalid inputs, serializes, and survives un
     assert doc.extend(Vec2.new(10.0, 0.0))
     let .Some((id1, op1)) = doc.finish_op() else { assert false; return }
     assert doc.strokes[0].capture_zoom == 0.1
-    assert doc.strokes[0].to_json().contains("\"captureZoom\":0.1")
 
     // Invalid capture zoom inputs fall back to DEFAULT_ZOOM (1.0).
     assert doc.begin_at_zoom(Vec2.new(0.0, 10.0), style, 0.0)

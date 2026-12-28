@@ -1,6 +1,6 @@
 /// Parity and cache-discipline tests for Blood host performance optimizations:
 /// - incremental `ActiveStrokeFilter` matches `smoothed_centerline` bit-for-bit
-/// - `InkPrimCache`, `InkWorldCache`, `GridPrimCache`, and `RenderPlanCache` hit on static & active frames
+/// - `InkPrimCache`, `GridPrimCache`, and `RenderPlanCache` hit on static & active frames
 /// - memoized `refresh_element_surfaces` re-renders only dirty Elements on proof stopwatch ticks
 /// - `resolve_element_runtimes` skips unchanged frames and `next_timer_wake_ms` reports idle `.None`
 namespace hippocompass
@@ -163,7 +163,7 @@ test "ink prim cache, grid prim cache, and render plan cache reuse work on stati
     }
 
     state.sync_caches()
-    assert state.ink_cache.smoothed_count == 200u64
+    assert state.ink_prim_cache.smoothed_count == 200u64
     let misses_after_build = state.ink_prim_cache.completed_misses
     let grid_misses_after_build = state.grid_prim_cache.misses
     let plan_rebuilds_after_build = state.render_plan_cache.rebuilds
@@ -187,7 +187,7 @@ test "ink prim cache, grid prim cache, and render plan cache reuse work on stati
         k += 1u64
     }
     assert state.ink_prim_cache.completed_misses == misses_after_build
-    assert state.ink_cache.smoothed_count == 200u64
+    assert state.ink_prim_cache.smoothed_count == 200u64
     assert state.ink_prim_cache.active_misses >= 50u64
     let _ = state.drawing.cancel()
 
@@ -196,14 +196,14 @@ test "ink prim cache, grid prim cache, and render plan cache reuse work on stati
     state.sync_caches()
     assert state.ink_prim_cache.completed_misses == misses_after_build
     assert state.ink_prim_cache.completed_smoothed_appends == 200u64
-    assert state.ink_cache.smoothed_count == 200u64
+    assert state.ink_prim_cache.smoothed_count == 200u64
     assert state.grid_prim_cache.misses == grid_misses_after_build + 1u64
 
     assert state.camera.zoom_at_screen(state.viewport, Vec2.new(480.0, 320.0), 1.25)
     state.sync_caches()
     assert state.ink_prim_cache.completed_misses == misses_after_build
     assert state.ink_prim_cache.completed_smoothed_appends == 200u64
-    assert state.ink_cache.smoothed_count == 200u64
+    assert state.ink_prim_cache.smoothed_count == 200u64
 
     // Finishing stroke #201 appends ONLY that one stroke (+1, not +201).
     assert state.drawing.begin(Vec2.new(0.0, 0.0), style)
@@ -212,6 +212,14 @@ test "ink prim cache, grid prim cache, and render plan cache reuse work on stati
     state.sync_caches()
     assert state.ink_prim_cache.completed_misses == misses_after_build + 1u64
     assert state.ink_prim_cache.completed_smoothed_appends == 201u64
+    assert state.ink_prim_cache.smoothed_count == 201u64
+
+    // Switching across LODs reuses cached base centerlines without re-smoothing.
+    state.camera.camera = Camera { center: Vec2.zero(), zoom: 8.0 }
+    state.sync_caches()
+    state.camera.camera = Camera { center: Vec2.zero(), zoom: 0.1 }
+    state.sync_caches()
+    assert state.ink_prim_cache.smoothed_count == 201u64
 }
 
 priv fn approx_eq_f32(a: f32, b: f32, eps: f32) -> bool {

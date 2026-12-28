@@ -20,7 +20,7 @@ Implementation details of `host_draw`, O(1) world-space transforms, primitive ca
 
 ## O(1) world-space ink transform & memoization
 
-`emit_world_ink_layer` and `emit_world_ink_tiles` avoid re-projecting world coordinates on pan, zoom, or viewport resize:
+`world_ink_transform(vt)` computes a shared `WorldInkTransform` used by both `emit_world_ink_layer` and `emit_world_ink_tiles` to avoid re-projecting world coordinates on pan, zoom, or viewport resize:
 
 - Computes screen offset `tx = vw * 0.5 - cx * zoom`, `ty = vh * 0.5 - cy * zoom`.
 - Splits into non-negative `pad` (`pos_x`, `pos_y`) and negative offset (`neg_x`, `neg_y`) realized via `scale: 2.0, anchor: (1.0, 1.0)` on an inner `shift` stack, followed by `scale: zoom * 0.5, anchor: (0.0, 0.0)` on a `zoom` stack (both `transition: .Snap`).
@@ -33,8 +33,8 @@ Implementation details of `host_draw`, O(1) world-space transforms, primitive ca
 | `RenderPlanCache` | `src/view.blood` | `root_scene.revision` | Yes |
 | `GridCache` | `src/grid.blood` | `(viewport, center, zoom)` | Yes |
 | `GridPrimCache` | `src/view.blood` | `(TransformKey, minor, major)` → monotonic `rev` | Yes (`v.begin_memo("grid", rev)`) |
-| `InkWorldCache` | `src/drawing.blood` | `completed_revision`, `mutated_revision`, `visible_world_rect` | Yes |
-| `InkPrimCache` (completed) | `src/view.blood` | `completed_revision`, `mutated_revision`, `InkLod` | Yes |
+| `InkPrimCache` (`base_entries`) | `src/view.blood` | `completed_revision`, `mutated_revision` (single-smooth per stroke) | Yes |
+| `InkPrimCache` (completed LODs) | `src/view.blood` | `completed_revision`, `mutated_revision`, `InkLod` | Yes |
 | `InkPrimCache` (active) | `src/view.blood` | `(drawing.revision, InkLod)` → `active_prims_rev` | Rebuilt via `sync_active_only` |
 
 - On `ActiveDrag.Draw` (`begin_active_drag` / `update_active_drag`), `HostState.sync_active_ink_if_unmonitored` calls only `ink_prim_cache.sync_active_only(state.drawing, vt.zoom)`.

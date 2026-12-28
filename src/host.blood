@@ -66,7 +66,6 @@ pub struct HostState {
     pub draw_diag: DrawDiag = DrawDiag.disabled()
     pub grid_cache: GridCache
     pub grid_prim_cache: GridPrimCache = GridPrimCache.new()
-    pub ink_cache: InkWorldCache
     pub ink_prim_cache: InkPrimCache = InkPrimCache.new()
     pub render_plan_cache: RenderPlanCache = RenderPlanCache.new()
     pub tool_dir: Option<str> = .None
@@ -101,7 +100,6 @@ pub fn HostState.new_in_memory(viewport: Viewport) -> HostState {
         }
         drawing: DrawingDocument.new()
         grid_cache: GridCache.new()
-        ink_cache: InkWorldCache.new()
     }
     state.sync_caches()
     state
@@ -188,18 +186,20 @@ pub fn HostState.init_draw_diag(mut state: HostState) needs { std.sys.Fs, std.sy
     state.draw_diag = move diag
 }
 
-/// Synchronize host-owned render-plan, grid, grid-prim, ink-world, and ink-prim caches.
-pub fn HostState.sync_caches(mut state: HostState) {
-    let vt = state.view_transform()
+priv fn HostState.sync_scene_and_grid_caches(mut state: HostState, vt: ViewTransform) {
     state.render_plan_cache.sync(state.root_scene)
     state.grid_cache.sync(vt)
     let (minor, major) = grid_resolved_colors(state)
     if state.grid_cache.geometry_view() is .Some(g) {
         state.grid_prim_cache.sync(g, vt, minor, major)
     }
-    let vis = vt.visible_world_rect(0.0)
-    state.ink_cache.sync_visible(state.drawing, vis)
-    state.ink_prim_cache.sync(state.drawing, state.ink_cache, vt)
+}
+
+/// Synchronize host-owned render-plan, grid, grid-prim, and ink-prim caches.
+pub fn HostState.sync_caches(mut state: HostState) {
+    let vt = state.view_transform()
+    state.sync_scene_and_grid_caches(vt)
+    state.ink_prim_cache.sync(state.drawing, vt)
 }
 
 /// Synchronize caches and emit a `DrawInkSample` when `state.draw_diag.enabled` is true.
@@ -210,17 +210,11 @@ pub fn HostState.sync_caches_timed(mut state: HostState, view_start_ns: u64) nee
         return
     }
     let vt = state.view_transform()
-    state.render_plan_cache.sync(state.root_scene)
-    state.grid_cache.sync(vt)
-    let (minor, major) = grid_resolved_colors(state)
-    if state.grid_cache.geometry_view() is .Some(g) {
-        state.grid_prim_cache.sync(g, vt, minor, major)
-    }
+    state.sync_scene_and_grid_caches(vt)
     let t0 = std.sys.Clock.now()
-    let vis = vt.visible_world_rect(0.0)
-    state.ink_cache.sync_visible(state.drawing, vis)
+    state.ink_prim_cache.sync_base(state.drawing)
     let t1 = std.sys.Clock.now()
-    let (completed_hit, active_hit, committed_geom) = state.ink_prim_cache.sync_with_diag(state.drawing, state.ink_cache, vt.zoom, true)
+    let (completed_hit, active_hit, committed_geom) = state.ink_prim_cache.sync_with_diag(state.drawing, vt.zoom, true)
     let t2 = std.sys.Clock.now()
     if state.drawing.has_ink() {
         let active = state.drawing.active is .Some(_)
