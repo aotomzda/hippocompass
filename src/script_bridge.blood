@@ -1441,7 +1441,14 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
             .None => 0i64
         }
         let surface: Option<UiSurfaceNode> = match payload.get_view("surface") {
-            .Some(sv) if !sv.is_null() => parse_ui_surface_json(sv.encode())
+            .Some(sv) if !sv.is_null() => match parse_ui_surface_json(sv.encode()) {
+                .Some(s) => {
+                    let rs = s
+                    resolve_surface_svg_assets(mut rs, b.sources)
+                    .Some(move rs)
+                }
+                .None => .None
+            }
             _ => .None
         }
         let ok = b.overlays.open(OverlayEntry {
@@ -1461,7 +1468,14 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         if !is_content_vm { return .Value { value: ps.str("false") } }
         let .Some(id) = json_str(payload, "id") else { return .Value { value: ps.str("false") } }
         let surface: Option<UiSurfaceNode> = match payload.get_view("surface") {
-            .Some(sv) if !sv.is_null() => parse_ui_surface_json(sv.encode())
+            .Some(sv) if !sv.is_null() => match parse_ui_surface_json(sv.encode()) {
+                .Some(s) => {
+                    let rs = s
+                    resolve_surface_svg_assets(mut rs, b.sources)
+                    .Some(move rs)
+                }
+                .None => .None
+            }
             _ => .None
         }
         let ok = b.overlays.update_surface(id, content_id, surface)
@@ -2284,6 +2298,7 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     text(value, props) { return { __kind: "text", text: String(value), props: props || {} }; },
     input(props) { return { __kind: "input", props: props || {} }; },
     canvas(props, prims) { return { __kind: "canvas", props: props || {}, prims: Array.isArray(prims) ? prims : [] }; },
+    svg(props) { return { __kind: "svg", props: props || {} }; },
     kitButton(props) { return { __kind: "kitButton", props: props || {} }; },
     switch(props) { return { __kind: "switch", props: props || {} }; },
     checkbox(props) { return { __kind: "checkbox", props: props || {} }; },
@@ -2328,6 +2343,10 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     const out = { kind: k };
     if (k === "text") out.text = String(node.text === undefined ? "" : node.text);
     if (k === "canvas" && Array.isArray(node.prims)) out.prims = node.prims;
+    if (k === "svg") {
+      if (typeof p.markup === "string") out.markup = p.markup;
+      if (typeof p.asset === "string") out.asset = p.asset;
+    }
     if (k === "input") {
       if (p.value !== undefined && p.value !== null) out.value = String(p.value);
       if (typeof p.placeholder === "string") out.placeholder = p.placeholder;

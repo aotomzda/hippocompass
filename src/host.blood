@@ -90,6 +90,7 @@ pub struct HostState {
     pub persisted_scene_hot_states: Map<str, str> = Map.new()
     pub persisted_node_hot_states: Map<str, str> = Map.new()
     pub persisted_extra_scenes: Vec<PersistedSceneRecord> = []
+    pub svg_cache: SvgTextureCache = SvgTextureCache.new()
 }
 
 /// Pure in-memory host state (no filesystem access, no script VMs).
@@ -238,11 +239,58 @@ priv fn HostState.sync_scene_and_grid_caches(mut state: HostState, vt: ViewTrans
     }
 }
 
-/// Synchronize host-owned render-plan, grid, grid-prim, and ink-prim caches.
+/// Synchronize host-owned render-plan, grid, grid-prim, ink-prim, and SVG texture caches.
 pub fn HostState.sync_caches(mut state: HostState) {
     let vt = state.view_transform()
     state.sync_scene_and_grid_caches(vt)
     state.ink_prim_cache.sync(state.drawing, vt)
+    state.sync_svg_surfaces(state.last_now_ms)
+}
+
+priv fn collect_svg_requests_rec(
+    surf: UiSurfaceNode,
+    owner_id: u64,
+    scale: f32,
+    theme: ui.tokens.Theme,
+    mut cache: SvgTextureCache,
+) {
+    if surf.kind is .Svg {
+        if !surf.svg_markup.is_empty() && surf.w > 0.0 && surf.h > 0.0 {
+            let bg_opt: Option<ui.Color> = resolve_color_spec(surf.fill, theme)
+            let sw = surf.w * scale
+            let sh = surf.h * scale
+            let _ = cache.request(owner_id, surf.svg_markup, bg_opt, sw, sh, .None)
+        }
+    }
+    for i in 0u64..surf.children.len() {
+        collect_svg_requests_rec(surf.children[i], owner_id, scale, theme, mut cache)
+    }
+}
+
+/// Queue and rasterize visible `UiSurfaceKind.Svg` surfaces into `state.svg_cache`.
+pub fn HostState.sync_svg_surfaces(mut state: HostState, now_ms: u64) {
+    if state.units.is_empty() && !state.overlays.has_active() {
+        return
+    }
+    let vt = state.view_transform()
+    state.svg_cache.note_zoom(vt.zoom, now_ms)
+    let theme: ui.tokens.Theme = if state.system_dark { .Dark } else { .Light }
+    for ui_idx in 0u64..state.units.len() {
+        if !state.units[ui_idx].live { continue }
+        let owner_id = state.units[ui_idx].content_id.raw
+        state.units[ui_idx].surfaces.for_each { _nid, surf =>
+            collect_svg_requests_rec(surf, owner_id, vt.zoom, theme, mut state.svg_cache)
+        }
+    }
+    if state.overlays.has_active() {
+        let sorted = state.overlays.sorted_entries()
+        for ov in sorted {
+            if ov.surface is .Some(surf) {
+                collect_svg_requests_rec(surf, ov.owner_content.raw, 1.0, theme, mut state.svg_cache)
+            }
+        }
+    }
+    let _ = state.svg_cache.process_pending(now_ms, false)
 }
 
 /// Synchronize caches and emit a `DrawInkSample` when `state.draw_diag.enabled` is true.
@@ -926,6 +974,8 @@ pub fn HostState.poll_frame(mut state: HostState, now_ms: u64) -> bool needs { s
     let changed = unit_changed || node_changed
     if changed {
         state.sync_caches()
+    } else {
+        state.sync_svg_surfaces(now_ms)
     }
     changed
 }

@@ -133,6 +133,9 @@ pub fn main() -> u8 {
                 if is_up || is_tick || s.pending_workspace_save {
                     s.flush_workspace(false)
                 }
+                if is_frame {
+                    s.sync_svg_surfaces(now_ms)
+                }
                 if s.draw_diag.enabled {
                     s.draw_diag.flush()
                 }
@@ -145,6 +148,41 @@ pub fn main() -> u8 {
             if std.mem.replace(mut state.pending_clipboard_text, .None) is .Some(clip_text) {
                 let _ = runner.with_window(ui.app.MAIN) { mut win =>
                     let _ = win.clipboard_write(clip_text)
+                }
+            }
+            if !state.svg_cache.pending_releases.is_empty() || !state.svg_cache.pending_uploads.is_empty() {
+                let releases = std.mem.take(mut state.svg_cache.pending_releases)
+                let uploads = std.mem.take(mut state.svg_cache.pending_uploads)
+                let committed_jobs: Vec<(u64, u64, u64, u64, Option<SvgCropRect>, u64, u64, ui.ImageId)> = []
+                let _ = runner.with_window(ui.app.MAIN) { mut win =>
+                    for rel_id in releases {
+                        win.release_image(rel_id)
+                    }
+                    for job in uploads {
+                        let img_id = match job.replace_id {
+                            .Some(prev) => win.replace_image(prev, job.pixels.view_of(), job.width, job.height)
+                            .None => win.upload_image(job.pixels.view_of(), job.width, job.height)
+                        }
+                        if !img_id.is_none() {
+                            committed_jobs.push((
+                                job.source_hash,
+                                job.owner_id,
+                                job.bucket_px,
+                                job.crop_key,
+                                job.crop,
+                                job.width,
+                                job.height,
+                                img_id,
+                            ))
+                        }
+                    }
+                }
+                let any_committed = !committed_jobs.is_empty()
+                for cj in committed_jobs {
+                    state.svg_cache.commit_upload(cj.0, cj.1, cj.2, cj.3, cj.4, cj.5, cj.6, cj.7)
+                }
+                if any_committed {
+                    runner.invalidate(ui.app.MAIN)
                 }
             }
         }

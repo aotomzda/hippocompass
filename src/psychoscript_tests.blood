@@ -1764,3 +1764,61 @@ exports.onInc = function () {
         assert s3.root_scene.node_id_by_key("host.suspended") is .Some(_)
     }
 }
+
+test "svg Stage 1: inline ui.svg, bundled .svg unit asset, mock upload, and unmount GPU release" {
+    let init_src = """
+const nodes = require("@app/nodes");
+const overlays = require("@app/overlays");
+const ui = require("@hippo/ui");
+
+exports.enter = function () {
+  const rootId = nodes.root().id;
+  nodes.attachElement(rootId, "renderIcon", {}, {
+    key: "svg.inline",
+    bounds: { x: 20, y: 20, width: 64, height: 64 }
+  });
+  overlays.open("svg.badge", {
+    anchorX: 120,
+    anchorY: 20,
+    modal: false,
+    blocksInput: false,
+    zOrder: 5,
+    surface: ui.svg({ key: "logo", asset: "logo.svg", w: 64, h: 64 })
+  });
+};
+
+exports.renderIcon = function () {
+  return ui.svg({
+    key: "inline",
+    w: 64,
+    h: 64,
+    markup: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="24" fill="#ff5500"/></svg>'
+  });
+};
+"""
+    let logo_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"><rect x=\"4\" y=\"4\" width=\"56\" height=\"56\" fill=\"#00aaee\"/></svg>"
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("svgtool")?
+        std.sys.write_text("svgtool/init.js", init_src)?
+        std.sys.write_text("svgtool/logo.svg", logo_svg)?
+        std.sys.write_text("config.json", "{}")?
+
+        let state = HostState.load(
+            Paths { config: "config.json", state: "state/workspace-view.json", workspace: .Some("state/workspace.json"), tool: .Some("svgtool") },
+            Viewport.new(960.0, 640.0),
+        )
+        let cid = primary_tool_content_id(state) ?? NodeId.new(0u64)
+        assert cid.raw != 0u64
+
+        // Both inline markup SVG and bundled logo.svg asset should queue raster uploads.
+        state.sync_svg_surfaces(100u64)
+        assert state.svg_cache.pending_uploads.len() == 2u64
+        let _ = svg_cache_commit_mock_uploads(mut state.svg_cache, 1u32)
+        assert svg_cache_entry_count(state.svg_cache) == 2u64
+
+        // Unmounting the unit queues GPU image releases for both textures.
+        unmount_unit(mut state, cid)
+        assert svg_cache_entry_count(state.svg_cache) == 0u64
+        assert state.svg_cache.pending_releases.len() == 2u64
+    }
+}

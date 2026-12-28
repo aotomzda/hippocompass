@@ -52,6 +52,7 @@ pub enum UiSurfaceKind {
     Box
     Text
     Canvas
+    Svg
     Input
     Row
     Col
@@ -294,6 +295,8 @@ pub struct UiSurfaceNode {
     pub close_action_id: Option<u64> = .None
     pub options: Vec<str> = []
     pub prims: Vec<UiCanvasPrim> = []
+    pub svg_markup: str = ""
+    pub svg_asset: str = ""
     pub children: Vec<UiSurfaceNode> = []
 }
 
@@ -624,6 +627,7 @@ priv fn parse_radii_spec(v: std.json.Value) -> (bool, f32, f32, f32, f32) {
 priv fn parse_surface_kind(s: str) -> UiSurfaceKind {
     if s == "text" { .Text }
     else if s == "canvas" { .Canvas }
+    else if s == "svg" { .Svg }
     else if s == "input" { .Input }
     else if s == "row" { .Row }
     else if s == "col" { .Col }
@@ -889,8 +893,28 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceN
         close_action_id: json_u64(v, "closeActionId")
         options: move options
         prims: move prims
+        svg_markup: json_str(v, "markup") ?? ""
+        svg_asset: json_str(v, "asset") ?? ""
         children: move children
     })
+}
+
+/// Recursively resolve bundled `.svg` asset paths on `UiSurfaceKind.Svg` nodes from unit `sources`.
+pub fn resolve_surface_svg_assets(mut surf: UiSurfaceNode, sources: Map<str, str>) {
+    if (surf.kind is .Svg) && surf.svg_markup.is_empty() && !surf.svg_asset.is_empty() {
+        if normalize_rel_module(surf.svg_asset) is .Some(norm) {
+            if norm.ends_with(".svg") {
+                if sources.get_view(norm) is .Some(code) {
+                    if code.len() <= MAX_SVG_SOURCE_BYTES {
+                        surf.svg_markup = code.to_owned()
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64..surf.children.len() {
+        resolve_surface_svg_assets(mut surf.children[i], sources)
+    }
 }
 
 pub fn parse_ui_surface_json(json: str) -> Option<UiSurfaceNode> {
@@ -1192,6 +1216,7 @@ priv fn hibernate_node_vm(
         }
     }
     dispose_node_vm_unit(mut unit, content_id, mut state)
+    state.svg_cache.release_owner(id.raw)
 }
 
 priv fn rehydrate_node_vm(
@@ -2228,7 +2253,9 @@ pub fn refresh_element_surfaces(mut state: HostState, now_ms: u64) needs { std.s
                     let un = state.units.len()
                     for ui_idx in 0u64..un {
                         if state.units[ui_idx].content_id == content_id {
-                            state.units[ui_idx].surfaces.insert(id.raw, move node)
+                            let resolved_node = node
+                            resolve_surface_svg_assets(mut resolved_node, state.units[ui_idx].sources)
+                            state.units[ui_idx].surfaces.insert(id.raw, move resolved_node)
                             state.units[ui_idx].surface_versions.insert(id.raw, meta.render_version)
                             state.units[ui_idx].surface_renders += 1u64
                             break

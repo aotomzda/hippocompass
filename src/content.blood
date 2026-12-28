@@ -71,6 +71,7 @@ priv fn is_script_source_file(name: str) -> bool {
         || name.ends_with(".jsx")
         || name.ends_with(".tsx")
         || name.ends_with(".json")
+        || name.ends_with(".svg")
 }
 
 priv fn scan_dir_walk(root: str, rel: str, mut out: Map<str, str>) needs { std.sys.Fs } {
@@ -892,6 +893,7 @@ pub fn unmount_unit(mut state: HostState, content_id: NodeId) needs { std.sys.Cl
         }
     }
     state.units = move kept
+    state.svg_cache.release_owner(content_id.raw)
     state.sync_caches()
 }
 
@@ -993,6 +995,7 @@ pub fn hibernate_script_unit(mut state: HostState, content_id: NodeId) needs { s
     state.units = move out
     let _ = state.root_scene.update_content_status(content_id, false, .None)
     let _ = state.root_scene.update_content_lifecycle(content_id, .Suspended)
+    state.svg_cache.release_owner(content_id.raw)
     state.sync_caches()
 }
 

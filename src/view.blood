@@ -862,6 +862,66 @@ priv fn draw_script_canvas_body(
     }
 }
 
+priv fn draw_script_svg_body(
+    mut v: ui.View<HostMsg>,
+    key: str,
+    surf: UiSurfaceNode,
+    sc: f32,
+    theme: ui.tokens.Theme,
+    svg_cache: SvgTextureCache,
+) {
+    let w = surf.w * sc
+    let h = surf.h * sc
+    let bg_opt: Option<ui.Color> = resolve_color_spec(surf.fill, theme)
+    let hash = svg_source_hash(surf.svg_markup, bg_opt)
+    let border_col: Option<ui.Color> = resolve_color_spec(surf.border, theme)
+    let st = v.style(ui.Style {
+        radius: surf.radius * sc
+        opacity: surf.opacity
+        border: border_col
+        border_w: surf.border_w * sc
+    })
+    match svg_cache.lookup(hash) {
+        .Some((img_id, _, _, _)) => {
+            v.image_styled(key, ui.Size { w, h }, img_id, st)
+            apply_surface_mouse_filter(mut v, surf.mouse_filter)
+        }
+        .None => {
+            let fb_bg = bg_opt ?? ui.Color.srgb(80u8, 86u8, 96u8, 0.25)
+            let fb_st = v.style(ui.Style {
+                bg: .Some(fb_bg)
+                radius: surf.radius * sc
+                opacity: surf.opacity
+                border: border_col
+                border_w: surf.border_w * sc
+            })
+            v.rect(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: fb_st })
+            apply_surface_mouse_filter(mut v, surf.mouse_filter)
+        }
+    }
+}
+
+priv fn draw_script_svg(
+    mut v: ui.View<HostMsg>,
+    key: str,
+    surf: UiSurfaceNode,
+    lt: LayerTransform,
+    theme: ui.tokens.Theme,
+    in_flow: bool,
+    svg_cache: SvgTextureCache,
+) {
+    if surf.w <= 0.0 || surf.h <= 0.0 { return }
+    if in_flow && !surf.has_pin {
+        draw_script_svg_body(mut v, key, surf, lt.scale, theme, svg_cache)
+    } else {
+        let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { lt.offset }
+        let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
+        v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+            draw_script_svg_body(mut v, "img", surf, lt.scale, theme, svg_cache)
+        }
+    }
+}
+
 priv fn draw_script_canvas(
     mut v: ui.View<HostMsg>,
     key: str,
@@ -1425,10 +1485,11 @@ priv fn draw_surface_children_flow(
     scale: f32,
     focused: Option<FocusedWidget>,
     theme: ui.tokens.Theme,
+    svg_cache: SvgTextureCache,
 ) {
     let child_lt = LayerTransform { offset: Vec2.zero(), scale }
     for i in 0..children.len() {
-        draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, children[i], child_lt, i, focused, theme, true)
+        draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, children[i], child_lt, i, focused, theme, true, svg_cache)
     }
 }
 
@@ -1462,11 +1523,15 @@ priv fn draw_surface_widget_body(
     focused: Option<FocusedWidget>,
     theme: ui.tokens.Theme,
     in_flow: bool,
+    svg_cache: SvgTextureCache,
 ) {
     let cur_theme = resolve_surface_theme(surf.theme, theme)
     match surf.kind {
         .Canvas => {
             draw_script_canvas(mut v, key, owner_or_node_id, is_overlay, surf, lt, cur_theme, in_flow)
+        }
+        .Svg => {
+            draw_script_svg(mut v, key, surf, lt, cur_theme, in_flow, svg_cache)
         }
         .Input => {
             draw_script_input(mut v, key, owner_or_node_id, is_overlay, surf, lt, focused, cur_theme, in_flow)
@@ -1517,7 +1582,7 @@ priv fn draw_surface_widget_body(
                 style: st
             }, surf, lt.scale)
             v.row(key, b) { mut v =>
-                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme)
+                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
             }
             apply_surface_mouse_filter(mut v, surf.mouse_filter)
         }
@@ -1533,7 +1598,7 @@ priv fn draw_surface_widget_body(
                 style: st
             }, surf, lt.scale)
             v.col(key, b) { mut v =>
-                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme)
+                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
             }
             apply_surface_mouse_filter(mut v, surf.mouse_filter)
         }
@@ -1548,7 +1613,7 @@ priv fn draw_surface_widget_body(
                 style: st
             }, surf, lt.scale)
             v.stack(key, b) { mut v =>
-                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme)
+                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
             }
             apply_surface_mouse_filter(mut v, surf.mouse_filter)
         }
@@ -1564,7 +1629,7 @@ priv fn draw_surface_widget_body(
                 style: st
             }, surf, lt.scale)
             v.scroll(key, b) { mut v =>
-                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme)
+                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
             }
         }
         .Grid => {
@@ -1592,7 +1657,7 @@ priv fn draw_surface_widget_body(
             }
             let track_slice: [ui.GridTrack] = tracks
             v.grid(key, b, track_slice) { mut v =>
-                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme)
+                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
             }
             apply_surface_mouse_filter(mut v, surf.mouse_filter)
         }
@@ -1631,7 +1696,7 @@ priv fn draw_surface_widget_body(
                 v.col(key, b) { mut v =>
                     v.stack("pane0", ui.Box { w: .Fill, h: pane0_h }) { mut v =>
                         if n_kids > 0u64 {
-                            draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[0u64], child_lt, 0u64, focused.clone(), cur_theme, true)
+                            draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[0u64], child_lt, 0u64, focused.clone(), cur_theme, true, svg_cache)
                         }
                     }
                     v.stack("grabber", ui.Box { w: .Fill, h: .Fixed { pt: grabber }, style: grabber_st }) { mut v =>
@@ -1646,7 +1711,7 @@ priv fn draw_surface_widget_body(
                     }
                     v.stack("pane1", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                         if n_kids > 1u64 {
-                            draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[1u64], child_lt, 1u64, focused.clone(), cur_theme, true)
+                            draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[1u64], child_lt, 1u64, focused.clone(), cur_theme, true, svg_cache)
                         }
                     }
                 }
@@ -1657,7 +1722,7 @@ priv fn draw_surface_widget_body(
                 v.grid(key, b, track_slice) { mut v =>
                     v.stack("pane0", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                         if n_kids > 0u64 {
-                            draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[0u64], child_lt, 0u64, focused.clone(), cur_theme, true)
+                            draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[0u64], child_lt, 0u64, focused.clone(), cur_theme, true, svg_cache)
                         }
                     }
                     v.stack("grabber", ui.Box { w: .Fixed { pt: grabber }, h: .Fill, style: grabber_st }) { mut v =>
@@ -1672,7 +1737,7 @@ priv fn draw_surface_widget_body(
                     }
                     v.stack("pane1", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                         if n_kids > 1u64 {
-                            draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[1u64], child_lt, 1u64, focused.clone(), cur_theme, true)
+                            draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[1u64], child_lt, 1u64, focused.clone(), cur_theme, true, svg_cache)
                         }
                     }
                 }
@@ -1794,11 +1859,11 @@ priv fn draw_surface_widget_body(
             let tone = parse_kit_card_tone(surf.variant)
             if !surf.title.is_empty() {
                 ui.kit.card_titled(mut v, key, surf.title, surf.subtitle, tone, cur_theme) { mut v =>
-                    draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme)
+                    draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
                 }
             } else {
                 ui.kit.card_toned(mut v, key, tone, cur_theme) { mut v =>
-                    draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme)
+                    draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
                 }
             }
         }
@@ -1806,7 +1871,7 @@ priv fn draw_surface_widget_body(
             let toggle_aid = first_action_id(surf.close_action_id, first_action_id(surf.change_action_id, surf.action_id))
             let msg = make_surface_action_msg(owner_or_node_id, is_overlay, toggle_aid, .Bool { value: !surf.open })
             ui.kit.accordion(mut v, key, surf.title, surf.open, cur_theme, msg) { mut v =>
-                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme)
+                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
             }
         }
         .Dialog => {
@@ -1814,7 +1879,7 @@ priv fn draw_surface_widget_body(
                 let close_aid = first_action_id(surf.close_action_id, surf.action_id)
                 let msg = make_surface_action_msg(owner_or_node_id, true, close_aid, .None)
                 ui.kit.dialog(mut v, key, surf.open, surf.title, cur_theme, msg) { mut v =>
-                    draw_surface_children_flow(mut v, owner_or_node_id, true, surf.children, 1.0, focused, cur_theme)
+                    draw_surface_children_flow(mut v, owner_or_node_id, true, surf.children, 1.0, focused, cur_theme, svg_cache)
                 }
             }
         }
@@ -1829,7 +1894,7 @@ priv fn draw_surface_widget_body(
                 }
                 let msg = make_surface_action_msg(owner_or_node_id, true, close_aid, .None)
                 ui.kit.drawer(mut v, key, surf.open, surf.title, cur_theme, spec, msg) { mut v =>
-                    draw_surface_children_flow(mut v, owner_or_node_id, true, surf.children, 1.0, focused, cur_theme)
+                    draw_surface_children_flow(mut v, owner_or_node_id, true, surf.children, 1.0, focused, cur_theme, svg_cache)
                 }
             }
         }
@@ -1848,7 +1913,7 @@ priv fn draw_surface_widget_body(
                 }
                 let msg = make_surface_action_msg(owner_or_node_id, true, close_aid, .None)
                 ui.kit.popover(mut v, key, surf.open, cur_theme, cfg, msg) { mut v =>
-                    draw_surface_children_flow(mut v, owner_or_node_id, true, surf.children, 1.0, focused, cur_theme)
+                    draw_surface_children_flow(mut v, owner_or_node_id, true, surf.children, 1.0, focused, cur_theme, svg_cache)
                 }
             }
         }
@@ -1921,7 +1986,7 @@ priv fn draw_surface_widget_body(
                         v.stack(key, box_b) { mut v =>
                             let child_lt = LayerTransform { offset: Vec2.zero(), scale: lt.scale }
                             for i in 0..surf.children.len() {
-                                draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[i], child_lt, i, focused.clone(), cur_theme, false)
+                                draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[i], child_lt, i, focused.clone(), cur_theme, false, svg_cache)
                             }
                         }
                         apply_surface_mouse_filter(mut v, surf.mouse_filter)
@@ -1954,7 +2019,7 @@ priv fn draw_surface_widget_body(
                             if !surf.children.is_empty() {
                                 let child_lt = LayerTransform { offset: Vec2.zero(), scale: lt.scale }
                                 for i in 0..surf.children.len() {
-                                    draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[i], child_lt, i, focused.clone(), cur_theme, false)
+                                    draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[i], child_lt, i, focused.clone(), cur_theme, false, svg_cache)
                                 }
                             }
                         }
@@ -1963,7 +2028,7 @@ priv fn draw_surface_widget_body(
             } else {
                 v.stack(key, apply_box_constraints(ui.Box.fill(), surf, lt.scale)) { mut v =>
                     for i in 0..surf.children.len() {
-                        draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[i], lt, i, focused.clone(), cur_theme, false)
+                        draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[i], lt, i, focused.clone(), cur_theme, false, svg_cache)
                     }
                 }
                 apply_surface_mouse_filter(mut v, surf.mouse_filter)
@@ -1982,10 +2047,11 @@ priv fn draw_surface_node_flow(
     focused: Option<FocusedWidget>,
     theme: ui.tokens.Theme,
     in_flow: bool,
+    svg_cache: SvgTextureCache,
 ) {
     let key = if !surf.key.is_empty() { surf.key.clone() } else { "s$idx" }
     let needs_pin_wrapper = !in_flow
-        && !(surf.kind is .Box || surf.kind is .Text || surf.kind is .Canvas || surf.kind is .Input
+        && !(surf.kind is .Box || surf.kind is .Text || surf.kind is .Canvas || surf.kind is .Svg || surf.kind is .Input
              || surf.kind is .Dialog || surf.kind is .Drawer || surf.kind is .Popover)
         && (surf.has_pin || lt.offset.x != 0.0 || lt.offset.y != 0.0)
     if needs_pin_wrapper {
@@ -1993,10 +2059,10 @@ priv fn draw_surface_node_flow(
         let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
         let zero_lt = LayerTransform { offset: Vec2.zero(), scale: lt.scale }
         v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
-            draw_surface_widget_body(mut v, "body", owner_or_node_id, is_overlay, surf, zero_lt, focused, theme, true)
+            draw_surface_widget_body(mut v, "body", owner_or_node_id, is_overlay, surf, zero_lt, focused, theme, true, svg_cache)
         }
     } else {
-        draw_surface_widget_body(mut v, key, owner_or_node_id, is_overlay, surf, lt, focused, theme, in_flow)
+        draw_surface_widget_body(mut v, key, owner_or_node_id, is_overlay, surf, lt, focused, theme, in_flow, svg_cache)
     }
 }
 
@@ -2009,8 +2075,9 @@ priv fn draw_surface_node_impl(
     idx: u64,
     focused: Option<FocusedWidget>,
     theme: ui.tokens.Theme,
+    svg_cache: SvgTextureCache,
 ) {
-    draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf, lt, idx, focused, theme, false)
+    draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf, lt, idx, focused, theme, false, svg_cache)
 }
 
 priv fn draw_surface_node(
@@ -2021,8 +2088,9 @@ priv fn draw_surface_node(
     idx: u64,
     focused: Option<FocusedWidget>,
     theme: ui.tokens.Theme,
+    svg_cache: SvgTextureCache,
 ) {
-    draw_surface_node_impl(mut v, node_id, false, surf, lt, idx, focused, theme)
+    draw_surface_node_impl(mut v, node_id, false, surf, lt, idx, focused, theme, svg_cache)
 }
 
 priv fn draw_overlays(mut v: ui.View<HostMsg>, s: HostState) {
@@ -2034,7 +2102,7 @@ priv fn draw_overlays(mut v: ui.View<HostMsg>, s: HostState) {
             if ov.surface is .Some(surf) {
                 let ov_lt = LayerTransform { offset: Vec2.new(ov.anchor_x, ov.anchor_y), scale: 1.0 }
                 v.stack(ov.id, ui.Box.fill()) { mut v =>
-                    draw_surface_node_impl(mut v, ov.owner_content.raw, true, surf, ov_lt, 0u64, s.focused_widget.clone(), theme)
+                    draw_surface_node_impl(mut v, ov.owner_content.raw, true, surf, ov_lt, 0u64, s.focused_widget.clone(), theme, s.svg_cache)
                 }
                 if ov.blocks_input {
                     v.on_input { move ev =>
@@ -2114,7 +2182,7 @@ priv fn draw_element_node(
         if u.live {
             if u.surfaces.get_view(node_id.raw) is .Some(surf) {
                 v.stack(key, ui.Box.fill()) { mut v =>
-                    draw_surface_node(mut v, node_id.raw, surf, lt, 0u64, s.focused_widget.clone(), theme)
+                    draw_surface_node(mut v, node_id.raw, surf, lt, 0u64, s.focused_widget.clone(), theme, s.svg_cache)
                 }
                 return
             }
@@ -3812,4 +3880,45 @@ test "screen-size tree LOD prunes nested element subtrees by projected pixel siz
     sc.pending = .Rebuild(.Msg)
     let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
     assert sc.slab.shown.find(vp_id.child("el.parent")) is .None
+}
+
+test "headless ui.Scene renders UiSurfaceKind.Svg fallback then image after mock upload" {
+    let state = HostState.new_in_memory(Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+    let sh = ui.FakeShell {}
+    let svg_markup = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"><rect x=\"8\" y=\"8\" width=\"48\" height=\"48\" fill=\"#2288ff\"/></svg>"
+    let surf = UiSurfaceNode {
+        kind: .Svg
+        key: "svg.card"
+        has_pin: true
+        pin_left: 20.0
+        pin_top: 20.0
+        w: 64.0
+        h: 64.0
+        svg_markup: move svg_markup
+    }
+    let _ = state.overlays.open(OverlayEntry {
+        id: "test.svg"
+        owner_content: NodeId.new(42u64)
+        generation: 1u64
+        anchor_x: 10.0
+        anchor_y: 10.0
+        modal: false
+        blocks_input: false
+        z_order: 10i64
+        surface: .Some(move surf)
+    })
+    let sc = ui.Scene.open<HostMsg>(256, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+    sc.prefer(.Instant)
+    // Before upload commit: fallback box is mounted under svg.card/img.
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let img_id = ui.Id.root().child(VIEWPORT_KEY).child(OVERLAYS_KEY).child("test.svg").child("svg.card").child("img")
+    assert sc.slab.shown.find(img_id) is .Some(_)
+
+    // Sync queues raster upload; mock upload commits ImageId -> re-render mounts v.image_styled at same key.
+    state.sync_svg_surfaces(100u64)
+    assert state.svg_cache.pending_uploads.len() == 1u64
+    let _ = svg_cache_commit_mock_uploads(mut state.svg_cache, 1u32)
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    assert sc.slab.shown.find(img_id) is .Some(_)
 }
