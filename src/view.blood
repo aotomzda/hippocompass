@@ -101,11 +101,21 @@ pub fn TransformKey.from_vt(vt: ViewTransform) -> TransformKey {
 
 pub const INK_TILE_WORLD_SIZE: f32 = 1024.0
 
-priv fn ink_tile_coord(v: f32) -> i64 {
-    std.f32.floor(v / INK_TILE_WORLD_SIZE).to_i64()
+/// World-space tile size for each zoom LOD layer so extreme zoom-out does not fragment strokes.
+pub fn ink_tile_world_size(lod: InkLod) -> f32 {
+    match lod {
+        .Detail => INK_TILE_WORLD_SIZE
+        .Fine => INK_TILE_WORLD_SIZE
+        .Medium => 4096.0
+        .Coarse => 131072.0
+    }
 }
 
-priv fn prim_tile_and_bounds(prim: CanvasPrim) -> (i64, i64, f32, f32, f32, f32) {
+priv fn ink_tile_coord(v: f32, tile_size: f32) -> i64 {
+    std.f64.floor(v.to_f64() / tile_size.to_f64()).to_i64()
+}
+
+priv fn prim_tile_and_bounds(prim: CanvasPrim, tile_size: f32) -> (i64, i64, f32, f32, f32, f32) {
     match prim {
         .Line { a, b, style } => {
             let hw = if is_finite_f32(style.width) && style.width > 0.0 { style.width * 0.5 } else { 0.0 }
@@ -115,7 +125,7 @@ priv fn prim_tile_and_bounds(prim: CanvasPrim) -> (i64, i64, f32, f32, f32, f32)
             let max_x = if a.x > b.x { a.x } else { b.x }
             let min_y = if a.y < b.y { a.y } else { b.y }
             let max_y = if a.y > b.y { a.y } else { b.y }
-            (ink_tile_coord(mx), ink_tile_coord(my), min_x - hw, min_y - hw, max_x + hw, max_y + hw)
+            (ink_tile_coord(mx, tile_size), ink_tile_coord(my, tile_size), min_x - hw, min_y - hw, max_x + hw, max_y + hw)
         }
         .Quad { p0, ctrl, p1, style } => {
             let hw = if is_finite_f32(style.width) && style.width > 0.0 { style.width * 0.5 } else { 0.0 }
@@ -133,7 +143,7 @@ priv fn prim_tile_and_bounds(prim: CanvasPrim) -> (i64, i64, f32, f32, f32, f32)
             let max_y = p0.y
             if ctrl.y > max_y { max_y = ctrl.y }
             if p1.y > max_y { max_y = p1.y }
-            (ink_tile_coord(mx), ink_tile_coord(my), min_x - hw, min_y - hw, max_x + hw, max_y + hw)
+            (ink_tile_coord(mx, tile_size), ink_tile_coord(my, tile_size), min_x - hw, min_y - hw, max_x + hw, max_y + hw)
         }
     }
 }
@@ -232,6 +242,7 @@ priv fn append_centerline_to_tiles(
     cl: SmoothedCenterline,
     style: StrokeStyle,
     rev: u64,
+    tile_size: f32,
 ) {
     let width = style.width
     if !is_finite_f32(width) || width <= 0.0 { return }
@@ -258,7 +269,7 @@ priv fn append_centerline_to_tiles(
                 p
             }
         }
-        let (tx, ty, min_x, min_y, max_x, max_y) = prim_tile_and_bounds(prim)
+        let (tx, ty, min_x, min_y, max_x, max_y) = prim_tile_and_bounds(prim, tile_size)
         let idx = if has_last && tx == last_tx && ty == last_ty {
             last_idx
         } else {
@@ -297,6 +308,7 @@ priv fn sync_lod_layer(
         layer.clear()
     }
     let start_i = layer.stroke_ids.len()
+    let tile_size = ink_tile_world_size(lod)
     let appends = 0u64
     for i in start_i..doc.strokes.len() {
         let st = doc.strokes[i]
@@ -306,12 +318,12 @@ priv fn sync_lod_layer(
             match lod {
                 .Detail => {
                     seg_count = base_cl.segments.len()
-                    append_centerline_to_tiles(mut layer, base_cl, st.style, doc.completed_revision)
+                    append_centerline_to_tiles(mut layer, base_cl, st.style, doc.completed_revision, tile_size)
                 }
                 _ => {
-                    if simplify_centerline_lod(base_cl, st.style.width, lod) is .Some(cl) {
+                    if simplify_centerline_lod_at_zoom(base_cl, st.style.width, st.capture_zoom, lod) is .Some(cl) {
                         seg_count = cl.segments.len()
-                        append_centerline_to_tiles(mut layer, cl, st.style, doc.completed_revision)
+                        append_centerline_to_tiles(mut layer, cl, st.style, doc.completed_revision, tile_size)
                     }
                 }
             }
@@ -440,7 +452,7 @@ priv fn InkPrimCache.sync_active_layer(mut cache: InkPrimCache, doc: DrawingDocu
             if cl_opt is .Some(cl) {
                 let render_cl = match lod {
                     .Detail => cl
-                    _ => simplify_centerline_lod(cl, active_stroke.style.width, lod) ?? cl
+                    _ => simplify_centerline_lod_at_zoom(cl, active_stroke.style.width, active_stroke.capture_zoom, lod) ?? cl
                 }
                 cache.active_segments = render_cl.segments.len()
                 append_world_centerline_prims(render_cl, active_stroke.style, mut cache.active_prims)

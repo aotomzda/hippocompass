@@ -189,13 +189,17 @@ pub fn HostState.view_transform(state: HostState) -> ViewTransform {
     state.camera.view_transform(state.viewport)
 }
 
+priv fn HostState.notify_viewport_changed(mut state: HostState) {
+    if !state.units.is_empty() {
+        units_fire_viewport_changed(mut state)
+    }
+}
+
 /// Update the runtime viewport size (never persisted), refresh caches, and notify listeners when changed.
 pub fn HostState.set_viewport_size(mut state: HostState, width: f32, height: f32) -> bool {
     if state.viewport.set_size(width, height) {
         state.sync_caches()
-        if !state.units.is_empty() {
-            units_fire_viewport_changed(mut state)
-        }
+        state.notify_viewport_changed()
         true
     } else {
         false
@@ -466,7 +470,10 @@ pub fn HostState.handle_wheel(mut state: HostState, event: WheelInput) -> bool {
         state.camera.begin_continuous_input()
         let changed = apply_wheel_default(mut state.camera, state.viewport, event)
         state.camera.end_continuous_input()
-        if changed { state.sync_caches() }
+        if changed {
+            state.sync_caches()
+            state.notify_viewport_changed()
+        }
         return changed
     }
     let wp = state.view_transform().viewport_to_world(Vec2.new(event.x, event.y))
@@ -507,6 +514,7 @@ pub fn HostState.handle_wheel_full(mut state: HostState, event: WheelInput, now_
         if claimed is .Some(_) {
             if state.camera.camera != before_cam {
                 state.sync_caches()
+                state.notify_viewport_changed()
                 let _ = resolve_element_runtimes(mut state, now_ms)
                 refresh_element_surfaces(mut state, now_ms)
             }
@@ -516,6 +524,9 @@ pub fn HostState.handle_wheel_full(mut state: HostState, event: WheelInput, now_
     let changed = if !nav_active { false } else { state.handle_wheel(event) }
     if changed || state.camera.camera != before_cam {
         state.sync_caches()
+        if !changed {
+            state.notify_viewport_changed()
+        }
         let _ = resolve_element_runtimes(mut state, now_ms)
         refresh_element_surfaces(mut state, now_ms)
         return true
@@ -530,7 +541,10 @@ priv fn host_handle_magnify(mut state: HostState, anchor_screen: Vec2, delta: f3
     state.camera.begin_continuous_input()
     let changed = state.camera.zoom_at_screen(state.viewport, anchor_screen, factor)
     state.camera.end_continuous_input()
-    if changed { state.sync_caches() }
+    if changed {
+        state.sync_caches()
+        state.notify_viewport_changed()
+    }
     changed
 }
 
@@ -665,6 +679,7 @@ priv fn HostState.begin_active_drag(
         let dy = current_screen.y - start_screen.y
         if state.camera.drag_to(state.viewport, dx, dy) {
             state.sync_caches()
+            state.notify_viewport_changed()
             return true
         }
         return false
@@ -732,6 +747,7 @@ priv fn HostState.update_active_drag(
             let dy = current_screen.y - start_screen.y
             if state.camera.drag_to(state.viewport, dx, dy) {
                 state.sync_caches()
+                state.notify_viewport_changed()
                 return true
             }
             false
@@ -814,6 +830,7 @@ priv fn HostState.end_active_drag(
                 if state.camera.end_drag(state.viewport, cap.start_center, dx, dy, cancelled) {
                     changed = true
                     state.sync_caches()
+                    state.notify_viewport_changed()
                 }
             }
         }
@@ -1596,6 +1613,7 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
         if ctx.dx != 0.0 || ctx.dy != 0.0 {
             if state.camera.pan_by_screen_delta(state.viewport, ctx.dx, ctx.dy) {
                 state.sync_caches()
+                state.notify_viewport_changed()
             }
         }
         return true
@@ -1613,6 +1631,7 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
     } else if id == CMD_CAMERA_RESET {
         if state.camera.reset() {
             state.sync_caches()
+            state.notify_viewport_changed()
         }
         return true
     } else if id == CMD_SELECTION_SELECT {

@@ -474,9 +474,9 @@ test "RDP simplification preserves anchors, bounds error, and reduces segments a
             assert j < prims.len()
             std.test.assert_msg(prim_eq(committed_prefix[j], prims[j]), "coarse active prefix shifted at step=$si idx=$j")
         }
-        // Keep everything except the trailing 2 segments (the active smoothing/simplification tail) as committed prefix.
-        if prims.len() > 2u64 {
-            let stable_end = prims.len() - 2u64
+        // Keep everything except the trailing 7 segments (the active smoothing/C1-quad simplification tail) as committed prefix.
+        if prims.len() > 7u64 {
+            let stable_end = prims.len() - 7u64
             while committed_prefix.len() < stable_end {
                 committed_prefix.push(prims[committed_prefix.len()])
             }
@@ -661,15 +661,44 @@ priv fn sample_centerline_dense(cl: SmoothedCenterline, steps_per_quad: u64) -> 
     out
 }
 
-priv fn centerline_vertices(cl: SmoothedCenterline) -> Vec<Vec2> {
-    let out: Vec<Vec2> = [cl.start]
+priv fn max_segment_turn_deg(cl: SmoothedCenterline) -> f64 {
+    let prev_dx: f64 = 0.0
+    let prev_dy: f64 = 0.0
+    let has_prev = false
+    let max_deg: f64 = 0.0
+    let cur = cl.start
     for seg in cl.segments {
-        match seg {
-            .Line { to } => out.push(to)
-            .Quad { to, .. } => out.push(to)
+        let (sx, sy, ex, ey) = match seg {
+            .Line { to } => {
+                let dx = to.x.to_f64() - cur.x.to_f64()
+                let dy = to.y.to_f64() - cur.y.to_f64()
+                cur = to
+                (dx, dy, dx, dy)
+            }
+            .Quad { control, to } => {
+                let d0x = control.x.to_f64() - cur.x.to_f64()
+                let d0y = control.y.to_f64() - cur.y.to_f64()
+                let d1x = to.x.to_f64() - control.x.to_f64()
+                let d1y = to.y.to_f64() - control.y.to_f64()
+                cur = to
+                (d0x, d0y, d1x, d1y)
+            }
+        }
+        let s_len = std.f64.hypot(sx, sy)
+        if has_prev && s_len > 1.0e-5 {
+            let a = std.f64.atan2(prev_dy, prev_dx)
+            let b = std.f64.atan2(sy, sx)
+            let diff = std.f64.abs(std.f64.atan2(std.f64.sin(b - a), std.f64.cos(b - a))) * (180.0 / 3.141592653589793)
+            if diff > max_deg { max_deg = diff }
+        }
+        let e_len = std.f64.hypot(ex, ey)
+        if e_len > 1.0e-5 {
+            prev_dx = ex
+            prev_dy = ey
+            has_prev = true
         }
     }
-    out
+    max_deg
 }
 
 priv fn assert_curve_error_bounded(pts: [Vec2], width: f32, label: str) needs { std.test.Asserts } {
@@ -686,18 +715,21 @@ priv fn assert_curve_error_bounded(pts: [Vec2], width: f32, label: str) needs { 
             std.test.fail_msg("$label/${lod.tag()}: expected LOD centerline")
             return
         }
-        let lod_verts = centerline_vertices(lod_cl)
-        assert lod_verts.len() >= 2u64
-        assert lod_verts[0u64] == base_cl.start
-        assert lod_verts[lod_verts.len() - 1u64] == true_samples[true_samples.len() - 1u64]
+        assert_no_sharp_quads(lod_cl, "$label/${lod.tag()}")
+        let has_quad = false
         for seg in lod_cl.segments {
             if seg is .Quad { .. } {
-                std.test.fail_msg("$label/${lod.tag()}: expected flattened Line segments")
-                return
+                has_quad = true
+                break
             }
         }
-        let fwd_err = max_polyline_error(true_samples, lod_verts)
-        let rev_err = max_polyline_error(lod_verts, true_samples)
+        std.test.assert_msg(has_quad, "$label/${lod.tag()}: expected C1 Quad segments")
+        let lod_samples = sample_centerline_dense(lod_cl, 16u64)
+        assert lod_samples.len() >= 2u64
+        assert lod_samples[0u64] == base_cl.start
+        assert lod_samples[lod_samples.len() - 1u64] == true_samples[true_samples.len() - 1u64]
+        let fwd_err = max_polyline_error(true_samples, lod_samples)
+        let rev_err = max_polyline_error(lod_samples, true_samples)
         std.test.assert_msg(fwd_err <= tol + 1.0e-4, "$label/${lod.tag()} fwd_err=$fwd_err tol=$tol")
         std.test.assert_msg(rev_err <= tol + 1.0e-4, "$label/${lod.tag()} rev_err=$rev_err tol=$tol")
     }
@@ -1274,4 +1306,188 @@ test "capture-scale smoothing removes zoomed-out pixel staircases while preservi
     state.sync_caches()
     assert state.ink_prim_cache.active_lod == .Detail
     assert state.ink_prim_cache.completed_misses == detail_misses
+}
+
+test "ink remains C1-smooth across capture and view zooms in World and Screen width modes" {
+    let base_style = StrokeStyle.theme_default(true)
+    let sqrt2 = std.f64.sqrt(2.0)
+
+    // 1. 1-px quantized diagonal staircase across capture zooms in World(4) and Screen(4px).
+    for is_screen in [false, true] {
+        for cz in [0.1f32, 0.5, 1.0, 2.0, 10.0] {
+            let w: f32 = if is_screen { 4.0 / cz } else { 4.0 }
+            let style = StrokeStyle { width: w, ..base_style }
+            let px_w = 1.0 / cz
+            let diag_pts: Vec<Vec2> = [Vec2.new(0.0, 0.0)]
+            let dx: f32 = 0.0
+            let dy: f32 = 0.0
+            for _ in 0u64..30u64 {
+                dx += px_w
+                diag_pts.push(Vec2.new(dx, dy))
+                dy += px_w
+                diag_pts.push(Vec2.new(dx, dy))
+            }
+            let stroke = Stroke { id: 100u64, points: [], capture_zoom: cz, style }
+            let filter = ActiveStrokeFilter.new()
+            for p in diag_pts {
+                stroke.points.push(p)
+                let (inc, _, _) = filter.centerline_with_stats(stroke)
+                let ref_cl = smoothed_centerline_at_zoom(stroke.points, w, cz)
+                assert inc == ref_cl
+            }
+            let .Some(cl) = smoothed_centerline_at_zoom(diag_pts, w, cz) else {
+                std.test.fail_msg("diag cz=$cz screen=$is_screen produced no centerline")
+                return
+            }
+            assert cl.segments.len() >= 4u64
+            let mode_tag = if is_screen { "screen" } else { "world" }
+            for i in 1u64..(cl.segments.len() - 1u64) {
+                match cl.segments[i] {
+                    .Quad { control, to } => {
+                        let cx = control.x.to_f64() * cz.to_f64()
+                        let cy = control.y.to_f64() * cz.to_f64()
+                        let tx = to.x.to_f64() * cz.to_f64()
+                        let ty = to.y.to_f64() * cz.to_f64()
+                        if cx >= 5.0 && cx <= 25.0 {
+                            let c_rip = std.f64.abs((cx - cy - 0.5) / sqrt2)
+                            std.test.assert_msg(c_rip < 0.1, "$mode_tag cz=$cz control ripple=$c_rip")
+                        }
+                        if tx >= 5.0 && tx <= 25.0 {
+                            let t_rip = std.f64.abs((tx - ty - 0.5) / sqrt2)
+                            std.test.assert_msg(t_rip < 0.1, "$mode_tag cz=$cz endpoint ripple=$t_rip")
+                        }
+                    }
+                    .Line { .. } => {
+                        std.test.fail_msg("$mode_tag cz=$cz emitted interior sharp Line at segment $i")
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Quantized 80-px screen-radius quarter-circle in World(8) and Screen(8px).
+    let half_pi: f64 = 1.5707963267948966
+    let circ_screen: Vec<(i64, i64)> = [(80i64, 0i64)]
+    let steps: u64 = 126u64
+    for k in 1u64..=steps {
+        let ang = half_pi * (k.to_f64() / steps.to_f64())
+        let sx = std.f64.floor(80.0 * std.f64.cos(ang) + 0.5).to_i64()
+        let sy = std.f64.floor(80.0 * std.f64.sin(ang) + 0.5).to_i64()
+        let last = circ_screen[circ_screen.len() - 1u64]
+        if sx != last.0 || sy != last.1 {
+            circ_screen.push((sx, sy))
+        }
+    }
+    for is_screen in [false, true] {
+        let mode_tag = if is_screen { "screen" } else { "world" }
+        for cz in [0.05f32, 0.1, 0.24, 0.5, 1.0, 2.0, 10.0, 50.0] {
+            let w: f32 = if is_screen { 8.0 / cz } else { 8.0 }
+            let pts: Vec<Vec2> = []
+            for sp in circ_screen {
+                pts.push(Vec2.new(sp.0.to_f32() / cz, sp.1.to_f32() / cz))
+            }
+            let (base_opt, _, _) = stroke_centerline_stats_at_zoom(pts, w, cz)
+            let .Some(base_cl) = base_opt else {
+                std.test.fail_msg("circ $mode_tag cz=$cz produced no base centerline")
+                return
+            }
+            let base_samples = sample_centerline_dense(base_cl, 8u64)
+            let r_w = 80.0 / cz.to_f64()
+            let max_rad_err_px: f64 = 0.0
+            for p in base_samples {
+                let err_px = std.f64.abs(std.f64.hypot(p.x.to_f64(), p.y.to_f64()) - r_w) * cz.to_f64()
+                if err_px > max_rad_err_px { max_rad_err_px = err_px }
+            }
+            std.test.assert_msg(
+                max_rad_err_px < 0.7,
+                "circ $mode_tag cz=$cz radial error=$max_rad_err_px px >= 0.7",
+            )
+            let lod = InkLod.for_zoom(cz)
+            let (lod_opt, _, _) = stroke_centerline_lod_stats_at_zoom(pts, w, cz, lod)
+            let .Some(lod_cl) = lod_opt else {
+                std.test.fail_msg("circ $mode_tag cz=$cz lod=${lod.tag()} produced no centerline")
+                return
+            }
+            assert_no_sharp_quads(lod_cl, "circ-$mode_tag-$cz-${lod.tag()}")
+            let has_quad = false
+            for seg in lod_cl.segments {
+                if seg is .Quad { .. } {
+                    has_quad = true
+                    break
+                }
+            }
+            std.test.assert_msg(has_quad, "circ $mode_tag cz=$cz lod=${lod.tag()} missing Quad segments")
+            let turn = max_segment_turn_deg(lod_cl)
+            std.test.assert_msg(turn <= 0.5, "circ $mode_tag cz=$cz lod=${lod.tag()} turn=$turn deg > 0.5")
+            let tol_px = lod.tolerance(w) * cz.to_f64()
+            std.test.assert_msg(tol_px <= 0.35, "circ $mode_tag cz=$cz lod=${lod.tag()} tol_px=$tol_px > 0.35")
+        }
+    }
+}
+
+test "extreme zoom-out Screen-Relative fast curvy strokes preserve curve geometry and keep Coarse tiles bounded" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    state.camera.camera = Camera { center: Vec2.zero(), zoom: MIN_ZOOM }
+    state.drawing.set_width_mode(.Screen)
+    state.drawing.set_style(.Some(8.0), .None, false)
+
+    let tau: f64 = 6.283185307179586
+    let vt = state.view_transform()
+    for s in 0u64..10u64 {
+        let base_sy: f32 = 120.0 + s.to_f32() * 44.0
+        let base_wy = vt.viewport_to_world(Vec2.new(80.0, base_sy)).y
+        let _ = state.handle_pointer_down(.Primary, Vec2.new(80.0, base_sy))
+        for k in 1u64..64u64 {
+            let t = k.to_f64() / 63.0
+            let sx = (80.0 + t * 800.0).to_f32()
+            let sy = base_sy + (std.f64.sin(t * tau) * 45.0).to_f32()
+            let _ = state.handle_pointer_move(Vec2.new(sx, sy))
+        }
+        if s == 0u64 {
+            let prims = state.ink_prim_cache.active_prims.view_of()
+            std.test.assert_msg(prims.len() >= 40u64, "active_prims collapsed to ${prims.len()} segments")
+            let has_quad = false
+            let max_disp_w: f32 = 0.0
+            for p in prims {
+                match p {
+                    .Quad { ctrl, .. } => {
+                        has_quad = true
+                        let d = std.f32.abs(ctrl.y - base_wy)
+                        if d > max_disp_w { max_disp_w = d }
+                    }
+                    .Line { b, .. } => {
+                        let d = std.f32.abs(b.y - base_wy)
+                        if d > max_disp_w { max_disp_w = d }
+                    }
+                }
+            }
+            std.test.assert_msg(has_quad, "extreme zoom-out active stroke missing Quad primitives")
+            std.test.assert_msg(max_disp_w > 20_000.0, "active stroke snapped toward straight line (max_disp_w=$max_disp_w)")
+        }
+        assert state.handle_pointer_up(.Primary, Vec2.new(880.0, base_sy), false)
+    }
+
+    state.sync_caches()
+    assert state.drawing.strokes.len() == 10u64
+    assert state.ink_prim_cache.active_lod == .Coarse
+    std.test.assert_msg(
+        state.ink_prim_cache.coarse.tiles.len() <= 64u64,
+        "coarse tiles exploded to ${state.ink_prim_cache.coarse.tiles.len()}",
+    )
+
+    let sc = ui.Scene.open<HostMsg>(256, 960.0, 640.0)
+    let sh = ui.Window.headless(.Dark)
+    sc.prefer(.Instant)
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let found_hw = false
+    for st in sh.core.fb.strokes {
+        let e = std.simd.f32x4.to_array(st.end_w)
+        if approx_eq_f32(e[2u64], 4.0, 0.1) {
+            found_hw = true
+            break
+        }
+    }
+    std.test.assert_msg(found_hw, "expected rendered Screen-Relative stroke with half-width ~4.0 px")
 }

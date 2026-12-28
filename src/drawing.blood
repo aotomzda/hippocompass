@@ -14,12 +14,12 @@ pub const DEFAULT_STROKE_OPACITY: f32 = 1.0
 pub const DEFAULT_STREAMLINE: f32 = 0.5
 pub const STREAMLINE_ALPHA: f32 = 0.45
 priv const CORNER_DEFLECT_COS: f64 = 0.5
-priv const CORNER_MIN_LAG_PX: f64 = 2.0
-priv const CORNER_ZOOMED_OUT_LAG_PX: f64 = 2.5
-priv const CORNER_ZOOMED_OUT_OUT_PX: f64 = 2.5
+priv const CORNER_LAG_PX: f64 = 2.5
+priv const CORNER_OUT_PX: f64 = 2.5
 priv const QUANT_MIDPOINT_STEP_PX: f64 = 2.0
 priv const MICRO_MOVE_MIN_PX: f32 = 0.5
 priv const MICRO_MOVE_BASE_WIDTH_PX: f32 = 4.5
+priv const MICRO_MOVE_MAX_CAPTURE_PX: f64 = 0.25
 pub const INK_BOUNDS_EXTRA_MARGIN: f32 = 1.25
 
 /// Pen-width sizing mode for newly captured strokes.
@@ -114,12 +114,15 @@ priv fn point_mid(a: Vec2, b: Vec2) -> Vec2 {
     }
 }
 
-priv fn micro_move_threshold(width: f32) -> f64 {
-    if is_finite_f32(width) && width > 0.0 {
+priv fn micro_move_threshold_at_zoom(width: f32, capture_zoom: f32) -> f64 {
+    let w_th = if is_finite_f32(width) && width > 0.0 {
         width.to_f64() * (MICRO_MOVE_MIN_PX.to_f64() / MICRO_MOVE_BASE_WIDTH_PX.to_f64())
     } else {
         0.0
     }
+    let cz = normalize_capture_zoom(capture_zoom)
+    let px_cap = MICRO_MOVE_MAX_CAPTURE_PX / cz.to_f64()
+    if w_th < px_cap { w_th } else { px_cap }
 }
 
 priv fn is_sharp_corner(prev: Vec2, cur: Vec2, next: Vec2) -> bool {
@@ -147,7 +150,6 @@ priv fn filter_step_point(
     prev: Vec2,
     cur: Vec2,
     next_raw: Vec2,
-    width: f32,
     threshold: f64,
     capture_zoom: f32,
 ) -> Vec2 {
@@ -158,38 +160,24 @@ priv fn filter_step_point(
     let lu = std.f64.hypot(ux, uy)
     let lv = std.f64.hypot(vx, vy)
     let cz = normalize_capture_zoom(capture_zoom)
-    if cz < 1.0 {
-        let px_world = 1.0 / cz.to_f64()
-        let w_lag = if is_finite_f32(width) { width.to_f64() } else { 0.0 }
-        let zoom_lag = CORNER_ZOOMED_OUT_LAG_PX * px_world
-        let min_lag = if w_lag > zoom_lag { w_lag } else { zoom_lag }
-        let out_lag = CORNER_ZOOMED_OUT_OUT_PX * px_world
-        let min_out = if threshold > out_lag { threshold } else { out_lag }
-        if lu >= min_lag && lv >= min_out && (ux * vx + uy * vy) < CORNER_DEFLECT_COS * lu * lv {
-            cur
-        } else {
-            let target = if lv <= QUANT_MIDPOINT_STEP_PX * px_world {
-                point_mid(cur, next_raw)
-            } else {
-                cur
-            }
-            point_lerp(prev, target, STREAMLINE_ALPHA)
-        }
+    let px_world = 1.0 / cz.to_f64()
+    let min_lag = CORNER_LAG_PX * px_world
+    let out_lag = CORNER_OUT_PX * px_world
+    let min_out = if threshold > out_lag { threshold } else { out_lag }
+    if lu >= min_lag && lv >= min_out && (ux * vx + uy * vy) < CORNER_DEFLECT_COS * lu * lv {
+        cur
     } else {
-        let px_world = 1.0 / cz.to_f64()
-        let w_lag = if is_finite_f32(width) { width.to_f64() } else { 0.0 }
-        let zoom_lag = CORNER_MIN_LAG_PX * px_world
-        let min_lag = if w_lag > zoom_lag { w_lag } else { zoom_lag }
-        if lu >= min_lag && lv >= threshold && (ux * vx + uy * vy) < CORNER_DEFLECT_COS * lu * lv {
-            cur
+        let target = if lv <= QUANT_MIDPOINT_STEP_PX * px_world {
+            point_mid(cur, next_raw)
         } else {
-            point_lerp(prev, cur, STREAMLINE_ALPHA)
+            cur
         }
+        point_lerp(prev, target, STREAMLINE_ALPHA)
     }
 }
 
-/// Stage 1 of constant-width ink smoothing with capture-zoom-aware corner guards and
-/// quantization-step midpoint pre-averaging when `capture_zoom < 1.0`.
+/// Stage 1 of constant-width ink smoothing with unified capture-pixel-normalized corner guards,
+/// micro-move threshold cap, and quantization-step midpoint pre-averaging across all zoom levels.
 pub fn filter_centerline_at_zoom(points: [Vec2], width: f32, capture_zoom: f32) -> Vec<Vec2> {
     let cz = normalize_capture_zoom(capture_zoom)
     let finite: Vec<Vec2> = []
@@ -200,13 +188,13 @@ pub fn filter_centerline_at_zoom(points: [Vec2], width: f32, capture_zoom: f32) 
     let first = finite[0u64]
     if finite.len() == 1u64 { return [first] }
     let last = finite[finite.len() - 1u64]
-    let threshold = micro_move_threshold(width)
+    let threshold = micro_move_threshold_at_zoom(width, cz)
     let filtered: Vec<Vec2> = Vec.with_capacity(finite.len())
     filtered.push(first)
     let mid_end = finite.len() - 1u64
     for i in 1u64..mid_end {
         let prev = filtered[filtered.len() - 1u64]
-        let next = filter_step_point(prev, finite[i], finite[i + 1u64], width, threshold, cz)
+        let next = filter_step_point(prev, finite[i], finite[i + 1u64], threshold, cz)
         if next == prev || !next.is_finite() { continue }
         if point_dist(prev, next) >= threshold {
             filtered.push(next)
@@ -273,17 +261,12 @@ pub fn InkLod.for_zoom(zoom: f32) -> InkLod {
     }
 }
 
-pub fn InkLod.tolerance(lod: InkLod, width: f32) -> f64 {
-    let w = if is_finite_f32(width) && width > 0.0 {
-        width.to_f64()
-    } else {
-        DEFAULT_STROKE_WIDTH.to_f64()
-    }
+pub fn InkLod.tolerance(lod: InkLod, _width: f32) -> f64 {
     match lod {
         .Detail => 0.0
-        .Fine => w * 0.06
-        .Medium => w * 0.30
-        .Coarse => w * 1.25
+        .Fine => 0.18
+        .Medium => 0.45
+        .Coarse => 1.20
     }
 }
 
@@ -320,9 +303,12 @@ priv fn point_segment_dist_sq(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     ex * ex + ey * ey
 }
 
+priv const MAX_STREAM_SIMPLIFY_SPAN: u64 = 32u64
+
 /// Deterministic prefix-stable left-to-right streaming chord-error simplification.
 /// Preserves exact first and last anchors, point order, and `<= tolerance` error bound
 /// while keeping every already-committed prefix segment immutable as new points arrive.
+/// Caps un-committed spans at `MAX_STREAM_SIMPLIFY_SPAN` for strictly O(N) worst-case runtime.
 pub fn simplify_centerline_streaming(points: [Vec2], tolerance: f64) -> Vec<Vec2> {
     let n = points.len()
     if n <= 2u64 || tolerance <= 0.0 {
@@ -334,6 +320,11 @@ pub fn simplify_centerline_streaming(points: [Vec2], tolerance: f64) -> Vec<Vec2
     let out: Vec<Vec2> = [points[0u64]]
     let anchor: u64 = 0u64
     for end in 2u64..n {
+        if end - anchor >= MAX_STREAM_SIMPLIFY_SPAN {
+            anchor = end - 1u64
+            out.push(points[anchor])
+            continue
+        }
         let a = points[anchor]
         let b = points[end]
         let exceeds = for k in (anchor + 1u64)..end {
@@ -422,34 +413,89 @@ priv fn flatten_centerline(cl: SmoothedCenterline, flat_tol: f64) -> Vec<Vec2> {
     out
 }
 
-priv fn polyline_centerline(pts: [Vec2]) -> Option<SmoothedCenterline> {
+priv fn smooth_polyline_centerline(pts: [Vec2], max_dev: f64) -> Option<SmoothedCenterline> {
     let n = pts.len()
     if n < 2u64 { return .None }
-    let segments: Vec<CenterlineSegment> = Vec.with_capacity(n - 1u64)
-    for i in 1u64..n {
-        segments.push(.Line { to: pts[i] })
+    if n == 2u64 {
+        return .Some(SmoothedCenterline {
+            start: pts[0u64]
+            segments: [.Line { to: pts[1u64] }]
+        })
     }
+    let segments: Vec<CenterlineSegment> = Vec.with_capacity(n)
+    let cur = pts[0u64]
+    for i in 1u64..(n - 1u64) {
+        let prev = pts[i - 1u64]
+        let ctrl = pts[i]
+        let next = pts[i + 1u64]
+        if is_sharp_corner(prev, ctrl, next) {
+            if cur != ctrl {
+                segments.push(.Line { to: ctrl })
+            }
+            cur = ctrl
+            continue
+        }
+        let m_prev = point_mid(prev, ctrl)
+        let m_next = point_mid(ctrl, next)
+        let ux = m_prev.x.to_f64() - ctrl.x.to_f64()
+        let uy = m_prev.y.to_f64() - ctrl.y.to_f64()
+        let vx = m_next.x.to_f64() - ctrl.x.to_f64()
+        let vy = m_next.y.to_f64() - ctrl.y.to_f64()
+        let g = std.f64.sqrt(std.f64.hypot(ux, uy) * std.f64.hypot(vx, vy))
+        let dev = if g > 1.0e-9 {
+            0.25 * std.f64.abs(ux * vy - uy * vx) / g
+        } else {
+            0.0
+        }
+        let (q_start, q_end) = if dev <= max_dev || dev <= 1.0e-9 {
+            (m_prev, m_next)
+        } else {
+            let r = (max_dev / dev).to_f32()
+            (point_lerp(ctrl, m_prev, r), point_lerp(ctrl, m_next, r))
+        }
+        if point_dist(cur, q_start) > 1.0e-5 {
+            segments.push(.Line { to: q_start })
+        }
+        segments.push(.Quad { control: ctrl, to: q_end })
+        cur = q_end
+    }
+    let end_pt = pts[n - 1u64]
+    if cur != end_pt {
+        segments.push(.Line { to: end_pt })
+    }
+    if segments.is_empty() { return .None }
     .Some(SmoothedCenterline { start: pts[0u64], segments: move segments })
 }
 
-/// Simplify an already-smoothed Stage-2 centerline for `lod` by flattening quadratic Béziers
-/// before running prefix-stable streaming chord-error simplification.
-pub fn simplify_centerline_lod(base: SmoothedCenterline, width: f32, lod: InkLod) -> Option<SmoothedCenterline> {
+/// Simplify an already-smoothed Stage-2 centerline for `lod` at `capture_zoom`, flattening
+/// before prefix-stable streaming simplification and reconstructing bounded-deviation C1 quads.
+pub fn simplify_centerline_lod_at_zoom(
+    base: SmoothedCenterline,
+    width: f32,
+    capture_zoom: f32,
+    lod: InkLod,
+) -> Option<SmoothedCenterline> {
     let tol = lod.tolerance(width)
-    if tol <= 0.0 || base.segments.len() <= 1u64 {
+    let cz = normalize_capture_zoom(capture_zoom)
+    if tol <= 0.0 || base.segments.len() <= 1u64 || tol < 0.15 / cz.to_f64() {
         let copy: Vec<CenterlineSegment> = Vec.with_capacity(base.segments.len())
         for seg in base.segments { copy.push(seg) }
         return .Some(SmoothedCenterline { start: base.start, segments: move copy })
     }
-    let flat = flatten_centerline(base, tol * 0.2)
-    let simp = simplify_centerline_streaming(flat, tol * 0.8)
-    polyline_centerline(simp)
+    let flat = flatten_centerline(base, tol * 0.15)
+    let simp = simplify_centerline_streaming(flat, tol * 0.65)
+    smooth_polyline_centerline(simp, tol * 0.65)
+}
+
+/// Simplify an already-smoothed Stage-2 centerline for `lod` (at `DEFAULT_ZOOM`).
+pub fn simplify_centerline_lod(base: SmoothedCenterline, width: f32, lod: InkLod) -> Option<SmoothedCenterline> {
+    simplify_centerline_lod_at_zoom(base, width, DEFAULT_ZOOM, lod)
 }
 
 /// Build Stage-2 smoothed segments from Stage-1 filtered points and simplify for `lod`.
-priv fn simplify_filtered_lod(filtered: [Vec2], width: f32, lod: InkLod) -> Option<SmoothedCenterline> {
+priv fn simplify_filtered_lod(filtered: [Vec2], width: f32, capture_zoom: f32, lod: InkLod) -> Option<SmoothedCenterline> {
     let .Some(base) = centerline_from_filtered(filtered) else { return .None }
-    simplify_centerline_lod(base, width, lod)
+    simplify_centerline_lod_at_zoom(base, width, capture_zoom, lod)
 }
 
 /// Stages 1 and 2 of constant-width ink smoothing returning `(centerline, filtered_points, segments)`.
@@ -477,7 +523,7 @@ priv fn stroke_centerline_stats(points: [Vec2], width: f32) -> (Option<SmoothedC
 priv fn stroke_centerline_lod_stats_at_zoom(points: [Vec2], width: f32, capture_zoom: f32, lod: InkLod) -> (Option<SmoothedCenterline>, u64, u64) {
     let filtered = filter_centerline_at_zoom(points, width, capture_zoom)
     let flen = filtered.len()
-    match simplify_filtered_lod(filtered, width, lod) {
+    match simplify_filtered_lod(filtered, width, capture_zoom, lod) {
         .Some(cl) => {
             let slen = cl.segments.len()
             (.Some(move cl), flen, slen)
@@ -1274,7 +1320,7 @@ pub fn ActiveStrokeFilter.centerline_with_stats(mut f: ActiveStrokeFilter, strok
         f.stroke_id = stroke.id
         f.width = stroke.style.width
         f.capture_zoom = cz
-        f.threshold = micro_move_threshold(stroke.style.width)
+        f.threshold = micro_move_threshold_at_zoom(stroke.style.width, cz)
         f.scanned_raw = 0u64
         f.prefix.clear()
         f.pending_last = .None
@@ -1287,7 +1333,7 @@ pub fn ActiveStrokeFilter.centerline_with_stats(mut f: ActiveStrokeFilter, strok
             f.prefix.push(p)
         } else if f.pending_last is .Some(prev_last) {
             let prev = f.prefix[f.prefix.len() - 1u64]
-            let next = filter_step_point(prev, prev_last, p, f.width, f.threshold, f.capture_zoom)
+            let next = filter_step_point(prev, prev_last, p, f.threshold, f.capture_zoom)
             if next != prev && next.is_finite() && point_dist(prev, next) >= f.threshold {
                 f.prefix.push(next)
             }

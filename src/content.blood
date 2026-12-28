@@ -1533,7 +1533,7 @@ pub fn poll_unit_timers(mut state: HostState, now_ms: u64) -> bool needs { std.s
     any_fired
 }
 
-/// Notify live `ScriptUnit` VMs with `@app/camera.viewportChanged` listeners after a viewport resize.
+/// Notify live `ScriptUnit` VMs with `@app/camera.viewportChanged` listeners after a viewport resize or camera pose change.
 pub fn units_fire_viewport_changed(mut state: HostState) {
     if state.units.is_empty() { return }
     let target_ids: Vec<NodeId> = []
@@ -1642,6 +1642,9 @@ pub fn dispatch_script_raw_args(
     }
     if scene_changed || ink_changed || cam_changed || hist_changed {
         state.sync_caches()
+    }
+    if cam_changed && handler_export != "__hippo_fire_viewport" {
+        units_fire_viewport_changed(mut state)
     }
     if ink_changed {
         state.sync_input_contexts()

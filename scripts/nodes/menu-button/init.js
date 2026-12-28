@@ -36,6 +36,15 @@ const COLOR_PRESETS = [
 let activeCfg = DEFAULT_PROPS;
 let isOpen = false;
 let statusMsg = "";
+let lastZoomLabel = "";
+let lastMaxH = 0;
+
+function formatZoomLabel(zoom) {
+  const z = typeof zoom === "number" && isFinite(zoom) ? zoom : 1;
+  const pct = z * 100;
+  if (pct >= 1) return Math.round(pct) + "%";
+  return (Math.round(pct * 10) / 10) + "%";
+}
 
 function normalizeProps(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
@@ -103,7 +112,7 @@ function buildMenuBody(cfg, cam) {
   const zoom = typeof cam.zoom === "number" && isFinite(cam.zoom) ? cam.zoom : 1;
   const vw = typeof cam.viewportWidth === "number" && isFinite(cam.viewportWidth) ? cam.viewportWidth : 960;
   const vh = typeof cam.viewportHeight === "number" && isFinite(cam.viewportHeight) ? cam.viewportHeight : 640;
-  const zoomPct = Math.round(zoom * 100);
+  const zoomLabel = formatZoomLabel(zoom);
   const canUndo = Boolean(history.canUndo());
   const canRedo = Boolean(history.canRedo());
   const style = ink.getStyle() || {};
@@ -148,7 +157,7 @@ function buildMenuBody(cfg, cam) {
       { key: "menu.view.hdr", w: "fill", align: "center", justify: "space-between" },
       [
         ui.text("View", { color: "$muted", size: 12, face: "semibold" }),
-        ui.badge({ key: "menu.zoom.badge", label: zoomPct + "%", tone: "neutral" }),
+        ui.badge({ key: "menu.zoom.badge", label: zoomLabel, tone: "neutral" }),
       ]
     ),
     ui.row(
@@ -372,6 +381,8 @@ function renderOverlay() {
   const cam = camera.get() || {};
   const vh = typeof cam.viewportHeight === "number" && isFinite(cam.viewportHeight) ? cam.viewportHeight : 640;
   const maxH = Math.max(240, Math.min(activeCfg.maxHeight, Math.round(vh - activeCfg.margin * 2)));
+  lastZoomLabel = formatZoomLabel(cam.zoom);
+  lastMaxH = maxH;
   const surface = ui.morphPanel(
     {
       key: "menu",
@@ -410,8 +421,14 @@ exports.enter = function (props) {
   statusMsg = "";
   cmds.register(activeCfg.command, "onMenuToggle", { fallback: true });
   history.onChange("onHistoryChange");
-  camera.viewportChanged.Connect(() => {
-    if (isOpen) renderOverlay();
+  camera.viewportChanged.Connect((info) => {
+    if (!isOpen) return;
+    const nextZoom = formatZoomLabel(info && typeof info.zoom === "number" ? info.zoom : 1);
+    const vh = info && typeof info.viewportHeight === "number" && isFinite(info.viewportHeight) ? info.viewportHeight : 640;
+    const nextMaxH = Math.max(240, Math.min(activeCfg.maxHeight, Math.round(vh - activeCfg.margin * 2)));
+    if (nextZoom !== lastZoomLabel || nextMaxH !== lastMaxH) {
+      renderOverlay();
+    }
   });
   renderOverlay();
 };

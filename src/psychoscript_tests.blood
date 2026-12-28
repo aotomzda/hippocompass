@@ -2207,3 +2207,49 @@ exports.onMainAction = function () {
         assert !state.commands.contains("menu.toggle")
     }
 }
+
+test "menu-button zoom badge updates live on wheel scroll and camera reset" {
+    let menu_src = provide { std.sys.Host } {
+        std.sys.Fs.read_text("scripts/nodes/menu-button/init.js")?
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("scripts/nodes/menu-button")?
+        std.sys.write_text("scripts/nodes/menu-button/init.js", menu_src)?
+        std.sys.write_text("config.json", """
+{"scene":{"nodes":[{"id":"menu-button","script":"scripts/nodes/menu-button","enabled":true}]}}
+""")?
+        let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .None }
+        let state = HostState.load(move paths, Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+        assert state.execute_command("menu.toggle", CommandCtx {})
+
+        let .Some(s0) = find_test_overlay_surface(state, "scene.menu-button") else {
+            std.test.fail_msg("menu overlay missing after toggle")
+            return
+        }
+        assert find_surface_node_by_key(s0, "menu.zoom.badge") is .Some(b0) && b0.label == "100%"
+
+        assert state.handle_wheel(WheelInput { x: 480.0, y: 320.0, dy: 120.0 })
+        let pct1 = ((state.camera.camera.zoom * 100.0) + 0.5).to_i64()
+        let .Some(s1) = find_test_overlay_surface(state, "scene.menu-button") else {
+            std.test.fail_msg("menu overlay missing after handle_wheel")
+            return
+        }
+        assert find_surface_node_by_key(s1, "menu.zoom.badge") is .Some(b1) && b1.label == "$pct1%"
+
+        assert state.handle_wheel_full(WheelInput { x: 480.0, y: 320.0, dy: -240.0 }, 10u64)
+        let pct2 = ((state.camera.camera.zoom * 100.0) + 0.5).to_i64()
+        let .Some(s2) = find_test_overlay_surface(state, "scene.menu-button") else {
+            std.test.fail_msg("menu overlay missing after handle_wheel_full")
+            return
+        }
+        assert find_surface_node_by_key(s2, "menu.zoom.badge") is .Some(b2) && b2.label == "$pct2%"
+        assert pct2 < 100i64
+
+        assert state.execute_command(CMD_CAMERA_RESET, CommandCtx {})
+        let .Some(s3) = find_test_overlay_surface(state, "scene.menu-button") else {
+            std.test.fail_msg("menu overlay missing after camera.reset")
+            return
+        }
+        assert find_surface_node_by_key(s3, "menu.zoom.badge") is .Some(b3) && b3.label == "100%"
+    }
+}
