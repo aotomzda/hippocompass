@@ -4,6 +4,22 @@
     "accent": "#facc15",
     "spinSeconds": 4
   },
+  "scene": {
+    "nodes": [
+      {
+        "id": "help-button",
+        "script": "scripts/nodes/help-button",
+        "enabled": true,
+        "props": {
+          "anchor": "bottom-right",
+          "margin": 20,
+          "size": 40,
+          "label": "?",
+          "command": "help.toggle"
+        }
+      }
+    ]
+  },
   "input": {
     "keymap": [
       { "trigger": "primary.click", "when": "canvas", "command": "selection.select" },

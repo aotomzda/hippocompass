@@ -616,3 +616,141 @@ module.exports = { enter };
         assert root4.children[3].num_value == 7.5
     }
 }
+
+test "scene.nodes mounts help-button, coexists with --extensions, hot-reloads props, and detaches cleanly" {
+    let help_src = provide { std.sys.Host } {
+        std.sys.Fs.read_text("scripts/nodes/help-button/init.js")?
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("scripts/nodes/help-button")?
+        std.sys.write_text("scripts/nodes/help-button/init.js", help_src)?
+
+        // 1. Empty config preserves the empty workspace invariant.
+        std.sys.write_text("config.json", "{}")?
+        let empty_state = HostState.load(Paths { config: "config.json", state: "state/workspace-view.json" }, Viewport.new(960.0, 640.0))
+        assert empty_state.scene_nodes.units.is_empty()
+        assert empty_state.overlays.entries.is_empty()
+        assert empty_state.root_scene.node_children(empty_state.root_scene.root).len() == 3u64
+
+        // 2. Configuring scene.nodes mounts editor.scene.help-button and opens bottom-right round '?' overlay.
+        std.sys.write_text("config.json", """
+{
+  "scene": {
+    "nodes": [
+      {
+        "id": "help-button",
+        "script": "scripts/nodes/help-button",
+        "enabled": true,
+        "props": { "anchor": "bottom-right", "margin": 20, "size": 40, "label": "?", "command": "help.toggle" }
+      }
+    ]
+  }
+}
+""")?
+        let state = HostState.load(Paths { config: "config.json", state: "state/workspace-view.json" }, Viewport.new(960.0, 640.0))
+        assert state.scene_nodes.units.len() == 1u64
+        assert state.scene_nodes.units[0].id == "help-button" && state.scene_nodes.units[0].live
+        let help_owner = state.scene_nodes.units[0].content_id
+        assert state.root_scene.contains(help_owner)
+        assert state.commands.contains("help.toggle")
+
+        let .Some(surf0) = find_test_overlay_surface(state, "scene.help-button") else {
+            std.test.fail_msg("scene.help-button overlay missing")
+            return
+        }
+        assert surf0.kind is .Col
+        assert surf0.align is .End && surf0.justify is .End && surf0.pad == 20.0
+        assert surf0.children.len() == 1u64
+        let btn0 = surf0.children[0]
+        assert btn0.w == 40.0 && btn0.h == 40.0 && btn0.radius == 20.0 && btn0.role_button
+        let btn0_aid = btn0.action_id ?? 0u64
+        assert btn0_aid > 0u64
+        let logs_before_click = state.logs.len()
+        assert invoke_overlay_action_with_payload(mut state, help_owner, btn0_aid, .None)
+        assert state.logs.len() > logs_before_click
+
+        // 3. Hot-reload props keeps content_id stable and updates the overlay surface.
+        std.sys.write_text("config.json", """
+{
+  "scene": {
+    "nodes": [
+      {
+        "id": "help-button",
+        "script": "scripts/nodes/help-button",
+        "enabled": true,
+        "props": { "anchor": "top-right", "margin": 12, "size": 48, "label": "?", "command": "custom.help" }
+      }
+    ]
+  }
+}
+""")?
+        assert state.poll_watch_at(250u64)
+        assert state.scene_nodes.units.len() == 1u64
+        assert state.scene_nodes.units[0].content_id == help_owner
+        let .Some(surf1) = find_test_overlay_surface(state, "scene.help-button") else {
+            std.test.fail_msg("scene.help-button overlay missing after props reload")
+            return
+        }
+        assert surf1.align is .End && surf1.justify is .Start && surf1.pad == 12.0
+        assert surf1.children[0].w == 48.0 && surf1.children[0].h == 48.0 && surf1.children[0].radius == 24.0
+        assert state.commands.contains("custom.help")
+        assert !state.commands.contains("help.toggle")
+
+        // 4. Coexistence with --extensions: extension command invoked by help-button.
+        std.sys.Fs.make_dir_all("exts/responder")?
+        std.sys.write_text("exts/responder/init.js", """
+const cmds = require("@app/commands");
+const input = require("@app/input");
+exports.enter = function() {
+  cmds.register("ext.help", "onHelp");
+};
+exports.onHelp = function() {
+  input.setContext("ext.helpCalled", "true");
+};
+""")?
+        std.sys.write_text("config.json", """
+{
+  "scene": {
+    "nodes": [
+      {
+        "id": "help-button",
+        "script": "scripts/nodes/help-button",
+        "enabled": true,
+        "props": { "command": "ext.help" }
+      }
+    ]
+  }
+}
+""")?
+        let co_state = HostState.load(
+            Paths { config: "config.json", state: "state/workspace-view.json", extensions: .Some("exts") },
+            Viewport.new(960.0, 640.0),
+        )
+        assert co_state.extensions.units.len() == 1u64 && co_state.extensions.units[0].live
+        assert co_state.scene_nodes.units.len() == 1u64 && co_state.scene_nodes.units[0].live
+        let co_help_owner = co_state.scene_nodes.units[0].content_id
+        let .Some(co_surf) = find_test_overlay_surface(co_state, "scene.help-button") else {
+            std.test.fail_msg("coexisting scene.help-button overlay missing")
+            return
+        }
+        let co_aid = co_surf.children[0].action_id ?? 0u64
+        assert invoke_overlay_action_with_payload(mut co_state, co_help_owner, co_aid, .None)
+        assert co_state.input_state.context_value("ext.helpCalled") == .Some("true")
+
+        // 5. Disabling the node detaches it and closes its overlay cleanly.
+        std.sys.write_text("config.json", """
+{
+  "scene": {
+    "nodes": [
+      { "id": "help-button", "script": "scripts/nodes/help-button", "enabled": false }
+    ]
+  }
+}
+""")?
+        assert state.poll_watch_at(500u64)
+        assert state.scene_nodes.units.is_empty()
+        assert !state.root_scene.contains(help_owner)
+        assert state.overlays.entries.is_empty()
+        assert !state.commands.contains("custom.help")
+    }
+}

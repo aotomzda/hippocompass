@@ -5,14 +5,19 @@ namespace hippocompass
 
 pub const EXTENSION_ENTRY_FILE: str = "init.js"
 pub const MAX_COMMAND_RUN_DEPTH: u64 = 8u64
+pub const SCENE_CONFIG_KEY: str = "scene"
+pub const SCENE_NODES_CONFIG_KEY: str = "nodes"
+pub const SCENE_NODE_KEY_PREFIX: str = "editor.scene."
+pub const MAX_LOGGED_INVALID_SCENE_NODES: u64 = 64u64
 
-/// One mounted PsychoScript extension VM backed by its own `Content` node under `RootScene`.
+/// One mounted PsychoScript extension or configured scene node VM backed by its own `Content` node under `RootScene`.
 pub struct ExtensionUnit {
     pub id: str
     pub dir: str
     pub content_id: NodeId
     pub generation: u64
     pub fingerprint: str
+    pub props_json: str = "{}"
     pub sources: Map<str, str>
     pub runtime: Option<ps.Runtime> = .None
     pub live: bool = false
@@ -20,6 +25,153 @@ pub struct ExtensionUnit {
     pub surfaces: Map<u64, UiSurfaceNode> = Map.new()
     pub surface_versions: Map<u64, u64> = Map.new()
     pub surfaces_revision: u64 = 0u64
+}
+
+/// Validated declarative `scene.nodes[]` entry from `config.json`.
+@derive(Eq, Show)
+pub struct SceneNodeConfig {
+    pub id: str
+    pub script: str
+    pub enabled: bool = true
+    pub props_json: str = "{}"
+}
+
+/// Error returned when validating `scene.nodes` in `config.json`.
+@derive(Eq, Show)
+pub struct SceneNodeParseError {
+    pub message: str
+}
+
+/// Configured `RootScene` nodes pipeline driven by `config.json`'s `scene.nodes` array.
+pub struct SceneNodesPipeline {
+    pub specs: Vec<SceneNodeConfig> = []
+    pub units: Vec<ExtensionUnit> = []
+    pub last_fingerprint: str = ""
+    priv logged_invalid: Set<str> = Set.new()
+}
+
+pub fn SceneNodesPipeline.empty() -> SceneNodesPipeline { SceneNodesPipeline {} }
+
+priv fn is_valid_scene_node_id(id: str) -> bool {
+    let bytes = std.bytes.of_str(id)
+    if bytes.len() == 0u64 { return false }
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_safe_scene_script_path(path: str) -> bool {
+    let bytes = std.bytes.of_str(path)
+    if bytes.len() == 0u64 { return false }
+    let seg_start = 0u64
+    let n = bytes.len()
+    for i in 0u64..=n {
+        let is_end = i == n
+        let b: u8 = if is_end { '/' } else { bytes[i] }
+        if !is_end && b == 0u8 { return false }
+        if b == '/' || b == '\\' {
+            if i - seg_start == 2u64 && bytes[seg_start] == '.' && bytes[seg_start + 1u64] == '.' {
+                return false
+            }
+            seg_start = i + 1u64
+        }
+    }
+    true
+}
+
+/// Parse the reserved `scene.nodes` array from a valid JSON config snapshot.
+/// Omitted `scene` or `scene.nodes` yields `[]`; invalid shapes fail wholesale.
+pub fn parse_scene_nodes(config: std.json.Value) -> Vec<SceneNodeConfig> fails { SceneNodeParseError } {
+    let .Some(scene_val) = config.get_view(SCENE_CONFIG_KEY) else {
+        return []
+    }
+    if !scene_val.is_object() {
+        fail SceneNodeParseError { message: "scene must be an object" }
+    }
+    let .Some(nodes_val) = scene_val.get_view(SCENE_NODES_CONFIG_KEY) else {
+        return []
+    }
+    let std.json.Value.List { items } = nodes_val else {
+        fail SceneNodeParseError { message: "scene.nodes must be an array" }
+    }
+    let out: Vec<SceneNodeConfig> = []
+    let seen_ids: Set<str> = Set.new()
+    for i in 0u64..items.len() {
+        let item = items[i]
+        let std.json.Value.Object { keys, values } = item else {
+            fail SceneNodeParseError { message: "scene.nodes[$i] must be an object" }
+        }
+        let id_opt: Option<str> = .None
+        let script_opt: Option<str> = .None
+        let enabled = true
+        let props_json = "{}"
+        for j in 0u64..keys.len() {
+            let k = keys[j]
+            let v = values[j]
+            if k == "id" {
+                let .Some(s) = v.as_str() else {
+                    fail SceneNodeParseError { message: "scene.nodes[$i].id must be a string" }
+                }
+                id_opt = .Some(s.clone())
+            } else if k == "script" {
+                let .Some(s) = v.as_str() else {
+                    fail SceneNodeParseError { message: "scene.nodes[$i].script must be a string" }
+                }
+                script_opt = .Some(s.clone())
+            } else if k == "enabled" {
+                let .Some(b) = v.as_bool() else {
+                    fail SceneNodeParseError { message: "scene.nodes[$i].enabled must be a boolean" }
+                }
+                enabled = b
+            } else if k == "props" {
+                props_json = v.encode()
+            } else {
+                fail SceneNodeParseError { message: "unknown field '$k' in scene.nodes[$i]" }
+            }
+        }
+        let .Some(id) = id_opt else {
+            fail SceneNodeParseError { message: "scene.nodes[$i] missing required 'id'" }
+        }
+        if !is_valid_scene_node_id(id) {
+            fail SceneNodeParseError { message: "invalid id '$id' in scene.nodes[$i]" }
+        }
+        if !seen_ids.insert(id.clone()) {
+            fail SceneNodeParseError { message: "duplicate id '$id' in scene.nodes" }
+        }
+        let .Some(script) = script_opt else {
+            fail SceneNodeParseError { message: "scene.nodes[$i] missing required 'script'" }
+        }
+        if !is_safe_scene_script_path(script) {
+            fail SceneNodeParseError { message: "invalid script path '$script' in scene.nodes[$i]" }
+        }
+        out.push(SceneNodeConfig { id, script, enabled, props_json })
+    }
+    out
+}
+
+/// Apply a valid config snapshot to `SceneNodesPipeline`. Invalid `scene.nodes`
+/// sections keep `specs` unchanged and log once per distinct invalid snapshot.
+pub fn SceneNodesPipeline.apply_config(mut p: SceneNodesPipeline, config: std.json.Value, mut logs: Vec<str>) -> bool {
+    let next = parse_scene_nodes(config) catch {
+        err => {
+            let snap = config.encode()
+            if p.logged_invalid.len() < MAX_LOGGED_INVALID_SCENE_NODES && p.logged_invalid.insert(move snap) {
+                logs.push("hippocompass: invalid scene.nodes: ${err.message}; keeping previous scene nodes")
+            }
+            return false
+        }
+    }
+    let changed = next != p.specs
+    p.specs = move next
+    changed
 }
 
 /// Collection of opt-in mounted extensions (`root_dir == .None` by default -> zero VMs/scans).
@@ -35,18 +187,37 @@ priv fn extension_node_key(ext_id: str) -> str {
     "editor.ext.$ext_id"
 }
 
-/// Boot or reload a single extension unit inside an isolated candidate transaction.
+priv fn scene_node_key(node_id: str) -> str {
+    "${SCENE_NODE_KEY_PREFIX}${node_id}"
+}
+
+priv fn resolve_scene_script_dir(config_path: str, script: str) -> str {
+    if script.starts_with("/") {
+        return script.clone()
+    }
+    if (try std.path.parent(config_path)).ok() is .Some(parent) {
+        if !parent.is_empty() && parent != "." {
+            return std.path.join(parent, script)
+        }
+    }
+    script.clone()
+}
+
+/// Boot or reload a single extension or configured scene node unit inside an isolated candidate transaction.
 /// On failure, the candidate bridge is discarded and any previous live unit stays intact.
 priv fn boot_or_reload_extension(
     mut state: HostState,
     move ext_id: str,
+    move node_key: str,
     move unit_dir: str,
     move sources: Map<str, str>,
     move fingerprint: str,
+    move enter_args_json: str,
+    move props_json: str,
     move existing: Option<ExtensionUnit>,
 ) -> ExtensionUnit needs { std.sys.Clock } {
-    let entry_code = match sources.get_view(EXTENSION_ENTRY_FILE) {
-        .Some(c) => c.to_owned()
+    let entry_code = match find_entry_source(sources) {
+        .Some(c) => c
         .None => {
             let msg = "extension '$ext_id' missing $EXTENSION_ENTRY_FILE in $unit_dir"
             state.logs.push("hippocompass: $msg")
@@ -62,6 +233,7 @@ priv fn boot_or_reload_extension(
                     content_id: NodeId.new(0u64)
                     generation: 1u64
                     fingerprint
+                    props_json
                     sources: move sources
                     live: false
                     error: .Some(msg)
@@ -76,7 +248,7 @@ priv fn boot_or_reload_extension(
         }
         _ => {
             let cid = match (try state.root_scene.attach_node(state.root_scene.root, NodeSpec {
-                key: .Some(extension_node_key(ext_id))
+                key: .Some(move node_key)
                 state: .Content { tool_dir: unit_dir.clone(), live: false, error: .None }
             })) {
                 .Ok(id) => id
@@ -89,6 +261,7 @@ priv fn boot_or_reload_extension(
                         content_id: NodeId.new(0u64)
                         generation: 1u64
                         fingerprint
+                        props_json
                         sources: move sources
                         live: false
                         error: .Some(msg)
@@ -129,6 +302,7 @@ priv fn boot_or_reload_extension(
                 content_id
                 generation: cand_gen
                 fingerprint
+                props_json
                 sources: move sources
                 live: false
                 error: .Some(msg)
@@ -136,7 +310,7 @@ priv fn boot_or_reload_extension(
         }
     }
 
-    let (enter_err, cand_bridge2) = call_required_or_optional_lifecycle(mut mut_rt, "enter", "[]", move cand_bridge)
+    let (enter_err, cand_bridge2) = call_required_or_optional_lifecycle(mut mut_rt, "enter", enter_args_json, move cand_bridge)
     if enter_err is .Some(err_msg) {
         let msg = bound_diag("extension '$ext_id' enter() failed: $err_msg")
         state.logs.push("hippocompass: $msg")
@@ -156,6 +330,7 @@ priv fn boot_or_reload_extension(
                 content_id
                 generation: cand_gen
                 fingerprint
+                props_json
                 sources: move sources
                 live: false
                 error: .Some(msg)
@@ -183,6 +358,7 @@ priv fn boot_or_reload_extension(
                 content_id
                 generation: cand_gen
                 fingerprint
+                props_json
                 sources: move sources
                 live: false
                 error: .Some(msg)
@@ -201,6 +377,7 @@ priv fn boot_or_reload_extension(
                 content_id
                 generation: cand_gen
                 fingerprint
+                props_json
                 sources: move sources
                 live: false
                 error: .Some("bridge unwrap error")
@@ -237,6 +414,7 @@ priv fn boot_or_reload_extension(
         content_id
         generation: cand_gen
         fingerprint
+        props_json
         sources: move sources
         runtime: .Some(move mut_rt)
         live: true
@@ -326,7 +504,8 @@ pub fn extensions_load_or_reload(mut state: HostState, _now_ms: u64) -> bool nee
                 next_units.push(move prev)
             }
             prev_opt => {
-                let updated = boot_or_reload_extension(mut state, move sub, move unit_dir, move srcs, move ufp, move prev_opt)
+                let nkey = extension_node_key(sub)
+                let updated = boot_or_reload_extension(mut state, move sub, move nkey, move unit_dir, move srcs, move ufp, "[]", "{}", move prev_opt)
                 next_units.push(move updated)
             }
         }
@@ -338,6 +517,120 @@ pub fn extensions_load_or_reload(mut state: HostState, _now_ms: u64) -> bool nee
     state.extensions.units = move next_units
     state.extensions.last_fingerprint = combined_fp
     true
+}
+
+/// Reconcile configured `scene.nodes` entries from `state.scene_nodes.specs` against mounted
+/// `Content` nodes under `RootScene`. Returns true when any node mounted, reloaded, or detached.
+pub fn scene_nodes_reconcile(mut state: HostState, _now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let enabled: Vec<SceneNodeConfig> = []
+    for sp in state.scene_nodes.specs {
+        if sp.enabled {
+            enabled.push(sp.clone())
+        }
+    }
+    if enabled.is_empty() && state.scene_nodes.units.is_empty() {
+        return false
+    }
+
+    let fp_buf = std.bytes.Bytes.new()
+    let scanned: Vec<(str, str, str, Map<str, str>, str)> = []
+    for sp in enabled {
+        let unit_dir = resolve_scene_script_dir(state.paths.config, sp.script)
+        let (srcs, ufp) = scan_source_dir(unit_dir)
+        fp_buf.push_str(sp.id)
+        fp_buf.push_byte('|')
+        fp_buf.push_str(unit_dir)
+        fp_buf.push_byte('|')
+        fp_buf.push_str(sp.props_json)
+        fp_buf.push_byte('|')
+        fp_buf.push_str(ufp)
+        fp_buf.push_str(";\n")
+        scanned.push((sp.id.clone(), unit_dir, sp.props_json.clone(), move srcs, ufp))
+    }
+    let combined_fp = match (try fp_buf.to_str()) {
+        .Ok(s) => s
+        .Err(_) => "invalid-utf8-fingerprint"
+    }
+    if combined_fp == state.scene_nodes.last_fingerprint && state.scene_nodes.units.len() == scanned.len() {
+        return false
+    }
+
+    let old_units = std.mem.take(mut state.scene_nodes.units)
+    let next_units: Vec<ExtensionUnit> = []
+    for item in move scanned {
+        let (nid, unit_dir, props_json, srcs, ufp) = move item
+        let matched: Option<ExtensionUnit> = .None
+        let remaining: Vec<ExtensionUnit> = []
+        for ou in move old_units {
+            if matched is .None && ou.id == nid {
+                matched = .Some(move ou)
+            } else {
+                remaining.push(move ou)
+            }
+        }
+        old_units = move remaining
+        match move matched {
+            .Some(prev) if prev.dir == unit_dir && prev.fingerprint == ufp && prev.props_json == props_json && prev.live => {
+                next_units.push(move prev)
+            }
+            prev_opt => {
+                let nkey = scene_node_key(nid)
+                let enter_args = "[$props_json]"
+                let updated = boot_or_reload_extension(mut state, move nid, move nkey, move unit_dir, move srcs, move ufp, move enter_args, move props_json, move prev_opt)
+                next_units.push(move updated)
+            }
+        }
+    }
+    for stale in move old_units {
+        cleanup_removed_extension(mut state, move stale)
+    }
+    state.scene_nodes.units = move next_units
+    state.scene_nodes.last_fingerprint = combined_fp
+    true
+}
+
+/// Dispatch `handler_export` against the matching live unit in `units`.
+priv fn dispatch_in_units(
+    mut state: HostState,
+    move units: Vec<ExtensionUnit>,
+    owner: NodeId,
+    handler_export: str,
+    call_args: str,
+) -> (Vec<ExtensionUnit>, bool, bool, Vec<(str, str)>) {
+    let found = false
+    let ok = false
+    let pending: Vec<(str, str)> = []
+    let out_units: Vec<ExtensionUnit> = []
+    for u in move units {
+        if !found && u.content_id == owner && u.live {
+            found = true
+            let gen = u.generation
+            let srcs = std.mem.replace(mut u.sources, Map.new())
+            if std.mem.replace(mut u.runtime, .None) is .Some(rt) {
+                let b_init = bridge_take_from_state(
+                    mut state,
+                    .Content { content_id: owner, generation: gen, is_candidate: false },
+                )
+                b_init.sources = move srcs
+                let bridge = Shared.new_mutex(move b_init)
+                let (err_opt, b_back) = provide { std.sys.Clock.Fixed } {
+                    call_required_or_optional_lifecycle(mut rt, handler_export, call_args, move bridge)
+                }
+                if unwrap_bridge(move b_back) is .Some(b) {
+                    u.sources = std.mem.replace(mut b.sources, Map.new())
+                    pending = std.mem.take(mut b.pending_command_runs)
+                    bridge_return_to_state(mut state, move b)
+                }
+                u.runtime = .Some(move rt)
+                ok = err_opt is .None
+                if err_opt is .Some(err_msg) {
+                    state.logs.push("hippocompass: extension '${u.id}' command '$handler_export' failed: $err_msg")
+                }
+            }
+        }
+        out_units.push(move u)
+    }
+    (move out_units, found, ok, move pending)
 }
 
 /// Invoke a script-registered command export with a pre-formatted JSON argument array `call_args`.
@@ -389,42 +682,19 @@ priv fn dispatch_script_raw_args(
         }
     }
 
-    // Check mounted ExtensionUnits.
-    let units = std.mem.take(mut state.extensions.units)
-    let found = false
-    let ok = false
-    let pending: Vec<(str, str)> = []
-    let out_units: Vec<ExtensionUnit> = []
-    for u in move units {
-        if !found && u.content_id == owner && u.live {
-            found = true
-            let gen = u.generation
-            let srcs = std.mem.replace(mut u.sources, Map.new())
-            if std.mem.replace(mut u.runtime, .None) is .Some(rt) {
-                let b_init = bridge_take_from_state(
-                    mut state,
-                    .Content { content_id: owner, generation: gen, is_candidate: false },
-                )
-                b_init.sources = move srcs
-                let bridge = Shared.new_mutex(move b_init)
-                let (err_opt, b_back) = provide { std.sys.Clock.Fixed } {
-                    call_required_or_optional_lifecycle(mut rt, handler_export, call_args, move bridge)
-                }
-                if unwrap_bridge(move b_back) is .Some(b) {
-                    u.sources = std.mem.replace(mut b.sources, Map.new())
-                    pending = std.mem.take(mut b.pending_command_runs)
-                    bridge_return_to_state(mut state, move b)
-                }
-                u.runtime = .Some(move rt)
-                ok = err_opt is .None
-                if err_opt is .Some(err_msg) {
-                    state.logs.push("hippocompass: extension '${u.id}' command '$handler_export' failed: $err_msg")
-                }
-            }
-        }
-        out_units.push(move u)
+    // Check mounted ExtensionUnits, then configured SceneNodesPipeline units.
+    let ext_units = std.mem.take(mut state.extensions.units)
+    let (ext_out, found, ok, pending) = dispatch_in_units(mut state, move ext_units, owner, handler_export, call_args)
+    state.extensions.units = move ext_out
+
+    if !found && !state.scene_nodes.units.is_empty() {
+        let sn_units = std.mem.take(mut state.scene_nodes.units)
+        let (sn_out, _sn_found, sn_ok, sn_pending) = dispatch_in_units(mut state, move sn_units, owner, handler_export, call_args)
+        state.scene_nodes.units = move sn_out
+        ok = sn_ok
+        pending = move sn_pending
     }
-    state.extensions.units = move out_units
+
     for pair in pending {
         let _ = state.execute_command_at_depth(pair.0, CommandCtx { id: pair.0.clone(), args: pair.1.clone() }, depth + 1u64)
     }
@@ -505,13 +775,12 @@ pub fn invoke_extension_element_action(
     invoke_extension_element_action_raw(mut state, owner, node_id, action_id, raw)
 }
 
-/// Refresh cached `@rune/ui` surfaces for world-space `Element`s owned by mounted extensions.
-pub fn refresh_extension_element_surfaces(mut state: HostState) needs { std.sys.Clock } {
-    if state.extensions.units.is_empty() { return }
-    let cur_rev = state.root_scene.revision
-    let vt = state.view_transform()
-    let view_info = "{\"width\":${vt.viewport_width},\"height\":${vt.viewport_height},\"zoom\":${vt.zoom}}"
-    let units = std.mem.take(mut state.extensions.units)
+priv fn refresh_units_element_surfaces(
+    mut state: HostState,
+    move units: Vec<ExtensionUnit>,
+    cur_rev: u64,
+    view_info: str,
+) -> Vec<ExtensionUnit> needs { std.sys.Clock } {
     let out_units: Vec<ExtensionUnit> = []
     for u in move units {
         if u.live && u.surfaces_revision != cur_rev {
@@ -573,7 +842,23 @@ pub fn refresh_extension_element_surfaces(mut state: HostState) needs { std.sys.
         }
         out_units.push(move u)
     }
-    state.extensions.units = move out_units
+    out_units
+}
+
+/// Refresh cached `@rune/ui` surfaces for world-space `Element`s owned by mounted extensions and scene nodes.
+pub fn refresh_extension_element_surfaces(mut state: HostState) needs { std.sys.Clock } {
+    if state.extensions.units.is_empty() && state.scene_nodes.units.is_empty() { return }
+    let cur_rev = state.root_scene.revision
+    let vt = state.view_transform()
+    let view_info = "{\"width\":${vt.viewport_width},\"height\":${vt.viewport_height},\"zoom\":${vt.zoom}}"
+    if !state.extensions.units.is_empty() {
+        let units = std.mem.take(mut state.extensions.units)
+        state.extensions.units = refresh_units_element_surfaces(mut state, move units, cur_rev, view_info)
+    }
+    if !state.scene_nodes.units.is_empty() {
+        let sn_units = std.mem.take(mut state.scene_nodes.units)
+        state.scene_nodes.units = refresh_units_element_surfaces(mut state, move sn_units, cur_rev, view_info)
+    }
 }
 
 /// Deliver `input.leader` change snapshots to registered generation-tagged listeners at host boundaries.
@@ -589,9 +874,7 @@ pub fn dispatch_leader_change_listeners(mut state: HostState) {
     }
 }
 
-/// Notify all live mounted extensions of a valid `config.json` change.
-pub fn extensions_fire_config_changed(mut state: HostState) needs { std.sys.Clock } {
-    let units = std.mem.take(mut state.extensions.units)
+priv fn units_fire_config_changed(mut state: HostState, move units: Vec<ExtensionUnit>) -> Vec<ExtensionUnit> needs { std.sys.Clock } {
     let out_units: Vec<ExtensionUnit> = []
     for u in move units {
         if u.live {
@@ -615,7 +898,19 @@ pub fn extensions_fire_config_changed(mut state: HostState) needs { std.sys.Cloc
         }
         out_units.push(move u)
     }
-    state.extensions.units = move out_units
+    out_units
+}
+
+/// Notify all live mounted extensions and configured scene nodes of a valid `config.json` change.
+pub fn extensions_fire_config_changed(mut state: HostState) needs { std.sys.Clock } {
+    if !state.extensions.units.is_empty() {
+        let units = std.mem.take(mut state.extensions.units)
+        state.extensions.units = units_fire_config_changed(mut state, move units)
+    }
+    if !state.scene_nodes.units.is_empty() {
+        let sn_units = std.mem.take(mut state.scene_nodes.units)
+        state.scene_nodes.units = units_fire_config_changed(mut state, move sn_units)
+    }
 }
 
 test "multi-extension loader isolates VMs, exposes @app/commands/@app/slots/@app/input, and rolls back failed reloads" {
@@ -688,4 +983,48 @@ exports.onBeta = function() {
         assert state.commands.contains("alpha.ping")
         assert state.commands.contains("beta.run")
     }
+}
+
+test "scene.nodes parser validates entries, rejects traversal/duplicates, and preserves last valid specs" {
+    let p = SceneNodesPipeline.empty()
+    let logs: Vec<str> = []
+
+    // Omitted scene / empty nodes yield [].
+    assert !p.apply_config(std.json.Value.parse("{}")?, mut logs)
+    assert p.specs.is_empty()
+    assert !p.apply_config(std.json.Value.parse("{\"scene\":{}}")?, mut logs)
+    assert p.specs.is_empty()
+    assert !p.apply_config(std.json.Value.parse("{\"scene\":{\"nodes\":[]}}")?, mut logs)
+    assert p.specs.is_empty()
+
+    // Valid entries with defaults and props.
+    let valid_cfg = std.json.Value.parse("""
+{"scene":{"nodes":[
+  {"id":"help-button","script":"scripts/nodes/help-button","props":{"anchor":"bottom-right","size":40}},
+  {"id":"disabled.node_2","script":"scripts/nodes/other","enabled":false}
+]}}
+""")?
+    assert p.apply_config(valid_cfg, mut logs)
+    assert p.specs.len() == 2u64
+    assert p.specs[0].id == "help-button" && p.specs[0].enabled == true
+    assert p.specs[0].props_json.contains("\"anchor\":\"bottom-right\"")
+    assert p.specs[1].id == "disabled.node_2" && p.specs[1].enabled == false
+    assert p.specs[1].props_json == "{}"
+
+    // Invalid configs fail wholesale, keep last valid specs, and log once per distinct snapshot.
+    let dup = std.json.Value.parse("{\"scene\":{\"nodes\":[{\"id\":\"a\",\"script\":\"s\"},{\"id\":\"a\",\"script\":\"s2\"}]}}")?
+    let bad_id = std.json.Value.parse("{\"scene\":{\"nodes\":[{\"id\":\"bad id\",\"script\":\"s\"}]}}")?
+    let traversal = std.json.Value.parse("{\"scene\":{\"nodes\":[{\"id\":\"t\",\"script\":\"../escape\"}]}}")?
+    let bad_enabled = std.json.Value.parse("{\"scene\":{\"nodes\":[{\"id\":\"e\",\"script\":\"s\",\"enabled\":\"yes\"}]}}")?
+    let non_array = std.json.Value.parse("{\"scene\":{\"nodes\":{}}}")?
+    let logs_before = logs.len()
+    assert !p.apply_config(dup, mut logs)
+    assert !p.apply_config(dup, mut logs) // same snapshot not logged twice
+    assert !p.apply_config(bad_id, mut logs)
+    assert !p.apply_config(traversal, mut logs)
+    assert !p.apply_config(bad_enabled, mut logs)
+    assert !p.apply_config(non_array, mut logs)
+    assert logs.len() == logs_before + 5u64
+    assert p.specs.len() == 2u64
+    assert p.specs[0].id == "help-button"
 }

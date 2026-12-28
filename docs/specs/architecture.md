@@ -11,7 +11,7 @@ Hippocompass is a thin, generic microkernel host for a 2D world-space workspace.
 - **`World` (`src/world.blood`) and `RootScene` (`src/scene.blood`):** `World` is an id-only runtime record; `RootScene` owns the always-present 7-kind node tree (`RootScene`, `Camera`, `Background`, `Grid`, `Content`, `Controller`, `Element`) and pre-order `render_nodes()`.
 - **`ToolLayer` (`src/tools.blood`):** host-owned controller above the scene (not a scene node) owning built-in native tools (`navigation`, `middle-pan`, `hold-menu`), scripted tools, `EditorSession` (`active_tool`, `selected_node`, `focused_node`, `capture`), `CommandRegistry`, `SlotRegistry`, and the world-anchored hold-left placeholder menu (`editor.menu`).
 - **Input pipeline (`src/input.blood`, `src/bindings.blood`):** Layer-1 `PointerGestureRecognizer` owns raw screen-space pointer disambiguation (`Raw` vs. `Managed` lanes, `LONG_PRESS_CLICK_SLOP = 6.0` logical px, immediate `pointer.move`); `InputStateMachine` owns leader sequences, context guards, and capture; `KeymapState` parses `input.keymap` and translates legacy `input.bindings`.
-- **`HostState` (`src/host.blood`):** Layer-2 coordinator wiring `Viewport`, `CameraController`, `RootScene`, `ToolLayer`, `DrawingDocument`, `OverlayRegistry`, `ConfigStore`, render caches, optional `ContentUnit`, and optional `ExtensionsPipeline`. Dispatches pointer behavior strictly on resolved `PointerAction`s.
+- **`HostState` (`src/host.blood`):** Layer-2 coordinator wiring `Viewport`, `CameraController`, `RootScene`, `ToolLayer`, `DrawingDocument`, `OverlayRegistry`, `ConfigStore`, render caches, optional `ContentUnit`, optional `ExtensionsPipeline`, and config-driven `SceneNodesPipeline`. Dispatches pointer behavior strictly on resolved `PointerAction`s.
 - **Session-only ink (`src/drawing.blood`):** `DrawingDocument` stores raw world-space stroke samples, style, selected stroke, and a bounded 128-op undo/redo stack (`InkHistoryOp`). Derived geometry uses `ActiveStrokeFilter`, `InkWorldCache`, and prefix-stable streaming LOD simplification (`Detail`/`Fine`/`Medium`/`Coarse`).
 - **View & entry point (`src/view.blood`, `src/main.blood`):** `main.blood` drives `ui.app.Runner` with declarative `PollTick` (200 ms watch cadence) and `FrameTick` (node-VM timer wake). `host_draw` renders `RootScene` in tree order followed by non-interactive overlays and topmost UI.
 
@@ -32,14 +32,14 @@ Hippocompass is a thin, generic microkernel host for a 2D world-space workspace.
 | `grid.blood` | Adaptive world-aligned `GridGeometry` and `GridCache` |
 | `drawing.blood` | `DrawingDocument`, Stage-1 streamline filter, Stage-2 midpoint Bézier, prefix-stable `simplify_centerline_streaming`, `InkLod`, `InkWorldCache`, `ActiveStrokeFilter`, undo/redo |
 | `overlays.blood` | Generation-tagged screen-space `OverlayRegistry` (`editor.overlays`) |
-| `content.blood` / `extensions.blood` | Single `--tool` `ContentUnit` and multi-directory `--extensions` `ExtensionsPipeline` with reload generation transactions |
+| `content.blood` / `extensions.blood` | Single `--tool` `ContentUnit`, multi-directory `--extensions` `ExtensionsPipeline`, and config-driven `SceneNodesPipeline` with reload generation transactions |
 | `node_runtime.blood` / `script_bridge.blood` | Per-scripted-Element node VMs, virtual-clock pause/wake, `@app/*` and `@rune/ui` host bridge |
 | `config.blood` / `paths.blood` | `ConfigStore` (cached encoded JSON, 200 ms polling) and CLI/env `Paths` |
 | `draw_diag.blood` | Zero-work-when-disabled `HIPPOCOMPASS_DRAW_LOG` monitor |
 
 ## Empty workspace invariant
 
-With no `--tool` and no `--extensions` configured (`Paths.tool == None`, `Paths.extensions == None`):
+With no `--tool`, no `--extensions`, and no `scene.nodes` configured (`Paths.tool == None`, `Paths.extensions == None`, empty/omitted `scene.nodes`):
 
 - `RootScene` contains only native `Camera`, `Background`, and `Grid` nodes.
 - The rendered view emits `editor.viewport` containing `editor.background` and `editor.grid`—no `Content`/`Element`, no script VM, no panels/toolbars/overlays, and no open `editor.menu`.
@@ -95,7 +95,15 @@ Key performance invariants:
 
 ## Local config files
 
-`ConfigStore` (`src/config.blood`) polls `config.json` (or `HIPPOCOMPASS_CONFIG`) on the 200 ms watch cadence and caches its encoded JSON string. All keys outside `input` are opaque to the host and delivered verbatim to script VMs via `@app/config`.
+`ConfigStore` (`src/config.blood`) polls `config.json` (or `HIPPOCOMPASS_CONFIG`) on the 200 ms watch cadence and caches its encoded JSON string. All keys outside `input` and `scene` are opaque to the host and delivered verbatim to script VMs via `@app/config`.
+
+### Reserved `scene.nodes` configuration
+
+The host interprets `scene.nodes` (`src/extensions.blood`) as an optional array of `{ id, script, enabled?, props? }` entries declaring PsychoScript `Content` nodes mounted directly under `RootScene` with stable keys `editor.scene.<id>`:
+
+- Relative `script` paths resolve against the directory of `config.json` (rejecting `..` traversal and NUL bytes); omitted `enabled` defaults to `true`; optional `props` are passed to `exports.enter(props)` and trigger transactional reload on change.
+- Empty or omitted `scene.nodes` mounts nothing (zero filesystem scans). Invalid `scene.nodes` sections are rejected wholesale, preserving the last accepted specs with one bounded diagnostic per distinct invalid snapshot.
+- CLI `--extensions` load before `scene.nodes` reconciliation on startup and watch ticks so configured nodes can coexist with extensions and defer default command stubs.
 
 ### Reserved `input.bindings` exception
 

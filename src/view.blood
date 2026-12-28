@@ -1384,33 +1384,46 @@ priv fn draw_surface_widget_body(
         .Box => {
             let has_visual = surf.fill is .Some(_) || surf.border is .Some(_) || surf.role_button
             if has_visual && surf.w > 0.0 && surf.h > 0.0 {
-                let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { lt.offset }
                 let w = surf.w * lt.scale
                 let h = surf.h * lt.scale
+                let text_lbl: Option<str> = .None
+                let text_col: Option<ui.Color> = surf.text_color
+                let text_sz: f32 = if surf.text_size > 0.0 { surf.text_size } else { 14.0 }
+                let has_explicit_sz = surf.text_size > 0.0 && surf.text_size != 14.0
+                for ch in surf.children {
+                    if ch.kind is .Text && !ch.text.is_empty() {
+                        text_lbl = .Some(ch.text.clone())
+                        if text_col is .None {
+                            text_col = ch.text_color
+                        }
+                        if !has_explicit_sz && ch.text_size > 0.0 {
+                            text_sz = ch.text_size
+                        }
+                        break
+                    }
+                }
                 let st = v.style(ui.Style {
+                    font: if surf.role_button {
+                        ui.Font.aligned(text_sz * lt.scale, ui.FACE_MEDIUM, .Center)
+                    } else {
+                        ui.Font.body()
+                    }
                     bg: surf.fill
                     hover_bg: surf.hover_bg
                     pressed_bg: surf.pressed_bg
+                    color: if surf.role_button { text_col } else { .None }
                     border: surf.border
                     border_w: surf.border_w * lt.scale
                     radius: surf.radius * lt.scale
                     opacity: surf.opacity
                     clip_children: surf.clip_children
                 })
-                let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
-                let text_lbl: Option<str> = .None
-                for ch in surf.children {
-                    if ch.kind is .Text && !ch.text.is_empty() {
-                        text_lbl = .Some(ch.text.clone())
-                        break
-                    }
-                }
-                v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+                if in_flow && !surf.has_pin {
                     if surf.role_button {
                         if surf.action_id is .Some(aid) {
                             let msg = make_surface_action_msg(owner_or_node_id, is_overlay, .Some(aid), .None)
                             v.button_box(
-                                "btn",
+                                key,
                                 text_lbl ?? surf.label,
                                 .Fixed(w),
                                 .Fixed(h),
@@ -1418,14 +1431,43 @@ priv fn draw_surface_widget_body(
                                 msg,
                             )
                         } else {
-                            v.rect("box", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
+                            v.rect(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
                         }
+                    } else if surf.children.is_empty() {
+                        v.rect(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
                     } else {
-                        v.rect("box", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
-                        if !surf.children.is_empty() {
+                        v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }) { mut v =>
                             let child_lt = LayerTransform { offset: Vec2.zero(), scale: lt.scale }
                             for i in 0..surf.children.len() {
                                 draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[i], child_lt, i, focused.clone(), cur_theme, false)
+                            }
+                        }
+                    }
+                } else {
+                    let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { lt.offset }
+                    let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
+                    v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+                        if surf.role_button {
+                            if surf.action_id is .Some(aid) {
+                                let msg = make_surface_action_msg(owner_or_node_id, is_overlay, .Some(aid), .None)
+                                v.button_box(
+                                    "btn",
+                                    text_lbl ?? surf.label,
+                                    .Fixed(w),
+                                    .Fixed(h),
+                                    st,
+                                    msg,
+                                )
+                            } else {
+                                v.rect("box", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
+                            }
+                        } else {
+                            v.rect("box", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
+                            if !surf.children.is_empty() {
+                                let child_lt = LayerTransform { offset: Vec2.zero(), scale: lt.scale }
+                                for i in 0..surf.children.len() {
+                                    draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[i], child_lt, i, focused.clone(), cur_theme, false)
+                                }
                             }
                         }
                     }
@@ -1538,6 +1580,16 @@ priv fn draw_element_node(
         }
     }
     for u in s.extensions.units {
+        if u.live {
+            if u.surfaces.get_view(node_id.raw) is .Some(surf) {
+                v.stack(key, ui.Box.fill()) { mut v =>
+                    draw_surface_node(mut v, node_id.raw, surf, lt, 0u64, s.focused_text_input.clone(), theme)
+                }
+                return
+            }
+        }
+    }
+    for u in s.scene_nodes.units {
         if u.live {
             if u.surfaces.get_view(node_id.raw) is .Some(surf) {
                 v.stack(key, ui.Box.fill()) { mut v =>
@@ -1952,6 +2004,15 @@ pub fn lookup_surface_input_by_key(
                 }
             }
         }
+        for u in s.scene_nodes.units {
+            if u.live {
+                if u.surfaces.get_view(owner_or_node_id) is .Some(surf) {
+                    if find_input_by_key_in_surface(surf, target_key, 0u64) is .Some(res) {
+                        return .Some(res)
+                    }
+                }
+            }
+        }
     }
     .None
 }
@@ -2000,6 +2061,15 @@ pub fn lookup_surface_input(
             }
         }
         for u in s.extensions.units {
+            if u.live {
+                if u.surfaces.get_view(owner_or_node_id) is .Some(surf) {
+                    if find_input_in_surface(surf, change_action_id, submit_action_id, 0u64) is .Some(res) {
+                        return .Some(res)
+                    }
+                }
+            }
+        }
+        for u in s.scene_nodes.units {
             if u.live {
                 if u.surfaces.get_view(owner_or_node_id) is .Some(surf) {
                     if find_input_in_surface(surf, change_action_id, submit_action_id, 0u64) is .Some(res) {
@@ -2416,4 +2486,103 @@ test "headless ui native layout and ui.kit bridge rendering" {
     assert sc.slab.shown.find(col_id.child("kit.dlg")) is .Some(_)
     assert sc.slab.shown.find(col_id.child("kit.drw")) is .Some(_)
     assert sc.slab.shown.find(col_id.child("kit.pop")) is .Some(_)
+}
+
+test "headless ui flow-anchored bottom-right round button geometry, click, and canvas pass-through" {
+    let state = HostState.new_in_memory(Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+    let surf_json = """
+{
+  "kind": "col",
+  "key": "help.anchor",
+  "w": "fill",
+  "h": "fill",
+  "align": "end",
+  "justify": "end",
+  "pad": 20,
+  "children": [
+    {
+      "kind": "box",
+      "key": "help.btn",
+      "w": 40,
+      "h": 40,
+      "radius": 20,
+      "fill": "#22252c",
+      "hoverBg": "#2e333e",
+      "pressedBg": "#3a404e",
+      "border": "#4b5563",
+      "borderWidth": 1,
+      "role": "button",
+      "label": "?",
+      "actionId": 1,
+      "children": [
+        { "kind": "text", "key": "help.glyph", "text": "?", "color": "#ebeef4", "size": 18 }
+      ]
+    }
+  ]
+}
+"""
+    let .Some(surf) = parse_ui_surface_json(surf_json) else {
+        std.test.fail_msg("failed to parse help button surface json")
+        return
+    }
+    assert state.overlays.open(OverlayEntry {
+        id: "scene.help-button"
+        owner_content: NodeId.new(77u64)
+        generation: 1u64
+        anchor_x: 0.0
+        anchor_y: 0.0
+        modal: false
+        blocks_input: false
+        z_order: 40i64
+        surface: .Some(move surf)
+    })
+
+    // At 960x640, bottom-right 40x40 with 20px margin lands at (900, 580).
+    let sc = ui.Scene.open<HostMsg>(256, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+    let sh = ui.FakeShell {}
+    sc.prefer(.Instant)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let btn_id = ui.Id.root()
+        .child(VIEWPORT_KEY)
+        .child(OVERLAYS_KEY)
+        .child("scene.help-button")
+        .child("help.anchor")
+        .child("help.btn")
+    let .Some(btn_ix) = sc.slab.shown.find(btn_id) else {
+        std.test.fail_msg("help.btn not found in shown slab")
+        return
+    }
+    let r = sc.slab.shown.presented[btn_ix]
+    std.test.assert_msg(
+        r.w == 40.0 && r.h == 40.0 && r.x == 900.0 && r.y == 580.0,
+        "expected (900,580,40,40) at 960x640, got (${r.x},${r.y},${r.w},${r.h})",
+    )
+
+    // Clicking inside the button hits the button without drawing ink or changing camera.
+    let cam_before = state.camera.camera.center
+    sc.input_with(mut state, .Down { x: 920.0, y: 600.0 }, host_draw, host_on_scene)
+    sc.input_with(mut state, .Up { x: 920.0, y: 600.0 }, host_draw, host_on_scene)
+    assert state.drawing.is_empty()
+    assert state.camera.camera.center == cam_before
+
+    // Middle-dragging outside the button pans the canvas normally.
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_DOWN, 2u32, 80.0, 80.0), mut sc, mut state, host_draw, host_on_scene)
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_MOVE, 0u32, 140.0, 120.0), mut sc, mut state, host_draw, host_on_scene)
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_UP, 2u32, 140.0, 120.0), mut sc, mut state, host_draw, host_on_scene)
+    assert state.camera.camera.center != cam_before
+
+    // At 1280x720, bottom-right 40x40 with 20px margin lands at (1220, 660).
+    let _ = state.set_viewport_size(1280.0, 720.0)
+    let sc2 = ui.Scene.open<HostMsg>(256, 1280.0, 720.0)
+    sc2.prefer(.Instant)
+    let _ = sc2.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let .Some(btn_ix2) = sc2.slab.shown.find(btn_id) else {
+        std.test.fail_msg("help.btn not found in 1280x720 shown slab")
+        return
+    }
+    let r2 = sc2.slab.shown.presented[btn_ix2]
+    std.test.assert_msg(
+        r2.w == 40.0 && r2.h == 40.0 && r2.x == 1220.0 && r2.y == 660.0,
+        "expected (1220,660,40,40) at 1280x720, got (${r2.x},${r2.y},${r2.w},${r2.h})",
+    )
 }

@@ -585,7 +585,8 @@ pub fn CommandRegistry.register(mut reg: CommandRegistry, id: str, shape: Comman
 }
 
 /// Register an instant-only script command owned by `owner` at `generation` with an explicit pointer lane.
-/// Rejects empty IDs, empty handler export names, duplicates, and built-in command IDs.
+/// Rejects empty IDs, empty handler export names, duplicates within the same generation, foreign IDs,
+/// and built-in command IDs. Allows the same owner to replace its own entry across generations (reload).
 pub fn CommandRegistry.register_script(
     mut reg: CommandRegistry,
     id: str,
@@ -595,8 +596,22 @@ pub fn CommandRegistry.register_script(
     owner: NodeId,
 ) -> bool {
     if id.is_empty() || handler_export.is_empty() { return false }
-    for e in reg.entries {
-        if e.id == id { return false }
+    for i in 0u64..reg.entries.len() {
+        let e = reg.entries[i]
+        if e.id == id {
+            if e.owner_content == .Some(owner) && e.generation != generation {
+                reg.entries[i] = CommandEntry {
+                    id: id.clone()
+                    shape: .Instant
+                    lane
+                    handler_export: handler_export.clone()
+                    generation
+                    owner_content: .Some(owner)
+                }
+                return true
+            }
+            return false
+        }
     }
     reg.entries.push(CommandEntry {
         id: id.clone()
@@ -727,6 +742,10 @@ test "command registry contains built-in command IDs" {
     assert !reg.register_script("ext.empty", "", .Managed, 1u64, owner)
     assert reg.register_script("ext.ping", "onPing", .Managed, 3u64, owner)
     assert reg.find("ext.ping") is .Some(fe) && fe.handler_export == "onPing"
+    assert reg.register_script("ext.ping", "onPingV2", .Managed, 4u64, owner)
+    assert reg.find("ext.ping") is .Some(fe2) && fe2.handler_export == "onPingV2"
+    assert !reg.register_script("ext.ping", "dup", .Managed, 4u64, owner)
+    assert !reg.register_script("ext.ping", "hijack", .Managed, 5u64, other)
     assert !reg.unregister_owned("ext.ping", other)
     assert !reg.unregister_owned(CMD_CAMERA_RESET, owner)
     assert reg.list_json().contains("\"id\":\"ext.ping\",\"shape\":\"instant\",\"builtin\":false")

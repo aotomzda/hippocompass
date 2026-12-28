@@ -4,10 +4,11 @@ Contract between the native Blood host (`src/*.blood`) and embedded pure-Blood P
 
 ## Host/script boundary
 
-- **Explicit mounting only:** by default (`Paths.tool == None`, `Paths.extensions == None`), no script VM exists and no script directory is scanned.
+- **Explicit mounting only:** by default (`Paths.tool == None`, `Paths.extensions == None`, and omitted/empty `scene.nodes`), no script VM exists and no script directory is scanned.
   - `--tool DIR` / `HIPPOCOMPASS_TOOL=DIR`: mounts one `Content` node (`src/content.blood`).
   - `--extensions DIR` / `HIPPOCOMPASS_EXTENSIONS=DIR`: loads immediate subdirectories in sorted order as independent `Content` nodes with isolated VMs (`src/extensions.blood`). Reference extensions live in `scripts/extensions/{composer,hold-menu,ink-editor,leader-hud}`.
-- **Snapshot loading:** each unit loads `init.js` and recursive `.js`/`.json` sources from its directory. Keep `config.json` outside script directories so config edits do not trigger source reloads.
+  - `scene.nodes` in `config.json`: declaratively mounts `{ id, script, enabled?, props? }` entries as independent `Content` nodes (`editor.scene.<id>`) with isolated VMs (`SceneNodesPipeline` in `src/extensions.blood`), passing `props` into `exports.enter(props)` and hot-reloading on source or `props` edits. Reference node: `scripts/nodes/help-button/init.js`.
+- **Snapshot loading:** each unit loads `init.js` (or `init.ts`) and recursive `.js`/`.json` sources from its directory. Keep `config.json` outside script directories so config edits do not trigger source reloads.
 - **Sandbox:** `vendor/psychoscript/` runs with `caps: []` and zero FFI. Scripts receive `@rune/ui` plus only the `@app/*` modules granted to their VM scope. No filesystem, network, process, or coding-agent capability is granted.
 
 ## Native wheel default
@@ -25,7 +26,7 @@ Retired in microkernel Phase 4 (`src/input_hooks.blood` and `--hooks`/`HIPPOCOMP
 ## Rendering UI from scripts (common pitfalls)
 
 - **`Content` nodes do not render a top-level `exports.render(view)`:** the host renders only `.Element` nodes (`@app/nodes.attachElement`) and screen-space overlays (`@app/overlays.open`), plus an error card when a content unit fails to load. To display UI on screen, a content or extension unit **must** either:
-  - **Screen-space HUD / panel / menu:** call `@app/overlays.open(id, { anchorX, anchorY, modal, blocksInput, zOrder, surface })` (and call `overlays.open` / `overlays.update` again whenever state changes; see `scripts/extensions/leader-hud/init.js` and `scripts/extensions/hold-menu/init.js`).
+  - **Screen-space HUD / panel / menu:** call `@app/overlays.open(id, { anchorX, anchorY, modal, blocksInput, zOrder, surface })` (and call `overlays.open` / `overlays.update` again whenever state changes; see `scripts/extensions/leader-hud/init.js`, `scripts/extensions/hold-menu/init.js`, and `scripts/nodes/help-button/init.js`). Unpinned `ui.box` nodes inside flex containers (`row`/`col`/`stack`/`scroll`) participate in native flow layout (and `role: "button"` boxes center their label/glyph with `color` and `size`), allowing viewport-corner anchoring across window resizes.
   - **World-space canvas element:** attach an `Element` via `@app/nodes.attachElement(parentId, "renderExportName", props, { bounds: { x, y, width, height } })` and update it via `nodes.setElement` (see `scripts/proof/init.js`).
 - **String export names vs. JS callbacks:** all `@app/*` calls cross a JSON bridge (`__hc`). `@app/commands.register(id, handlerExportName, opts)`, `@app/tools.register(name, handlerExportName)`, `@app/input.onLeaderChange(handlerExportName)`, and `@app/signals.connect(...)` require a **string export name** that is exported on `module.exports`—passing a JS function reference drops the field during JSON serialization and fails registration. By contrast, `onPress` inside `@rune/ui` `ui.box(...)` and `onChange`/`onSubmit` inside `ui.input(...)` *are* JS function callbacks (the `@rune/ui` shim registers action IDs for them).
 - **`input.keymap` lives in `config.json`:** registering a command via `@app/commands.register` makes the command ID available, but triggers (`primary.drag`, `pointer.move`, key chords) only fire when bound in `config.json`'s `input.keymap` (with matching `when` context guards).

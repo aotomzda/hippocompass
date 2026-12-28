@@ -54,6 +54,7 @@ pub struct HostState {
     pub render_plan_cache: RenderPlanCache = RenderPlanCache.new()
     pub content: Option<ContentUnit> = .None
     pub extensions: ExtensionsPipeline = ExtensionsPipeline.empty()
+    pub scene_nodes: SceneNodesPipeline = SceneNodesPipeline.empty()
     pub system_dark: bool = true
     pub logs: Vec<str> = []
     pub pointer: PointerGestureRecognizer = PointerGestureRecognizer.new()
@@ -114,6 +115,12 @@ pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs 
     if ext_opt is .Some(edir) {
         state.extensions.root_dir = .Some(edir)
         let _ = extensions_load_or_reload(mut state, host_clock_ms())
+    }
+    let _ = state.scene_nodes.apply_config(state.config.value, mut state.logs)
+    let sn_now = host_clock_ms()
+    if scene_nodes_reconcile(mut state, sn_now) {
+        let _ = resolve_element_runtimes(mut state, sn_now)
+        refresh_element_surfaces(mut state, sn_now)
     }
     state.sync_caches()
     state
@@ -833,6 +840,7 @@ pub fn HostState.poll_watch_at(mut state: HostState, now_ms: u64) -> bool needs 
     match state.config.scan(mut state.logs) {
         .Valid { value } => {
             let _ = state.keymap.apply_config(value, mut state.logs)
+            let _ = state.scene_nodes.apply_config(value, mut state.logs)
             state.input_state.leader_timeout_ms = state.keymap.current.leader_timeout_ms
             content_fire_config_changed(mut state, now_ms)
             extensions_fire_config_changed(mut state)
@@ -844,6 +852,9 @@ pub fn HostState.poll_watch_at(mut state: HostState, now_ms: u64) -> bool needs 
         changed = true
     }
     if extensions_load_or_reload(mut state, now_ms) {
+        changed = true
+    }
+    if scene_nodes_reconcile(mut state, now_ms) {
         changed = true
     }
     if changed {
