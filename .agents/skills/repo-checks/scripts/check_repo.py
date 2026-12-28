@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import unquote
 
-DEFAULT_EXCLUDES = ("**/node_modules/**", "**/.git/**", "**/__pycache__/**", "**/templates/**")
+DEFAULT_EXCLUDES = ("**/node_modules/**", "**/.git/**", "**/__pycache__/**", "**/templates/**", "**/archive/**")
 FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 INLINE_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\n]+)\)")

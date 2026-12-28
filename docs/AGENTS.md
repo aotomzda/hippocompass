@@ -14,4 +14,4 @@ Applies to `docs/` and documentation Markdown edits.
   - `docs/references/` and `docs/reports/` — design references and static HTML reports (`wheel-zoom-fix-audit.html` stays byte-identical).
 - Update `docs/index.md` and affected relative links when adding, moving, or removing docs.
 - Mechanical alignment to an already-approved change (changelog entry, current-fact sync, link/anchor repair, note transition) is authorized by that change's approval; substantive doc changes require separate approval.
-- Before finishing docs edits, validate with `python3 .agents/skills/repo-checks/scripts/check_repo.py --root . --exclude 'scripts/archive/**' --notes --diff-check`.
+- Before finishing docs edits, validate with `python3 .agents/skills/repo-checks/scripts/check_repo.py --root . --notes --diff-check`.

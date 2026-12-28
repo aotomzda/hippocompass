@@ -131,7 +131,7 @@ Because [`workspace.blood`](../../workspace.blood) includes both `.` and `vendor
   - `blood test 'hippocompass.' --engine native` (covers [`src/psychoscript_tests.blood`](../../src/psychoscript_tests.blood) running unmodified `scripts/proof/init.js` + `card.js` and [`src/perf_tests.blood`](../../src/perf_tests.blood))
   - When upstream `vendor/psychoscript/src/` changes, also run targeted upstream tests inside `vendor/psychoscript/`: `blood test 'ps.' -k '<changed-feature>' --engine native`
   - `blood build --dev` and `blood build --release`
-  - `python3 .agents/skills/repo-checks/scripts/check_repo.py --root . --exclude 'scripts/archive/**' --notes --diff-check` (after updating docs)
+  - `python3 .agents/skills/repo-checks/scripts/check_repo.py --root . --notes --diff-check` (after updating docs)
 - **Post-bump doc sync** (current-fact files only; do not edit immutable `.agents/notes/implemented/**` entries or historical artifacts, and skip `.agents/notes/` decision notes for routine version bumps unless architectural or contract changes are needed):
   - [`docs/guides/upstream-updates.md`](upstream-updates.md): pinned tag/commit, `blood <ver>`, `store vintage`, and `refs/tags/<tag>`.
   - [`README.md`](../../README.md): Requirements (`vX.Y.Z+`) and Credits dependency pins.
