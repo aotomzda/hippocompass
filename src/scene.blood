@@ -1195,6 +1195,300 @@ pub fn RootScene.apply_controller_command(mut scene: RootScene, controller_id: N
     changed
 }
 
+/// Pure-data snapshot of one `RootScene` node for reversible undo-tree replay.
+@derive(Eq)
+pub struct SceneNodeSnapshot {
+    pub id: NodeId
+    pub kind: NodeKind
+    pub key: str
+    pub parent: Option<NodeId>
+    pub children: Vec<NodeId>
+    pub bounds: Option<Rect>
+    pub state: NodeState
+}
+
+/// Pure-data snapshot of mutable `Element` fields for reversible `PatchElement` ops.
+@derive(Eq)
+pub struct ElementSnapshot {
+    pub bounds: Option<Rect>
+    pub export_name: str
+    pub props_json: str
+    pub label: str
+    pub fill: Option<ui.Color>
+    pub pause: ElementPause
+    pub groups: Vec<str>
+}
+
+/// One reversible `RootScene` operation for the unified undo tree.
+@derive(Eq)
+pub enum SceneOp {
+    AttachElement { parent: NodeId, index: u64, subtree: Vec<SceneNodeSnapshot> }
+    DetachElement { parent: NodeId, index: u64, subtree: Vec<SceneNodeSnapshot> }
+    PatchElement { id: NodeId, owner_content: Option<NodeId>, generation: u64, before: ElementSnapshot, after: ElementSnapshot }
+    SetBackground { before: BackgroundState, after: BackgroundState }
+    SetGrid { before: GridState, after: GridState }
+}
+
+priv fn clone_node_snapshot(s: SceneNodeSnapshot) -> SceneNodeSnapshot {
+    SceneNodeSnapshot {
+        id: s.id
+        kind: s.kind
+        key: s.key.clone()
+        parent: s.parent
+        children: s.children.clone()
+        bounds: s.bounds
+        state: s.state.clone()
+    }
+}
+
+priv fn clone_subtree_snaps(xs: Vec<SceneNodeSnapshot>) -> Vec<SceneNodeSnapshot> {
+    let out: Vec<SceneNodeSnapshot> = []
+    for i in 0u64..xs.len() {
+        out.push(clone_node_snapshot(xs[i]))
+    }
+    out
+}
+
+pub fn clone_scene_op(op: SceneOp) -> SceneOp {
+    match op {
+        .AttachElement { parent, index, subtree } => .AttachElement { parent, index, subtree: clone_subtree_snaps(subtree) }
+        .DetachElement { parent, index, subtree } => .DetachElement { parent, index, subtree: clone_subtree_snaps(subtree) }
+        .PatchElement { id, owner_content, generation, before, after } => .PatchElement {
+            id
+            owner_content
+            generation
+            before: before.clone()
+            after: after.clone()
+        }
+        .SetBackground { before, after } => .SetBackground { before, after }
+        .SetGrid { before, after } => .SetGrid { before, after }
+    }
+}
+
+pub fn RootScene.background_state_copy(scene: RootScene) -> BackgroundState {
+    match scene.nodes.get_view(scene.background_node.raw) {
+        .Some(n) => match n.state {
+            .Background { state } => state
+            _ => BackgroundState {}
+        }
+        .None => BackgroundState {}
+    }
+}
+
+pub fn RootScene.grid_state_copy(scene: RootScene) -> GridState {
+    match scene.nodes.get_view(scene.grid_node.raw) {
+        .Some(n) => match n.state {
+            .Grid { state } => state
+            _ => GridState {}
+        }
+        .None => GridState {}
+    }
+}
+
+pub fn RootScene.element_snapshot(scene: RootScene, id: NodeId) -> Option<ElementSnapshot> {
+    let .Some(n) = scene.nodes.get_view(id.raw) else { return .None }
+    match n.state {
+        .Element { state } => .Some(ElementSnapshot {
+            bounds: n.bounds
+            export_name: state.export_name.clone()
+            props_json: state.props_json.clone()
+            label: state.label.clone()
+            fill: state.fill
+            pause: state.pause
+            groups: state.groups.clone()
+        })
+        _ => .None
+    }
+}
+
+/// Capture `(parent_id, child_index, preorder_subtree_snapshots)` for `root_id`.
+pub fn RootScene.snapshot_subtree(scene: RootScene, root_id: NodeId) -> Option<(NodeId, u64, Vec<SceneNodeSnapshot>)> {
+    let .Some(rn) = scene.nodes.get_view(root_id.raw) else { return .None }
+    let .Some(pid) = rn.parent else { return .None }
+    let idx: u64 = match scene.nodes.get_view(pid.raw) {
+        .Some(pn) => for i in 0u64..pn.children.len() {
+            if pn.children[i] == root_id { break i }
+        } else {
+            0u64
+        }
+        .None => 0u64
+    }
+    let order: Vec<NodeId> = []
+    scene.collect_preorder(root_id, mut order)
+    let snaps: Vec<SceneNodeSnapshot> = []
+    for nid in order {
+        if scene.nodes.get_view(nid.raw) is .Some(n) {
+            snaps.push(SceneNodeSnapshot {
+                id: n.id
+                kind: n.kind
+                key: n.key.clone()
+                parent: n.parent
+                children: n.children.clone()
+                bounds: n.bounds
+                state: n.state.clone()
+            })
+        }
+    }
+    if snaps.is_empty() { .None } else { .Some((pid, idx, move snaps)) }
+}
+
+/// Re-insert a detached `Element` subtree with its original `NodeId`s and keys (fail-closed).
+pub fn RootScene.restore_subtree(
+    mut scene: RootScene,
+    parent: NodeId,
+    index: u64,
+    subtree: Vec<SceneNodeSnapshot>,
+) -> bool {
+    if subtree.is_empty() { return false }
+    let .Some(pview) = scene.nodes.get_view(parent.raw) else { return false }
+    let p_ready = pview.ready
+    let root_id = subtree[0u64].id
+    for i in 0u64..subtree.len() {
+        let s = subtree[i]
+        if scene.nodes.contains(s.id.raw) || scene.keys.contains(s.key) {
+            return false
+        }
+    }
+    for i in 0u64..subtree.len() {
+        let s = subtree[i]
+        let node = SceneNode {
+            id: s.id
+            kind: s.kind
+            key: s.key.clone()
+            parent: if i == 0u64 { .Some(parent) } else { s.parent }
+            children: s.children.clone()
+            bounds: s.bounds
+            entered: false
+            ready: false
+            state: s.state.clone()
+        }
+        scene.keys.insert(s.key.clone())
+        scene.nodes.insert(s.id.raw, move node)
+        if s.id.raw >= scene.next_id {
+            scene.next_id = s.id.raw + 1u64
+        }
+    }
+    if scene.nodes.remove(parent.raw) is .Some(pnode) {
+        let clamped = if index > pnode.children.len() { pnode.children.len() } else { index }
+        let next_kids: Vec<NodeId> = []
+        for i in 0u64..pnode.children.len() {
+            if i == clamped { next_kids.push(root_id) }
+            next_kids.push(pnode.children[i])
+        }
+        if clamped == pnode.children.len() { next_kids.push(root_id) }
+        pnode.children = move next_kids
+        scene.nodes.insert(parent.raw, move pnode)
+    }
+    if p_ready {
+        scene.run_enter_ready(root_id)
+    }
+    scene.revision += 1u64
+    true
+}
+
+priv fn apply_element_snapshot(mut scene: RootScene, id: NodeId, snap: ElementSnapshot) -> bool {
+    let res = try scene.patch_element(id, ElementPatch {
+        export_name: .Some(snap.export_name.clone())
+        props_json: .Some(snap.props_json.clone())
+        label: .Some(snap.label.clone())
+        fill: .Some(snap.fill)
+        bounds: .Some(snap.bounds)
+        pause: .Some(snap.pause)
+        groups: .Some(snap.groups.clone())
+    })
+    res.is_ok()
+}
+
+priv fn set_background_state_raw(mut scene: RootScene, next: BackgroundState) -> bool {
+    let .Some(node) = scene.nodes.remove(scene.background_node.raw) else { return false }
+    let changed = match node.state {
+        .Background { state } => {
+            let diff = state != next
+            node.state = .Background { state: next }
+            diff
+        }
+        _ => false
+    }
+    scene.nodes.insert(scene.background_node.raw, move node)
+    if changed { scene.revision += 1u64 }
+    changed
+}
+
+priv fn set_grid_state_raw(mut scene: RootScene, next: GridState) -> bool {
+    let .Some(node) = scene.nodes.remove(scene.grid_node.raw) else { return false }
+    let changed = match node.state {
+        .Grid { state } => {
+            let diff = state != next
+            node.state = .Grid { state: next }
+            diff
+        }
+        _ => false
+    }
+    scene.nodes.insert(scene.grid_node.raw, move node)
+    if changed { scene.revision += 1u64 }
+    changed
+}
+
+pub fn RootScene.apply_scene_op_forward(mut scene: RootScene, op: SceneOp) -> bool {
+    match op {
+        .AttachElement { parent, index, subtree } => scene.restore_subtree(parent, index, subtree)
+        .DetachElement { subtree, .. } => {
+            if subtree.is_empty() { return false }
+            (try scene.detach_node(subtree[0u64].id)).is_ok()
+        }
+        .PatchElement { id, after, .. } => apply_element_snapshot(mut scene, id, after)
+        .SetBackground { after, .. } => set_background_state_raw(mut scene, after)
+        .SetGrid { after, .. } => set_grid_state_raw(mut scene, after)
+    }
+}
+
+pub fn RootScene.apply_scene_op_backward(mut scene: RootScene, op: SceneOp) -> bool {
+    match op {
+        .AttachElement { subtree, .. } => {
+            if subtree.is_empty() { return false }
+            (try scene.detach_node(subtree[0u64].id)).is_ok()
+        }
+        .DetachElement { parent, index, subtree } => scene.restore_subtree(parent, index, subtree)
+        .PatchElement { id, before, .. } => apply_element_snapshot(mut scene, id, before)
+        .SetBackground { before, .. } => set_background_state_raw(mut scene, before)
+        .SetGrid { before, .. } => set_grid_state_raw(mut scene, before)
+    }
+}
+
+pub fn RootScene.reapply_scene_op(mut scene: RootScene, op: SceneOp) -> Option<SceneOp> {
+    match op {
+        .AttachElement { parent, index, subtree } => {
+            if !scene.restore_subtree(parent, index, subtree) { return .None }
+            .Some(.AttachElement { parent, index, subtree: clone_subtree_snaps(subtree) })
+        }
+        .DetachElement { subtree, .. } => {
+            if subtree.is_empty() { return .None }
+            let target = subtree[0u64].id
+            let .Some((parent, index, snap)) = scene.snapshot_subtree(target) else { return .None }
+            if (try scene.detach_node(target)).is_err() { return .None }
+            .Some(.DetachElement { parent, index, subtree: move snap })
+        }
+        .PatchElement { id, owner_content, generation, after, .. } => {
+            let .Some(before) = scene.element_snapshot(id) else { return .None }
+            if before == after { return .None }
+            if !apply_element_snapshot(mut scene, id, after) { return .None }
+            .Some(.PatchElement { id, owner_content, generation, before, after: after.clone() })
+        }
+        .SetBackground { after, .. } => {
+            let before = scene.background_state_copy()
+            if before == after { return .None }
+            if !set_background_state_raw(mut scene, after) { return .None }
+            .Some(.SetBackground { before, after })
+        }
+        .SetGrid { after, .. } => {
+            let before = scene.grid_state_copy()
+            if before == after { return .None }
+            if !set_grid_state_raw(mut scene, after) { return .None }
+            .Some(.SetGrid { before, after })
+        }
+    }
+}
+
 /// List ids of `Element` nodes owned by `owner_content` tagged with `group`, in pre-order.
 priv fn scene_nodes_in_group(scene: RootScene, owner_content: NodeId, group: str) -> Vec<NodeId> {
     scene.nodes_in_group_scoped(owner_content, .None, group, .None)

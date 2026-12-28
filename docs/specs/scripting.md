@@ -6,7 +6,7 @@ Contract between the native Blood host (`src/*.blood`) and embedded pure-Blood P
 
 - **Explicit mounting only:** by default (`Paths.tool == None`, `Paths.extensions == None`, and omitted/empty `scene.nodes`), no script VM exists and no script directory is scanned.
   - `--tool DIR` / `HIPPOCOMPASS_TOOL=DIR`: mounts one `Content` node (`UnitOrigin.Tool` in `src/content.blood`).
-  - `--extensions DIR` / `HIPPOCOMPASS_EXTENSIONS=DIR`: reconciles immediate subdirectories in sorted order as independent `Content` nodes (`UnitOrigin.Extension`) with isolated VMs (`ExtensionsPipeline` in `src/extensions.blood`). Reference extensions live in `scripts/extensions/{composer,hold-menu,ink-editor,leader-hud}`.
+  - `--extensions DIR` / `HIPPOCOMPASS_EXTENSIONS=DIR`: reconciles immediate subdirectories in sorted order as independent `Content` nodes (`UnitOrigin.Extension`) with isolated VMs (`ExtensionsPipeline` in `src/extensions.blood`). Reference extensions live in `scripts/extensions/{composer,hold-menu,ink-editor,leader-hud,undo-tree}`.
   - `scene.nodes` in `config.json`: declaratively reconciles `{ id, script, enabled?, props? }` entries as independent `Content` nodes (`UnitOrigin.SceneNode`, `editor.scene.<id>`) with isolated VMs (`SceneNodesPipeline` in `src/extensions.blood`), passing `props` into `exports.enter(props)` and hot-reloading on source or `props` edits. Reference node: `scripts/nodes/help-button/init.js` (registers its default stub with `{ fallback: true }`).
 - **Snapshot loading:** each unit loads `init.js` (or `init.ts`) and recursive `.js`/`.json` sources from its directory. Keep `config.json` outside script directories so config edits do not trigger source reloads.
 - **Sandbox:** `vendor/psychoscript/` runs with `caps: []` and zero FFI. Scripts receive `@rune/ui` plus only the `@app/*` modules granted to their VM scope. No filesystem, network, process, or coding-agent capability is granted.
@@ -46,7 +46,8 @@ Retired in microkernel Phase 4 (`src/input_hooks.blood` and `--hooks`/`HIPPOCOMP
 | `@app/commands` | Yes | No | `register(id, handlerExportName, { lane?, fallback?, priority? })`, `unregister(id)`, `run(id, args?)`, `list()` |
 | `@app/slots` | Yes | No | `contribute(entry)`, `patch(slot, id, patch, { priority? })`, `hide(slot, id, { priority? })`, `remove(slot, id)`, `list(slot, { filterWhen? })` |
 | `@app/overlays` | Yes | No | `open(id, opts)`, `update(id, opts)`, `patch(id, patch, { priority? })`, `close(id)`, `list()` — screen-space `editor.overlays` |
-| `@app/ink` | Yes | No | `getStyle`/`setStyle`, `count`, `list`, `hitTest`, `selected`/`select`, `translateStroke`, `restyleStroke`, `removeStroke`, `undo`/`redo`/`canUndo`/`canRedo`, `clear` |
+| `@app/ink` | Yes | No | `getStyle`/`setStyle`, `count`, `list`, `hitTest`, `selected`/`select`, `translateStroke`, `restyleStroke`, `removeStroke`, `undo`/`redo`/`canUndo`/`canRedo` (delegating to `@app/history`), `clear` |
+| `@app/history` | Yes | No | Unified undo tree: `undo`, `redo`, `goto`, `drop`, `cherryPick`, `rebase`, `switchBranch`, `canUndo`, `canRedo`, `begin`/`commit`/`abort`, `record`, `tree`, `onChange`, `clear` |
 | `@app/selection` | Yes | No | `get()`, `select(id\|null)`, `focus(id\|null)`, `selectAt(wx, wy)`, `clear()` (owner/visibility-scoped) |
 | `@app/input` | Yes (narrow) | No | `setContext`/`clearContext`/`getContext` (reserved host keys protected), `leader()`, `onLeaderChange(handlerExportName)` — never raw global input events |
 

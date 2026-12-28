@@ -221,6 +221,7 @@ pub struct ScriptBridge {
     pub overlays: OverlayRegistry = OverlayRegistry.new()
     pub input_state: InputStateMachine = InputStateMachine.new()
     pub drawing: DrawingDocument = DrawingDocument.new()
+    pub history: HistorySession = HistorySession.new()
     pub system_dark: bool = true
     pub active_leader: LeaderState = LeaderState {}
     pub pending_command_runs: Vec<(str, str)> = []
@@ -260,6 +261,7 @@ pub fn bridge_from_state(state: HostState, scope: ScriptScope, sources: Map<str,
         overlays: state.overlays.clone_registry()
         input_state: state.input_state.clone_machine()
         drawing: state.drawing.clone_document()
+        history: HistorySession.new_disabled()
         system_dark: state.system_dark
         active_leader: state.active_leader.clone()
         signals: move sigs
@@ -280,6 +282,7 @@ pub fn bridge_take_from_state(mut state: HostState, scope: ScriptScope) -> Scrip
     let overlays = std.mem.replace(mut state.overlays, OverlayRegistry.new())
     let input_state = std.mem.replace(mut state.input_state, InputStateMachine.new())
     let drawing = std.mem.replace(mut state.drawing, DrawingDocument.new())
+    let history = std.mem.replace(mut state.history, HistorySession.new())
     let active_leader = state.active_leader.clone()
     let camera = std.mem.replace(mut state.camera, CameraController.new(Camera.new(), .None))
     let (signals, sources) = unit_take_signals_and_sources(mut state, cid)
@@ -295,6 +298,7 @@ pub fn bridge_take_from_state(mut state: HostState, scope: ScriptScope) -> Scrip
         overlays: move overlays
         input_state: move input_state
         drawing: move drawing
+        history: move history
         system_dark: state.system_dark
         active_leader: move active_leader
         signals: move signals
@@ -313,6 +317,10 @@ pub fn bridge_return_to_state(mut state: HostState, move b: ScriptBridge) {
     state.overlays = move b.overlays
     state.input_state = move b.input_state
     state.drawing = move b.drawing
+    if b.history.recording_enabled {
+        b.history.abort_all_tx()
+        state.history = move b.history
+    }
     unit_put_signals_and_sources(mut state, cid, move b.signals, move b.sources)
     for line in b.logs {
         if state.logs.len() < MAX_BRIDGE_LOGS {
@@ -755,9 +763,22 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
             .None
         }
         let .Some(cmd) = cmd_opt else { return .Value { value: ps.str("false") } }
+        let prev_bg = b.scene.background_state_copy()
+        let prev_grid = b.scene.grid_state_copy()
         let res = try b.scene.apply_controller_command(nid, cmd)
         match res {
-            .Ok(changed) => return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+            .Ok(changed) => {
+                if changed && b.history.recording_enabled {
+                    let next_bg = b.scene.background_state_copy()
+                    let next_grid = b.scene.grid_state_copy()
+                    if next_bg != prev_bg {
+                        let _ = b.history.record_op("Background", 0u64, .None, .Scene { op: .SetBackground { before: prev_bg, after: next_bg } })
+                    } else if next_grid != prev_grid {
+                        let _ = b.history.record_op("Grid", 0u64, .None, .Scene { op: .SetGrid { before: prev_grid, after: next_grid } })
+                    }
+                }
+                return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+            }
             .Err(_) => return .Value { value: ps.str("false") }
         }
     }
@@ -849,6 +870,16 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         })
         match res {
             .Ok(nid) => {
+                if b.history.recording_enabled {
+                    if b.scene.snapshot_subtree(nid) is .Some((sp, si, snaps)) {
+                        let _ = b.history.record_op(
+                            "Attach Element",
+                            0u64,
+                            .None,
+                            .Scene { op: .AttachElement { parent: sp, index: si, subtree: move snaps } },
+                        )
+                    }
+                }
                 if has_script {
                     b.newly_scripted_elements.push(nid)
                 }
@@ -937,6 +968,9 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
             .None => .None
         }
         if !recognized { return .Value { value: ps.str("false") } }
+        let before_snap = b.scene.element_snapshot(nid)
+        let el_owner = b.scene.node_owner(nid)
+        let el_gen = b.scene.node_generation(nid) ?? 0u64
         let res = try b.scene.patch_element(nid, ElementPatch {
             export_name: move export_name
             props_json: move props_json
@@ -947,7 +981,21 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
             groups: move groups
         })
         match res {
-            .Ok(changed) => return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+            .Ok(changed) => {
+                if changed && b.history.recording_enabled {
+                    if before_snap is .Some(before) {
+                        if b.scene.element_snapshot(nid) is .Some(after) {
+                            let _ = b.history.record_op(
+                                "Edit Element",
+                                0u64,
+                                .None,
+                                .Scene { op: .PatchElement { id: nid, owner_content: el_owner, generation: el_gen, before, after } },
+                            )
+                        }
+                    }
+                }
+                return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+            }
             .Err(_) => return .Value { value: ps.str("false") }
         }
     }
@@ -957,8 +1005,17 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         if !b.scene.is_node_visible_to(nid, content_id, cand_gen, scope_root) { return .Value { value: ps.str("false") } }
         if b.scene.node_kind(nid) != .Some(.Element) { return .Value { value: ps.str("false") } }
         if b.scene.node_owner(nid) != .Some(content_id) { return .Value { value: ps.str("false") } }
+        let pre_snap: Option<(NodeId, u64, Vec<SceneNodeSnapshot>)> = if b.history.recording_enabled { b.scene.snapshot_subtree(nid) } else { .None }
         let res = try b.scene.detach_node(nid)
         if res.is_ok() {
+            if pre_snap is .Some((sp, si, snaps)) {
+                let _ = b.history.record_op(
+                    "Remove Element",
+                    0u64,
+                    .None,
+                    .Scene { op: .DetachElement { parent: sp, index: si, subtree: move snaps } },
+                )
+            }
             b.signals.prune_node(nid)
             b.removed_elements.push(nid)
             return .Value { value: ps.str("true") }
@@ -1409,26 +1466,31 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
     if op == "ink.removeStroke" {
         if !is_content_vm { return .Value { value: ps.str("false") } }
         let .Some(sid) = json_u64(payload, "id") else { return .Value { value: ps.str("false") } }
-        let removed = b.drawing.remove_stroke(sid)
-        return .Value { value: ps.str(if removed { "true" } else { "false" }) }
+        match b.drawing.remove_stroke_op(sid) {
+            .Some(iop) => {
+                let _ = b.history.record_op("Remove Stroke #$sid", 0u64, .None, .Ink { op: move iop })
+                return .Value { value: ps.str("true") }
+            }
+            .None => return .Value { value: ps.str("false") }
+        }
     }
     if op == "ink.undo" {
         if !is_content_vm { return .Value { value: ps.str("false") } }
-        let ok = b.drawing.undo()
+        let ok = history_undo_core(mut b.drawing, mut b.scene, mut b.history)
         return .Value { value: ps.str(if ok { "true" } else { "false" }) }
     }
     if op == "ink.redo" {
         if !is_content_vm { return .Value { value: ps.str("false") } }
-        let ok = b.drawing.redo()
+        let ok = history_redo_core(mut b.drawing, mut b.scene, mut b.history, .None)
         return .Value { value: ps.str(if ok { "true" } else { "false" }) }
     }
     if op == "ink.canUndo" {
         if !is_content_vm { return .Value { value: ps.str("false") } }
-        return .Value { value: ps.str(if b.drawing.can_undo() { "true" } else { "false" }) }
+        return .Value { value: ps.str(if b.history.tree.can_undo() { "true" } else { "false" }) }
     }
     if op == "ink.canRedo" {
         if !is_content_vm { return .Value { value: ps.str("false") } }
-        return .Value { value: ps.str(if b.drawing.can_redo() { "true" } else { "false" }) }
+        return .Value { value: ps.str(if b.history.tree.can_redo() { "true" } else { "false" }) }
     }
     if op == "ink.selected" {
         if !is_content_vm { return .Value { value: ps.str("null") } }
@@ -1451,8 +1513,13 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         let .Some(sid) = json_u64(payload, "id") else { return .Value { value: ps.str("false") } }
         let .Some(dx) = json_num(payload, "dx") else { return .Value { value: ps.str("false") } }
         let .Some(dy) = json_num(payload, "dy") else { return .Value { value: ps.str("false") } }
-        let ok = b.drawing.translate_stroke(sid, dx, dy)
-        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+        match b.drawing.translate_stroke_op(sid, dx, dy) {
+            .Some(iop) => {
+                let _ = b.history.record_op("Move Stroke #$sid", 0u64, .None, .Ink { op: move iop })
+                return .Value { value: ps.str("true") }
+            }
+            .None => return .Value { value: ps.str("false") }
+        }
     }
     if op == "ink.restyleStroke" {
         if !is_content_vm { return .Value { value: ps.str("false") } }
@@ -1462,13 +1529,153 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
             .Some(cs) => parse_hex_color(cs)
             .None => .None
         }
-        let ok = b.drawing.restyle_stroke(sid, w_opt, c_opt)
-        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+        match b.drawing.restyle_stroke_op(sid, w_opt, c_opt) {
+            .Some(iop) => {
+                let _ = b.history.record_op("Restyle Stroke #$sid", 0u64, .None, .Ink { op: move iop })
+                return .Value { value: ps.str("true") }
+            }
+            .None => return .Value { value: ps.str("false") }
+        }
     }
     if op == "ink.clear" {
         if !is_content_vm { return .Value { value: ps.str("0") } }
-        let cleared = b.drawing.clear()
+        let (cleared, op_opt) = b.drawing.clear_op()
+        if cleared > 0u64 {
+            if op_opt is .Some(iop) {
+                let _ = b.history.record_op("Clear Ink", 0u64, .None, .Ink { op: move iop })
+            }
+        }
         return .Value { value: ps.str("$cleared") }
+    }
+
+    // --- @app/history (Unified UndoTree; Content / Extension / scene.nodes VM only) ---
+    if op == "history.undo" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let ok = history_undo_core(mut b.drawing, mut b.scene, mut b.history)
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "history.redo" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let bi = json_u64(payload, "branchIndex")
+        let ok = history_redo_core(mut b.drawing, mut b.scene, mut b.history, bi)
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "history.goto" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let .Some(tid) = json_u64(payload, "id") else { return .Value { value: ps.str("false") } }
+        let ok = history_goto_core(mut b.drawing, mut b.scene, mut b.history, tid)
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "history.drop" {
+        if !is_content_vm { return .Value { value: ps.str("{\"ok\":false,\"current\":0,\"applied\":0,\"skipped\":0}") } }
+        let .Some(did) = json_u64(payload, "id") else {
+            return .Value { value: ps.str("{\"ok\":false,\"current\":${b.history.tree.current},\"applied\":0,\"skipped\":0}") }
+        }
+        let res = history_drop_core(mut b.drawing, mut b.scene, mut b.history, did, 0u64)
+        return .Value { value: ps.str(res.to_json()) }
+    }
+    if op == "history.cherryPick" {
+        if !is_content_vm { return .Value { value: ps.str("{\"ok\":false,\"current\":0,\"applied\":0,\"skipped\":0}") } }
+        let .Some(sid) = json_u64(payload, "id") else {
+            return .Value { value: ps.str("{\"ok\":false,\"current\":${b.history.tree.current},\"applied\":0,\"skipped\":0}") }
+        }
+        let res = history_cherry_pick_core(mut b.drawing, mut b.scene, mut b.history, sid, 0u64)
+        return .Value { value: ps.str(res.to_json()) }
+    }
+    if op == "history.rebase" {
+        if !is_content_vm { return .Value { value: ps.str("{\"ok\":false,\"current\":0,\"applied\":0,\"skipped\":0}") } }
+        let .Some(sid) = json_u64(payload, "startId") else {
+            return .Value { value: ps.str("{\"ok\":false,\"current\":${b.history.tree.current},\"applied\":0,\"skipped\":0}") }
+        }
+        let .Some(oid) = json_u64(payload, "ontoId") else {
+            return .Value { value: ps.str("{\"ok\":false,\"current\":${b.history.tree.current},\"applied\":0,\"skipped\":0}") }
+        }
+        let res = history_rebase_core(mut b.drawing, mut b.scene, mut b.history, sid, oid, 0u64)
+        return .Value { value: ps.str(res.to_json()) }
+    }
+    if op == "history.switchBranch" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let delta: i64 = match payload.get_view("delta") {
+            .Some(dv) => match dv.as_f64() { .Some(n) => n.to_i64(), .None => 1i64 }
+            .None => 1i64
+        }
+        let ok = history_switch_branch_core(mut b.drawing, mut b.scene, mut b.history, delta)
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "history.canUndo" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        return .Value { value: ps.str(if b.history.tree.can_undo() { "true" } else { "false" }) }
+    }
+    if op == "history.canRedo" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        return .Value { value: ps.str(if b.history.tree.can_redo() { "true" } else { "false" }) }
+    }
+    if op == "history.begin" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let label = json_str(payload, "label") ?? "transaction"
+        let mk = json_str(payload, "mergeKey")
+        let ok = b.history.begin_tx(label, mk)
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "history.commit" {
+        if !is_content_vm { return .Value { value: ps.str("null") } }
+        match b.history.commit_tx(0u64) {
+            .Some(nid) => return .Value { value: ps.str("$nid") }
+            .None => return .Value { value: ps.str("null") }
+        }
+    }
+    if op == "history.abort" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let ok = b.history.abort_tx()
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "history.record" {
+        if !is_content_vm { return .Value { value: ps.str("null") } }
+        let .Some(dom) = json_str(payload, "domain") else { return .Value { value: ps.str("null") } }
+        let .Some(raw_undo) = json_str(payload, "undoExport") else { return .Value { value: ps.str("null") } }
+        let .Some(undo_export) = valid_export_name(raw_undo) else { return .Value { value: ps.str("null") } }
+        let .Some(raw_redo) = json_str(payload, "redoExport") else { return .Value { value: ps.str("null") } }
+        let .Some(redo_export) = valid_export_name(raw_redo) else { return .Value { value: ps.str("null") } }
+        let label = json_str(payload, "label") ?? dom.clone()
+        let mk = json_str(payload, "mergeKey")
+        let op_payload_json = match payload.get_view("payload") {
+            .Some(pv) => pv.encode()
+            .None => "null"
+        }
+        match b.history.record_op(
+            label,
+            0u64,
+            mk,
+            .Plugin {
+                op: PluginOp {
+                    domain: dom
+                    owner_content: content_id
+                    generation
+                    undo_export
+                    redo_export
+                    payload_json: op_payload_json
+                }
+            },
+        ) {
+            .Some(nid) => return .Value { value: ps.str("$nid") }
+            .None => return .Value { value: ps.str("null") }
+        }
+    }
+    if op == "history.tree" {
+        if !is_content_vm { return .Value { value: ps.str("null") } }
+        return .Value { value: ps.str(b.history.tree_json()) }
+    }
+    if op == "history.onChange" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let .Some(raw_h) = json_str(payload, "handler") else { return .Value { value: ps.str("false") } }
+        let .Some(handler) = valid_export_name(raw_h) else { return .Value { value: ps.str("false") } }
+        let ok = b.history.add_listener(content_id, generation, handler)
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "history.clear" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        b.history.clear()
+        return .Value { value: ps.str("true") }
     }
 
     // --- @app/selection (EditorSession selection/focus ops; Content / Extension VM only) ---
@@ -1908,6 +2115,27 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     restyleStroke(id, opts) { return __hc("ink.restyleStroke", Object.assign({ id }, opts || {})); },
     clear() { return __hc("ink.clear"); },
   };
+  const __historyMod = {
+    undo() { return __hc("history.undo"); },
+    redo(branchIndex) { return __hc("history.redo", branchIndex === undefined ? {} : { branchIndex }); },
+    goto(id) { return __hc("history.goto", { id }); },
+    drop(id) { return __hc("history.drop", { id }); },
+    cherryPick(id) { return __hc("history.cherryPick", { id }); },
+    rebase(startId, ontoId) { return __hc("history.rebase", { startId, ontoId }); },
+    switchBranch(delta) { return __hc("history.switchBranch", { delta: delta === undefined ? 1 : delta }); },
+    canUndo() { return __hc("history.canUndo"); },
+    canRedo() { return __hc("history.canRedo"); },
+    begin(label, opts) {
+      const o = opts && typeof opts === "object" ? opts : {};
+      return __hc("history.begin", { label, mergeKey: o.mergeKey });
+    },
+    commit() { return __hc("history.commit"); },
+    abort() { return __hc("history.abort"); },
+    record(opts) { return __hc("history.record", opts || {}); },
+    tree() { return __hc("history.tree"); },
+    onChange(handler) { return __hc("history.onChange", { handler }); },
+    clear() { return __hc("history.clear"); },
+  };
   const __selectionMod = {
     get() { return __hc("selection.get"); },
     select(id) { return __hc("selection.select", { id: id === undefined ? null : id }); },
@@ -2100,8 +2328,9 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
       if (__ALLOW_TOOLS__ && spec === "@app/input") return __inputMod;
       if (__ALLOW_TOOLS__ && spec === "@app/overlays") return __overlaysMod;
       if (__ALLOW_TOOLS__ && spec === "@app/ink") return __inkMod;
+      if (__ALLOW_TOOLS__ && spec === "@app/history") return __historyMod;
       if (__ALLOW_TOOLS__ && spec === "@app/selection") return __selectionMod;
-      if (!__ALLOW_TOOLS__ && (spec === "@app/tools" || spec === "@app/commands" || spec === "@app/slots" || spec === "@app/input" || spec === "@app/overlays" || spec === "@app/ink" || spec === "@app/selection")) {
+      if (!__ALLOW_TOOLS__ && (spec === "@app/tools" || spec === "@app/commands" || spec === "@app/slots" || spec === "@app/input" || spec === "@app/overlays" || spec === "@app/ink" || spec === "@app/history" || spec === "@app/selection")) {
         throw new Error("module '" + spec + "' is not available in node VM scope");
       }
     }

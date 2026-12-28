@@ -592,6 +592,11 @@ pub fn mount_or_reload_unit(
     let _ = final_b.slots.remove_owned_except(content_id, .Some(cand_gen))
     let _ = final_b.overlays.remove_owned_except(content_id, .Some(cand_gen))
     let _ = final_b.input_state.remove_owned_except(content_id, .Some(cand_gen))
+    state.history.remove_owned_except(content_id, .Some(cand_gen))
+    for i in 0u64..final_b.history.listeners.len() {
+        let l = final_b.history.listeners[i]
+        let _ = state.history.add_listener(l.owner_content, l.generation, l.handler_export)
+    }
     final_b.signals.prune_except_generation(.Some(cand_gen), final_b.scene)
     let _ = final_b.scene.update_content_status(content_id, true, .None)
 
@@ -689,6 +694,7 @@ pub fn unmount_unit(mut state: HostState, content_id: NodeId) needs { std.sys.Cl
     let _ = state.slots.remove_owned_except(content_id, .None)
     let _ = state.overlays.remove_owned_except(content_id, .None)
     let _ = state.input_state.remove_owned_except(content_id, .None)
+    state.history.remove_owned_except(content_id, .None)
     if state.root_scene.contains(content_id) {
         match (try state.root_scene.detach_node(content_id)) {
             .Ok(_) => {}
@@ -1174,6 +1180,7 @@ pub fn dispatch_script_raw_args(
         }
         state.sync_caches()
     }
+    drain_history_effects(mut state)
     ok
 }
 
@@ -1212,6 +1219,44 @@ pub fn invoke_overlay_action_with_payload(
 pub fn invoke_overlay_action_with_str(mut state: HostState, owner: NodeId, action_id: u64, value: str) -> bool {
     let args = "[0,$action_id,${json_escape_str(value)}]"
     dispatch_script_raw_args(mut state, owner, "__hippo_invoke_action", args, 0u64)
+}
+
+/// Deliver queued `PluginOp` replays and `history.onChange` snapshots at host boundaries.
+pub fn drain_history_effects(mut state: HostState) {
+    let replays = std.mem.take(mut state.history.pending_plugin_replays)
+    if !replays.is_empty() {
+        let prev_rep = state.history.replaying
+        state.history.replaying = true
+        for i in 0u64..replays.len() {
+            let r = replays[i]
+            match unit_meta(state, r.op.owner_content) {
+                .Some((gen, live)) if live && gen == r.op.generation => {
+                    let exp = match r.dir {
+                        .Forward => r.op.redo_export.clone()
+                        .Backward => r.op.undo_export.clone()
+                    }
+                    let args_s = if r.op.payload_json.is_empty() { "null" } else { r.op.payload_json.clone() }
+                    let _ = dispatch_script_command(mut state, r.op.owner_content, exp, args_s, 0u64)
+                }
+                _ => {}
+            }
+        }
+        state.history.replaying = prev_rep
+    }
+    if state.history.tree.revision != state.history.last_notified_revision {
+        state.history.last_notified_revision = state.history.tree.revision
+        if !state.history.listeners.is_empty() {
+            let snap_json = state.history.tree_json()
+            let listeners: Vec<HistoryListener> = []
+            for i in 0u64..state.history.listeners.len() {
+                listeners.push(state.history.listeners[i].clone())
+            }
+            for i in 0u64..listeners.len() {
+                let l = listeners[i]
+                let _ = dispatch_script_command(mut state, l.owner_content, l.handler_export, snap_json, 0u64)
+            }
+        }
+    }
 }
 
 /// Deliver `input.leader` change snapshots to registered generation-tagged listeners at host boundaries.

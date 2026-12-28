@@ -78,6 +78,7 @@ pub struct HostState {
     pub pointer: PointerGestureRecognizer = PointerGestureRecognizer.new()
     pub active_drag: Option<ActiveDrag> = .None
     pub focused_widget: Option<FocusedWidget> = .None
+    pub history: HistorySession = HistorySession.new()
     pub frame_armed: bool = false
 }
 
@@ -508,12 +509,21 @@ priv fn HostState.begin_active_drag(
         let erase_r = DEFAULT_ERASE_RADIUS / vt.zoom
         let changed = false
         if state.drawing.hit_test(start_world.x, start_world.y, erase_r) is .Some(sid) {
-            if state.drawing.remove_stroke(sid) { changed = true }
+            if state.drawing.remove_stroke_op(sid) is .Some(iop) {
+                let _ = state.history.record_op("Erase Stroke", now_ns / 1_000_000u64, .None, .Ink { op: move iop })
+                changed = true
+            }
         }
         if state.drawing.hit_test(cur_world.x, cur_world.y, erase_r) is .Some(sid) {
-            if state.drawing.remove_stroke(sid) { changed = true }
+            if state.drawing.remove_stroke_op(sid) is .Some(iop) {
+                let _ = state.history.record_op("Erase Stroke", now_ns / 1_000_000u64, .None, .Ink { op: move iop })
+                changed = true
+            }
         }
-        if changed { state.sync_caches() }
+        if changed {
+            state.sync_caches()
+            drain_history_effects(mut state)
+        }
         return changed
     } else if drag_cmd == .Some(CMD_CAMERA_PAN) && state.tools.is_active(MIDDLE_PAN_TOOL) {
         let start_center = state.camera.begin_drag()
@@ -577,8 +587,10 @@ priv fn HostState.update_active_drag(
             let world_point = vt.viewport_to_world(current_screen)
             let erase_r = DEFAULT_ERASE_RADIUS / vt.zoom
             if state.drawing.hit_test(world_point.x, world_point.y, erase_r) is .Some(sid) {
-                if state.drawing.remove_stroke(sid) {
+                if state.drawing.remove_stroke_op(sid) is .Some(iop) {
+                    let _ = state.history.record_op("Erase Stroke", 0u64, .None, .Ink { op: move iop })
                     state.sync_caches()
+                    drain_history_effects(mut state)
                     return true
                 }
             }
@@ -635,11 +647,13 @@ priv fn HostState.end_active_drag(
                 } else {
                     0u64
                 }
-                if state.drawing.finish() is .Some(fid) {
+                if state.drawing.finish_op() is .Some((fid, iop)) {
+                    let _ = state.history.record_op("Stroke #$fid", now_ns / 1_000_000u64, .None, .Ink { op: move iop })
                     if state.draw_diag.enabled {
                         state.draw_diag.stroke_finish(fid, raw_pts, now_ns)
                         state.draw_diag.note_drag_input()
                     }
+                    drain_history_effects(mut state)
                     changed = true
                 }
             }
@@ -651,8 +665,14 @@ priv fn HostState.end_active_drag(
                     changed = true
                     state.sync_caches()
                 }
-            } else {
-                state.drawing.commit_translate_history(id, total_dx, total_dy)
+            } else if is_finite_f32(total_dx) && is_finite_f32(total_dy) && (total_dx != 0.0 || total_dy != 0.0) {
+                let _ = state.history.record_op(
+                    "Move Stroke #$id",
+                    now_ns / 1_000_000u64,
+                    .None,
+                    .Ink { op: .TranslateStroke { id, dx: total_dx, dy: total_dy } },
+                )
+                drain_history_effects(mut state)
             }
         }
         .Erase => {}
@@ -1452,8 +1472,10 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
                 state.sync_caches()
             }
         } else if ctx.phase == "end" {
-            if state.drawing.finish() is .Some(_) {
+            if state.drawing.finish_op() is .Some((fid, iop)) {
+                let _ = state.history.record_op("Stroke #$fid", 0u64, .None, .Ink { op: move iop })
                 state.sync_caches()
+                drain_history_effects(mut state)
             }
         } else if ctx.phase == "cancel" {
             if state.drawing.cancel() {
@@ -1476,8 +1498,10 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
         return true
     } else if id == CMD_INK_DELETE {
         if state.drawing.selected_stroke is .Some(sid) {
-            if state.drawing.remove_stroke(sid) {
+            if state.drawing.remove_stroke_op(sid) is .Some(iop) {
+                let _ = state.history.record_op("Delete Stroke #$sid", 0u64, .None, .Ink { op: move iop })
                 state.sync_caches()
+                drain_history_effects(mut state)
             }
         }
         return true
@@ -1489,29 +1513,430 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
                     .Some(cs) => parse_hex_color(cs)
                     .None => .None
                 }
-                if state.drawing.restyle_stroke(sid, w_opt, c_opt) {
+                if state.drawing.restyle_stroke_op(sid, w_opt, c_opt) is .Some(iop) {
+                    let _ = state.history.record_op("Restyle Stroke #$sid", 0u64, .None, .Ink { op: move iop })
                     state.sync_caches()
+                    drain_history_effects(mut state)
                 }
             }
         }
         return true
-    } else if id == CMD_INK_UNDO {
-        if state.drawing.undo() {
-            state.sync_caches()
+    } else if id == CMD_INK_UNDO || id == CMD_HISTORY_UNDO {
+        let _ = state.history_undo()
+        return true
+    } else if id == CMD_INK_REDO || id == CMD_HISTORY_REDO {
+        let branch_ix: Option<u64> = match (try std.json.Value.parse(ctx.args)) {
+            .Ok(av) => json_u64(av, "branchIndex")
+            .Err(_) => .None
+        }
+        let _ = state.history_redo(branch_ix)
+        return true
+    } else if id == CMD_HISTORY_GOTO {
+        if (try std.json.Value.parse(ctx.args)) is .Ok(av) {
+            if json_u64(av, "id") is .Some(tid) {
+                let _ = state.history_goto(tid)
+            }
         }
         return true
-    } else if id == CMD_INK_REDO {
-        if state.drawing.redo() {
-            state.sync_caches()
+    } else if id == CMD_HISTORY_DROP {
+        if (try std.json.Value.parse(ctx.args)) is .Ok(av) {
+            if json_u64(av, "id") is .Some(did) {
+                let _ = state.history_drop(did, 0u64)
+            }
         }
+        return true
+    } else if id == CMD_HISTORY_CHERRY_PICK {
+        if (try std.json.Value.parse(ctx.args)) is .Ok(av) {
+            if json_u64(av, "id") is .Some(sid) {
+                let _ = state.history_cherry_pick(sid, 0u64)
+            }
+        }
+        return true
+    } else if id == CMD_HISTORY_REBASE {
+        if (try std.json.Value.parse(ctx.args)) is .Ok(av) {
+            if json_u64(av, "startId") is .Some(sid) {
+                if json_u64(av, "ontoId") is .Some(oid) {
+                    let _ = state.history_rebase(sid, oid, 0u64)
+                }
+            }
+        }
+        return true
+    } else if id == CMD_HISTORY_SWITCH_BRANCH {
+        let delta: i64 = match (try std.json.Value.parse(ctx.args)) {
+            .Ok(av) => match av.get_view("delta") {
+                .Some(dv) => match dv.as_f64() { .Some(n) => n.to_i64(), .None => 1i64 }
+                .None => 1i64
+            }
+            .Err(_) => 1i64
+        }
+        let _ = state.history_switch_branch(delta)
+        return true
+    } else if id == CMD_HISTORY_CLEAR {
+        state.history_clear()
         return true
     } else if id == CMD_INK_CLEAR {
-        if state.drawing.clear() > 0u64 {
+        let (cleared, op_opt) = state.drawing.clear_op()
+        if cleared > 0u64 {
+            if op_opt is .Some(iop) {
+                let _ = state.history.record_op("Clear Ink", 0u64, .None, .Ink { op: move iop })
+            }
             state.sync_caches()
+            drain_history_effects(mut state)
         }
         return true
     }
     false
+}
+
+// ---------------------------------------------------------------------------
+// Unified UndoTree replay core (shared by HostState and ScriptBridge)
+// ---------------------------------------------------------------------------
+
+pub fn apply_history_op_core(
+    mut drawing: DrawingDocument,
+    mut scene: RootScene,
+    mut history: HistorySession,
+    move op: HistoryOp,
+    dir: ReplayDir,
+) -> bool {
+    match move op {
+        .Ink { op: io } => {
+            match dir {
+                .Forward => drawing.apply_ink_op_forward(move io)
+                .Backward => drawing.apply_ink_op_backward(move io)
+            }
+            true
+        }
+        .Scene { op: so } => {
+            match dir {
+                .Forward => scene.apply_scene_op_forward(so)
+                .Backward => scene.apply_scene_op_backward(so)
+            }
+        }
+        .Plugin { op: po } => {
+            history.queue_plugin_replay(po, dir)
+            true
+        }
+    }
+}
+
+pub fn reapply_history_op_core(
+    mut drawing: DrawingDocument,
+    mut scene: RootScene,
+    mut history: HistorySession,
+    move op: HistoryOp,
+) -> Option<HistoryOp> {
+    match move op {
+        .Ink { op: io } => match drawing.reapply_ink_op(move io) {
+            .Some(next_io) => .Some(.Ink { op: move next_io })
+            .None => .None
+        }
+        .Scene { op: so } => match scene.reapply_scene_op(so) {
+            .Some(next_so) => .Some(.Scene { op: move next_so })
+            .None => .None
+        }
+        .Plugin { op: po } => {
+            history.queue_plugin_replay(po, .Forward)
+            .Some(.Plugin { op: po })
+        }
+    }
+}
+
+priv fn apply_batch_dir(
+    mut drawing: DrawingDocument,
+    mut scene: RootScene,
+    mut history: HistorySession,
+    node_id: u64,
+    dir: ReplayDir,
+) {
+    let ops_copy: Vec<HistoryOp> = match history.tree.nodes.get_view(node_id) {
+        .Some(n) => {
+            let out: Vec<HistoryOp> = []
+            for i in 0u64..n.payload.ops.len() {
+                out.push(clone_history_op(n.payload.ops[i]))
+            }
+            out
+        }
+        .None => []
+    }
+    match dir {
+        .Forward => {
+            for i in 0u64..ops_copy.len() {
+                let _ = apply_history_op_core(mut drawing, mut scene, mut history, clone_history_op(ops_copy[i]), .Forward)
+            }
+        }
+        .Backward => {
+            let i = ops_copy.len()
+            while i > 0u64 {
+                i -= 1u64
+                let _ = apply_history_op_core(mut drawing, mut scene, mut history, clone_history_op(ops_copy[i]), .Backward)
+            }
+        }
+    }
+}
+
+priv fn reapply_node_onto_current(
+    mut drawing: DrawingDocument,
+    mut scene: RootScene,
+    mut history: HistorySession,
+    source_id: u64,
+    now_ms: u64,
+) -> (bool, u64, u64) {
+    let label = ""
+    let ops_copy: Vec<HistoryOp> = []
+    match history.tree.nodes.get_view(source_id) {
+        .Some(n) => {
+            label = n.label.clone()
+            for i in 0u64..n.payload.ops.len() {
+                ops_copy.push(clone_history_op(n.payload.ops[i]))
+            }
+        }
+        .None => return (false, 0u64, 0u64)
+    }
+    let next_ops: Vec<HistoryOp> = []
+    let applied = 0u64
+    let skipped = 0u64
+    for i in 0u64..ops_copy.len() {
+        match reapply_history_op_core(mut drawing, mut scene, mut history, clone_history_op(ops_copy[i])) {
+            .Some(re_op) => {
+                next_ops.push(move re_op)
+                applied += 1u64
+            }
+            .None => {
+                skipped += 1u64
+            }
+        }
+    }
+    if next_ops.is_empty() {
+        return (false, 0u64, skipped)
+    }
+    let _ = history.tree.record_child(
+        HistoryNodeMeta {
+            label
+            timestamp_ms: now_ms
+            source_id: .Some(source_id)
+        },
+        HistoryBatch { ops: move next_ops },
+    )
+    (true, applied, skipped)
+}
+
+pub fn history_undo_core(mut drawing: DrawingDocument, mut scene: RootScene, mut history: HistorySession) -> bool {
+    let .Some(cur_id) = history.tree.plan_undo() else { return false }
+    let prev_rep = history.replaying
+    history.replaying = true
+    apply_batch_dir(mut drawing, mut scene, mut history, cur_id, .Backward)
+    history.tree.commit_step_to_parent()
+    history.replaying = prev_rep
+    true
+}
+
+pub fn history_redo_core(
+    mut drawing: DrawingDocument,
+    mut scene: RootScene,
+    mut history: HistorySession,
+    branch_index: Option<u64>,
+) -> bool {
+    let .Some(child_id) = history.tree.plan_redo(branch_index) else { return false }
+    let prev_rep = history.replaying
+    history.replaying = true
+    apply_batch_dir(mut drawing, mut scene, mut history, child_id, .Forward)
+    history.tree.commit_step_to_child(child_id)
+    history.replaying = prev_rep
+    true
+}
+
+pub fn history_goto_core(
+    mut drawing: DrawingDocument,
+    mut scene: RootScene,
+    mut history: HistorySession,
+    target_id: u64,
+) -> bool {
+    if target_id == history.tree.current { return history.tree.nodes.contains(target_id) }
+    let .Some(plan) = history.tree.plan_goto(target_id) else { return false }
+    let prev_rep = history.replaying
+    history.replaying = true
+    for i in 0u64..plan.undo_ids.len() {
+        apply_batch_dir(mut drawing, mut scene, mut history, plan.undo_ids[i], .Backward)
+        history.tree.commit_step_to_parent()
+    }
+    for i in 0u64..plan.redo_ids.len() {
+        let cid = plan.redo_ids[i]
+        apply_batch_dir(mut drawing, mut scene, mut history, cid, .Forward)
+        history.tree.commit_step_to_child(cid)
+    }
+    history.replaying = prev_rep
+    true
+}
+
+pub fn history_drop_core(
+    mut drawing: DrawingDocument,
+    mut scene: RootScene,
+    mut history: HistorySession,
+    drop_id: u64,
+    now_ms: u64,
+) -> StructuralResult {
+    let .Some(plan) = history.tree.plan_drop(drop_id) else {
+        return StructuralResult { ok: false, current: history.tree.current }
+    }
+    let prev_rep = history.replaying
+    history.replaying = true
+    for i in 0u64..plan.undo_ids.len() {
+        apply_batch_dir(mut drawing, mut scene, mut history, plan.undo_ids[i], .Backward)
+        history.tree.commit_step_to_parent()
+    }
+    let total_applied = 0u64
+    let total_skipped = 0u64
+    for i in 0u64..plan.replay_ids.len() {
+        let (_ok, app, skp) = reapply_node_onto_current(mut drawing, mut scene, mut history, plan.replay_ids[i], now_ms)
+        total_applied += app
+        total_skipped += skp
+    }
+    history.replaying = prev_rep
+    StructuralResult {
+        ok: true
+        current: history.tree.current
+        applied: total_applied
+        skipped: total_skipped
+    }
+}
+
+pub fn history_cherry_pick_core(
+    mut drawing: DrawingDocument,
+    mut scene: RootScene,
+    mut history: HistorySession,
+    source_id: u64,
+    now_ms: u64,
+) -> StructuralResult {
+    if source_id == history.tree.root || !history.tree.nodes.contains(source_id) {
+        return StructuralResult { ok: false, current: history.tree.current }
+    }
+    let prev_rep = history.replaying
+    history.replaying = true
+    let (ok, applied, skipped) = reapply_node_onto_current(mut drawing, mut scene, mut history, source_id, now_ms)
+    history.replaying = prev_rep
+    StructuralResult {
+        ok
+        current: history.tree.current
+        applied
+        skipped
+    }
+}
+
+pub fn history_rebase_core(
+    mut drawing: DrawingDocument,
+    mut scene: RootScene,
+    mut history: HistorySession,
+    start_id: u64,
+    onto_id: u64,
+    now_ms: u64,
+) -> StructuralResult {
+    let .Some(plan) = history.tree.plan_rebase(start_id, onto_id) else {
+        return StructuralResult { ok: false, current: history.tree.current }
+    }
+    let prev_rep = history.replaying
+    history.replaying = true
+    for i in 0u64..plan.goto_plan.undo_ids.len() {
+        apply_batch_dir(mut drawing, mut scene, mut history, plan.goto_plan.undo_ids[i], .Backward)
+        history.tree.commit_step_to_parent()
+    }
+    for i in 0u64..plan.goto_plan.redo_ids.len() {
+        let cid = plan.goto_plan.redo_ids[i]
+        apply_batch_dir(mut drawing, mut scene, mut history, cid, .Forward)
+        history.tree.commit_step_to_child(cid)
+    }
+    let total_applied = 0u64
+    let total_skipped = 0u64
+    for i in 0u64..plan.replay_ids.len() {
+        let (_ok, app, skp) = reapply_node_onto_current(mut drawing, mut scene, mut history, plan.replay_ids[i], now_ms)
+        total_applied += app
+        total_skipped += skp
+    }
+    history.replaying = prev_rep
+    StructuralResult {
+        ok: true
+        current: history.tree.current
+        applied: total_applied
+        skipped: total_skipped
+    }
+}
+
+pub fn history_switch_branch_core(
+    mut drawing: DrawingDocument,
+    mut scene: RootScene,
+    mut history: HistorySession,
+    delta: i64,
+) -> bool {
+    match history.tree.switch_branch(delta) {
+        .None => false
+        .PreferredChanged => true
+        .GotoSibling { target } => history_goto_core(mut drawing, mut scene, mut history, target)
+    }
+}
+
+priv fn HostState.finish_history_replay(mut state: HostState, prev_scene_rev: u64) {
+    if state.root_scene.revision != prev_scene_rev {
+        provide { std.sys.Clock.Fixed } {
+            let _ = resolve_element_runtimes(mut state, 0u64)
+            refresh_element_surfaces(mut state, 0u64)
+        }
+    }
+    state.sync_caches()
+    drain_history_effects(mut state)
+}
+
+pub fn HostState.history_undo(mut state: HostState) -> bool {
+    let prev_rev = state.root_scene.revision
+    let ok = history_undo_core(mut state.drawing, mut state.root_scene, mut state.history)
+    if ok { state.finish_history_replay(prev_rev) }
+    ok
+}
+
+pub fn HostState.history_redo(mut state: HostState, branch_index: Option<u64>) -> bool {
+    let prev_rev = state.root_scene.revision
+    let ok = history_redo_core(mut state.drawing, mut state.root_scene, mut state.history, branch_index)
+    if ok { state.finish_history_replay(prev_rev) }
+    ok
+}
+
+pub fn HostState.history_goto(mut state: HostState, target_id: u64) -> bool {
+    let prev_rev = state.root_scene.revision
+    let ok = history_goto_core(mut state.drawing, mut state.root_scene, mut state.history, target_id)
+    if ok { state.finish_history_replay(prev_rev) }
+    ok
+}
+
+pub fn HostState.history_drop(mut state: HostState, drop_id: u64, now_ms: u64) -> StructuralResult {
+    let prev_rev = state.root_scene.revision
+    let res = history_drop_core(mut state.drawing, mut state.root_scene, mut state.history, drop_id, now_ms)
+    if res.ok { state.finish_history_replay(prev_rev) }
+    res
+}
+
+pub fn HostState.history_cherry_pick(mut state: HostState, source_id: u64, now_ms: u64) -> StructuralResult {
+    let prev_rev = state.root_scene.revision
+    let res = history_cherry_pick_core(mut state.drawing, mut state.root_scene, mut state.history, source_id, now_ms)
+    if res.ok { state.finish_history_replay(prev_rev) }
+    res
+}
+
+pub fn HostState.history_rebase(mut state: HostState, start_id: u64, onto_id: u64, now_ms: u64) -> StructuralResult {
+    let prev_rev = state.root_scene.revision
+    let res = history_rebase_core(mut state.drawing, mut state.root_scene, mut state.history, start_id, onto_id, now_ms)
+    if res.ok { state.finish_history_replay(prev_rev) }
+    res
+}
+
+pub fn HostState.history_switch_branch(mut state: HostState, delta: i64) -> bool {
+    let prev_rev = state.root_scene.revision
+    let ok = history_switch_branch_core(mut state.drawing, mut state.root_scene, mut state.history, delta)
+    if ok { state.finish_history_replay(prev_rev) }
+    ok
+}
+
+pub fn HostState.history_clear(mut state: HostState) {
+    state.history.clear()
+    drain_history_effects(mut state)
 }
 
 /// Execute a registered built-in or script command ID (Phase 1+2). Returns true if handled.
@@ -1704,4 +2129,75 @@ test "apply_text_edit_key handles single-line, multiline, utf-8, navigation, and
     // Escape requests blur.
     let (_, _, _, _, bl_esc) = apply_text_edit_key("abc", 3u64, .Escape, false, false)
     assert bl_esc
+}
+
+priv fn draw_test_stroke(mut state: HostState, x1: f32, y1: f32, x2: f32, y2: f32) -> u64 {
+    assert state.execute_command("ink.draw", CommandCtx { world_x: x1, world_y: y1, phase: "begin" })
+    assert state.execute_command("ink.draw", CommandCtx { world_x: x2, world_y: y2, phase: "update" })
+    assert state.execute_command("ink.draw", CommandCtx { phase: "end" })
+    state.drawing.strokes[state.drawing.strokes.len() - 1u64].id
+}
+
+test "system undo tree: 1-2-3 drop(2) yields 1-3 prime while preserving original branch, dependent skip, cherryPick, and rebase" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+
+    // Draw strokes 1, 2, 3.
+    let s1 = draw_test_stroke(mut state, 0.0, 0.0, 40.0, 0.0)
+    let n1 = state.history.tree.current
+    let s2 = draw_test_stroke(mut state, 0.0, 20.0, 40.0, 20.0)
+    let n2 = state.history.tree.current
+    let s3 = draw_test_stroke(mut state, 0.0, 40.0, 40.0, 40.0)
+    let n3 = state.history.tree.current
+    assert state.drawing.strokes.len() == 3u64
+
+    // Drop stroke 2 -> new sibling branch under n1 with strokes [1, 3]; original branch n3 preserved!
+    let drop_res = state.history_drop(n2, 100u64)
+    assert drop_res.ok && drop_res.applied == 1u64 && drop_res.skipped == 0u64
+    let n3p = state.history.tree.current
+    assert n3p != n3
+    assert state.drawing.strokes.len() == 2u64
+    assert state.drawing.strokes[0u64].id == s1 && state.drawing.strokes[1u64].id == s3
+    assert match state.history.tree.nodes.get_view(n3p) {
+        .Some(nd) => nd.source_id == .Some(n3)
+        .None => false
+    }
+
+    // Undo from 3' steps back to [1].
+    assert state.execute_command("history.undo", CommandCtx {})
+    assert state.drawing.strokes.len() == 1u64 && state.drawing.strokes[0u64].id == s1
+
+    // Jump back to preserved original branch n3 -> restores [1, 2, 3]!
+    assert state.history_goto(n3)
+    assert state.drawing.strokes.len() == 3u64
+    assert state.drawing.strokes[0u64].id == s1 && state.drawing.strokes[1u64].id == s2 && state.drawing.strokes[2u64].id == s3
+
+    // Dependent-op skip: translate s2, then drop(n2) -> skips translate cleanly with skipped == 1.
+    assert state.drawing.select_stroke(.Some(s2))
+    let .Some(tr_op) = state.drawing.translate_stroke_op(s2, 10.0, 5.0) else { assert false; return }
+    let _ntr = state.history.record_op("Move s2", 110u64, .None, .Ink { op: move tr_op })
+    let drop_dep = state.history_drop(n2, 120u64)
+    assert drop_dep.ok && drop_dep.applied == 1u64 && drop_dep.skipped == 1u64
+    assert state.drawing.strokes.len() == 2u64
+    assert state.drawing.strokes[0u64].id == s1 && state.drawing.strokes[1u64].id == s3
+
+    // Cherry-pick s2 from preserved original branch onto current [1, 3] -> [1, 3, 2].
+    let cp_res = state.history_cherry_pick(n2, 130u64)
+    assert cp_res.ok && cp_res.applied == 1u64
+    assert state.drawing.strokes.len() == 3u64
+    assert state.drawing.strokes[2u64].id == s2
+
+    // Default keymap routes ctrl+z -> history.undo and ctrl+shift+z -> history.redo; ink.undo/redo delegate.
+    assert state.dispatch_keymap("ctrl+z", 140u64) == .Some("history.undo")
+    assert state.drawing.strokes.len() == 2u64
+    assert state.dispatch_keymap("ctrl+shift+z", 150u64) == .Some("history.redo")
+    assert state.drawing.strokes.len() == 3u64
+    assert state.execute_command("ink.undo", CommandCtx {})
+    assert state.drawing.strokes.len() == 2u64
+    assert state.execute_command("ink.redo", CommandCtx {})
+    assert state.drawing.strokes.len() == 3u64
+
+    // Rebase n2 onto n1 creates a new branch starting at n1 cleanly.
+    let rb = state.history_rebase(n2, n1, 160u64)
+    assert rb.ok && rb.applied >= 1u64
+    assert state.drawing.strokes.len() >= 2u64
 }

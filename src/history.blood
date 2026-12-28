@@ -1,0 +1,876 @@
+/// Unified, extensible system-wide undo tree.
+///
+/// Three decoupled layers:
+///   1. Generic, domain-agnostic `UndoTree<T>` graph engine with monotonic node IDs,
+///      non-destructive sibling branching, remembered `active_child`, provenance `source_id`,
+///      optional leaf `merge_key` coalescing, bounded compaction, and pure planners
+///      (`plan_undo`, `plan_redo`, `plan_goto` via LCA, `plan_drop`, `plan_rebase`).
+///   2. Pure-data `HistoryBatch` + domain-namespaced `HistoryOp` router (`Ink`, `Scene`, `Plugin`)
+///      with one symmetric 3-function contract per domain: forward, backward, reapply.
+///   3. `HistorySession` owning the tree, scoped transactions, replay guard, generation-tagged
+///      `onChange` listeners, and host-boundary `PluginOp` replay queue.
+namespace hippocompass
+
+pub const MAX_HISTORY_NODES: u64 = 1024u64
+pub const MAX_HISTORY_TX_DEPTH: u64 = 16u64
+pub const MAX_HISTORY_LISTENERS: u64 = 64u64
+pub const MAX_PENDING_PLUGIN_OPS: u64 = 128u64
+
+// ---------------------------------------------------------------------------
+// Layer 1: Generic, domain-agnostic UndoTree<T>
+// ---------------------------------------------------------------------------
+
+/// One node in a rooted `UndoTree<T>`. Root sentinel always has `id == 0`.
+pub struct HistoryNode<T: Discard> {
+    pub id: u64
+    pub parent: Option<u64>
+    pub children: Vec<u64> = []
+    pub active_child: Option<u64> = .None
+    pub source_id: Option<u64> = .None
+    pub label: str = ""
+    pub timestamp_ms: u64 = 0u64
+    pub merge_key: Option<str> = .None
+    pub payload: T
+}
+
+/// Pure LCA-based navigation plan moving from `current` to `target_id`.
+@derive(Eq)
+pub struct GotoPlan {
+    pub lca: u64
+    pub undo_ids: Vec<u64>
+    pub redo_ids: Vec<u64>
+}
+
+/// Pure structural plan removing `drop_id` from the active spine and reapplying descendants.
+@derive(Eq)
+pub struct DropPlan {
+    pub anchor_id: u64
+    pub undo_ids: Vec<u64>
+    pub replay_ids: Vec<u64>
+}
+
+/// Pure structural plan jumping to `onto_id` and reapplying the active chain starting at `start_id`.
+@derive(Eq)
+pub struct RebasePlan {
+    pub goto_plan: GotoPlan
+    pub replay_ids: Vec<u64>
+}
+
+/// Result of `UndoTree.switch_branch`.
+@derive(Copy, Eq, Show)
+pub enum BranchSwitch {
+    None
+    PreferredChanged
+    GotoSibling { target: u64 }
+}
+
+/// Metadata passed when appending a new node to `UndoTree<T>`.
+pub struct HistoryNodeMeta {
+    pub label: str = ""
+    pub timestamp_ms: u64 = 0u64
+    pub merge_key: Option<str> = .None
+    pub source_id: Option<u64> = .None
+}
+
+/// Generic rooted undo tree parameterized over payload `T`.
+pub struct UndoTree<T: Discard> {
+    pub root: u64 = 0u64
+    pub current: u64 = 0u64
+    pub revision: u64 = 0u64
+    priv next_id: u64 = 1u64
+    pub nodes: Map<u64, HistoryNode<T>> = Map.new()
+}
+
+pub fn UndoTree.new<T>(move root_payload: T) -> UndoTree<T> {
+    let nodes: Map<u64, HistoryNode<T>> = Map.new()
+    nodes.insert(0u64, HistoryNode<T> {
+        id: 0u64
+        parent: .None
+        label: "root"
+        payload: move root_payload
+    })
+    UndoTree<T> {
+        root: 0u64
+        current: 0u64
+        revision: 0u64
+        next_id: 1u64
+        nodes: move nodes
+    }
+}
+
+pub fn UndoTree.can_undo<T>(tree: UndoTree<T>) -> bool {
+    tree.current != tree.root
+}
+
+pub fn UndoTree.can_redo<T>(tree: UndoTree<T>) -> bool {
+    match tree.nodes.get_view(tree.current) {
+        .Some(n) => !n.children.is_empty()
+        .None => false
+    }
+}
+
+pub fn UndoTree.node_count<T>(tree: UndoTree<T>) -> u64 {
+    tree.nodes.len()
+}
+
+/// Return the active spine ordered `[root, ..., current]`.
+pub fn UndoTree.active_path<T>(tree: UndoTree<T>) -> Vec<u64> {
+    let rev: Vec<u64> = []
+    loop (cur: Option<u64> = .Some(tree.current)) {
+        let .Some(id) = cur else { break }
+        rev.push(id)
+        let next: Option<u64> = match tree.nodes.get_view(id) {
+            .Some(n) => n.parent
+            .None => .None
+        }
+        continue(next)
+    }
+    let out: Vec<u64> = []
+    let n = rev.len()
+    loop (i: u64 = n) {
+        if i == 0u64 { break }
+        let idx = i - 1u64
+        out.push(rev[idx])
+        continue(idx)
+    }
+    out
+}
+
+pub fn UndoTree.is_on_active_path<T>(tree: UndoTree<T>, target_id: u64) -> bool {
+    loop (cur: Option<u64> = .Some(tree.current)) {
+        let .Some(id) = cur else { break false }
+        if id == target_id { break true }
+        let next: Option<u64> = match tree.nodes.get_view(id) {
+            .Some(n) => n.parent
+            .None => .None
+        }
+        continue(next)
+    }
+}
+
+priv fn path_to_root<T>(tree: UndoTree<T>, start_id: u64) -> Vec<u64> {
+    let rev: Vec<u64> = []
+    loop (cur: Option<u64> = .Some(start_id)) {
+        let .Some(id) = cur else { break }
+        rev.push(id)
+        let next: Option<u64> = match tree.nodes.get_view(id) {
+            .Some(n) => n.parent
+            .None => .None
+        }
+        continue(next)
+    }
+    let out: Vec<u64> = []
+    let n = rev.len()
+    loop (i: u64 = n) {
+        if i == 0u64 { break }
+        let idx = i - 1u64
+        out.push(rev[idx])
+        continue(idx)
+    }
+    out
+}
+
+priv fn is_ancestor_id<T>(tree: UndoTree<T>, anc: u64, target: u64) -> bool {
+    loop (cur: Option<u64> = .Some(target)) {
+        let .Some(id) = cur else { break false }
+        if id == anc { break true }
+        let next: Option<u64> = match tree.nodes.get_view(id) {
+            .Some(n) => n.parent
+            .None => .None
+        }
+        continue(next)
+    }
+}
+
+pub fn UndoTree.can_coalesce_leaf<T>(tree: UndoTree<T>, merge_key: str) -> bool {
+    if tree.current == tree.root || merge_key.is_empty() { return false }
+    match tree.nodes.get_view(tree.current) {
+        .Some(n) => {
+            if !n.children.is_empty() { return false }
+            match n.merge_key {
+                .Some(k) => k == merge_key
+                .None => false
+            }
+        }
+        .None => false
+    }
+}
+
+pub fn UndoTree.plan_undo<T>(tree: UndoTree<T>) -> Option<u64> {
+    if tree.current == tree.root { .None } else { .Some(tree.current) }
+}
+
+pub fn UndoTree.plan_redo<T>(tree: UndoTree<T>, branch_index: Option<u64>) -> Option<u64> {
+    let .Some(n) = tree.nodes.get_view(tree.current) else { return .None }
+    if n.children.is_empty() { return .None }
+    if branch_index is .Some(bi) {
+        if bi < n.children.len() {
+            return .Some(n.children[bi])
+        }
+    }
+    if n.active_child is .Some(ac) {
+        if n.children.contains(ac) {
+            return .Some(ac)
+        }
+    }
+    .Some(n.children[n.children.len() - 1u64])
+}
+
+pub fn UndoTree.plan_goto<T>(tree: UndoTree<T>, target_id: u64) -> Option<GotoPlan> {
+    if !tree.nodes.contains(tree.current) || !tree.nodes.contains(target_id) {
+        return .None
+    }
+    let path_a = path_to_root(tree, tree.current)
+    let path_b = path_to_root(tree, target_id)
+    let min_len = if path_a.len() < path_b.len() { path_a.len() } else { path_b.len() }
+    let lca_idx = 0u64
+    while lca_idx < min_len && path_a[lca_idx] == path_b[lca_idx] {
+        lca_idx += 1u64
+    }
+    if lca_idx == 0u64 { return .None }
+    let common = lca_idx - 1u64
+    let lca = path_a[common]
+    let undo_ids: Vec<u64> = []
+    let i = path_a.len()
+    while i > common + 1u64 {
+        i -= 1u64
+        undo_ids.push(path_a[i])
+    }
+    let redo_ids: Vec<u64> = []
+    let j = common + 1u64
+    while j < path_b.len() {
+        redo_ids.push(path_b[j])
+        j += 1u64
+    }
+    .Some(GotoPlan { lca, undo_ids, redo_ids })
+}
+
+pub fn UndoTree.plan_drop<T>(tree: UndoTree<T>, drop_id: u64) -> Option<DropPlan> {
+    if drop_id == tree.root || !tree.nodes.contains(drop_id) { return .None }
+    let active = tree.active_path()
+    let drop_idx_opt: Option<u64> = for i in 0u64..active.len() {
+        if active[i] == drop_id { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(drop_idx) = drop_idx_opt else { return .None }
+    if drop_idx == 0u64 { return .None }
+    let anchor_id = active[drop_idx - 1u64]
+    let undo_ids: Vec<u64> = []
+    let i = active.len()
+    while i > drop_idx {
+        i -= 1u64
+        undo_ids.push(active[i])
+    }
+    let replay_ids: Vec<u64> = []
+    let j = drop_idx + 1u64
+    while j < active.len() {
+        replay_ids.push(active[j])
+        j += 1u64
+    }
+    .Some(DropPlan { anchor_id, undo_ids, replay_ids })
+}
+
+pub fn UndoTree.plan_rebase<T>(tree: UndoTree<T>, start_id: u64, onto_id: u64) -> Option<RebasePlan> {
+    if start_id == tree.root || !tree.nodes.contains(start_id) || !tree.nodes.contains(onto_id) {
+        return .None
+    }
+    if is_ancestor_id(tree, start_id, onto_id) {
+        return .None
+    }
+    let .Some(goto_plan) = tree.plan_goto(onto_id) else { return .None }
+    let replay_ids: Vec<u64> = []
+    loop (cur: Option<u64> = .Some(start_id)) {
+        let .Some(id) = cur else { break }
+        if replay_ids.len() >= MAX_HISTORY_NODES { break }
+        replay_ids.push(id)
+        let next: Option<u64> = match tree.nodes.get_view(id) {
+            .Some(n) => {
+                if n.children.is_empty() {
+                    .None
+                } else if n.active_child is .Some(ac) && n.children.contains(ac) {
+                    .Some(ac)
+                } else {
+                    .Some(n.children[n.children.len() - 1u64])
+                }
+            }
+            .None => .None
+        }
+        continue(next)
+    }
+    .Some(RebasePlan { goto_plan, replay_ids })
+}
+
+pub fn UndoTree.commit_step_to_parent<T>(mut tree: UndoTree<T>) {
+    if tree.current == tree.root { return }
+    let old_cur = tree.current
+    let parent_opt: Option<u64> = match tree.nodes.get_view(old_cur) {
+        .Some(n) => n.parent
+        .None => .None
+    }
+    let .Some(pid) = parent_opt else { return }
+    if tree.nodes.remove(pid) is .Some(pnode) {
+        pnode.active_child = .Some(old_cur)
+        tree.nodes.insert(pid, move pnode)
+    }
+    tree.current = pid
+    tree.revision += 1u64
+}
+
+pub fn UndoTree.commit_step_to_child<T>(mut tree: UndoTree<T>, child_id: u64) {
+    let old_cur = tree.current
+    if tree.nodes.remove(old_cur) is .Some(pnode) {
+        pnode.active_child = .Some(child_id)
+        tree.nodes.insert(old_cur, move pnode)
+    }
+    tree.current = child_id
+    tree.revision += 1u64
+}
+
+priv fn rotate_index(cur: u64, len: u64, delta: i64) -> u64 {
+    if len == 0u64 { return 0u64 }
+    let step = delta % len.to_i64()
+    let base = cur.to_i64() + step
+    let wrapped = if base < 0i64 { base + len.to_i64() } else if base >= len.to_i64() { base - len.to_i64() } else { base }
+    wrapped.to_u64()
+}
+
+pub fn UndoTree.switch_branch<T>(mut tree: UndoTree<T>, delta: i64) -> BranchSwitch {
+    if delta == 0i64 { return .None }
+    let cur_children: Vec<u64> = []
+    let cur_active: Option<u64> = .None
+    let parent_opt: Option<u64> = .None
+    if tree.nodes.get_view(tree.current) is .Some(n) {
+        cur_children = n.children.clone()
+        cur_active = n.active_child
+        parent_opt = n.parent
+    }
+    if cur_children.len() >= 2u64 {
+        let len = cur_children.len()
+        let cur_ix = match cur_active {
+            .Some(ac) => for i in 0u64..len {
+                if cur_children[i] == ac { break i }
+            } else {
+                len - 1u64
+            }
+            .None => len - 1u64
+        }
+        let next_ix = rotate_index(cur_ix, len, delta)
+        let next_child = cur_children[next_ix]
+        if tree.nodes.remove(tree.current) is .Some(cn) {
+            cn.active_child = .Some(next_child)
+            tree.nodes.insert(tree.current, move cn)
+        }
+        tree.revision += 1u64
+        return .PreferredChanged
+    }
+    if parent_opt is .Some(pid) {
+        if tree.nodes.get_view(pid) is .Some(pn) {
+            if pn.children.len() >= 2u64 {
+                let len = pn.children.len()
+                let cur_ix = for i in 0u64..len {
+                    if pn.children[i] == tree.current { break i }
+                } else {
+                    0u64
+                }
+                let next_ix = rotate_index(cur_ix, len, delta)
+                return .GotoSibling { target: pn.children[next_ix] }
+            }
+        }
+    }
+    .None
+}
+
+priv fn remove_u64_item(xs: Vec<u64>, target: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in xs {
+        if x != target { out.push(x) }
+    }
+    out
+}
+
+priv fn prune_one_node<T>(mut tree: UndoTree<T>) -> bool {
+    let active = tree.active_path()
+    let victim: Option<u64> = .None
+    let best_id = 0u64
+    tree.nodes.for_each { k, n =>
+        if k != tree.root && n.children.is_empty() && !active.contains(k) {
+            if victim is .None || k < best_id {
+                victim = .Some(k)
+                best_id = k
+            }
+        }
+    }
+    if victim is .Some(vid) {
+        if tree.nodes.remove(vid) is .Some(rem) {
+            if rem.parent is .Some(pid) {
+                if tree.nodes.remove(pid) is .Some(pn) {
+                    let next_kids = remove_u64_item(pn.children, vid)
+                    let next_ac: Option<u64> = if pn.active_child == .Some(vid) {
+                        if next_kids.is_empty() { .None } else { .Some(next_kids[next_kids.len() - 1u64]) }
+                    } else {
+                        pn.active_child
+                    }
+                    pn.children = move next_kids
+                    pn.active_child = next_ac
+                    tree.nodes.insert(pid, move pn)
+                }
+            }
+            return true
+        }
+    }
+    // Linear spine fallback: compact the oldest child under root `0`.
+    let root_kids: Vec<u64> = match tree.nodes.get_view(tree.root) {
+        .Some(rn) => rn.children.clone()
+        .None => []
+    }
+    if root_kids.is_empty() { return false }
+    let oldest = root_kids[0u64]
+    if oldest == tree.current { return false }
+    let .Some(old_node) = tree.nodes.remove(oldest) else { return false }
+    let promoted = old_node.children
+    for cid in promoted {
+        if tree.nodes.remove(cid) is .Some(cn) {
+            cn.parent = .Some(tree.root)
+            tree.nodes.insert(cid, move cn)
+        }
+    }
+    if tree.nodes.remove(tree.root) is .Some(rn) {
+        let next_kids = remove_u64_item(rn.children, oldest)
+        for cid in promoted {
+            if !next_kids.contains(cid) {
+                next_kids.push(cid)
+            }
+        }
+        let next_ac: Option<u64> = if rn.active_child == .Some(oldest) {
+            if promoted.is_empty() {
+                if next_kids.is_empty() { .None } else { .Some(next_kids[0u64]) }
+            } else {
+                .Some(promoted[0u64])
+            }
+        } else {
+            rn.active_child
+        }
+        rn.children = move next_kids
+        rn.active_child = next_ac
+        tree.nodes.insert(tree.root, move rn)
+    }
+    true
+}
+
+pub fn UndoTree.record_child<T>(
+    mut tree: UndoTree<T>,
+    move meta: HistoryNodeMeta,
+    move payload: T,
+) -> u64 {
+    let id = tree.next_id
+    tree.next_id += 1u64
+    let parent_id = tree.current
+    tree.nodes.insert(id, HistoryNode<T> {
+        id
+        parent: .Some(parent_id)
+        source_id: meta.source_id
+        label: move meta.label
+        timestamp_ms: meta.timestamp_ms
+        merge_key: move meta.merge_key
+        payload: move payload
+    })
+    if tree.nodes.remove(parent_id) is .Some(pn) {
+        pn.children.push(id)
+        pn.active_child = .Some(id)
+        tree.nodes.insert(parent_id, move pn)
+    }
+    tree.current = id
+    tree.revision += 1u64
+    while tree.nodes.len() > MAX_HISTORY_NODES {
+        if !prune_one_node(mut tree) { break }
+    }
+    id
+}
+
+pub fn UndoTree.clear<T>(mut tree: UndoTree<T>, move root_payload: T) {
+    let next_nodes: Map<u64, HistoryNode<T>> = Map.new()
+    next_nodes.insert(0u64, HistoryNode<T> {
+        id: 0u64
+        parent: .None
+        label: "root"
+        payload: move root_payload
+    })
+    tree.nodes = move next_nodes
+    tree.root = 0u64
+    tree.current = 0u64
+    tree.revision += 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Layer 2: Uniform HistoryBatch, domain-namespaced HistoryOp, HistorySession
+// ---------------------------------------------------------------------------
+
+/// Symmetric replay direction for `HistoryOp` dispatch.
+@derive(Copy, Eq, Show)
+pub enum ReplayDir {
+    Forward
+    Backward
+}
+
+/// Script-defined reversible operation tagged by domain, owner, and generation.
+@derive(Eq, Show)
+pub struct PluginOp {
+    pub domain: str
+    pub owner_content: NodeId
+    pub generation: u64
+    pub undo_export: str
+    pub redo_export: str
+    pub payload_json: str
+}
+
+/// Pure-data domain router for all reversible workspace mutations.
+@derive(Eq)
+pub enum HistoryOp {
+    Ink { op: InkOp }
+    Scene { op: SceneOp }
+    Plugin { op: PluginOp }
+}
+
+pub fn clone_history_op(op: HistoryOp) -> HistoryOp {
+    match op {
+        .Ink { op: io } => .Ink { op: clone_ink_op(io) }
+        .Scene { op: so } => .Scene { op: clone_scene_op(so) }
+        .Plugin { op: po } => .Plugin { op: po.clone() }
+    }
+}
+
+pub fn HistoryOp.domain(op: HistoryOp) -> str {
+    match op {
+        .Ink { .. } => "ink"
+        .Scene { .. } => "scene"
+        .Plugin { op: po } => po.domain.clone()
+    }
+}
+
+/// Payload stored on every `UndoTree<HistoryBatch>` node.
+@derive(Eq)
+pub struct HistoryBatch {
+    pub ops: Vec<HistoryOp> = []
+}
+
+pub fn clone_history_batch(b: HistoryBatch) -> HistoryBatch {
+    let ops: Vec<HistoryOp> = []
+    for i in 0u64..b.ops.len() {
+        ops.push(clone_history_op(b.ops[i]))
+    }
+    HistoryBatch { ops: move ops }
+}
+
+pub fn HistoryBatch.domains(b: HistoryBatch) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..b.ops.len() {
+        let d = b.ops[i].domain()
+        if !out.contains(d) {
+            out.push(move d)
+        }
+    }
+    out
+}
+
+/// Open multi-op transaction accumulating ops into one tree node on commit.
+pub struct HistoryTx {
+    pub label: str
+    pub merge_key: Option<str> = .None
+    pub ops: Vec<HistoryOp> = []
+}
+
+/// Generation-tagged listener notified at host boundaries when `history.tree.revision` changes.
+@derive(Eq, Show)
+pub struct HistoryListener {
+    pub owner_content: NodeId
+    pub generation: u64
+    pub handler_export: str
+}
+
+/// Queued `PluginOp` callback drained outside the replay loop at host boundaries.
+@derive(Eq, Show)
+pub struct PendingPluginReplay {
+    pub op: PluginOp
+    pub dir: ReplayDir
+}
+
+/// Result returned by structural transform ops (`drop`, `cherryPick`, `rebase`).
+@derive(Copy, Eq, Show)
+pub struct StructuralResult {
+    pub ok: bool
+    pub current: u64
+    pub applied: u64 = 0u64
+    pub skipped: u64 = 0u64
+}
+
+pub fn StructuralResult.to_json(r: StructuralResult) -> str {
+    let ok_s = if r.ok { "true" } else { "false" }
+    "{\"ok\":$ok_s,\"current\":${r.current},\"applied\":${r.applied},\"skipped\":${r.skipped}}"
+}
+
+/// Host-owned session managing the unified `UndoTree<HistoryBatch>`, transactions, and listeners.
+pub struct HistorySession {
+    pub tree: UndoTree<HistoryBatch>
+    pub tx_stack: Vec<HistoryTx> = []
+    pub replaying: bool = false
+    pub recording_enabled: bool = true
+    pub listeners: Vec<HistoryListener> = []
+    pub last_notified_revision: u64 = 0u64
+    pub pending_plugin_replays: Vec<PendingPluginReplay> = []
+}
+
+pub fn HistorySession.new() -> HistorySession {
+    HistorySession {
+        tree: UndoTree.new<HistoryBatch>(HistoryBatch {})
+        recording_enabled: true
+    }
+}
+
+pub fn HistorySession.new_disabled() -> HistorySession {
+    HistorySession {
+        tree: UndoTree.new<HistoryBatch>(HistoryBatch {})
+        recording_enabled: false
+    }
+}
+
+pub fn HistorySession.record_op(
+    mut session: HistorySession,
+    label: str,
+    timestamp_ms: u64,
+    merge_key: Option<str>,
+    move op: HistoryOp,
+) -> Option<u64> {
+    if session.replaying || !session.recording_enabled {
+        return .None
+    }
+    if !session.tx_stack.is_empty() {
+        let top = session.tx_stack.len() - 1u64
+        session.tx_stack[top].ops.push(move op)
+        return .None
+    }
+    if merge_key is .Some(mk) {
+        if session.tree.can_coalesce_leaf(mk) {
+            let cur_id = session.tree.current
+            if session.tree.nodes.remove(cur_id) is .Some(cn) {
+                cn.payload.ops.push(move op)
+                cn.timestamp_ms = timestamp_ms
+                session.tree.nodes.insert(cur_id, move cn)
+                session.tree.revision += 1u64
+                return .Some(cur_id)
+            }
+        }
+    }
+    let ops: Vec<HistoryOp> = [move op]
+    let id = session.tree.record_child(
+        HistoryNodeMeta {
+            label: label.clone()
+            timestamp_ms
+            merge_key: merge_key.clone()
+        },
+        HistoryBatch { ops: move ops },
+    )
+    .Some(id)
+}
+
+pub fn HistorySession.begin_tx(mut session: HistorySession, label: str, merge_key: Option<str>) -> bool {
+    if session.replaying || !session.recording_enabled { return false }
+    if session.tx_stack.len() >= MAX_HISTORY_TX_DEPTH { return false }
+    session.tx_stack.push(HistoryTx {
+        label: label.clone()
+        merge_key: merge_key.clone()
+    })
+    true
+}
+
+pub fn HistorySession.commit_tx(mut session: HistorySession, timestamp_ms: u64) -> Option<u64> {
+    let tx = session.tx_stack.pop() catch { NotFound {} => return .None }
+    if tx.ops.is_empty() { return .None }
+    if !session.tx_stack.is_empty() {
+        let top = session.tx_stack.len() - 1u64
+        for i in 0u64..tx.ops.len() {
+            session.tx_stack[top].ops.push(clone_history_op(tx.ops[i]))
+        }
+        return .None
+    }
+    let id = session.tree.record_child(
+        HistoryNodeMeta {
+            label: tx.label.clone()
+            timestamp_ms
+            merge_key: tx.merge_key.clone()
+        },
+        HistoryBatch { ops: move tx.ops },
+    )
+    .Some(id)
+}
+
+pub fn HistorySession.abort_tx(mut session: HistorySession) -> bool {
+    let _ = session.tx_stack.pop() catch { NotFound {} => return false }
+    true
+}
+
+pub fn HistorySession.abort_all_tx(mut session: HistorySession) {
+    session.tx_stack.clear()
+}
+
+pub fn HistorySession.add_listener(mut session: HistorySession, owner_content: NodeId, generation: u64, handler_export: str) -> bool {
+    if handler_export.is_empty() { return false }
+    for i in 0u64..session.listeners.len() {
+        let l = session.listeners[i]
+        if l.owner_content == owner_content && l.handler_export == handler_export {
+            session.listeners[i] = HistoryListener { owner_content, generation, handler_export: handler_export.clone() }
+            return true
+        }
+    }
+    if session.listeners.len() >= MAX_HISTORY_LISTENERS { return false }
+    session.listeners.push(HistoryListener { owner_content, generation, handler_export: handler_export.clone() })
+    true
+}
+
+pub fn HistorySession.remove_owned_except(mut session: HistorySession, owner_content: NodeId, keep_generation: Option<u64>) {
+    let kept: Vec<HistoryListener> = []
+    for i in 0u64..session.listeners.len() {
+        let l = session.listeners[i]
+        let keep = if l.owner_content != owner_content {
+            true
+        } else {
+            match keep_generation {
+                .Some(kg) => l.generation == kg
+                .None => false
+            }
+        }
+        if keep {
+            kept.push(l.clone())
+        }
+    }
+    session.listeners = move kept
+}
+
+pub fn HistorySession.clear(mut session: HistorySession) {
+    session.tx_stack.clear()
+    session.pending_plugin_replays.clear()
+    session.tree.clear(HistoryBatch {})
+}
+
+pub fn HistorySession.queue_plugin_replay(mut session: HistorySession, op: PluginOp, dir: ReplayDir) {
+    if session.pending_plugin_replays.len() < MAX_PENDING_PLUGIN_OPS {
+        session.pending_plugin_replays.push(PendingPluginReplay { op: op.clone(), dir })
+    }
+}
+
+pub fn HistorySession.tree_json(session: HistorySession) -> str {
+    let active = session.tree.active_path()
+    let ids: Vec<u64> = []
+    session.tree.nodes.for_each { k, _v =>
+        ids.push(k)
+    }
+    // Insertion sort by ascending node id for deterministic output.
+    let i = 1u64
+    while i < ids.len() {
+        let key = ids[i]
+        let j = i
+        while j > 0u64 && ids[j - 1u64] > key {
+            ids[j] = ids[j - 1u64]
+            j -= 1u64
+        }
+        ids[j] = key
+        i += 1u64
+    }
+    let buf = std.bytes.Bytes.new()
+    let can_u = if session.tree.can_undo() { "true" } else { "false" }
+    let can_r = if session.tree.can_redo() { "true" } else { "false" }
+    buf.push_str("{\"root\":${session.tree.root},\"current\":${session.tree.current},\"revision\":${session.tree.revision},\"count\":${session.tree.node_count()},\"canUndo\":$can_u,\"canRedo\":$can_r,\"nodes\":[")
+    for idx in 0u64..ids.len() {
+        if idx > 0u64 { buf.push_byte(',') }
+        let nid = ids[idx]
+        if session.tree.nodes.get_view(nid) is .Some(n) {
+            let par_s = match n.parent { .Some(p) => "$p", .None => "null" }
+            let ac_s = match n.active_child { .Some(ac) => "$ac", .None => "null" }
+            let src_s = match n.source_id { .Some(sc) => "$sc", .None => "null" }
+            let on_act = if active.contains(nid) { "true" } else { "false" }
+            buf.push_str("{\"id\":${n.id},\"parent\":$par_s,\"activeChild\":$ac_s,\"sourceId\":$src_s,\"label\":${json_escape_str(n.label)},\"timestampMs\":${n.timestamp_ms},\"opCount\":${n.payload.ops.len()},\"onActivePath\":$on_act,\"children\":[")
+            for ci in 0u64..n.children.len() {
+                if ci > 0u64 { buf.push_byte(',') }
+                buf.push_u64(n.children[ci])
+            }
+            buf.push_str("],\"domains\":[")
+            let doms = n.payload.domains()
+            for di in 0u64..doms.len() {
+                if di > 0u64 { buf.push_byte(',') }
+                buf.push_str(json_escape_str(doms[di]))
+            }
+            buf.push_str("]}")
+        }
+    }
+    buf.push_str("]}")
+    buf.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+// ---------------------------------------------------------------------------
+// Layer 1 unit tests (pure generic UndoTree<i64>)
+// ---------------------------------------------------------------------------
+
+test "UndoTree generic branching, LCA goto, active_child memory, drop, rebase, and switch_branch" {
+    let t = UndoTree.new<i64>(0i64)
+    assert !t.can_undo() && !t.can_redo() && t.node_count() == 1u64
+
+    let n1 = t.record_child(HistoryNodeMeta { label: "a", timestamp_ms: 1u64 }, 1i64)
+    let n2 = t.record_child(HistoryNodeMeta { label: "b", timestamp_ms: 2u64 }, 2i64)
+    let n3 = t.record_child(HistoryNodeMeta { label: "c", timestamp_ms: 3u64 }, 3i64)
+    assert t.current == n3 && t.can_undo() && !t.can_redo()
+
+    // Undo twice to n1, then branch n4 (preserving n2->n3!).
+    assert t.plan_undo() == .Some(n3)
+    t.commit_step_to_parent()
+    assert t.plan_undo() == .Some(n2)
+    t.commit_step_to_parent()
+    assert t.current == n1
+    let n4 = t.record_child(HistoryNodeMeta { label: "d", timestamp_ms: 4u64 }, 4i64)
+    assert t.node_count() == 5u64
+
+    // LCA goto from n4 back to n3 undoes [n4] and redoes [n2, n3].
+    let .Some(gp) = t.plan_goto(n3) else { assert false; return }
+    assert gp.lca == n1
+    assert gp.undo_ids.len() == 1u64 && gp.undo_ids[0] == n4
+    assert gp.redo_ids.len() == 2u64 && gp.redo_ids[0] == n2 && gp.redo_ids[1] == n3
+
+    // Switch preferred branch on n1 between n4 and n2.
+    t.commit_step_to_parent() // -> n1 (from n4)
+    assert t.plan_redo(.None) == .Some(n4)
+    assert t.switch_branch(1i64) == .PreferredChanged
+    assert t.plan_redo(.None) == .Some(n2)
+
+    // plan_drop on n2 while at n3 yields anchor n1, undo [n3, n2], replay [n3].
+    t.commit_step_to_child(n2)
+    t.commit_step_to_child(n3)
+    let .Some(dp) = t.plan_drop(n2) else { assert false; return }
+    assert dp.anchor_id == n1
+    assert dp.undo_ids.len() == 2u64 && dp.undo_ids[0] == n3 && dp.undo_ids[1] == n2
+    assert dp.replay_ids.len() == 1u64 && dp.replay_ids[0] == n3
+    assert t.plan_drop(0u64) is .None
+    assert t.plan_drop(n4) is .None // not on active path
+
+    // plan_rebase n2 onto n4 jumps via LCA n1 -> n4 and replays [n2, n3].
+    let .Some(rp) = t.plan_rebase(n2, n4) else { assert false; return }
+    assert rp.goto_plan.lca == n1
+    assert rp.replay_ids.len() == 2u64 && rp.replay_ids[0] == n2 && rp.replay_ids[1] == n3
+    assert t.plan_rebase(n1, n3) is .None // cannot rebase onto own descendant
+}
+
+test "UndoTree pruning drops oldest inactive leaves and compacts linear spines past MAX_HISTORY_NODES" {
+    let t = UndoTree.new<i64>(0i64)
+    // Add 3 short inactive branches first, then a linear spine exceeding MAX_HISTORY_NODES.
+    let _b1 = t.record_child(HistoryNodeMeta { label: "b1" }, 1i64)
+    t.commit_step_to_parent()
+    let _b2 = t.record_child(HistoryNodeMeta { label: "b2" }, 2i64)
+    t.commit_step_to_parent()
+    let i = 0u64
+    while i < MAX_HISTORY_NODES + 20u64 {
+        let _ = t.record_child(HistoryNodeMeta { label: "s$i" }, i.to_i64())
+        i += 1u64
+    }
+    assert t.node_count() <= MAX_HISTORY_NODES
+    assert t.nodes.contains(t.current)
+    assert t.nodes.contains(t.root)
+    assert !t.nodes.contains(1u64) // oldest inactive leaf pruned first
+}

@@ -1005,3 +1005,135 @@ exports.enter = open;
         std.test.assert_msg(state.logs.contains("prim.ratio:75"), "logs=${std.text.join(state.logs, " | ")}")
     }
 }
+
+test "unified undo tree end-to-end: interleaved SceneOp/InkOp, PluginOp tx, stale-gen no-op, reload exclusion, and undo-tree extension" {
+    let ut_src = provide { std.sys.Host } {
+        std.sys.Fs.read_text("scripts/extensions/undo-tree/init.js")?
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("exts/undo-tree")?
+        std.sys.write_text("exts/undo-tree/init.js", ut_src)?
+        std.sys.Fs.make_dir_all("exts/htest")?
+        std.sys.write_text("exts/htest/init.js", """
+const nodes = require("@app/nodes");
+const history = require("@app/history");
+const cmds = require("@app/commands");
+let contentId = null;
+let bgCtrl = null;
+let elId = null;
+let plugVal = 0;
+
+exports.enter = function () {
+  const list = nodes.list();
+  const me = list.nodes.find((n) => n.key === "editor.ext.htest");
+  contentId = me ? me.id : null;
+  const bg = list.nodes.find((n) => n.key === "editor.background");
+  if (bg) bgCtrl = nodes.attachController(bg.id, "htest.bg");
+  // Mount-time Element must NOT pollute history.
+  if (contentId !== null) {
+    nodes.attachElement(contentId, "renderStub", { v: 0 }, { key: "htest.mount" });
+  }
+  cmds.register("htest.tx", "onTx");
+  cmds.register("htest.patchEl", "onPatchEl");
+  cmds.register("htest.dropEl", "onDropEl");
+  cmds.register("htest.pluginOp", "onPluginOp");
+  cmds.register("htest.setBg", "onSetBg");
+  cmds.register("htest.verify", "onVerify");
+};
+exports.renderStub = function () { return null; };
+exports.onTx = function () {
+  history.begin("Create + Paint");
+  elId = nodes.attachElement(contentId, "renderStub", { v: 1 }, { key: "htest.el1" });
+  if (bgCtrl !== null) nodes.command(bgCtrl, "setColor", [0.1, 0.2, 0.3, 1.0]);
+  history.commit();
+};
+exports.onPatchEl = function () {
+  if (elId !== null) nodes.setElement(elId, { props: { v: 2 }, label: "v2" });
+};
+exports.onSetBg = function () {
+  if (bgCtrl !== null) nodes.command(bgCtrl, "setColor", [0.4, 0.5, 0.6, 1.0]);
+};
+exports.onDropEl = function () {
+  const t = history.tree();
+  const target = t.nodes.find((n) => n.label === "Create + Paint");
+  if (target) {
+    const r = history.drop(target.id);
+    console.log("htest.drop:" + r.ok + ":" + r.applied + ":" + r.skipped);
+  }
+};
+exports.onPluginOp = function () {
+  plugVal = 42;
+  history.record({ domain: "custom", label: "Set 42", undoExport: "onPlugUndo", redoExport: "onPlugRedo", payload: { n: 42 } });
+};
+exports.onPlugUndo = function (p) { plugVal = 0; console.log("htest.plugUndo:" + p.n); };
+exports.onPlugRedo = function (p) { plugVal = p.n; console.log("htest.plugRedo:" + p.n); };
+exports.onVerify = function () {
+  const hasEl = elId !== null && nodes.get(elId) !== null;
+  console.log("htest.state:" + hasEl + ":" + plugVal + ":" + history.tree().count);
+};
+""")?
+
+        let paths = Paths.for_root(".")
+        paths.extensions = .Some("exts")
+        let state = HostState.load(move paths, Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+
+        // Mount-time enter() created zero user history nodes.
+        assert state.history.tree.node_count() == 1u64
+        assert state.commands.contains("undoTree.toggle")
+
+        // Run a multi-op Scene transaction (attach Element + set Background).
+        assert state.execute_command("htest.tx", CommandCtx {})
+        assert state.history.tree.node_count() == 2u64
+        let bg_after_tx = state.root_scene.background_state_copy()
+        assert bg_after_tx.color is .Some(_)
+
+        // Capture Element ID, patch it, then change Background separately.
+        let el_id_raw = 0u64
+        for rn in state.root_scene.render_nodes() {
+            if rn.key == "htest.el1" { el_id_raw = rn.id.raw }
+        }
+        assert el_id_raw > 0u64
+        assert state.execute_command("htest.patchEl", CommandCtx {})
+        assert state.execute_command("htest.setBg", CommandCtx {})
+        assert state.history.tree.node_count() == 4u64
+
+        // Undo SetBg and PatchEl, then redo both -> Element ID preserved!
+        assert state.history_undo()
+        assert state.root_scene.background_state_copy() == bg_after_tx
+        assert state.history_undo()
+        assert state.root_scene.element_state_copy(NodeId.new(el_id_raw)) is .Some(es1) && es1.props_json.contains("\"v\":1")
+        assert state.history_undo()
+        assert !state.root_scene.contains(NodeId.new(el_id_raw))
+        assert state.history_redo(.None)
+        assert state.root_scene.contains(NodeId.new(el_id_raw))
+        assert state.history_redo(.None)
+        assert state.history_redo(.None)
+
+        // Drop "Create + Paint" transaction -> skips PatchEl cleanly (skipped=1), reapplies SetBg with fresh inverse!
+        assert state.execute_command("htest.dropEl", CommandCtx {})
+        std.test.assert_msg(state.logs.contains("htest.drop:true:1:1"), "logs=${std.text.join(state.logs, " | ")}")
+        assert !state.root_scene.contains(NodeId.new(el_id_raw))
+
+        // Record a PluginOp, undo and redo via host boundaries.
+        assert state.execute_command("htest.pluginOp", CommandCtx {})
+        assert state.history_undo()
+        std.test.assert_msg(state.logs.contains("htest.plugUndo:42"), "logs=${std.text.join(state.logs, " | ")}")
+        assert state.history_redo(.None)
+        std.test.assert_msg(state.logs.contains("htest.plugRedo:42"), "logs=${std.text.join(state.logs, " | ")}")
+
+        // Open opt-in undo-tree extension overlay and verify panel surface mounts cleanly.
+        assert state.execute_command("undoTree.toggle", CommandCtx {})
+        let .Some(ut_surf) = find_test_overlay_surface(state, "ext.undoTree") else {
+            std.test.fail_msg("ext.undoTree overlay did not open")
+            return
+        }
+        assert ut_surf.children[0u64].key == "ut.panel" && ut_surf.children[0u64].mouse_filter == .Stop
+        assert ut_surf.children[0u64].fill == .Some(.Token { token: .SurfaceOverlay })
+
+        // Reload htest extension -> stale PluginOp generation becomes a safe no-op on undo/redo.
+        std.sys.write_text("exts/htest/init.js", "exports.enter = function () {}; exports.renderStub = function () { return null; };")?
+        assert extensions_load_or_reload(mut state, 200u64)
+        let _ = state.history_undo()
+        let _ = state.history_redo(.None)
+    }
+}

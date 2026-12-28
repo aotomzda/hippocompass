@@ -494,6 +494,14 @@ pub const CMD_INK_RESTYLE: str = "ink.restyle"
 pub const CMD_INK_UNDO: str = "ink.undo"
 pub const CMD_INK_REDO: str = "ink.redo"
 pub const CMD_INK_CLEAR: str = "ink.clear"
+pub const CMD_HISTORY_UNDO: str = "history.undo"
+pub const CMD_HISTORY_REDO: str = "history.redo"
+pub const CMD_HISTORY_GOTO: str = "history.goto"
+pub const CMD_HISTORY_DROP: str = "history.drop"
+pub const CMD_HISTORY_CHERRY_PICK: str = "history.cherryPick"
+pub const CMD_HISTORY_REBASE: str = "history.rebase"
+pub const CMD_HISTORY_SWITCH_BRANCH: str = "history.switchBranch"
+pub const CMD_HISTORY_CLEAR: str = "history.clear"
 pub const CMD_SELECTION_SELECT: str = "selection.select"
 pub const CMD_MENU_OPEN: str = "menu.open"
 
@@ -585,6 +593,14 @@ priv fn command_registry_initial() -> Vec<CommandEntry> {
         CommandEntry { id: CMD_INK_UNDO, shape: .Instant },
         CommandEntry { id: CMD_INK_REDO, shape: .Instant },
         CommandEntry { id: CMD_INK_CLEAR, shape: .Instant },
+        CommandEntry { id: CMD_HISTORY_UNDO, shape: .Instant },
+        CommandEntry { id: CMD_HISTORY_REDO, shape: .Instant },
+        CommandEntry { id: CMD_HISTORY_GOTO, shape: .Instant },
+        CommandEntry { id: CMD_HISTORY_DROP, shape: .Instant },
+        CommandEntry { id: CMD_HISTORY_CHERRY_PICK, shape: .Instant },
+        CommandEntry { id: CMD_HISTORY_REBASE, shape: .Instant },
+        CommandEntry { id: CMD_HISTORY_SWITCH_BRANCH, shape: .Instant },
+        CommandEntry { id: CMD_HISTORY_CLEAR, shape: .Instant },
         CommandEntry { id: CMD_SELECTION_SELECT, shape: .Instant },
         CommandEntry { id: CMD_MENU_OPEN, shape: .Instant },
     ]

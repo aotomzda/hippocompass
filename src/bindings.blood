@@ -282,8 +282,8 @@ pub struct Keymap {
 }
 
 priv fn append_default_ink_shortcuts(mut entries: Vec<KeymapEntry>) {
-    entries.push(KeymapEntry { trigger: "ctrl+z", when: "canvas", command: "ink.undo", args: "{}" })
-    entries.push(KeymapEntry { trigger: "ctrl+shift+z", when: "canvas", command: "ink.redo", args: "{}" })
+    entries.push(KeymapEntry { trigger: "ctrl+z", when: "canvas", command: "history.undo", args: "{}" })
+    entries.push(KeymapEntry { trigger: "ctrl+shift+z", when: "canvas", command: "history.redo", args: "{}" })
     entries.push(KeymapEntry { trigger: "backspace", when: "canvas && inkSelection", command: "ink.delete", args: "{}" })
     entries.push(KeymapEntry { trigger: "delete", when: "canvas && inkSelection", command: "ink.delete", args: "{}" })
 }
