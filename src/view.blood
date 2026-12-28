@@ -881,10 +881,50 @@ priv fn draw_script_svg_body(
         border: border_col
         border_w: surf.border_w * sc
     })
-    match svg_cache.lookup(hash) {
-        .Some((img_id, _, _, _)) => {
-            v.image_styled(key, ui.Size { w, h }, img_id, st)
-            apply_surface_mouse_filter(mut v, surf.mouse_filter)
+    match svg_cache.lookup_full(hash) {
+        .Some((img_id, crop_opt, vb_opt, text_spans)) => {
+            if crop_opt is .None && text_spans.is_empty() {
+                v.image_styled(key, ui.Size { w, h }, img_id, st)
+                apply_surface_mouse_filter(mut v, surf.mouse_filter)
+            } else {
+                v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+                    match crop_opt {
+                        .Some(cr) => {
+                            let ox = (w.to_f64() * cr.x).to_f32()
+                            let oy = (h.to_f64() * cr.y).to_f32()
+                            let cw = (w.to_f64() * cr.w).to_f32()
+                            let ch = (h.to_f64() * cr.h).to_f32()
+                            let cpad = ui.Insets { left: ox, top: oy, right: 0.0, bottom: 0.0, specified: true }
+                            v.stack("crop", ui.Box { w: .Fill, h: .Fill, pad: cpad }) { mut v =>
+                                v.image_styled("img", ui.Size { w: cw, h: ch }, img_id, st)
+                            }
+                        }
+                        .None => {
+                            v.image_styled("img", ui.Size { w, h }, img_id, st)
+                        }
+                    }
+                    if vb_opt is .Some(vb) {
+                        if vb.width > 0.0 && vb.height > 0.0 {
+                            let sx = w / vb.width
+                            let sy = h / vb.height
+                            for ti in 0u64..text_spans.len() {
+                                let sp = text_spans[ti]
+                                let tx = (sp.x - vb.x) * sx
+                                let ty = (sp.y - vb.y - sp.size * 0.8) * sy
+                                let tpad = ui.Insets { left: tx, top: ty, right: 0.0, bottom: 0.0, specified: true }
+                                let tcol = sp.color ?? resolve_color_token(.Text, theme)
+                                let tsz = sp.size * sy
+                                let tfont = ui.Font { size_pt: if tsz > 1.0 { tsz } else { 1.0 }, face: ui.FACE_REGULAR }
+                                let tst = v.style(ui.Style { font: tfont, color: .Some(tcol), opacity: surf.opacity })
+                                v.stack("txt$ti", ui.Box { w: .Fill, h: .Fill, pad: tpad }) { mut v =>
+                                    v.text("t", sp.text, tst)
+                                }
+                            }
+                        }
+                    }
+                }
+                apply_surface_mouse_filter(mut v, surf.mouse_filter)
+            }
         }
         .None => {
             let fb_bg = bg_opt ?? ui.Color.srgb(80u8, 86u8, 96u8, 0.25)
@@ -3921,4 +3961,45 @@ test "headless ui.Scene renders UiSurfaceKind.Svg fallback then image after mock
     sc.pending = .Rebuild(.Msg)
     let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
     assert sc.slab.shown.find(img_id) is .Some(_)
+}
+
+test "headless ui.Scene lifts SVG <text> overlays as native text nodes" {
+    let state = HostState.new_in_memory(Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+    let sh = ui.FakeShell {}
+    let svg_markup = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 50\"><rect x=\"0\" y=\"0\" width=\"100\" height=\"50\" fill=\"#223344\"/><text x=\"10\" y=\"30\" font-size=\"14\" fill=\"#ffffff\">Hello SVG</text></svg>"
+    let surf = UiSurfaceNode {
+        kind: .Svg
+        key: "svg.labeled"
+        has_pin: true
+        pin_left: 0.0
+        pin_top: 0.0
+        w: 200.0
+        h: 100.0
+        svg_markup: move svg_markup
+    }
+    let _ = state.overlays.open(OverlayEntry {
+        id: "test.svgtext"
+        owner_content: NodeId.new(43u64)
+        generation: 1u64
+        anchor_x: 0.0
+        anchor_y: 0.0
+        modal: false
+        blocks_input: false
+        z_order: 10i64
+        surface: .Some(move surf)
+    })
+    state.sync_svg_surfaces(100u64)
+    let _ = svg_cache_commit_mock_uploads(mut state.svg_cache, 1u32)
+    let sc = ui.Scene.open<HostMsg>(256, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+    sc.prefer(.Instant)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let txt_id = ui.Id.root()
+        .child(VIEWPORT_KEY)
+        .child(OVERLAYS_KEY)
+        .child("test.svgtext")
+        .child("svg.labeled")
+        .child("img")
+        .child("txt0")
+        .child("t")
+    assert sc.slab.shown.find(txt_id) is .Some(_)
 }

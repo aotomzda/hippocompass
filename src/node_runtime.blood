@@ -481,9 +481,7 @@ priv fn parse_canvas_drift(v: std.json.Value) -> ui.canvas.Drift {
     }
 }
 
-priv fn parse_canvas_prim(v: std.json.Value) -> Option<UiCanvasPrim> {
-    if !v.is_object() { return .None }
-    let .Some(op) = json_str(v, "op") else { return .None }
+priv fn parse_canvas_stroke(v: std.json.Value) -> UiCanvasStroke {
     let col = parse_surface_color(v, "color") ?? ui.Color.srgb(220u8, 226u8, 236u8, 1.0)
     let raw_w = json_num(v, "width") ?? 1.5
     let width = if is_finite_f32(raw_w) && raw_w > 0.0 { raw_w } else { 1.5 }
@@ -492,7 +490,86 @@ priv fn parse_canvas_prim(v: std.json.Value) -> Option<UiCanvasPrim> {
     let s0 = clamp_unit_f32(json_num(v, "s0") ?? 0.0, 0.0)
     let s1 = clamp_unit_f32(json_num(v, "s1") ?? 1.0, 1.0)
     let drift = parse_canvas_drift(v)
-    let stroke = UiCanvasStroke { width, color: col, dash_period, dash_duty, s0, s1, drift }
+    UiCanvasStroke { width, color: col, dash_period, dash_duty, s0, s1, drift }
+}
+
+priv fn append_canvas_svg_path_prims(v: std.json.Value, mut out: Vec<UiCanvasPrim>) -> bool {
+    if !v.is_object() { return false }
+    let tag = json_str(v, "op") ?? json_str(v, "kind") ?? ""
+    if tag != "path" { return false }
+    let .Some(d_str) = json_str(v, "d") else { return true }
+    if d_str.is_empty() || d_str.len() > MAX_SVG_SOURCE_BYTES { return true }
+    let stroke = parse_canvas_stroke(v)
+    let d_bytes = std.bytes.of_str(d_str)
+    let path_buf = svg.path_buf_new(64u64)
+    svg.parse_path_d(d_bytes, svg.Span { start: 0u64, end: d_bytes.len() }, mut path_buf)
+    let cur_x: f32 = 0.0
+    let cur_y: f32 = 0.0
+    let start_x: f32 = 0.0
+    let start_y: f32 = 0.0
+    for i in 0u64..path_buf.cmds.len() {
+        if out.len() >= MAX_SCRIPT_CANVAS_PRIMS { break }
+        match path_buf.cmds[i] {
+            .Move { x, y } => {
+                let fx = x.to_f32()
+                let fy = y.to_f32()
+                if is_finite_f32(fx) && is_finite_f32(fy) {
+                    cur_x = fx
+                    cur_y = fy
+                    start_x = fx
+                    start_y = fy
+                }
+            }
+            .Line { x, y } => {
+                let fx = x.to_f32()
+                let fy = y.to_f32()
+                if is_finite_f32(fx) && is_finite_f32(fy) {
+                    out.push(.Line { x1: cur_x, y1: cur_y, x2: fx, y2: fy, stroke })
+                    cur_x = fx
+                    cur_y = fy
+                }
+            }
+            .Quad { cx, cy, x, y } => {
+                let fcx = cx.to_f32()
+                let fcy = cy.to_f32()
+                let fx = x.to_f32()
+                let fy = y.to_f32()
+                if is_finite_f32(fcx) && is_finite_f32(fcy) && is_finite_f32(fx) && is_finite_f32(fy) {
+                    out.push(.Quad { x0: cur_x, y0: cur_y, cx: fcx, cy: fcy, x1: fx, y1: fy, stroke })
+                    cur_x = fx
+                    cur_y = fy
+                }
+            }
+            .Cubic { c1x, c1y, c2x, c2y, x, y } => {
+                let f1x = c1x.to_f32()
+                let f1y = c1y.to_f32()
+                let f2x = c2x.to_f32()
+                let f2y = c2y.to_f32()
+                let fx = x.to_f32()
+                let fy = y.to_f32()
+                if is_finite_f32(f1x) && is_finite_f32(f1y) && is_finite_f32(f2x) && is_finite_f32(f2y) && is_finite_f32(fx) && is_finite_f32(fy) {
+                    out.push(.Cubic { x0: cur_x, y0: cur_y, c1x: f1x, c1y: f1y, c2x: f2x, c2y: f2y, x1: fx, y1: fy, stroke })
+                    cur_x = fx
+                    cur_y = fy
+                }
+            }
+            .Close => {
+                if cur_x != start_x || cur_y != start_y {
+                    out.push(.Line { x1: cur_x, y1: cur_y, x2: start_x, y2: start_y, stroke })
+                    cur_x = start_x
+                    cur_y = start_y
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn parse_canvas_prim(v: std.json.Value) -> Option<UiCanvasPrim> {
+    if !v.is_object() { return .None }
+    let .Some(op) = json_str(v, "op") else { return .None }
+    let stroke = parse_canvas_stroke(v)
+    let col = stroke.color
     if op == "line" {
         let .Some(x1) = json_num(v, "x1") else { return .None }
         let .Some(y1) = json_num(v, "y1") else { return .None }
@@ -727,9 +804,12 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceN
                 let pn = pv.len()
                 if pn > MAX_SCRIPT_CANVAS_PRIMS { pn = MAX_SCRIPT_CANVAS_PRIMS }
                 for pi in 0..pn {
+                    if prims.len() >= MAX_SCRIPT_CANVAS_PRIMS { break }
                     if pv.at_view(pi) is .Some(item) {
-                        if parse_canvas_prim(item) is .Some(prim) {
-                            prims.push(prim)
+                        if !append_canvas_svg_path_prims(item, mut prims) {
+                            if parse_canvas_prim(item) is .Some(prim) {
+                                prims.push(prim)
+                            }
                         }
                     }
                 }

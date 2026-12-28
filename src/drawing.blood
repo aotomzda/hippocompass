@@ -1061,6 +1061,89 @@ pub fn DrawingDocument.hit_test(doc: DrawingDocument, world_x: f32, world_y: f32
     .None
 }
 
+/// Export completed strokes to a standalone SVG document using Stage-2 smoothed quadratic Bézier
+/// centerlines (`M ... Q ...`, `<circle>` for 1-point dots).
+pub fn DrawingDocument.to_svg(doc: DrawingDocument, padding: f32) -> str {
+    let pad = if is_finite_f32(padding) && padding >= 0.0 { padding } else { 16.0 }
+    let has_bounds = false
+    let min_x: f32 = 0.0
+    let min_y: f32 = 0.0
+    let max_x: f32 = 0.0
+    let max_y: f32 = 0.0
+    for i in 0u64..doc.strokes.len() {
+        if stroke_padded_bounds(doc.strokes[i]) is .Some(b) {
+            if !has_bounds {
+                min_x = b.x
+                min_y = b.y
+                max_x = b.x + b.width
+                max_y = b.y + b.height
+                has_bounds = true
+            } else {
+                if b.x < min_x { min_x = b.x }
+                if b.y < min_y { min_y = b.y }
+                if b.x + b.width > max_x { max_x = b.x + b.width }
+                if b.y + b.height > max_y { max_y = b.y + b.height }
+            }
+        }
+    }
+    let vx = if has_bounds { min_x - pad } else { 0.0 }
+    let vy = if has_bounds { min_y - pad } else { 0.0 }
+    let vw = if has_bounds {
+        let w = (max_x - min_x) + pad * 2.0
+        if w > 1.0 { w } else { 1.0 }
+    } else {
+        100.0
+    }
+    let vh = if has_bounds {
+        let h = (max_y - min_y) + pad * 2.0
+        if h > 1.0 { h } else { 1.0 }
+    } else {
+        100.0
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"$vx $vy $vw $vh\" width=\"$vw\" height=\"$vh\">")
+    for i in 0u64..doc.strokes.len() {
+        let s = doc.strokes[i]
+        let pn = s.points.len()
+        if pn == 0u64 { continue }
+        let r = (clamp_f32(finite_or_f32(s.style.color.r, 0.0), 0.0, 1.0) * 255.0 + 0.5).to_u8()
+        let g = (clamp_f32(finite_or_f32(s.style.color.g, 0.0), 0.0, 1.0) * 255.0 + 0.5).to_u8()
+        let b = (clamp_f32(finite_or_f32(s.style.color.b, 0.0), 0.0, 1.0) * 255.0 + 0.5).to_u8()
+        let eff_a = clamp_f32(finite_or_f32(s.style.color.a, 1.0) * finite_or_f32(s.style.opacity, 1.0), 0.0, 1.0)
+        let sw = finite_or_f32(s.style.width, DEFAULT_STROKE_WIDTH)
+        if pn == 1u64 {
+            let p = s.points[0]
+            let rad = sw * 0.5
+            buf.push_str("<circle cx=\"${p.x}\" cy=\"${p.y}\" r=\"$rad\" fill=\"rgb($r,$g,$b)\" fill-opacity=\"$eff_a\"/>")
+        } else {
+            let cl_opt = smoothed_centerline_at_zoom(s.points.view_of(), sw, s.capture_zoom)
+            buf.push_str("<path d=\"")
+            match cl_opt {
+                .Some(cl) => {
+                    buf.push_str("M ${cl.start.x} ${cl.start.y}")
+                    for si in 0u64..cl.segments.len() {
+                        match cl.segments[si] {
+                            .Line { to } => buf.push_str(" L ${to.x} ${to.y}")
+                            .Quad { control, to } => buf.push_str(" Q ${control.x} ${control.y} ${to.x} ${to.y}")
+                        }
+                    }
+                }
+                .None => {
+                    let p0 = s.points[0]
+                    buf.push_str("M ${p0.x} ${p0.y}")
+                    for pi in 1u64..pn {
+                        let p = s.points[pi]
+                        buf.push_str(" L ${p.x} ${p.y}")
+                    }
+                }
+            }
+            buf.push_str("\" fill=\"none\" stroke=\"rgb($r,$g,$b)\" stroke-opacity=\"$eff_a\" stroke-width=\"$sw\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>")
+        }
+    }
+    buf.push_str("</svg>")
+    buf.to_str() catch { std.Malformed { .. } => "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"></svg>" }
+}
+
 /// Plain JSON metadata summary of completed strokes (`@app/ink.list`).
 pub fn DrawingDocument.list_json(doc: DrawingDocument) -> str {
     let buf = std.bytes.Bytes.new()

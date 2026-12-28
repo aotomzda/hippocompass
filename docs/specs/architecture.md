@@ -23,7 +23,8 @@ Hippocompass is a thin, generic microkernel host for a 2D world-space workspace.
 | --- | --- |
 | `main.blood` | Desktop `ui.app.Runner` loop, `PollTick`/`FrameTick` arming, `HIPPOCOMPASS_SEED_STROKES`, `draw_diag` timing |
 | `host.blood` | `HostState`, Layer-2 `dispatch_pointer_action`, command execution, `sync_caches` / `sync_active_ink_if_unmonitored`, watch/frame polling |
-| `view.blood` | `host_draw`, `host_on`, `InkPrimCache` (4-LOD `1024×1024` tiles + `sync_active_only`), `GridPrimCache` (`View.begin_memo`), `RenderPlanCache` |
+| `view.blood` | `host_draw`, `host_on`, `InkPrimCache` (4-LOD `1024×1024` tiles + `sync_active_only`), `GridPrimCache` (`View.begin_memo`), `RenderPlanCache`, `draw_script_svg` (cropped + lifted `<text>`) |
+| `svg_cache.blood` | Pure-Blood `pkg/svg` zoom-bucketed LRU `SvgTextureCache` (mip fallback, deep-zoom `SvgCropRect`, `<text>` lift, pure-`host_draw` upload/release queues, headless mock sink) |
 | `viewport.blood` | `Rect`, `Viewport`, `LayerTransform`, canonical `ViewTransform` |
 | `camera.blood` | `Camera`, `CameraController`, `ViewState` JSON v1 atomic persistence |
 | `input.blood` | Native wheel/magnify math, `InputStateMachine`, `LeaderState`, Layer-1 `PointerGestureRecognizer` & `PointerAction` |
@@ -33,7 +34,7 @@ Hippocompass is a thin, generic microkernel host for a 2D world-space workspace.
 | `selection.blood` | Spatial-index-backed bounds-based `Element` click hit-testing and selection outline eligibility |
 | `grid.blood` | Adaptive world-aligned `GridGeometry` and `GridCache` |
 | `history.blood` | Generic `UndoTree<T>` engine, `HistoryOp` (`Ink`/`Scene`/`Plugin`), `HistoryBatch`, `HistorySession` (transactions, coalescing, `drop`/`cherryPick`/`rebase`, listeners) |
-| `drawing.blood` | `DrawingDocument`, Stage-1 streamline filter, Stage-2 midpoint Bézier, prefix-stable `simplify_centerline_streaming`, `InkLod`, `ActiveStrokeFilter`, reversible `InkOp` |
+| `drawing.blood` | `DrawingDocument`, Stage-1 streamline filter, Stage-2 midpoint Bézier, prefix-stable `simplify_centerline_streaming`, `InkLod`, `ActiveStrokeFilter`, reversible `InkOp`, `to_svg` export |
 | `overlays.blood` | Generation-tagged screen-space `OverlayRegistry` (`editor.overlays`, `Open`/`Patch` transforms + `reload()`) |
 | `content.blood` / `extensions.blood` | Unified `ScriptUnit` runtime (`UnitOrigin`: `Tool`, `Extension`, `SceneNode`) with reload generation transactions, plus thin `--extensions` (`ExtensionsPipeline`) and `scene.nodes` (`SceneNodesPipeline`) source reconcilers |
 | `node_runtime.blood` / `script_bridge.blood` | Per-scripted-Element node VMs, virtual-clock pause/wake, `@app/*` and `@rune/ui` host bridge |

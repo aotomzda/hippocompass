@@ -28,6 +28,15 @@ pub struct SvgRenderError {
     pub message: str
 }
 
+@derive(Eq)
+pub struct SvgTextSpan {
+    pub x: f32
+    pub y: f32
+    pub size: f32
+    pub text: str
+    pub color: Option<ui.Color> = .None
+}
+
 pub struct SvgUploadJob {
     pub source_hash: u64
     pub owner_id: u64
@@ -38,6 +47,8 @@ pub struct SvgUploadJob {
     pub height: u64
     pub replace_id: Option<ui.ImageId>
     pub pixels: Vec<u8>
+    pub viewbox: Option<Rect> = .None
+    pub text_spans: Vec<SvgTextSpan> = []
 }
 
 pub struct SvgCacheEntry {
@@ -51,6 +62,8 @@ pub struct SvgCacheEntry {
     pub image_id: ui.ImageId
     pub last_used_tick: u64
     pub byte_size: u64
+    pub viewbox: Option<Rect> = .None
+    pub text_spans: Vec<SvgTextSpan> = []
 }
 
 priv struct SvgRasterRequest {
@@ -265,7 +278,155 @@ pub fn SvgTextureCache.note_zoom(mut cache: SvgTextureCache, zoom: f32, now_ms: 
     }
 }
 
-pub fn SvgTextureCache.lookup(cache: SvgTextureCache, source_hash: u64) -> Option<(ui.ImageId, u64, u64, Option<SvgCropRect>)> {
+priv fn xml_unescape_text(raw: str) -> str {
+    let s = raw.replace("&amp;", "&")
+    s = s.replace("&lt;", "<")
+    s = s.replace("&gt;", ">")
+    s = s.replace("&quot;", "\"")
+    s = s.replace("&apos;", "'")
+    s
+}
+
+priv fn find_subslice(bytes: [u8], needle: [u8], start: u64) -> Option<u64> {
+    let n = bytes.len()
+    let m = needle.len()
+    if m == 0u64 || start + m > n { return .None }
+    let i = start
+    while i + m <= n {
+        let matched = for j in 0u64..m {
+            if bytes[i + j] != needle[j] { break false }
+        } else { true }
+        if matched { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_xml_attr(tag: str, name: str) -> Option<str> {
+    let tb = std.bytes.of_str(tag)
+    let pat = "$name=\""
+    let pb = std.bytes.of_str(pat)
+    let start_opt = find_subslice(tb, pb, 0u64)
+    let (pos, quote_b): (u64, u8) = match start_opt {
+        .Some(p) => (p + pb.len(), '"')
+        .None => {
+            let pat2 = "$name='"
+            let pb2 = std.bytes.of_str(pat2)
+            let .Some(p2) = find_subslice(tb, pb2, 0u64) else { return .None }
+            (p2 + pb2.len(), '\'')
+        }
+    }
+    let end = pos
+    while end < tb.len() && tb[end] != quote_b {
+        end += 1u64
+    }
+    if end > tb.len() { return .None }
+    let val_v: view str = tag[pos..end]
+    .Some(val_v.to_owned())
+}
+
+priv fn parse_f32_simple(raw: str) -> Option<f32> {
+    let trimmed = raw.trim()
+    let s = if trimmed.ends_with("px") && trimmed.len() > 2u64 {
+        let v: view str = trimmed[0u64..(trimmed.len() - 2u64)]
+        v.to_owned()
+    } else {
+        trimmed
+    }
+    match (try std.json.Value.parse(s)) {
+        .Ok(val) => match val.as_f64() {
+            .Some(f) => {
+                let ff = f.to_f32()
+                if is_finite_f32(ff) { .Some(ff) } else { .None }
+            }
+            .None => .None
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn parse_viewbox_attr(markup: str) -> Option<Rect> {
+    let .Some(vb_s) = parse_xml_attr(markup, "viewBox") else { return .None }
+    let norm = vb_s.replace(",", " ")
+    let parts = norm.split(" ")
+    let nums: Vec<f32> = []
+    for p in parts {
+        if p.is_empty() { continue }
+        if parse_f32_simple(p) is .Some(f) {
+            nums.push(f)
+        }
+    }
+    if nums.len() == 4u64 && nums[2] > 0.0 && nums[3] > 0.0 {
+        .Some(Rect.new(nums[0], nums[1], nums[2], nums[3]))
+    } else {
+        .None
+    }
+}
+
+/// Extract `viewBox` and `<text>` spans for native crisp `ui.View.text` overlay lifting.
+pub fn extract_svg_text_spans(markup: str) -> (Option<Rect>, Vec<SvgTextSpan>) {
+    let vb = parse_viewbox_attr(markup)
+    let spans: Vec<SvgTextSpan> = []
+    let bytes = std.bytes.of_str(markup)
+    let open_pat = std.bytes.of_str("<text")
+    let close_pat = std.bytes.of_str("</text>")
+    let gt_pat = std.bytes.of_str(">")
+    let cursor = 0u64
+    while spans.len() < 128u64 {
+        let .Some(start) = find_subslice(bytes, open_pat, cursor) else { break }
+        let after = start + open_pat.len()
+        if after < bytes.len() {
+            let ch = bytes[after]
+            if ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r' && ch != '>' {
+                cursor = after
+                continue
+            }
+        }
+        let .Some(gt) = find_subslice(bytes, gt_pat, after) else { break }
+        let .Some(end_tag) = find_subslice(bytes, close_pat, gt + 1u64) else { break }
+        let tag_v: view str = markup[start..(gt + 1u64)]
+        let tag_s = tag_v.to_owned()
+        let body_v: view str = markup[(gt + 1u64)..end_tag]
+        let text_s = xml_unescape_text(body_v.to_owned().trim())
+        if !text_s.is_empty() {
+            let x = match parse_xml_attr(tag_s, "x") { .Some(xs) => parse_f32_simple(xs) ?? 0.0, .None => 0.0 }
+            let y = match parse_xml_attr(tag_s, "y") { .Some(ys) => parse_f32_simple(ys) ?? 0.0, .None => 0.0 }
+            let size = match parse_xml_attr(tag_s, "font-size") {
+                .Some(fs) => parse_f32_simple(fs) ?? 12.0
+                .None => 12.0
+            }
+            let color: Option<ui.Color> = match parse_xml_attr(tag_s, "fill") {
+                .Some(cs) => {
+                    let cb = std.bytes.of_str(cs)
+                    match svg.parse_color(cb, svg.Span { start: 0u64, end: cb.len() }) {
+                        .Some(rg) => .Some(ui.Color.srgb(rg.r, rg.g, rg.b, rg.a.to_f32() / 255.0))
+                        .None => .None
+                    }
+                }
+                .None => .None
+            }
+            spans.push(SvgTextSpan { x, y, size: if size > 0.0 { size } else { 12.0 }, text: move text_s, color })
+        }
+        cursor = end_tag + close_pat.len()
+    }
+    (vb, move spans)
+}
+
+pub fn SvgTextureCache.lookup_full(cache: SvgTextureCache, source_hash: u64) -> Option<(ui.ImageId, Option<SvgCropRect>, Option<Rect>, Vec<SvgTextSpan>)> {
+    match cache.entries.get_view(source_hash) {
+        .Some(ev) => {
+            let spans_copy: Vec<SvgTextSpan> = Vec.with_capacity(ev.text_spans.len())
+            for i in 0u64..ev.text_spans.len() {
+                let sp = ev.text_spans[i]
+                spans_copy.push(SvgTextSpan { x: sp.x, y: sp.y, size: sp.size, text: sp.text.clone(), color: sp.color })
+            }
+            .Some((ev.image_id, ev.crop, ev.viewbox, move spans_copy))
+        }
+        .None => .None
+    }
+}
+
+priv fn SvgTextureCache.lookup(cache: SvgTextureCache, source_hash: u64) -> Option<(ui.ImageId, u64, u64, Option<SvgCropRect>)> {
     match cache.entries.get_view(source_hash) {
         .Some(ev) => .Some((ev.image_id, ev.width, ev.height, ev.crop))
         .None => .None
@@ -401,6 +562,7 @@ pub fn SvgTextureCache.process_pending(mut cache: SvgTextureCache, now_ms: u64, 
             .Some(ev) => .Some(ev.image_id)
             .None => .None
         }
+        let (vb, spans) = extract_svg_text_spans(req.markup)
         cache.pending_uploads.push(SvgUploadJob {
             source_hash: req.source_hash
             owner_id: req.owner_id
@@ -411,6 +573,8 @@ pub fn SvgTextureCache.process_pending(mut cache: SvgTextureCache, now_ms: u64, 
             height: surf.height
             replace_id
             pixels: move surf.pixels
+            viewbox: vb
+            text_spans: move spans
         })
         cache.raster_count += 1u64
         produced += 1u64
@@ -429,6 +593,8 @@ pub fn SvgTextureCache.commit_upload(
     width: u64,
     height: u64,
     image_id: ui.ImageId,
+    viewbox: Option<Rect>,
+    move text_spans: Vec<SvgTextSpan>,
 ) {
     cache.tick += 1u64
     let byte_size = width * height * 4u64
@@ -453,6 +619,8 @@ pub fn SvgTextureCache.commit_upload(
         image_id
         last_used_tick: cache.tick
         byte_size
+        viewbox
+        text_spans: move text_spans
     })
     cache.total_bytes += byte_size
     evict_lru_if_needed(mut cache)
@@ -511,6 +679,8 @@ priv fn svg_cache_commit_mock_uploads(mut cache: SvgTextureCache, next_id: u32) 
             job.width,
             job.height,
             img_id,
+            job.viewbox,
+            move job.text_spans,
         )
     }
     cur
@@ -600,4 +770,39 @@ test "svg texture cache buckets, mip fallback, replace reuse, debounce, and LRU 
     let big_str = big.to_str()?
     let _ = cache.request(10u64, big_str, .None, 64.0, 64.0, .None)
     assert cache.error_count == 1u64
+}
+
+test "ink-to-SVG export round-trips through pkg/svg rasterizer with visible colored ink" {
+    let doc = DrawingDocument.new()
+    let red = StrokeStyle { color: ui.Color.srgb(255u8, 20u8, 20u8, 1.0), width: 8.0 }
+    assert doc.begin(Vec2.new(10.0, 20.0), red)
+    assert doc.extend(Vec2.new(50.0, 20.0))
+    assert doc.extend(Vec2.new(90.0, 50.0))
+    assert doc.finish() is .Some(_)
+
+    let exported = doc.to_svg(10.0)
+    assert exported.contains("<svg") && exported.contains("<path d=")
+    let surf = rasterize_svg_rgba(exported, 128u64, 96u64, .None, .None)?
+    let colored_px: u64 = 0u64
+    let i: u64 = 0u64
+    while i < surf.pixels.len() {
+        let r = surf.pixels[i]
+        let g = surf.pixels[i + 1u64]
+        let a = surf.pixels[i + 3u64]
+        if a > 128u8 && r > 180u8 && g < 80u8 {
+            colored_px += 1u64
+        }
+        i += 4u64
+    }
+    assert colored_px > 20u64
+}
+
+test "extract_svg_text_spans parses viewBox and lifts <text> elements with entity unescaping" {
+    let src = "<svg viewBox=\"0 0 200 100\"><rect x=\"0\" y=\"0\" width=\"200\" height=\"100\" fill=\"#111\"/><text x=\"40\" y=\"50\" font-size=\"16\" fill=\"#00ff00\">A &amp; B</text></svg>"
+    let (vb, spans) = extract_svg_text_spans(src)
+    assert vb == .Some(Rect.new(0.0, 0.0, 200.0, 100.0))
+    assert spans.len() == 1u64
+    assert spans[0].text == "A & B"
+    assert spans[0].x == 40.0 && spans[0].y == 50.0 && spans[0].size == 16.0
+    assert spans[0].color is .Some(_)
 }

@@ -1552,6 +1552,11 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         if !is_content_vm { return .Value { value: ps.str("[]") } }
         return .Value { value: ps.str(b.drawing.list_json()) }
     }
+    if op == "ink.exportSvg" {
+        if !is_content_vm { return .Value { value: ps.str("\"\"") } }
+        let pad = json_num(payload, "padding") ?? 16.0
+        return .Value { value: ps.str(json_escape_str(b.drawing.to_svg(pad))) }
+    }
     if op == "ink.hitTest" {
         if !is_content_vm { return .Value { value: ps.str("null") } }
         let .Some(wx) = json_num(payload, "worldX") else { return .Value { value: ps.str("null") } }
@@ -2235,6 +2240,7 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     setStyle(opts) { return __hc("ink.setStyle", opts || {}); },
     count() { return __hc("ink.count"); },
     list() { return __hc("ink.list"); },
+    exportSvg(padding) { return __hc("ink.exportSvg", { padding: padding === undefined ? 16 : padding }); },
     hitTest(worldX, worldY, radius) { return __hc("ink.hitTest", { worldX, worldY, radius }); },
     removeStroke(id) { return __hc("ink.removeStroke", { id }); },
     undo() { return __hc("ink.undo"); },
@@ -2298,6 +2304,12 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     text(value, props) { return { __kind: "text", text: String(value), props: props || {} }; },
     input(props) { return { __kind: "input", props: props || {} }; },
     canvas(props, prims) { return { __kind: "canvas", props: props || {}, prims: Array.isArray(prims) ? prims : [] }; },
+    canvasPath(d, style) {
+      const out = Object.assign({}, style || {});
+      out.op = "path";
+      out.d = String(d === undefined ? "" : d);
+      return out;
+    },
     svg(props) { return { __kind: "svg", props: props || {} }; },
     kitButton(props) { return { __kind: "kitButton", props: props || {} }; },
     switch(props) { return { __kind: "switch", props: props || {} }; },

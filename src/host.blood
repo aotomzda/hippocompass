@@ -247,11 +247,43 @@ pub fn HostState.sync_caches(mut state: HostState) {
     state.sync_svg_surfaces(state.last_now_ms)
 }
 
+priv fn compute_deep_zoom_svg_crop(
+    surf: UiSurfaceNode,
+    elem_bounds: Option<Rect>,
+    vis_world: Rect,
+    sw: f32,
+    sh: f32,
+) -> Option<SvgCropRect> {
+    let max_ext = if sw >= sh { sw } else { sh }
+    if max_ext <= MAX_SVG_DIM_PX.to_f32() { return .None }
+    let world_rect: Option<Rect> = if surf.has_pin && surf.w > 0.0 && surf.h > 0.0 {
+        .Some(Rect.new(surf.pin_left, surf.pin_top, surf.w, surf.h))
+    } else {
+        elem_bounds
+    }
+    let .Some(wr) = world_rect else { return .None }
+    if !wr.is_valid() || wr.width <= 0.0 || wr.height <= 0.0 { return .None }
+    let ix0 = if vis_world.x > wr.x { vis_world.x } else { wr.x }
+    let iy0 = if vis_world.y > wr.y { vis_world.y } else { wr.y }
+    let ix1 = if vis_world.x + vis_world.width < wr.x + wr.width { vis_world.x + vis_world.width } else { wr.x + wr.width }
+    let iy1 = if vis_world.y + vis_world.height < wr.y + wr.height { vis_world.y + vis_world.height } else { wr.y + wr.height }
+    if ix1 <= ix0 || iy1 <= iy0 { return .None }
+    .Some(SvgCropRect {
+        x: ((ix0 - wr.x) / wr.width).to_f64()
+        y: ((iy0 - wr.y) / wr.height).to_f64()
+        w: ((ix1 - ix0) / wr.width).to_f64()
+        h: ((iy1 - iy0) / wr.height).to_f64()
+    })
+}
+
 priv fn collect_svg_requests_rec(
     surf: UiSurfaceNode,
     owner_id: u64,
     scale: f32,
     theme: ui.tokens.Theme,
+    is_world: bool,
+    elem_bounds: Option<Rect>,
+    vis_world: Rect,
     mut cache: SvgTextureCache,
 ) {
     if surf.kind is .Svg {
@@ -259,11 +291,18 @@ priv fn collect_svg_requests_rec(
             let bg_opt: Option<ui.Color> = resolve_color_spec(surf.fill, theme)
             let sw = surf.w * scale
             let sh = surf.h * scale
-            let _ = cache.request(owner_id, surf.svg_markup, bg_opt, sw, sh, .None)
+            let crop: Option<SvgCropRect> = if is_world {
+                compute_deep_zoom_svg_crop(surf, elem_bounds, vis_world, sw, sh)
+            } else {
+                .None
+            }
+            let req_w = match crop { .Some(cr) => sw * cr.w.to_f32(), .None => sw }
+            let req_h = match crop { .Some(cr) => sh * cr.h.to_f32(), .None => sh }
+            let _ = cache.request(owner_id, surf.svg_markup, bg_opt, req_w, req_h, crop)
         }
     }
     for i in 0u64..surf.children.len() {
-        collect_svg_requests_rec(surf.children[i], owner_id, scale, theme, mut cache)
+        collect_svg_requests_rec(surf.children[i], owner_id, scale, theme, is_world, elem_bounds, vis_world, mut cache)
     }
 }
 
@@ -273,20 +312,22 @@ pub fn HostState.sync_svg_surfaces(mut state: HostState, now_ms: u64) {
         return
     }
     let vt = state.view_transform()
+    let vis_world = vt.visible_world_rect(0.0)
     state.svg_cache.note_zoom(vt.zoom, now_ms)
     let theme: ui.tokens.Theme = if state.system_dark { .Dark } else { .Light }
     for ui_idx in 0u64..state.units.len() {
         if !state.units[ui_idx].live { continue }
         let owner_id = state.units[ui_idx].content_id.raw
-        state.units[ui_idx].surfaces.for_each { _nid, surf =>
-            collect_svg_requests_rec(surf, owner_id, vt.zoom, theme, mut state.svg_cache)
+        state.units[ui_idx].surfaces.for_each { nid_raw, surf =>
+            let eb = state.root_scene.node_bounds(NodeId.new(nid_raw))
+            collect_svg_requests_rec(surf, owner_id, vt.zoom, theme, true, eb, vis_world, mut state.svg_cache)
         }
     }
     if state.overlays.has_active() {
         let sorted = state.overlays.sorted_entries()
         for ov in sorted {
             if ov.surface is .Some(surf) {
-                collect_svg_requests_rec(surf, ov.owner_content.raw, 1.0, theme, mut state.svg_cache)
+                collect_svg_requests_rec(surf, ov.owner_content.raw, 1.0, theme, false, .None, vis_world, mut state.svg_cache)
             }
         }
     }

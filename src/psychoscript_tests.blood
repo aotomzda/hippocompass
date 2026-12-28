@@ -1822,3 +1822,84 @@ exports.renderIcon = function () {
         assert state.svg_cache.pending_releases.len() == 2u64
     }
 }
+
+test "svg Stages 2 & 3: canvasPath GPU vectors, @app/ink.exportSvg round-trip, and deep-zoom crop" {
+    let init_src = """
+const commands = require("@app/commands");
+const ink = require("@app/ink");
+const nodes = require("@app/nodes");
+const overlays = require("@app/overlays");
+const ui = require("@hippo/ui");
+
+exports.enter = function () {
+  const rootId = nodes.root().id;
+  nodes.attachElement(rootId, "renderBigSvg", {}, {
+    key: "svg.deep",
+    bounds: { x: 0, y: 0, width: 100, height: 100 }
+  });
+  overlays.open("svg.vec", {
+    anchorX: 10,
+    anchorY: 10,
+    modal: false,
+    blocksInput: false,
+    zOrder: 5,
+    surface: ui.canvas({ key: "cv", w: 120, h: 80 }, [
+      ui.canvasPath("M 0 0 L 40 0 Q 60 20 80 0 C 90 10 100 30 110 40 Z", {
+        width: 2,
+        color: "#44ddff",
+        dashPeriod: 8,
+        dashDuty: 0.5,
+        drift: { kind: "slide", periodMs: 1000 }
+      })
+    ])
+  });
+  commands.register("svg.export", "onExport");
+};
+
+exports.renderBigSvg = function () {
+  return ui.svg({
+    key: "big",
+    w: 100,
+    h: 100,
+    pinLeft: 0,
+    pinTop: 0,
+    markup: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect x="0" y="0" width="50" height="100" fill="#ff0000"/><rect x="50" y="0" width="50" height="100" fill="#0000ff"/></svg>'
+  });
+};
+
+exports.onExport = function () {
+  const svgStr = ink.exportSvg(10);
+  console.log("svg.exported:" + (svgStr.indexOf("<path d=") >= 0));
+};
+"""
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("svg2")?
+        std.sys.write_text("svg2/init.js", init_src)?
+        std.sys.write_text("config.json", "{}")?
+
+        let state = HostState.load(
+            Paths { config: "config.json", state: "state/workspace-view.json", workspace: .Some("state/workspace.json"), tool: .Some("svg2") },
+            Viewport.new(960.0, 640.0),
+        )
+        // Verify canvasPath expanded M/L/Q/C/Z into 4 GPU stroke prims (L, Q, C, closing L).
+        let ovs = state.overlays.sorted_entries()
+        assert ovs.len() == 1u64
+        if ovs[0].surface is .Some(cv) {
+            assert cv.prims.len() == 4u64
+        }
+
+        // Draw a stroke and export via @app/ink.exportSvg().
+        assert state.execute_command("ink.draw", CommandCtx { world_x: 10.0, world_y: 10.0, phase: "begin" })
+        assert state.execute_command("ink.draw", CommandCtx { world_x: 50.0, world_y: 40.0, phase: "update" })
+        assert state.execute_command("ink.draw", CommandCtx { phase: "end" })
+        assert state.execute_command("svg.export", CommandCtx {})
+        std.test.assert_msg(state.logs.contains("svg.exported:true"), "logs=${std.text.join(state.logs, " | ")}")
+
+        // Deep-zoom (100x) into right side triggers cropped raster upload.
+        assert state.camera.focus_point(Vec2.new(80.0, 50.0), .Some(100.0))
+        state.svg_cache.pending_uploads.clear()
+        state.sync_svg_surfaces(500u64)
+        assert state.svg_cache.pending_uploads.len() == 1u64
+        assert state.svg_cache.pending_uploads[0].crop is .Some(_)
+    }
+}

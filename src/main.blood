@@ -153,12 +153,12 @@ pub fn main() -> u8 {
             if !state.svg_cache.pending_releases.is_empty() || !state.svg_cache.pending_uploads.is_empty() {
                 let releases = std.mem.take(mut state.svg_cache.pending_releases)
                 let uploads = std.mem.take(mut state.svg_cache.pending_uploads)
-                let committed_jobs: Vec<(u64, u64, u64, u64, Option<SvgCropRect>, u64, u64, ui.ImageId)> = []
+                let committed_jobs: Vec<(u64, u64, u64, u64, Option<SvgCropRect>, u64, u64, ui.ImageId, Option<Rect>, Vec<SvgTextSpan>)> = []
                 let _ = runner.with_window(ui.app.MAIN) { mut win =>
                     for rel_id in releases {
                         win.release_image(rel_id)
                     }
-                    for job in uploads {
+                    for job in move uploads {
                         let img_id = match job.replace_id {
                             .Some(prev) => win.replace_image(prev, job.pixels.view_of(), job.width, job.height)
                             .None => win.upload_image(job.pixels.view_of(), job.width, job.height)
@@ -173,13 +173,15 @@ pub fn main() -> u8 {
                                 job.width,
                                 job.height,
                                 img_id,
+                                job.viewbox,
+                                move job.text_spans,
                             ))
                         }
                     }
                 }
                 let any_committed = !committed_jobs.is_empty()
-                for cj in committed_jobs {
-                    state.svg_cache.commit_upload(cj.0, cj.1, cj.2, cj.3, cj.4, cj.5, cj.6, cj.7)
+                for cj in move committed_jobs {
+                    state.svg_cache.commit_upload(cj.0, cj.1, cj.2, cj.3, cj.4, cj.5, cj.6, cj.7, cj.8, move cj.9)
                 }
                 if any_committed {
                     runner.invalidate(ui.app.MAIN)
