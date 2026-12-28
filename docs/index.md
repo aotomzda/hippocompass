@@ -32,6 +32,7 @@ Documentation map for Hippocompass (native Blood host with embedded pure-Blood P
 - [Changelog](history/changelog.md): forward-going changelog.
 - [History](history/history.md): completed Milestone 1 and Milestone 2 record (historical).
 - [Rendering pipeline explainer](reports/render-pipeline.html): static single-page visual walkthrough.
+- [Interactive architecture explorer](reports/architecture.html): interactive single-page diagram, subsystem simulators, and module map.
 - [Wheel zoom fix audit](reports/wheel-zoom-fix-audit.html): historical trace-driven audit evidence.
 - [Archived workspace controller](../scripts/archive/workspace-controller/README.md): retired non-live controller record.
 

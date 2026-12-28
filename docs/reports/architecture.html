@@ -1,0 +1,2376 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hippocompass — Interactive Architecture Explorer</title>
+<meta name="description" content="Self-contained interactive architecture explorer for the native Blood Hippocompass host and embedded pure-Blood PsychoScript sandbox (v0.22.0, caps: [], zero FFI).">
+<style>
+  :root {
+    --bg: #08111e;
+    --bg-2: #0c1726;
+    --surface: #101d30;
+    --surface-2: #14243a;
+    --surface-3: #1a2d47;
+    --ink: #e8eef5;
+    --ink-strong: #ffffff;
+    --muted: #b3c2d4;
+    --line: #263a54;
+    --line-strong: #3a5678;
+    --teal: #5eead4;
+    --teal-bg: rgba(45, 212, 191, 0.12);
+    --teal-border: #2a7f78;
+    --blue: #8ab4ff;
+    --blue-bg: rgba(96, 165, 250, 0.12);
+    --blue-border: #3b6fc4;
+    --purple: #c9adff;
+    --purple-bg: rgba(167, 139, 250, 0.12);
+    --purple-border: #6e55bd;
+    --amber: #fbc36f;
+    --amber-bg: rgba(251, 191, 106, 0.12);
+    --amber-border: #96662a;
+    --rose: #ff9fb4;
+    --rose-bg: rgba(255, 154, 176, 0.11);
+    --rose-border: #a5455c;
+    --link: #6fe9d8;
+    --code-bg: #0a1524;
+    --code-border: #243a56;
+    --code-ink: #dbe8f6;
+    --hero-bg: linear-gradient(135deg, #0b1c2e 0%, #13324b 54%, #0f4640 100%);
+    --hero-border: #2c5470;
+    --hero-ink: #eef5f7;
+    --hero-sub: #cfe0e2;
+    --canvas-bg: #091320;
+    --canvas-grid: rgba(138, 180, 255, 0.10);
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.45), 0 16px 38px rgba(0, 0, 0, 0.28);
+    --radius: 16px;
+    --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --font-display: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+
+  html[data-theme="light"] {
+    --bg: #f3f6fa;
+    --bg-2: #e9eff7;
+    --surface: #ffffff;
+    --surface-2: #f4f7fb;
+    --surface-3: #e7eef7;
+    --ink: #1e293b;
+    --ink-strong: #0f172a;
+    --muted: #475569;
+    --line: #cbd5e1;
+    --line-strong: #94a3b8;
+    --teal: #0f766e;
+    --teal-bg: rgba(15, 118, 110, 0.10);
+    --teal-border: #0d9488;
+    --blue: #1d4ed8;
+    --blue-bg: rgba(29, 78, 216, 0.09);
+    --blue-border: #3b82f6;
+    --purple: #6d28d9;
+    --purple-bg: rgba(109, 40, 217, 0.09);
+    --purple-border: #7c3aed;
+    --amber: #b45309;
+    --amber-bg: rgba(180, 83, 9, 0.10);
+    --amber-border: #d97706;
+    --rose: #be123c;
+    --rose-bg: rgba(190, 18, 60, 0.09);
+    --rose-border: #e11d48;
+    --link: #0f766e;
+    --code-bg: #eef2f7;
+    --code-border: #cbd5e1;
+    --code-ink: #0f172a;
+    --hero-bg: linear-gradient(135deg, #0f2942 0%, #154566 56%, #0f6259 100%);
+    --hero-border: #1e4b68;
+    --hero-ink: #f8fafc;
+    --hero-sub: #d9ecea;
+    --canvas-bg: #f8fafc;
+    --canvas-grid: rgba(30, 41, 59, 0.09);
+    --shadow: 0 1px 3px rgba(15, 23, 42, 0.08), 0 12px 30px rgba(15, 23, 42, 0.07);
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    * { transition: none !important; animation: none !important; }
+  }
+  body {
+    margin: 0;
+    color: var(--ink);
+    background-color: var(--bg);
+    background-image:
+      radial-gradient(circle at 10% -4%, rgba(45, 212, 191, 0.10), transparent 34rem),
+      radial-gradient(circle at 92% 2%, rgba(96, 165, 250, 0.09), transparent 30rem);
+    font-family: var(--font-sans);
+    font-size: 15px;
+    line-height: 1.55;
+  }
+  ::selection { background: rgba(94, 234, 212, 0.28); color: var(--ink-strong); }
+
+  a { color: var(--link); text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1px; }
+  a:hover { color: var(--ink-strong); }
+  button, input, select { font-family: inherit; }
+  button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focus-visible {
+    outline: 2px solid var(--amber);
+    outline-offset: 2px;
+  }
+  code, pre {
+    font-family: var(--font-mono);
+    font-size: 0.85em;
+  }
+  code {
+    background: var(--code-bg);
+    color: var(--code-ink);
+    border: 1px solid var(--code-border);
+    border-radius: 5px;
+    padding: 0.06em 0.34em;
+    overflow-wrap: anywhere;
+  }
+  strong { color: var(--ink-strong); }
+  p { margin: 0 0 10px; }
+  .muted { color: var(--muted); }
+  .small { font-size: 0.84rem; color: var(--muted); }
+  .mono { font-family: var(--font-mono); }
+
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 50;
+    backdrop-filter: blur(12px);
+    background: color-mix(in srgb, var(--surface) 88%, transparent);
+    border-bottom: 1px solid var(--line);
+  }
+  .topbar-inner {
+    max-width: 1340px;
+    margin: 0 auto;
+    padding: 10px 20px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 800;
+    letter-spacing: -0.01em;
+    color: var(--ink-strong);
+    text-decoration: none;
+    margin-right: 6px;
+  }
+  .brand-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 999px;
+    background: linear-gradient(135deg, var(--teal), var(--blue));
+    box-shadow: 0 0 0 3px var(--teal-bg);
+  }
+  .nav-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+  .nav-links a {
+    text-decoration: none;
+    color: var(--muted);
+    font-size: 0.86rem;
+    font-weight: 600;
+    padding: 5px 10px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+  }
+  .nav-links a:hover {
+    color: var(--ink-strong);
+    background: var(--surface-2);
+    border-color: var(--line);
+  }
+  .topbar-spacer { flex: 1; }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--surface-2);
+    color: var(--ink);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 6px 12px;
+    font-size: 0.84rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+  .btn:hover:not(:disabled) {
+    background: var(--surface-3);
+    border-color: var(--line-strong);
+    color: var(--ink-strong);
+  }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn.active, .btn.primary {
+    background: var(--teal-bg);
+    border-color: var(--teal-border);
+    color: var(--teal);
+  }
+  .btn.sm { padding: 4px 9px; font-size: 0.79rem; border-radius: 6px; }
+  .btn.amber.active {
+    background: var(--amber-bg);
+    border-color: var(--amber-border);
+    color: var(--amber);
+  }
+  .btn.purple.active {
+    background: var(--purple-bg);
+    border-color: var(--purple-border);
+    color: var(--purple);
+  }
+  .btn.blue.active {
+    background: var(--blue-bg);
+    border-color: var(--blue-border);
+    color: var(--blue);
+  }
+  .btn.rose.active {
+    background: var(--rose-bg);
+    border-color: var(--rose-border);
+    color: var(--rose);
+  }
+
+  .page {
+    max-width: 1340px;
+    margin: 0 auto;
+    padding: 20px 20px 56px;
+  }
+
+  .hero {
+    display: grid;
+    grid-template-columns: minmax(0, 1.45fr) minmax(0, 0.9fr);
+    gap: 24px;
+    align-items: end;
+    background: var(--hero-bg);
+    border: 1px solid var(--hero-border);
+    border-radius: 22px;
+    padding: 28px 32px 24px;
+    box-shadow: var(--shadow);
+    color: var(--hero-ink);
+    margin-bottom: 16px;
+  }
+  .kicker {
+    text-transform: uppercase;
+    letter-spacing: 0.14em;
+    font-size: 0.72rem;
+    font-weight: 800;
+    color: #9ce9dd;
+    margin-bottom: 8px;
+  }
+  .hero h1 {
+    font-family: var(--font-display);
+    font-size: clamp(1.9rem, 3.4vw, 2.75rem);
+    line-height: 1.08;
+    margin: 0 0 10px;
+    color: #ffffff;
+    letter-spacing: -0.01em;
+  }
+  .hero p.lead {
+    font-size: 1.0rem;
+    color: #e2eff0;
+    margin: 0 0 12px;
+    max-width: 66ch;
+  }
+  .badges { display: flex; flex-wrap: wrap; gap: 6px; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 0.74rem;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    background: rgba(255, 255, 255, 0.10);
+    color: #f8fafc;
+  }
+  .hero-meta {
+    border-left: 3px solid #5eead4;
+    padding-left: 14px;
+    font-size: 0.86rem;
+    color: var(--hero-sub);
+  }
+  .hero-meta code {
+    background: rgba(8, 17, 30, 0.45);
+    border-color: rgba(255, 255, 255, 0.22);
+    color: #eef5f7;
+  }
+
+  .metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .metric-card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 14px 16px;
+    box-shadow: var(--shadow);
+  }
+  .metric-val {
+    font-family: var(--font-display);
+    font-size: 1.75rem;
+    line-height: 1.1;
+    font-weight: 700;
+    color: var(--ink-strong);
+    margin-bottom: 3px;
+  }
+  .metric-label { font-size: 0.82rem; font-weight: 700; color: var(--teal); margin-bottom: 2px; }
+  .metric-sub { font-size: 0.77rem; color: var(--muted); }
+
+  .invariants-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 16px 20px;
+    margin-bottom: 18px;
+    box-shadow: var(--shadow);
+  }
+  .invariants-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .invariants-head h2 {
+    margin: 0;
+    font-size: 0.78rem;
+    text-transform: uppercase;
+    letter-spacing: 0.12em;
+    color: var(--teal);
+  }
+  .inv-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .inv-detail {
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--teal);
+    border-radius: 10px;
+    padding: 11px 14px;
+    font-size: 0.89rem;
+  }
+
+  section.panel {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    padding: 22px 24px;
+    margin-bottom: 18px;
+    scroll-margin-top: 66px;
+  }
+  section.panel > h2 {
+    font-family: var(--font-display);
+    font-size: 1.55rem;
+    line-height: 1.18;
+    margin: 0 0 4px;
+    color: var(--ink-strong);
+  }
+  .section-sub { color: var(--muted); font-size: 0.92rem; margin: 0 0 14px; max-width: 90ch; }
+
+  /* Architecture Diagram + Inspector */
+  .trace-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    margin-bottom: 12px;
+    padding: 10px 12px;
+    background: var(--bg-2);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+  }
+  .trace-label {
+    font-size: 0.74rem;
+    font-weight: 800;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin-right: 4px;
+  }
+  .arch-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1.85fr) minmax(290px, 1fr);
+    gap: 14px;
+    align-items: start;
+  }
+  .svg-wrap {
+    background: var(--bg-2);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 10px;
+    overflow-x: auto;
+  }
+  svg.arch-svg {
+    display: block;
+    width: 100%;
+    min-width: 760px;
+    height: auto;
+  }
+  .arch-svg .tier-bg { fill: var(--surface); stroke: var(--line); stroke-width: 1.2; rx: 12; }
+  .arch-svg .tier-title {
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    fill: var(--muted);
+  }
+  .arch-svg .node-g { cursor: pointer; transition: opacity 0.2s ease; }
+  .arch-svg .node-g .box {
+    fill: var(--surface-2);
+    stroke: var(--line-strong);
+    stroke-width: 1.4;
+    rx: 8;
+    transition: stroke-width 0.15s ease, fill 0.15s ease, filter 0.15s ease;
+  }
+  .arch-svg .node-g.t-host .box { fill: var(--teal-bg); stroke: var(--teal-border); }
+  .arch-svg .node-g.t-input .box { fill: var(--amber-bg); stroke: var(--amber-border); }
+  .arch-svg .node-g.t-render .box { fill: var(--blue-bg); stroke: var(--blue-border); }
+  .arch-svg .node-g.t-script .box { fill: var(--purple-bg); stroke: var(--purple-border); }
+  .arch-svg .node-g.t-shell .box { fill: var(--surface-2); stroke: var(--line-strong); }
+  .arch-svg .node-g:hover .box { stroke-width: 2.2; }
+  .arch-svg .node-g.selected .box { stroke-width: 2.8; filter: drop-shadow(0 0 6px rgba(94, 234, 212, 0.35)); }
+  .arch-svg .node-g.dim { opacity: 0.23; }
+  .arch-svg .node-g .nt { font-size: 12px; font-weight: 700; fill: var(--ink-strong); }
+  .arch-svg .node-g .ns { font-size: 10px; font-family: var(--font-mono); fill: var(--muted); }
+  .arch-svg .edge {
+    fill: none;
+    stroke: var(--line-strong);
+    stroke-width: 1.5;
+    opacity: 0.55;
+    transition: opacity 0.2s ease, stroke 0.2s ease, stroke-width 0.2s ease;
+  }
+  .arch-svg .edge.active {
+    stroke: var(--teal);
+    stroke-width: 2.5;
+    opacity: 1;
+    stroke-dasharray: 7 5;
+    animation: dashflow 1.2s linear infinite;
+  }
+  .arch-svg .edge.dim { opacity: 0.12; }
+  @keyframes dashflow {
+    from { stroke-dashoffset: 24; }
+    to { stroke-dashoffset: 0; }
+  }
+
+  .inspector {
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 16px;
+    position: sticky;
+    top: 66px;
+  }
+  .inspector-tag {
+    display: inline-block;
+    font-size: 0.7rem;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    padding: 2px 8px;
+    border-radius: 999px;
+    margin-bottom: 6px;
+  }
+  .tag-host { background: var(--teal-bg); color: var(--teal); border: 1px solid var(--teal-border); }
+  .tag-input { background: var(--amber-bg); color: var(--amber); border: 1px solid var(--amber-border); }
+  .tag-render { background: var(--blue-bg); color: var(--blue); border: 1px solid var(--blue-border); }
+  .tag-script { background: var(--purple-bg); color: var(--purple); border: 1px solid var(--purple-border); }
+  .tag-warn { background: var(--rose-bg); color: var(--rose); border: 1px solid var(--rose-border); }
+  .tag-shell { background: var(--surface-3); color: var(--ink); border: 1px solid var(--line-strong); }
+
+  .inspector h3 { margin: 0 0 6px; font-size: 1.15rem; color: var(--ink-strong); }
+  .inspector h4 {
+    margin: 12px 0 4px;
+    font-size: 0.74rem;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: var(--muted);
+  }
+  .inspector ul { margin: 0; padding-left: 18px; font-size: 0.85rem; }
+  .inspector li { margin-bottom: 3px; }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 4px; }
+  .chip {
+    font-family: var(--font-mono);
+    font-size: 0.74rem;
+    padding: 2px 7px;
+    border-radius: 6px;
+    background: var(--code-bg);
+    border: 1px solid var(--code-border);
+    color: var(--code-ink);
+  }
+
+  .trace-strip {
+    margin-top: 12px;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 8px;
+  }
+  .trace-step {
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 9px 11px;
+    font-size: 0.82rem;
+  }
+  .trace-step .step-num {
+    display: inline-block;
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 800;
+    color: var(--teal);
+    margin-right: 6px;
+  }
+
+  /* Subsystem Tabs */
+  .tabs-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    border-bottom: 1px solid var(--line);
+    padding-bottom: 10px;
+    margin-bottom: 16px;
+  }
+  .tab-pane { display: none; }
+  .tab-pane.active { display: block; }
+
+  .split-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .split-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .card {
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 14px 16px;
+  }
+  .card h3 { margin: 0 0 8px; font-size: 0.98rem; color: var(--ink-strong); }
+  .card h4 { margin: 10px 0 6px; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.09em; color: var(--muted); }
+
+  .toggle-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  label.toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 0.83rem;
+    cursor: pointer;
+    user-select: none;
+  }
+  label.toggle:hover { border-color: var(--line-strong); }
+  label.toggle input { accent-color: var(--teal); margin: 0; }
+
+  .tree-list {
+    font-family: var(--font-mono);
+    font-size: 0.8rem;
+    line-height: 1.55;
+  }
+  .tree-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 6px;
+    border-radius: 6px;
+  }
+  .tree-item:hover { background: var(--surface-3); }
+  .kind-pill {
+    font-size: 0.68rem;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 4px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+  .paint-stack { display: flex; flex-direction: column; gap: 7px; }
+  .paint-layer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 12px;
+    border-radius: 9px;
+    border: 1px solid var(--line);
+    background: var(--bg-2);
+    font-size: 0.84rem;
+  }
+  .paint-layer.omitted { opacity: 0.42; border-style: dashed; }
+
+  .stat-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .stat-pill {
+    background: var(--bg-2);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 0.8rem;
+  }
+  .stat-pill strong { font-family: var(--font-mono); color: var(--teal); }
+
+  /* Form controls */
+  .ctrl-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  .ctrl {
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 10px 12px;
+  }
+  .ctrl label.ctrl-title {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.78rem;
+    font-weight: 700;
+    color: var(--muted);
+    margin-bottom: 6px;
+  }
+  .ctrl input[type="range"] { width: 100%; accent-color: var(--teal); }
+  .ctrl select {
+    width: 100%;
+    padding: 5px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--bg-2);
+    color: var(--ink);
+    font-size: 0.84rem;
+  }
+
+  .canvas-box {
+    background: var(--canvas-bg);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    overflow: hidden;
+    position: relative;
+  }
+  #ink-canvas {
+    display: block;
+    width: 100%;
+    height: 280px;
+    cursor: crosshair;
+    touch-action: none;
+  }
+
+  table.data-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.84rem;
+  }
+  table.data-table th, table.data-table td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--line);
+    vertical-align: top;
+  }
+  table.data-table th {
+    font-size: 0.73rem;
+    text-transform: uppercase;
+    letter-spacing: 0.09em;
+    color: var(--muted);
+    background: var(--bg-2);
+  }
+  table.data-table tr.hit-rebuild td:last-child { color: var(--amber); font-weight: 700; }
+  table.data-table tr.hit-skip td:last-child { color: var(--teal); font-weight: 700; }
+  .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; }
+
+  /* Stepper */
+  .stepper-track {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 8px;
+    margin: 12px 0;
+  }
+  .step-box {
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: var(--bg-2);
+    font-size: 0.8rem;
+    cursor: pointer;
+  }
+  .step-box.current {
+    border-color: var(--purple-border);
+    background: var(--purple-bg);
+  }
+  .step-box.rollback.current {
+    border-color: var(--rose-border);
+    background: var(--rose-bg);
+  }
+  .step-box .sn { font-family: var(--font-mono); font-size: 0.72rem; font-weight: 800; color: var(--muted); }
+  .step-box.current .sn { color: var(--purple); }
+  .step-box.rollback.current .sn { color: var(--rose); }
+
+  /* Undo tree sandbox */
+  .undo-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(260px, 1fr);
+    gap: 14px;
+    align-items: start;
+  }
+  .undo-svg-wrap {
+    background: var(--bg-2);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 10px;
+    overflow-x: auto;
+  }
+  .undo-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    cursor: pointer;
+    font-size: 0.82rem;
+  }
+  .undo-row:hover { background: var(--surface-3); }
+  .undo-row.active-path { background: var(--blue-bg); border-color: var(--blue-border); }
+  .undo-row.current { background: var(--amber-bg); border-color: var(--amber-border); font-weight: 700; }
+
+  /* Module Map */
+  .filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    margin-bottom: 12px;
+  }
+  .search-input {
+    min-width: 240px;
+    flex: 1;
+    max-width: 340px;
+    padding: 7px 11px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--bg-2);
+    color: var(--ink);
+    font-size: 0.86rem;
+  }
+
+  /* CLI cards */
+  .cmd-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    background: var(--code-bg);
+    border: 1px solid var(--code-border);
+    border-radius: 10px;
+    padding: 9px 12px;
+    margin-bottom: 8px;
+  }
+  .cmd-card pre {
+    margin: 0;
+    color: var(--code-ink);
+    overflow-x: auto;
+    white-space: pre;
+    font-size: 0.82rem;
+  }
+  .cmd-label { font-size: 0.76rem; color: var(--muted); margin: 0 0 3px; }
+
+  footer {
+    text-align: center;
+    color: var(--muted);
+    font-size: 0.82rem;
+    padding-top: 12px;
+  }
+
+  @media (max-width: 1024px) {
+    .hero { grid-template-columns: 1fr; }
+    .metrics-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .arch-layout { grid-template-columns: 1fr; }
+    .inspector { position: static; }
+    .undo-layout { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 720px) {
+    .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .split-2, .split-3 { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="#top"><span class="brand-dot"></span>Hippocompass Architecture</a>
+    <nav class="nav-links" aria-label="Primary">
+      <a href="#architecture-map">Architecture Map</a>
+      <a href="#subsystem-explorers">Subsystem Explorers</a>
+      <a href="#module-map">Module Map</a>
+      <a href="#state-cli">State &amp; CLI</a>
+    </nav>
+    <div class="topbar-spacer"></div>
+    <button type="button" class="btn sm" id="theme-toggle" aria-label="Toggle dark and light theme">Light Theme</button>
+  </div>
+</header>
+
+<main class="page" id="top">
+  <section class="hero" aria-label="Overview">
+    <div>
+      <div class="kicker">Interactive Architecture Explorer &middot; Blood Branch</div>
+      <h1>Hippocompass</h1>
+      <p class="lead">
+        A thin, generic native <strong>Blood</strong> microkernel host (<code>src/*.blood</code>) for an extensible 2D world-space workspace built on <code>pkg/ui</code> and <code>pkg/ui/app</code>, embedding pure-Blood <strong>PsychoScript</strong> (<code>vendor/psychoscript/</code>, <code>caps: []</code>, zero FFI) as the live scripting tier.
+      </p>
+      <div class="badges">
+        <span class="badge">Blood v0.0.25</span>
+        <span class="badge">PsychoScript v0.22.0 (aebf7d67)</span>
+        <span class="badge">MIT &middot; caps: [] &middot; Zero FFI</span>
+        <span class="badge">wgpu-native v29</span>
+      </div>
+    </div>
+    <div class="hero-meta">
+      <p><strong>Design Goal:</strong> Users customize or replace workspace tools, panels, overlays, and behavior in PsychoScript without recompiling the native host.</p>
+      <p style="margin:6px 0 0;"><strong>Companion docs:</strong> <code>docs/specs/architecture.md</code> &middot; <code>docs/specs/scripting.md</code> &middot; <code>docs/internals/*.md</code></p>
+    </div>
+  </section>
+
+  <section class="metrics-grid" aria-label="Architecture summary metrics">
+    <div class="metric-card">
+      <div class="metric-val">24</div>
+      <div class="metric-label">Blood Source Files</div>
+      <div class="metric-sub">23,480 LOC in <code>src/*.blood</code></div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-val">7</div>
+      <div class="metric-label">RootScene Node Kinds</div>
+      <div class="metric-sub">Camera, Background, Grid, Content, Controller, Element</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-val">13</div>
+      <div class="metric-label">Script Modules</div>
+      <div class="metric-sub"><code>@rune/ui</code> + 12 <code>@app/*</code> capabilities</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-val">4</div>
+      <div class="metric-label">Streaming Ink LODs</div>
+      <div class="metric-sub">Detail/Fine/Medium/Coarse + <code>1024&times;1024</code> tiles</div>
+    </div>
+    <div class="metric-card">
+      <div class="metric-val">1,024</div>
+      <div class="metric-label">UndoTree Node Cap</div>
+      <div class="metric-sub">Branching LCA <code>UndoTree&lt;HistoryBatch&gt;</code></div>
+    </div>
+  </section>
+
+  <section class="invariants-bar" aria-label="Core invariants">
+    <div class="invariants-head">
+      <h2>Core Architectural Invariants (Click to inspect)</h2>
+      <span class="small">Enforced in <code>src/*.blood</code> and verified by <code>blood test 'hippocompass.' --engine native</code></span>
+    </div>
+    <div class="inv-pills" id="inv-pills"></div>
+    <div class="inv-detail" id="inv-detail"></div>
+  </section>
+
+  <!-- 2. INTERACTIVE LAYERED ARCHITECTURE MAP -->
+  <section class="panel" id="architecture-map">
+    <h2>Interactive Layered Architecture Map</h2>
+    <p class="section-sub">
+      Click any module box to inspect its ownership boundary, structs, functions, and data flows. Use the <strong>Trace Mode</strong> bar to highlight end-to-end execution paths across all five tiers.
+    </p>
+
+    <div class="trace-bar" id="trace-bar" role="group" aria-label="Execution trace selector">
+      <span class="trace-label">Trace Mode</span>
+    </div>
+
+    <div class="arch-layout">
+      <div class="svg-wrap">
+        <svg class="arch-svg" id="arch-svg" viewBox="0 0 880 560" role="img" aria-label="Five-tier Hippocompass architecture diagram">
+          <defs>
+            <marker id="arr-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--line-strong)"/>
+            </marker>
+            <marker id="arr-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--teal)"/>
+            </marker>
+          </defs>
+
+          <!-- Tier backgrounds -->
+          <rect class="tier-bg" x="10" y="10" width="860" height="84"/>
+          <text class="tier-title" x="24" y="28">Tier 1 &middot; Shell, Entry &amp; Config</text>
+
+          <rect class="tier-bg" x="10" y="108" width="860" height="84"/>
+          <text class="tier-title" x="24" y="126">Tier 2 &middot; Layer-1 Input &amp; Keymap (Viewport Pixels Only)</text>
+
+          <rect class="tier-bg" x="10" y="206" width="860" height="122"/>
+          <text class="tier-title" x="24" y="224">Tier 3 &middot; Layer-2 Microkernel Core (HostState)</text>
+
+          <rect class="tier-bg" x="10" y="342" width="860" height="92"/>
+          <text class="tier-title" x="24" y="360">Tier 4 &middot; Rendering, Grid &amp; Session Ink Pipeline</text>
+
+          <rect class="tier-bg" x="10" y="448" width="860" height="100"/>
+          <text class="tier-title" x="24" y="466">Tier 5 &middot; PsychoScript Sandbox (vendor/psychoscript/ &middot; caps: [] &middot; Zero FFI)</text>
+
+          <!-- Edges container (drawn under nodes) -->
+          <g id="arch-edges"></g>
+          <!-- Nodes container -->
+          <g id="arch-nodes"></g>
+        </svg>
+      </div>
+
+      <aside class="inspector" id="node-inspector" aria-live="polite">
+        <span class="inspector-tag tag-host" id="insp-tag">Core</span>
+        <h3 id="insp-title">Select a component</h3>
+        <p class="small" id="insp-file"></p>
+        <p id="insp-summary" style="font-size:0.87rem;"></p>
+        <h4>Key Symbols &amp; Contracts</h4>
+        <div class="chip-row" id="insp-symbols"></div>
+        <h4>Invariants</h4>
+        <ul id="insp-invariants"></ul>
+        <h4>Connections</h4>
+        <p class="small" id="insp-links" style="margin:0;"></p>
+      </aside>
+    </div>
+
+    <div class="trace-strip" id="trace-strip" aria-live="polite"></div>
+  </section>
+
+  <!-- 3. INTERACTIVE SUBSYSTEM EXPLORERS -->
+  <section class="panel" id="subsystem-explorers">
+    <h2>Interactive Subsystem Explorers</h2>
+    <p class="section-sub">
+      Explore how Hippocompass composes scenes, disambiguates pointer gestures, simplifies world-space ink, sandboxes PsychoScript reloads, and rewrites branching undo history.
+    </p>
+
+    <div class="tabs-bar" role="tablist" aria-label="Subsystem explorers">
+      <button type="button" class="btn active" role="tab" aria-selected="true" data-tab="tab-scene">1. RootScene &amp; host_draw</button>
+      <button type="button" class="btn" role="tab" aria-selected="false" data-tab="tab-input">2. Pointer Lanes &amp; Gestures</button>
+      <button type="button" class="btn" role="tab" aria-selected="false" data-tab="tab-ink">3. Ink LOD &amp; Cache Matrix</button>
+      <button type="button" class="btn" role="tab" aria-selected="false" data-tab="tab-script">4. Sandbox &amp; Reload Tx</button>
+      <button type="button" class="btn" role="tab" aria-selected="false" data-tab="tab-undo">5. Unified Undo Tree</button>
+    </div>
+
+    <!-- Tab 1: RootScene & host_draw -->
+    <div class="tab-pane active" id="tab-scene" role="tabpanel">
+      <p class="small" style="margin-bottom:10px;">
+        Toggle mounts and transient workspace layers to see how <code>RootScene</code> (7 node kinds) and the 5-stage <code>host_draw</code> paint stack update. Default empty workspace runs zero script VMs.
+      </p>
+      <div class="toggle-list" id="scene-toggles">
+        <label class="toggle"><input type="checkbox" id="opt-help-btn"> <code>scene.nodes</code>: help-button</label>
+        <label class="toggle"><input type="checkbox" id="opt-proof"> <code>--tool scripts/proof</code></label>
+        <label class="toggle"><input type="checkbox" id="opt-exts"> <code>--extensions scripts/extensions</code></label>
+        <label class="toggle"><input type="checkbox" id="opt-ink"> Active / Completed Ink</label>
+        <label class="toggle"><input type="checkbox" id="opt-sel"> Selection Outline</label>
+        <label class="toggle"><input type="checkbox" id="opt-menu"> Hold-Left Menu Open</label>
+      </div>
+      <div class="stat-row" id="scene-stats"></div>
+      <div class="split-2">
+        <div class="card">
+          <h3><code>RootScene</code> Node Tree (Pre-Order)</h3>
+          <div class="tree-list" id="scene-tree"></div>
+        </div>
+        <div class="card">
+          <h3><code>host_draw</code> Paint Stack (Back &rarr; Front)</h3>
+          <div class="paint-stack" id="paint-stack"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab 2: Pointer Lanes & Gesture Simulator -->
+    <div class="tab-pane" id="tab-input" role="tabpanel">
+      <p class="small" style="margin-bottom:10px;">
+        Layer-1 <code>PointerGestureRecognizer</code> (<code>src/input.blood</code>) works strictly in logical viewport pixels with zero access to camera, scene, or ink. <code>LONG_PRESS_CLICK_SLOP = 6.0</code> px, <code>LONG_PRESS_DELAY_MS = 350</code> ms, <code>MAX_PENDING_SAMPLES = 32</code>.
+      </p>
+      <div class="ctrl-grid">
+        <div class="ctrl">
+          <label class="ctrl-title" for="ptr-btn">Pressed Button</label>
+          <select id="ptr-btn">
+            <option value="primary">primary (left button)</option>
+            <option value="middle">middle (wheel button)</option>
+            <option value="secondary">secondary (right button)</option>
+          </select>
+        </div>
+        <div class="ctrl">
+          <label class="ctrl-title" for="ptr-override">Keymap / Command <code>lane</code></label>
+          <select id="ptr-override">
+            <option value="auto">auto (infer from competing click/hold)</option>
+            <option value="raw">raw (0 px slop, no hold timer)</option>
+            <option value="managed">managed (6 px slop, 32-sample replay)</option>
+          </select>
+        </div>
+        <div class="ctrl">
+          <label class="ctrl-title" for="ptr-dist">Drag Distance <span id="ptr-dist-val" class="mono">0 px</span></label>
+          <input type="range" id="ptr-dist" min="0" max="24" step="0.5" value="0">
+        </div>
+        <div class="ctrl">
+          <label class="ctrl-title" for="ptr-hold">Hold Duration <span id="ptr-hold-val" class="mono">0 ms</span></label>
+          <input type="range" id="ptr-hold" min="0" max="500" step="10" value="0">
+        </div>
+      </div>
+      <div class="toggle-list">
+        <label class="toggle"><input type="checkbox" id="ptr-compete" checked> Competing <code>.click</code> / <code>.hold</code> bound on button</label>
+        <label class="toggle"><input type="checkbox" id="ptr-move-bound"> <code>"pointer.move"</code> bound in active keymap + context</label>
+      </div>
+      <div class="split-2" id="ptr-output"></div>
+    </div>
+
+    <!-- Tab 3: Ink LOD & Cache Matrix -->
+    <div class="tab-pane" id="tab-ink" role="tabpanel">
+      <p class="small" style="margin-bottom:10px;">
+        Sketch directly on the canvas below (or keep the seeded multi-corner curve) to inspect the 3-stage ink pipeline: Stage 1 exponential streamline filter (<code>STREAMLINE_ALPHA = 0.45</code>), Stage 2 midpoint quadratic Bézier, and Stage 3 prefix-stable streaming LOD simplification.
+      </p>
+      <div class="ctrl-grid">
+        <div class="ctrl">
+          <label class="ctrl-title" for="ink-zoom">Camera Zoom <span id="ink-zoom-val" class="mono">1.00&times;</span></label>
+          <input type="range" id="ink-zoom" min="0.1" max="8.0" step="0.05" value="1.0">
+        </div>
+        <div class="ctrl">
+          <label class="ctrl-title" for="ink-width">Stroke Width <span id="ink-width-val" class="mono">4 px</span></label>
+          <input type="range" id="ink-width" min="2" max="16" step="1" value="4">
+        </div>
+        <div class="ctrl">
+          <label class="ctrl-title">Pipeline Stages</label>
+          <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:2px;">
+            <label class="toggle" style="padding:3px 7px; font-size:0.77rem;"><input type="checkbox" id="ink-s1" checked> Stage 1 Filter</label>
+            <label class="toggle" style="padding:3px 7px; font-size:0.77rem;"><input type="checkbox" id="ink-s2" checked> Stage 2 Bézier</label>
+            <label class="toggle" style="padding:3px 7px; font-size:0.77rem;"><input type="checkbox" id="ink-s3" checked> Stage 3 LOD</label>
+          </div>
+        </div>
+        <div class="ctrl" style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+          <button type="button" class="btn sm" id="ink-seed">Reset Sample</button>
+          <button type="button" class="btn sm" id="ink-clear">Clear</button>
+        </div>
+      </div>
+
+      <div class="stat-row" id="ink-stats"></div>
+      <div class="canvas-box" style="margin-bottom:16px;">
+        <canvas id="ink-canvas" width="960" height="280"></canvas>
+      </div>
+
+      <h3 style="margin:0 0 8px; font-size:1rem; color:var(--ink-strong);">Cache Invalidation Matrix</h3>
+      <div class="toggle-list" id="cache-events" role="group" aria-label="Cache event selector"></div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Cache</th>
+              <th>Module</th>
+              <th>Invalidation Key</th>
+              <th>Status for Selected Event</th>
+            </tr>
+          </thead>
+          <tbody id="cache-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Tab 4: PsychoScript Sandbox & Reload Transactions -->
+    <div class="tab-pane" id="tab-script" role="tabpanel">
+      <div class="card" style="margin-bottom:14px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+          <h3 style="margin:0;">Reload Generation Transaction Stepper</h3>
+          <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+            <button type="button" class="btn sm active" id="tx-mode-commit">Commit Path</button>
+            <button type="button" class="btn sm rose" id="tx-mode-rollback">Error Rollback Path</button>
+            <button type="button" class="btn sm" id="tx-prev">&larr; Prev</button>
+            <button type="button" class="btn sm" id="tx-next">Next &rarr;</button>
+          </div>
+        </div>
+        <div class="stepper-track" id="tx-steps"></div>
+        <div class="inv-detail" id="tx-detail" style="border-left-color:var(--purple);"></div>
+      </div>
+
+      <h3 style="margin:0 0 8px; font-size:1rem; color:var(--ink-strong);">Capability Matrix (<code>caps: []</code>, Zero FFI)</h3>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Module</th>
+              <th>Content / Extension / SceneNode VM</th>
+              <th>Scripted-Element Node VM</th>
+              <th>Contract Summary</th>
+            </tr>
+          </thead>
+          <tbody id="cap-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Tab 5: Unified Undo Tree Sandbox -->
+    <div class="tab-pane" id="tab-undo" role="tabpanel">
+      <p class="small" style="margin-bottom:10px;">
+        Interactive simulation of <code>UndoTree&lt;HistoryBatch&gt;</code> (<code>src/history.blood</code>, bounded at <code>MAX_HISTORY_NODES = 1024</code>). Non-destructive branching keeps alternate timelines, <code>goto</code> plans the shortest LCA path, <code>drop</code> replays active descendants without the dropped node (e.g. <code>1,2,3 &rarr; 1,3'</code>), and <code>cherryPick</code> records <code>source_id</code> provenance.
+      </p>
+      <div class="toggle-list">
+        <button type="button" class="btn sm" id="ut-undo">Undo</button>
+        <button type="button" class="btn sm" id="ut-redo">Redo</button>
+        <button type="button" class="btn sm" id="ut-prev-br">&lt; Branch</button>
+        <button type="button" class="btn sm" id="ut-next-br">Branch &gt;</button>
+        <button type="button" class="btn sm primary" id="ut-add-ink">+ Ink Edit</button>
+        <button type="button" class="btn sm blue" id="ut-add-scene">+ Scene Edit</button>
+        <button type="button" class="btn sm" id="ut-drop">Drop Current</button>
+        <button type="button" class="btn sm" id="ut-reset">Reset Seed</button>
+      </div>
+      <div class="stat-row" id="ut-stats"></div>
+      <div class="undo-layout">
+        <div class="undo-svg-wrap">
+          <div id="ut-list"></div>
+        </div>
+        <div class="card">
+          <h3>Planner Output</h3>
+          <p class="small" id="ut-log" style="min-height:48px;"></p>
+          <h4>Symmetry Contract (<code>HistoryOp</code>)</h4>
+          <ul class="small" style="padding-left:18px; margin:0;">
+            <li><strong>Ink:</strong> <code>apply_ink_op_forward</code> / <code>backward</code> / <code>reapply</code></li>
+            <li><strong>Scene:</strong> <code>AttachElement</code>, <code>DetachElement</code>, <code>PatchElement</code>, <code>SetBackground</code>, <code>SetGrid</code></li>
+            <li><strong>Plugin:</strong> queued <code>PluginOp</code> callbacks drained at host boundaries; stale generations skipped safely</li>
+            <li><strong>Keybindings:</strong> <code>ctrl+z</code> &rarr; <code>history.undo</code>, <code>ctrl+shift+z</code> &rarr; <code>history.redo</code></li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. SEARCHABLE MODULE MAP -->
+  <section class="panel" id="module-map">
+    <h2>Module Map (<code>src/*.blood</code> &amp; <code>scripts/**</code>)</h2>
+    <p class="section-sub">
+      All 24 native Blood modules (<code>23,480</code> LOC) and 8 shipped reference/node scripts (<code>1,697</code> LOC). Filter by subsystem category or search by filename, symbol, or responsibility.
+    </p>
+    <div class="filter-bar">
+      <div id="mod-filters" style="display:flex; flex-wrap:wrap; gap:6px;"></div>
+      <input type="search" class="search-input" id="mod-search" placeholder="Search files, symbols, responsibilities...">
+    </div>
+    <div class="small" id="mod-count" style="margin-bottom:8px;"></div>
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>File</th>
+            <th>Category</th>
+            <th>LOC</th>
+            <th>Key Types / Exports</th>
+            <th>Responsibility</th>
+          </tr>
+        </thead>
+        <tbody id="mod-tbody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 5. PERSISTENCE BOUNDARY & CLI -->
+  <section class="panel" id="state-cli">
+    <h2>Persistence Boundary &amp; CLI Quick Reference</h2>
+    <div class="split-2" style="margin-bottom:16px;">
+      <div class="card" style="border-left:3px solid var(--teal);">
+        <h3>Durable on Disk (Only Two Files)</h3>
+        <ul style="margin:0; padding-left:18px; font-size:0.87rem;">
+          <li><code>config.json</code> (override: <code>HIPPOCOMPASS_CONFIG</code>) — polled every 200 ms. Host reads only <code>input</code> (<code>input.keymap</code> / legacy <code>input.bindings</code>) and <code>scene.nodes</code>; all other keys remain opaque and pass verbatim to VMs via <code>@app/config</code>.</li>
+          <li><code>state/workspace-view.json</code> (override: <code>HIPPOCOMPASS_STATE</code>) — schema version <code>1</code>, written via atomic replacement, storing <strong>only</strong> camera <code>center</code> and <code>zoom</code>.</li>
+        </ul>
+      </div>
+      <div class="card" style="border-left:3px solid var(--amber);">
+        <h3>Session-Only in Memory (Never Persisted)</h3>
+        <ul style="margin:0; padding-left:18px; font-size:0.87rem;">
+          <li><code>Viewport</code> logical width/height</li>
+          <li><code>DrawingDocument</code> raw strokes, active stroke, selection, and pen style</li>
+          <li><code>HistorySession</code> / <code>UndoTree&lt;HistoryBatch&gt;</code></li>
+          <li><code>EditorSession</code> selection/focus, overlays, and <code>SignalGraph</code> connections</li>
+          <li>Render caches (<code>RenderPlanCache</code>, <code>GridCache</code>, <code>GridPrimCache</code>, <code>InkWorldCache</code>, <code>InkPrimCache</code>)</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="split-2" id="cli-grid"></div>
+  </section>
+
+  <footer>
+    Hippocompass <code>blood</code> branch &middot; Native Blood host + vendored pure-Blood PsychoScript (<code>v0.22.0</code>, MIT, <code>caps: []</code>) &middot; Offline self-contained HTML explorer (<code>docs/reports/architecture.html</code>)
+  </footer>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  // ---------------------------------------------------------------------------
+  // Theme Toggle (Dark-first with Light option)
+  // ---------------------------------------------------------------------------
+  const themeBtn = document.getElementById("theme-toggle");
+  function setTheme(theme) {
+    document.documentElement.setAttribute("data-theme", theme);
+    themeBtn.textContent = theme === "dark" ? "Light Theme" : "Dark Theme";
+    drawInkCanvas();
+  }
+  themeBtn.addEventListener("click", () => {
+    const cur = document.documentElement.getAttribute("data-theme") || "dark";
+    setTheme(cur === "dark" ? "light" : "dark");
+  });
+
+  // ---------------------------------------------------------------------------
+  // Core Invariants Strip
+  // ---------------------------------------------------------------------------
+  const INVARIANTS = [
+    {
+      id: "microkernel",
+      label: "Microkernel / Thin Host",
+      detail: "No proof- or app-specific logic lives in <code>src/*.blood</code>. Users customize tools, panels, overlays, and keymap-driven workflows in PsychoScript without recompiling the host. Config keys outside <code>input</code> and <code>scene.nodes</code> remain opaque to the host."
+    },
+    {
+      id: "empty",
+      label: "Empty Workspace Invariant",
+      detail: "With no <code>--tool</code>, no <code>--extensions</code>, and omitted/empty <code>scene.nodes</code>, <code>RootScene</code> holds only native <code>Camera</code>, <code>Background</code>, and <code>Grid</code>. Zero script VMs spawn, zero panels/toolbars render, and native wheel zoom, middle-pan, freehand ink, and hold-menu still work."
+    },
+    {
+      id: "layers",
+      label: "Layer-1 / Layer-2 Input Isolation",
+      detail: "Layer-1 <code>PointerGestureRecognizer</code> (<code>src/input.blood</code>) operates strictly in logical viewport pixels with zero access to <code>ViewTransform</code>, camera, scene, or drawing. Layer-2 <code>HostState</code> (<code>src/host.blood</code>) dispatches exclusively on resolved <code>PointerAction</code>s."
+    },
+    {
+      id: "reload",
+      label: "Transactional Reload & Rollback",
+      detail: "Modified script snapshots or <code>scene.nodes</code> props reload into a candidate generation against a staged bridge (<code>recording_enabled = false</code>). Commit swaps atomically and calls deterministic <code>State.reload()</code>; errors roll back cleanly without mutating the last-good live VM."
+    },
+    {
+      id: "sandbox",
+      label: "Zero-FFI caps: [] Sandbox",
+      detail: "Embedded pure-Blood PsychoScript (<code>vendor/psychoscript/</code>, <code>v0.22.0</code>, <code>aebf7d67</code>) runs with <code>caps: []</code> and zero FFI. Scripts receive only <code>@rune/ui</code> and scoped <code>@app/*</code> modules — no filesystem, network, process, or coding-agent capabilities."
+    }
+  ];
+
+  let activeInv = "microkernel";
+  const invPills = document.getElementById("inv-pills");
+  const invDetail = document.getElementById("inv-detail");
+  function renderInvariants() {
+    invPills.innerHTML = "";
+    INVARIANTS.forEach((inv) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "btn sm" + (inv.id === activeInv ? " active" : "");
+      b.textContent = inv.label;
+      b.addEventListener("click", () => { activeInv = inv.id; renderInvariants(); });
+      invPills.appendChild(b);
+    });
+    const found = INVARIANTS.find((i) => i.id === activeInv) || INVARIANTS[0];
+    invDetail.innerHTML = "<strong>" + found.label + ":</strong> " + found.detail;
+  }
+  renderInvariants();
+
+  // ---------------------------------------------------------------------------
+  // Interactive Layered Architecture SVG + Inspector + Flow Traces
+  // ---------------------------------------------------------------------------
+  const ARCH_NODES = [
+    // Tier 1: Shell & Entry (y=38..84)
+    { id: "main", tier: "shell", tag: "Shell", title: "main.blood", sub: "ui.app.Runner", x: 30, y: 38, w: 195, h: 46,
+      file: "src/main.blood (144 LOC)",
+      summary: "Desktop entry point driving ui.app.Runner. Declares PollTick (200 ms hot-reload watch) and FrameTick (16 ms wake while node-VM timers are pending), seeds optional HIPPOCOMPASS_SEED_STROKES, and flushes atomic camera state after wheel/pointer-end.",
+      symbols: ["Runner.open", "PollTick (200ms)", "FrameTick (16ms)", "HIPPOCOMPASS_SEED_STROKES"],
+      invariants: ["Arms PollTick and FrameTick declaratively on first turn.", "Defers camera persistence while middle-drag pan is active."] },
+    { id: "paths", tier: "shell", tag: "Shell", title: "paths.blood", sub: "CLI / env Paths", x: 245, y: 38, w: 190, h: 46,
+      file: "src/paths.blood (117 LOC)",
+      summary: "Parses CLI flags and environment overrides (--tool, --extensions, HIPPOCOMPASS_CONFIG, HIPPOCOMPASS_STATE, HIPPOCOMPASS_DRAW_LOG, HIPPOCOMPASS_SEED_STROKES).",
+      symbols: ["Paths", "ENV_DRAW_LOG", "tool", "extensions"],
+      invariants: ["Defaults tool and extensions to None (empty workspace invariant)."] },
+    { id: "config", tier: "shell", tag: "Shell", title: "config.blood", sub: "ConfigStore", x: 455, y: 38, w: 190, h: 46,
+      file: "src/config.blood (108 LOC)",
+      summary: "Polls config.json on the 200 ms watch cadence, validates JSON, and caches the encoded string for zero-reparse @app/config delivery.",
+      symbols: ["ConfigStore", "encoded: str", "poll_at"],
+      invariants: ["Keys outside input and scene.nodes stay opaque to the host."] },
+    { id: "diag", tier: "shell", tag: "Shell", title: "draw_diag.blood", sub: "HIPPOCOMPASS_DRAW_LOG", x: 665, y: 38, w: 188, h: 46,
+      file: "src/draw_diag.blood (746 LOC)",
+      summary: "Opt-in drawing performance monitor emitting bounded commit/cancel and ~1 s rolling timing lines to stderr or an append-only log file.",
+      symbols: ["DrawDiag", "sync_caches_timed", "rolling"],
+      invariants: ["Structurally zero clock reads and zero allocations when disabled."] },
+
+    // Tier 2: Layer-1 Input & Keymap (y=136..182)
+    { id: "input", tier: "input", tag: "Layer-1 Input", title: "input.blood", sub: "PointerGestureRecognizer", x: 30, y: 136, w: 405, h: 46,
+      file: "src/input.blood (1,075 LOC)",
+      summary: "Owns Layer-1 screen-space pointer disambiguation (Raw vs Managed lanes, 6.0 px slop, 32-sample replay, immediate Idle pointer.move), InputStateMachine (leaders & when guards), LeaderState, and native wheel/magnify math.",
+      symbols: ["PointerGestureRecognizer", "PointerAction", "InputStateMachine", "wheel_zoom_factor"],
+      invariants: ["Zero access to ViewTransform, camera, scene, or drawing.", "Opposite equal wheel deltas produce exact reciprocal zoom factors."] },
+    { id: "bindings", tier: "input", tag: "Layer-1 Input", title: "bindings.blood", sub: "KeymapState / input.keymap", x: 455, y: 136, w: 398, h: 46,
+      file: "src/bindings.blood (495 LOC)",
+      summary: "Parses input.keymap rules ({ trigger, when, command, args, lane? }) plus leaderTimeoutMs (default 600 ms) and translates legacy input.bindings when input.keymap is absent.",
+      symbols: ["Keymap", "KeymapEntry", "KeymapState", "parse_keymap"],
+      invariants: ["Invalid keymap sections are rejected wholesale, preserving the last valid keymap with bounded diagnostics."] },
+
+    // Tier 3: Layer-2 Microkernel Core (y=234..314)
+    { id: "host", tier: "host", tag: "Layer-2 Core", title: "host.blood", sub: "HostState / ActiveDrag", x: 30, y: 234, w: 196, h: 80,
+      file: "src/host.blood (2,203 LOC)",
+      summary: "Layer-2 coordinator wiring Viewport, CameraController, RootScene, ToolLayer, DrawingDocument, HistorySession, OverlayRegistry, ConfigStore, render caches, and unified ScriptUnit runtime.",
+      symbols: ["HostState", "dispatch_pointer_action", "ActiveDrag", "poll_watch_at", "sync_active_ink_if_unmonitored"],
+      invariants: ["Dispatches pointer behavior strictly on resolved PointerActions.", "No speculative 1-point strokes or per-tool slop checks in Layer 2."] },
+    { id: "viewport", tier: "host", tag: "Layer-2 Core", title: "viewport + camera", sub: "ViewTransform / Camera", x: 242, y: 234, w: 190, h: 36,
+      file: "src/viewport.blood (186) + src/camera.blood (421)",
+      summary: "Viewport owns logical size and canonical ViewTransform (world <-> viewport). CameraController owns pose (center, zoom in [0.1, 8.0]), pan drag composition, and atomic state/workspace-view.json persistence.",
+      symbols: ["Viewport", "ViewTransform", "CameraController", "ViewState"],
+      invariants: ["Viewport size is never persisted; only center + zoom persist atomically."] },
+    { id: "scene", tier: "host", tag: "Layer-2 Core", title: "scene + world + selection", sub: "7-kind RootScene tree", x: 242, y: 278, w: 190, h: 36,
+      file: "src/scene.blood (1,824) + world.blood + selection.blood",
+      summary: "World is an id-only record; RootScene owns the 7-kind node tree (RootScene, Camera, Background, Grid, Content, Controller, Element), pre-order render_nodes(), reversible SceneOp, and bounds-based click hit testing.",
+      symbols: ["RootScene", "NodeSpec", "SceneOp", "restore_subtree"],
+      invariants: ["Empty workspace holds only native Camera, Background, and Grid."] },
+    { id: "tools", tier: "host", tag: "Layer-2 Core", title: "tools.blood", sub: "Commands / Slots / Menu", x: 448, y: 234, w: 196, h: 80,
+      file: "src/tools.blood (1,488 LOC)",
+      summary: "Host-owned ToolLayer above the scene owning EditorSession, CommandRegistry (fallback/priority + State.reload()), SlotRegistry (Upsert/Patch/Hide + reload()), and world-anchored hold-left MenuState.",
+      symbols: ["ToolLayer", "CommandRegistry", "SlotRegistry", "MenuState", "PointerLane"],
+      invariants: ["Built-in commands remain immutable.", "Pure-Blood State.reload() makes override order independent of load order."] },
+    { id: "overlays", tier: "host", tag: "Layer-2 Core", title: "overlays.blood", sub: "OverlayRegistry", x: 660, y: 234, w: 193, h: 36,
+      file: "src/overlays.blood (553 LOC)",
+      summary: "Generation-tagged screen-space overlay store (editor.overlays) using declarative Open/Patch transforms and reload(). Modal overlays dismiss on Escape by dropping their Open transform.",
+      symbols: ["OverlayRegistry", "OverlayEntry", "reload()"],
+      invariants: ["Only modal or blocksInput overlays set the reserved 'overlay' context to 'true'."] },
+    { id: "history", tier: "host", tag: "Layer-2 Core", title: "history.blood", sub: "UndoTree<HistoryBatch>", x: 660, y: 278, w: 193, h: 36,
+      file: "src/history.blood (876 LOC)",
+      summary: "Generic domain-agnostic UndoTree<T> (max 1,024 nodes) driving symmetric InkOp, SceneOp, and queued PluginOp batches with branching, LCA goto, drop, cherryPick, rebase, and onChange listeners.",
+      symbols: ["UndoTree<T>", "HistoryBatch", "HistorySession", "plan_goto", "plan_drop"],
+      invariants: ["Candidate reload bridges keep recording_enabled = false."] },
+
+    // Tier 4: Rendering, Grid & Ink (y=370..420)
+    { id: "view", tier: "render", tag: "Render / UI", title: "view.blood", sub: "host_draw / PrimCaches", x: 30, y: 370, w: 305, h: 50,
+      file: "src/view.blood (3,287 LOC)",
+      summary: "Builds the retained pkg/ui tree inside editor.viewport in strict order: RootScene, editor.ink, editor.selection, editor.overlays, editor.menu. Owns RenderPlanCache, GridPrimCache (View.begin_memo), and 4-LOD tiled InkPrimCache.",
+      symbols: ["host_draw", "InkPrimCache", "GridPrimCache", "RenderPlanCache", "sync_active_only"],
+      invariants: ["O(1) Style.scale transform for ink across pan/zoom/resize.", "Active draw skips scene/grid/completed-ink sync."] },
+    { id: "grid", tier: "render", tag: "Render / UI", title: "grid.blood", sub: "Adaptive GridCache", x: 355, y: 370, w: 190, h: 50,
+      file: "src/grid.blood (191 LOC)",
+      summary: "Computes adaptive world-aligned minor/major grid geometry and caches it by (viewport, center, zoom).",
+      symbols: ["GridGeometry", "GridCache"],
+      invariants: ["Skipped during ActiveDrag.Draw via sync_active_only + begin_memo."] },
+    { id: "drawing", tier: "render", tag: "Render / UI", title: "drawing.blood", sub: "DrawingDocument / LOD", x: 565, y: 370, w: 288, h: 50,
+      file: "src/drawing.blood (1,454 LOC)",
+      summary: "Session-only raw stroke store with reversible InkOp deltas, Stage-1 streamline filter (alpha 0.45), Stage-2 midpoint Bézier, prefix-stable streaming LOD simplification, and InkWorldCache.",
+      symbols: ["DrawingDocument", "ActiveStrokeFilter", "simplify_centerline_streaming", "InkLod", "InkWorldCache"],
+      invariants: ["Raw samples are never overwritten by smoothing or LOD.", "Active and completed ink match bit-for-bit on release."] },
+
+    // Tier 5: PsychoScript Sandbox (y=476..534)
+    { id: "content", tier: "script", tag: "Sandbox", title: "content.blood", sub: "Unified ScriptUnit Tx", x: 30, y: 476, w: 198, h: 58,
+      file: "src/content.blood (1,326 LOC)",
+      summary: "Unified ScriptUnit runtime shared by --tool, --extensions, and scene.nodes. Handles generation transactions, saveHotState/loadHotState, exit(), config.changed, and error card rollback.",
+      symbols: ["ScriptUnit", "UnitOrigin", "mount_or_reload_unit", "MAX_COMMAND_RUN_DEPTH"],
+      invariants: ["Failed reload preserves last-good live VM and registries."] },
+    { id: "extensions", tier: "script", tag: "Sandbox", title: "extensions.blood", sub: "Extensions & SceneNodes", x: 244, y: 476, w: 196, h: 58,
+      file: "src/extensions.blood (409 LOC)",
+      summary: "Thin declarative reconcilers for --extensions (sorted subdirectories) and config.json scene.nodes ({ id, script, enabled?, props? }) feeding the shared ScriptUnit runtime.",
+      symbols: ["ExtensionsPipeline", "SceneNodesPipeline", "parse_scene_nodes"],
+      invariants: ["Rejects '..' traversal, NUL bytes, and malformed scene.nodes wholesale."] },
+    { id: "noderuntime", tier: "script", tag: "Sandbox", title: "node_runtime.blood", sub: "Node VMs / UiSurfaceNode", x: 456, y: 476, w: 196, h: 58,
+      file: "src/node_runtime.blood (1,725 LOC)",
+      summary: "Manages isolated per-Element node VMs with continuous virtual clocks (freeze under full pause), single-pass visibility/pause resolution, and plain-data UiSurfaceNode trees (mouseFilter, focusMode, tokens, grid, split).",
+      symbols: ["NodeVmEntry", "UiSurfaceNode", "UiMouseFilter", "UiColorSpec", "MAX_SCRIPT_CANVAS_PRIMS"],
+      invariants: ["Unchanged Elements skip VM re-entry via render_version memoization."] },
+    { id: "bridge", tier: "script", tag: "Sandbox", title: "script_bridge.blood", sub: "@rune/ui + 12 @app/*", x: 668, y: 476, w: 185, h: 58,
+      file: "src/script_bridge.blood (2,465 LOC)",
+      summary: "Pure-Blood HippoPsHost bridge (caps: [], zero FFI) with zero-clone O(1) bridge_take_from_state/return, generation-tagged SignalGraph, and @rune/ui + 12 @app/* JS shims.",
+      symbols: ["ScriptBridge", "SignalGraph", "bridge_take_from_state", "ScriptScope"],
+      invariants: ["Cross-owner/stale/unauthorized @app/* calls fail closed."] }
+  ];
+
+  const ARCH_EDGES = [
+    ["main", "paths"], ["main", "config"], ["main", "host"], ["main", "diag"],
+    ["config", "bindings"], ["config", "extensions"],
+    ["bindings", "input"], ["input", "host"],
+    ["host", "viewport"], ["host", "scene"], ["host", "tools"], ["host", "overlays"], ["host", "history"],
+    ["host", "view"], ["host", "drawing"],
+    ["view", "grid"], ["view", "drawing"], ["viewport", "view"], ["scene", "view"], ["overlays", "view"], ["tools", "view"],
+    ["host", "content"], ["content", "extensions"], ["content", "noderuntime"], ["content", "bridge"],
+    ["bridge", "tools"], ["bridge", "overlays"], ["bridge", "history"], ["bridge", "drawing"], ["bridge", "scene"],
+    ["noderuntime", "view"], ["diag", "view"], ["history", "drawing"], ["history", "scene"]
+  ];
+
+  const TRACES = [
+    {
+      id: "all",
+      label: "All Layers",
+      nodes: null,
+      edges: null,
+      steps: [
+        { n: "01", t: "Shell loop (main.blood) runs ui.app.Runner with PollTick (200ms) and FrameTick (16ms)." },
+        { n: "02", t: "Layer-1 (input.blood + bindings.blood) turns raw events into resolved PointerActions & commands." },
+        { n: "03", t: "Layer-2 HostState coordinates scene, camera, tools, overlays, undo tree, and ink document." },
+        { n: "04", t: "view.blood renders RootScene + tiled ink + overlays in O(1) via Style.scale and begin_memo." },
+        { n: "05", t: "Optional PsychoScript units execute in isolated caps: [] VMs via zero-clone ScriptBridge." }
+      ]
+    },
+    {
+      id: "empty",
+      label: "Empty Workspace Boot",
+      nodes: ["main", "paths", "config", "host", "viewport", "scene", "view", "grid"],
+      edges: ["main->paths", "main->config", "main->host", "host->viewport", "host->scene", "host->view", "view->grid", "viewport->view", "scene->view"],
+      steps: [
+        { n: "01", t: "paths.blood defaults tool = None and extensions = None; config.json omits scene.nodes." },
+        { n: "02", t: "HostState.load mounts only native Camera, Background, and Grid under RootScene." },
+        { n: "03", t: "No ScriptUnit, no VM, no overlay, no menu, and no Content/Element node are created." },
+        { n: "04", t: "view.blood emits editor.viewport containing editor.background and editor.grid." }
+      ]
+    },
+    {
+      id: "ink",
+      label: "Freehand Ink Fast Path",
+      nodes: ["main", "input", "bindings", "host", "drawing", "view", "diag"],
+      edges: ["main->host", "bindings->input", "input->host", "host->drawing", "host->view", "view->drawing", "diag->view"],
+      steps: [
+        { n: "01", t: "Layer-1 Managed primary press buffers up to 32 sub-slop samples until dist > 6.0 px." },
+        { n: "02", t: "DragBegin replays buffered samples into DrawingDocument.extend via ActiveDrag.Draw." },
+        { n: "03", t: "ActiveStrokeFilter updates in O(1) with STREAMLINE_ALPHA = 0.45 and streaming LOD." },
+        { n: "04", t: "sync_active_ink_if_unmonitored calls InkPrimCache.sync_active_only — skipping scene, grid, and completed ink." },
+        { n: "05", t: "view.blood emits editor.ink.active under View.begin_memo('world', active_prims_rev)." }
+      ]
+    },
+    {
+      id: "panzoom",
+      label: "Pan & Zoom (O(1) Transform)",
+      nodes: ["main", "input", "bindings", "host", "viewport", "view", "grid"],
+      edges: ["main->host", "bindings->input", "input->host", "host->viewport", "viewport->view", "host->view", "view->grid"],
+      steps: [
+        { n: "01", t: "middle.drag has no competing click/hold, so Layer-1 enters Raw lane immediately (0 px slop)." },
+        { n: "02", t: "Wheel uses symmetric exp(dy/200) zoom or touch/shift pan via CameraController." },
+        { n: "03", t: "ViewTransform updates canonical layer_transform() and visible_world_rect()." },
+        { n: "04", t: "Ink tiles transform via Style.scale + negative offset split with zero primitive rebuild." }
+      ]
+    },
+    {
+      id: "reload",
+      label: "Hot Reload & State.reload()",
+      nodes: ["main", "config", "host", "content", "extensions", "noderuntime", "bridge", "tools", "overlays"],
+      edges: ["main->config", "config->extensions", "host->content", "content->extensions", "content->noderuntime", "content->bridge", "bridge->tools", "bridge->overlays"],
+      steps: [
+        { n: "01", t: "PollTick (200 ms) scans config.json, --tool, --extensions, and scene.nodes." },
+        { n: "02", t: "Modified unit allocates a candidate generation with staged ScriptBridge (recording_enabled = false)." },
+        { n: "03", t: "saveHotState/loadHotState preserve state; success commits atomically and prunes old-gen items." },
+        { n: "04", t: "CommandRegistry, SlotRegistry, and OverlayRegistry run deterministic pure-Blood State.reload()." }
+      ]
+    },
+    {
+      id: "undo",
+      label: "Unified Undo Tree",
+      nodes: ["input", "bindings", "host", "history", "drawing", "scene", "bridge"],
+      edges: ["bindings->input", "input->host", "host->history", "history->drawing", "history->scene", "bridge->history"],
+      steps: [
+        { n: "01", t: "ctrl+z / ctrl+shift+z or @app/history.{undo,redo,goto,drop,cherryPick,rebase} enter HistorySession." },
+        { n: "02", t: "UndoTree<HistoryBatch> computes pure LCA path (plan_goto / plan_drop / plan_rebase)." },
+        { n: "03", t: "Symmetric forward/backward/reapply execute InkOp, SceneOp, and queued PluginOp." },
+        { n: "04", t: "Generation-tagged onChange listeners receive updated tree snapshots at host boundaries." }
+      ]
+    }
+  ];
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const nodeMap = {};
+  ARCH_NODES.forEach((n) => { nodeMap[n.id] = n; });
+  let selectedNodeId = "host";
+  let activeTraceId = "all";
+
+  function nodeCenter(n) { return { x: n.x + n.w * 0.5, y: n.y + n.h * 0.5 }; }
+
+  const edgesG = document.getElementById("arch-edges");
+  const nodesG = document.getElementById("arch-nodes");
+  const traceBar = document.getElementById("trace-bar");
+  const traceStrip = document.getElementById("trace-strip");
+
+  function buildArchSvg() {
+    edgesG.innerHTML = "";
+    ARCH_EDGES.forEach(([a, b]) => {
+      const na = nodeMap[a], nb = nodeMap[b];
+      const ca = nodeCenter(na), cb = nodeCenter(nb);
+      const midY = (ca.y + cb.y) * 0.5;
+      const d = Math.abs(ca.y - cb.y) < 10
+        ? `M ${ca.x} ${ca.y} L ${cb.x} ${cb.y}`
+        : `M ${ca.x} ${ca.y} C ${ca.x} ${midY}, ${cb.x} ${midY}, ${cb.x} ${cb.y}`;
+      const path = document.createElementNS(SVG_NS, "path");
+      path.setAttribute("d", d);
+      path.setAttribute("class", "edge");
+      path.setAttribute("data-edge", a + "->" + b);
+      path.setAttribute("marker-end", "url(#arr-muted)");
+      edgesG.appendChild(path);
+    });
+
+    nodesG.innerHTML = "";
+    ARCH_NODES.forEach((n) => {
+      const g = document.createElementNS(SVG_NS, "g");
+      g.setAttribute("class", "node-g t-" + n.tier);
+      g.setAttribute("data-node", n.id);
+      g.setAttribute("tabindex", "0");
+      g.setAttribute("role", "button");
+      g.setAttribute("aria-label", n.title + " — " + n.sub);
+
+      const rect = document.createElementNS(SVG_NS, "rect");
+      rect.setAttribute("class", "box");
+      rect.setAttribute("x", n.x);
+      rect.setAttribute("y", n.y);
+      rect.setAttribute("width", n.w);
+      rect.setAttribute("height", n.h);
+      g.appendChild(rect);
+
+      const t = document.createElementNS(SVG_NS, "text");
+      t.setAttribute("class", "nt");
+      t.setAttribute("x", n.x + 11);
+      t.setAttribute("y", n.y + (n.h <= 40 ? 15 : 20));
+      t.textContent = n.title;
+      g.appendChild(t);
+
+      const s = document.createElementNS(SVG_NS, "text");
+      s.setAttribute("class", "ns");
+      s.setAttribute("x", n.x + 11);
+      s.setAttribute("y", n.y + (n.h <= 40 ? 29 : 36));
+      s.textContent = n.sub;
+      g.appendChild(s);
+
+      g.addEventListener("click", () => { selectedNodeId = n.id; renderInspector(); updateArchHighlights(); });
+      g.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          selectedNodeId = n.id;
+          renderInspector();
+          updateArchHighlights();
+        }
+      });
+      nodesG.appendChild(g);
+    });
+  }
+
+  function renderTraceBar() {
+    TRACES.forEach((tr) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "btn sm" + (tr.id === activeTraceId ? " active" : "");
+      b.setAttribute("data-trace", tr.id);
+      b.textContent = tr.label;
+      b.addEventListener("click", () => {
+        activeTraceId = tr.id;
+        Array.from(traceBar.querySelectorAll("button")).forEach((x) => {
+          x.classList.toggle("active", x.getAttribute("data-trace") === activeTraceId);
+        });
+        updateArchHighlights();
+        renderTraceStrip();
+      });
+      traceBar.appendChild(b);
+    });
+  }
+
+  function renderTraceStrip() {
+    const tr = TRACES.find((t) => t.id === activeTraceId) || TRACES[0];
+    traceStrip.innerHTML = tr.steps.map((s) =>
+      `<div class="trace-step"><span class="step-num">${s.n}</span>${s.t}</div>`
+    ).join("");
+  }
+
+  function updateArchHighlights() {
+    const tr = TRACES.find((t) => t.id === activeTraceId) || TRACES[0];
+    const traceNodes = tr.nodes ? new Set(tr.nodes) : null;
+    const traceEdges = tr.edges ? new Set(tr.edges) : null;
+
+    nodesG.querySelectorAll(".node-g").forEach((g) => {
+      const id = g.getAttribute("data-node");
+      g.classList.toggle("selected", id === selectedNodeId);
+      g.classList.toggle("dim", traceNodes !== null && !traceNodes.has(id) && id !== selectedNodeId);
+    });
+    edgesG.querySelectorAll(".edge").forEach((e) => {
+      const key = e.getAttribute("data-edge");
+      const [a, b] = key.split("->");
+      const isTraceActive = traceEdges !== null && traceEdges.has(key);
+      const isNodeAdj = traceEdges === null && (a === selectedNodeId || b === selectedNodeId);
+      const active = isTraceActive || isNodeAdj;
+      e.classList.toggle("active", active);
+      e.classList.toggle("dim", (traceEdges !== null && !isTraceActive) || (traceEdges === null && !isNodeAdj));
+      e.setAttribute("marker-end", active ? "url(#arr-teal)" : "url(#arr-muted)");
+    });
+  }
+
+  function renderInspector() {
+    const n = nodeMap[selectedNodeId] || nodeMap.host;
+    const tagEl = document.getElementById("insp-tag");
+    tagEl.textContent = n.tag;
+    tagEl.className = "inspector-tag tag-" + n.tier;
+    document.getElementById("insp-title").textContent = n.title;
+    document.getElementById("insp-file").textContent = n.file;
+    document.getElementById("insp-summary").textContent = n.summary;
+    document.getElementById("insp-symbols").innerHTML = n.symbols.map((s) => `<span class="chip">${s}</span>`).join("");
+    document.getElementById("insp-invariants").innerHTML = n.invariants.map((i) => `<li>${i}</li>`).join("");
+    const incoming = ARCH_EDGES.filter(([, b]) => b === n.id).map(([a]) => nodeMap[a].title);
+    const outgoing = ARCH_EDGES.filter(([a]) => a === n.id).map(([, b]) => nodeMap[b].title);
+    document.getElementById("insp-links").innerHTML =
+      `<strong>In:</strong> ${incoming.length ? incoming.join(", ") : "—"}<br><strong>Out:</strong> ${outgoing.length ? outgoing.join(", ") : "—"}`;
+  }
+
+  buildArchSvg();
+  renderTraceBar();
+  renderInspector();
+  updateArchHighlights();
+  renderTraceStrip();
+
+  // ---------------------------------------------------------------------------
+  // Subsystem Tabs
+  // ---------------------------------------------------------------------------
+  const tabButtons = document.querySelectorAll("[data-tab]");
+  tabButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.getAttribute("data-tab");
+      tabButtons.forEach((b) => {
+        const on = b === btn;
+        b.classList.toggle("active", on);
+        b.setAttribute("aria-selected", on ? "true" : "false");
+      });
+      document.querySelectorAll(".tab-pane").forEach((p) => {
+        p.classList.toggle("active", p.id === target);
+      });
+      if (target === "tab-ink") drawInkCanvas();
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Tab 1: RootScene & host_draw Simulator
+  // ---------------------------------------------------------------------------
+  function renderSceneSim() {
+    const helpBtn = document.getElementById("opt-help-btn").checked;
+    const proof = document.getElementById("opt-proof").checked;
+    const exts = document.getElementById("opt-exts").checked;
+    const ink = document.getElementById("opt-ink").checked;
+    const sel = document.getElementById("opt-sel").checked;
+    const menu = document.getElementById("opt-menu").checked;
+
+    const tree = [
+      { depth: 0, kind: "RootScene", label: "editor.viewport", cls: "tag-host" },
+      { depth: 1, kind: "Camera", label: "pose: (center, zoom)", cls: "tag-host" },
+      { depth: 1, kind: "Background", label: "editor.background", cls: "tag-host" },
+      { depth: 1, kind: "Grid", label: "editor.grid (begin_memo)", cls: "tag-render" }
+    ];
+    let unitVms = 0;
+    let nodeVms = 0;
+    let overlays = 0;
+    let elements = 0;
+
+    if (proof) {
+      unitVms += 1;
+      nodeVms += 2;
+      elements += 16;
+      tree.push({ depth: 1, kind: "Content", label: "scripts/proof (UnitOrigin.Tool)", cls: "tag-script" });
+      tree.push({ depth: 2, kind: "Element", label: "card.js [original] (isolated VM + 7 plain children)", cls: "tag-script" });
+      tree.push({ depth: 2, kind: "Element", label: "card.js [copy] (isolated VM + 7 plain children)", cls: "tag-script" });
+    }
+    if (exts) {
+      unitVms += 5;
+      overlays += 3; // composer, leader-hud (on prefix), hold-menu (on hold), undo-tree (on toggle)
+      tree.push({ depth: 1, kind: "Content", label: "editor.ext.composer", cls: "tag-script" });
+      tree.push({ depth: 1, kind: "Content", label: "editor.ext.hold-menu", cls: "tag-script" });
+      tree.push({ depth: 1, kind: "Content", label: "editor.ext.ink-editor", cls: "tag-script" });
+      tree.push({ depth: 1, kind: "Content", label: "editor.ext.leader-hud", cls: "tag-script" });
+      tree.push({ depth: 1, kind: "Content", label: "editor.ext.undo-tree", cls: "tag-script" });
+    }
+    if (helpBtn) {
+      unitVms += 1;
+      overlays += 1;
+      tree.push({ depth: 1, kind: "Content", label: "editor.scene.help-button (config.json scene.nodes)", cls: "tag-script" });
+    }
+
+    document.getElementById("scene-stats").innerHTML = `
+      <span class="stat-pill">Content VMs: <strong>${unitVms}</strong></span>
+      <span class="stat-pill">Node VMs: <strong>${nodeVms}</strong></span>
+      <span class="stat-pill">Elements: <strong>${elements}</strong></span>
+      <span class="stat-pill">Active Overlays: <strong>${overlays}</strong></span>
+      <span class="stat-pill">Mode: <strong>${unitVms === 0 ? "Empty Workspace" : "Scripted Workspace"}</strong></span>
+    `;
+
+    document.getElementById("scene-tree").innerHTML = tree.map((item) =>
+      `<div class="tree-item" style="padding-left:${item.depth * 18 + 6}px;">
+        <span class="kind-pill ${item.cls}">${item.kind}</span>
+        <span>${item.label}</span>
+      </div>`
+    ).join("");
+
+    const stack = [
+      { name: "1. RootScene.render_nodes()", desc: "Background, Grid, Content error cards, non-culled Elements", on: true },
+      { name: "2. editor.ink", desc: "1024×1024 completed tiles + active stroke (Style.scale O(1))", on: ink },
+      { name: "3. editor.selection", desc: "Non-interactive 2px accent outline for Element / ink stroke", on: sel },
+      { name: "4. editor.overlays", desc: `${overlays} screen-space script overlay(s) sorted by zOrder`, on: overlays > 0 },
+      { name: "5. editor.menu", desc: "World-anchored host hold-left menu (190×84 pt, topmost)", on: menu }
+    ];
+    document.getElementById("paint-stack").innerHTML = stack.map((l) =>
+      `<div class="paint-layer ${l.on ? "" : "omitted"}">
+        <div><strong>${l.name}</strong><div class="small">${l.desc}</div></div>
+        <span class="kind-pill ${l.on ? "tag-host" : "tag-shell"}">${l.on ? "Emitted" : "Omitted"}</span>
+      </div>`
+    ).join("");
+  }
+  document.getElementById("scene-toggles").addEventListener("change", renderSceneSim);
+  renderSceneSim();
+
+  // ---------------------------------------------------------------------------
+  // Tab 2: Pointer Lane & Gesture Simulator
+  // ---------------------------------------------------------------------------
+  function renderPointerSim() {
+    const btn = document.getElementById("ptr-btn").value;
+    const override = document.getElementById("ptr-override").value;
+    const dist = parseFloat(document.getElementById("ptr-dist").value);
+    const hold = parseInt(document.getElementById("ptr-hold").value, 10);
+    const compete = document.getElementById("ptr-compete").checked;
+    const moveBound = document.getElementById("ptr-move-bound").checked;
+
+    document.getElementById("ptr-dist-val").textContent = dist.toFixed(1) + " px";
+    document.getElementById("ptr-hold-val").textContent = hold + " ms";
+
+    let lane = "Managed";
+    let laneReason = "Competing click/hold requires 6.0 px slop disambiguation.";
+    if (override === "raw") {
+      lane = "Raw";
+      laneReason = "Explicit lane: 'raw' override on keymap rule or command.";
+    } else if (override === "managed") {
+      lane = "Managed";
+      laneReason = "Explicit lane: 'managed' override on keymap rule or command.";
+    } else if (!compete || btn === "middle") {
+      lane = "Raw";
+      laneReason = btn === "middle"
+        ? "Default middle.drag = camera.pan has no competing click/hold."
+        : "No competing click/hold bound on button; enters Raw lane automatically.";
+    }
+
+    let phase = "Idle";
+    let action = "PointerAction.None";
+    let layer2 = "No active drag; waiting for input.";
+    const buffered = Math.min(32, Math.max(0, Math.round(dist * 2)));
+
+    if (dist === 0 && hold === 0 && moveBound) {
+      phase = "Idle";
+      action = "PointerAction.RawMove { prev_screen, current_screen, dx, dy }";
+      layer2 = "Immediate unpressed hover dispatch with { x, y, dx, dy, worldX, worldY } (depth-capped at 8).";
+    } else if (lane === "Raw") {
+      phase = "RawDragging";
+      action = dist > 0 ? "PointerAction.DragMove" : "PointerAction.DragBegin (immediate on down)";
+      layer2 = btn === "middle"
+        ? "ActiveDrag.Pan — CameraController.drag_to (0 px slop, 0 ms delay, no hold timer)."
+        : "ActiveDrag starts at 0 px slop with no hold timer or pending sample buffer.";
+    } else {
+      if (dist > 6.0) {
+        phase = "Dragging";
+        action = "PointerAction.DragBegin (replays " + Math.min(32, 12) + " buffered samples) → DragMove";
+        layer2 = btn === "primary"
+          ? "ActiveDrag.Draw — replays sub-slop points into DrawingDocument.extend, then sync_active_only."
+          : "ActiveDrag dispatched on resolved <button>.drag command.";
+      } else if (hold >= 350) {
+        phase = "Pending → Idle";
+        action = "PointerAction.Hold (token matched at 350 ms)";
+        layer2 = "Dispatches holdMenu.open (if --extensions mounted) or native menu.open (190×84 pt).";
+      } else if (hold > 0 || dist > 0) {
+        phase = "Pending";
+        action = "None (buffered " + buffered + " / 32 sub-slop samples)";
+        layer2 = "No ActiveDrag yet. Releasing now emits PointerAction.Click (selection.select).";
+      }
+    }
+
+    document.getElementById("ptr-output").innerHTML = `
+      <div class="card" style="border-left:3px solid var(--amber);">
+        <h3>Layer 1 &middot; <code>PointerGestureRecognizer</code></h3>
+        <p><span class="kind-pill ${lane === "Raw" ? "tag-host" : "tag-input"}">Lane: ${lane}</span></p>
+        <p class="small">${laneReason}</p>
+        <p><strong>Phase:</strong> <code>${phase}</code></p>
+        <p style="margin:0;"><strong>Emitted Action:</strong> <code>${action}</code></p>
+      </div>
+      <div class="card" style="border-left:3px solid var(--teal);">
+        <h3>Layer 2 &middot; <code>HostState.dispatch_pointer_action</code></h3>
+        <p style="font-size:0.88rem;">${layer2}</p>
+        <p class="small" style="margin:0;">
+          ${moveBound ? "Unpressed <code>pointer.move</code> is active while Idle." : "While Idle, pointer moves only update <code>last_hover</code>."}
+        </p>
+      </div>
+    `;
+  }
+  ["ptr-btn", "ptr-override", "ptr-dist", "ptr-hold", "ptr-compete", "ptr-move-bound"].forEach((id) => {
+    document.getElementById(id).addEventListener("input", renderPointerSim);
+    document.getElementById(id).addEventListener("change", renderPointerSim);
+  });
+  renderPointerSim();
+
+  // ---------------------------------------------------------------------------
+  // Tab 3: Live Ink Pipeline Canvas + Cache Invalidation Matrix
+  // ---------------------------------------------------------------------------
+  const inkCanvas = document.getElementById("ink-canvas");
+  const inkCtx = inkCanvas.getContext("2d");
+
+  function seededStroke() {
+    const pts = [];
+    for (let i = 0; i <= 54; i++) {
+      const t = i / 54;
+      const x = 60 + t * 840;
+      let y = 145 + Math.sin(t * Math.PI * 3.2) * 58 + Math.sin(t * 28) * 3.5;
+      if (t > 0.42 && t < 0.56) {
+        y -= (0.56 - t) * 420; // sharp corner apex
+      }
+      pts.push({ x, y });
+    }
+    return pts;
+  }
+
+  let rawPts = seededStroke();
+  let isSketching = false;
+
+  function lodForZoom(zoom, width) {
+    if (zoom >= 1.5) return { name: "Detail", tol: 0 };
+    if (zoom >= 0.75) return { name: "Fine", tol: 0.06 * width };
+    if (zoom >= 0.25) return { name: "Medium", tol: 0.30 * width };
+    return { name: "Coarse", tol: 1.25 * width };
+  }
+
+  function streamlineFilter(pts, alpha) {
+    if (pts.length <= 2) return pts.slice();
+    const out = [pts[0]];
+    let prev = pts[0];
+    for (let i = 1; i < pts.length - 1; i++) {
+      const cur = pts[i];
+      const v1x = cur.x - prev.x, v1y = cur.y - prev.y;
+      const nxt = pts[i + 1];
+      const v2x = nxt.x - cur.x, v2y = nxt.y - cur.y;
+      const l1 = Math.hypot(v1x, v1y), l2 = Math.hypot(v2x, v2y);
+      const sharp = l1 > 6 && l2 > 6 && ((v1x * v2x + v1y * v2y) / (l1 * l2) < 0.2);
+      const nextPt = sharp ? cur : { x: prev.x + (cur.x - prev.x) * alpha, y: prev.y + (cur.y - prev.y) * alpha };
+      if (Math.hypot(nextPt.x - prev.x, nextPt.y - prev.y) >= 0.5) {
+        out.push(nextPt);
+        prev = nextPt;
+      }
+    }
+    out.push(pts[pts.length - 1]);
+    return out;
+  }
+
+  function distPointToSeg(p, a, b) {
+    const dx = b.x - a.x, dy = b.y - a.y;
+    const len2 = dx * dx + dy * dy;
+    if (len2 <= 1e-6) return Math.hypot(p.x - a.x, p.y - a.y);
+    const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2));
+    return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+  }
+
+  function streamingSimplify(pts, tol) {
+    if (tol <= 0 || pts.length <= 2) return pts.slice();
+    const out = [pts[0]];
+    let anchor = 0;
+    for (let end = 2; end < pts.length; end++) {
+      let maxD = 0;
+      for (let i = anchor + 1; i < end; i++) {
+        const d = distPointToSeg(pts[i], pts[anchor], pts[end]);
+        if (d > maxD) maxD = d;
+      }
+      if (maxD > tol) {
+        out.push(pts[end - 1]);
+        anchor = end - 1;
+      }
+    }
+    out.push(pts[pts.length - 1]);
+    return out;
+  }
+
+  function drawInkCanvas() {
+    if (!inkCtx) return;
+    const zoom = parseFloat(document.getElementById("ink-zoom").value);
+    const width = parseFloat(document.getElementById("ink-width").value);
+    const s1 = document.getElementById("ink-s1").checked;
+    const s2 = document.getElementById("ink-s2").checked;
+    const s3 = document.getElementById("ink-s3").checked;
+    const lod = lodForZoom(zoom, width);
+
+    document.getElementById("ink-zoom-val").textContent = zoom.toFixed(2) + "×";
+    document.getElementById("ink-width-val").textContent = width.toFixed(0) + " px";
+
+    const isDark = (document.documentElement.getAttribute("data-theme") || "dark") === "dark";
+    const W = inkCanvas.width, H = inkCanvas.height;
+    inkCtx.clearRect(0, 0, W, H);
+    inkCtx.fillStyle = isDark ? "#091320" : "#f8fafc";
+    inkCtx.fillRect(0, 0, W, H);
+
+    // Subtle world grid
+    inkCtx.strokeStyle = isDark ? "rgba(138, 180, 255, 0.08)" : "rgba(30, 41, 59, 0.08)";
+    inkCtx.lineWidth = 1;
+    for (let x = 0; x < W; x += 48) { inkCtx.beginPath(); inkCtx.moveTo(x, 0); inkCtx.lineTo(x, H); inkCtx.stroke(); }
+    for (let y = 0; y < H; y += 48) { inkCtx.beginPath(); inkCtx.moveTo(0, y); inkCtx.lineTo(W, y); inkCtx.stroke(); }
+
+    const filtered = s1 ? streamlineFilter(rawPts, 0.45) : rawPts.slice();
+    // Scale demo tolerance visually so effect is immediately clear on canvas
+    const finalPts = s3 ? streamingSimplify(filtered, lod.tol * 2.2) : filtered;
+
+    // Draw raw samples faintly
+    if (rawPts.length > 1) {
+      inkCtx.save();
+      inkCtx.strokeStyle = isDark ? "rgba(251, 191, 106, 0.35)" : "rgba(180, 83, 9, 0.35)";
+      inkCtx.lineWidth = 1.25;
+      inkCtx.setLineDash([4, 4]);
+      inkCtx.beginPath();
+      inkCtx.moveTo(rawPts[0].x, rawPts[0].y);
+      for (let i = 1; i < rawPts.length; i++) inkCtx.lineTo(rawPts[i].x, rawPts[i].y);
+      inkCtx.stroke();
+      inkCtx.restore();
+    }
+
+    // Draw processed stroke
+    if (finalPts.length > 1) {
+      inkCtx.save();
+      inkCtx.strokeStyle = isDark ? "#5eead4" : "#0f766e";
+      inkCtx.lineWidth = Math.max(1.5, width * 0.85);
+      inkCtx.lineCap = "round";
+      inkCtx.lineJoin = "round";
+      inkCtx.beginPath();
+      inkCtx.moveTo(finalPts[0].x, finalPts[0].y);
+      if (s2 && finalPts.length > 2) {
+        for (let i = 1; i < finalPts.length - 1; i++) {
+          const mx = (finalPts[i].x + finalPts[i + 1].x) * 0.5;
+          const my = (finalPts[i].y + finalPts[i + 1].y) * 0.5;
+          inkCtx.quadraticCurveTo(finalPts[i].x, finalPts[i].y, mx, my);
+        }
+        const last = finalPts[finalPts.length - 1];
+        inkCtx.lineTo(last.x, last.y);
+      } else {
+        for (let i = 1; i < finalPts.length; i++) inkCtx.lineTo(finalPts[i].x, finalPts[i].y);
+      }
+      inkCtx.stroke();
+      inkCtx.restore();
+
+      // Committed vertex dots
+      inkCtx.fillStyle = isDark ? "#8ab4ff" : "#1d4ed8";
+      for (let i = 0; i < finalPts.length; i++) {
+        inkCtx.beginPath();
+        inkCtx.arc(finalPts[i].x, finalPts[i].y, 2.8, 0, Math.PI * 2);
+        inkCtx.fill();
+      }
+    }
+
+    document.getElementById("ink-stats").innerHTML = `
+      <span class="stat-pill">Active LOD: <strong>${lod.name}</strong></span>
+      <span class="stat-pill">World Tolerance: <strong>${lod.tol.toFixed(2)} u</strong></span>
+      <span class="stat-pill">Raw Points: <strong>${rawPts.length}</strong></span>
+      <span class="stat-pill">Committed Vertices: <strong>${finalPts.length}</strong></span>
+      <span class="stat-pill">Dashed amber = raw &middot; Teal = processed &middot; Blue dots = committed vertices</span>
+    `;
+  }
+
+  function canvasPos(ev) {
+    const r = inkCanvas.getBoundingClientRect();
+    return {
+      x: (ev.clientX - r.left) * (inkCanvas.width / r.width),
+      y: (ev.clientY - r.top) * (inkCanvas.height / r.height)
+    };
+  }
+  inkCanvas.addEventListener("pointerdown", (ev) => {
+    isSketching = true;
+    rawPts = [canvasPos(ev)];
+    inkCanvas.setPointerCapture(ev.pointerId);
+    drawInkCanvas();
+  });
+  inkCanvas.addEventListener("pointermove", (ev) => {
+    if (!isSketching) return;
+    const p = canvasPos(ev);
+    const prev = rawPts[rawPts.length - 1];
+    if (!prev || Math.hypot(p.x - prev.x, p.y - prev.y) >= 3) {
+      rawPts.push(p);
+      drawInkCanvas();
+    }
+  });
+  inkCanvas.addEventListener("pointerup", () => { isSketching = false; });
+  inkCanvas.addEventListener("pointercancel", () => { isSketching = false; });
+  document.getElementById("ink-seed").addEventListener("click", () => { rawPts = seededStroke(); drawInkCanvas(); });
+  document.getElementById("ink-clear").addEventListener("click", () => { rawPts = []; drawInkCanvas(); });
+  ["ink-zoom", "ink-width", "ink-s1", "ink-s2", "ink-s3"].forEach((id) => {
+    document.getElementById(id).addEventListener("input", drawInkCanvas);
+    document.getElementById(id).addEventListener("change", drawInkCanvas);
+  });
+
+  // Cache Matrix
+  const CACHE_EVENTS = [
+    { id: "active", label: "Active Draw (sync_active_only)" },
+    { id: "pan", label: "Pan / Zoom" },
+    { id: "commit", label: "Stroke Commit" },
+    { id: "edit", label: "Stroke Edit (mutated_revision)" },
+    { id: "scene", label: "Scene Node Edit" }
+  ];
+  const CACHE_ROWS = [
+    { name: "RenderPlanCache", mod: "src/view.blood", key: "root_scene.revision", status: { active: "SKIP", pan: "SKIP", commit: "SKIP", edit: "SKIP", scene: "REBUILD" } },
+    { name: "GridCache", mod: "src/grid.blood", key: "(viewport, center, zoom)", status: { active: "SKIP", pan: "REBUILD", commit: "SKIP", edit: "SKIP", scene: "SKIP" } },
+    { name: "GridPrimCache", mod: "src/view.blood", key: "(TransformKey, minor, major) → rev", status: { active: "SKIP (begin_memo)", pan: "REBUILD", commit: "SKIP", edit: "SKIP", scene: "SKIP" } },
+    { name: "InkWorldCache", mod: "src/drawing.blood", key: "completed_rev, mutated_rev", status: { active: "SKIP", pan: "SKIP", commit: "APPEND O(1)", edit: "REBUILD", scene: "SKIP" } },
+    { name: "InkPrimCache (completed)", mod: "src/view.blood", key: "completed_rev, mutated_rev, InkLod", status: { active: "SKIP", pan: "SKIP (Style.scale)", commit: "APPEND TILE", edit: "REBUILD", scene: "SKIP" } },
+    { name: "InkPrimCache (active)", mod: "src/view.blood", key: "(drawing.revision, InkLod)", status: { active: "REBUILD (fast path)", pan: "SKIP unless LOD changes", commit: "CLEAR", edit: "SKIP", scene: "SKIP" } }
+  ];
+  let activeCacheEv = "active";
+  function renderCacheMatrix() {
+    const bar = document.getElementById("cache-events");
+    bar.innerHTML = "";
+    CACHE_EVENTS.forEach((ev) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "btn sm" + (ev.id === activeCacheEv ? " active" : "");
+      b.textContent = ev.label;
+      b.addEventListener("click", () => { activeCacheEv = ev.id; renderCacheMatrix(); });
+      bar.appendChild(b);
+    });
+    document.getElementById("cache-tbody").innerHTML = CACHE_ROWS.map((r) => {
+      const st = r.status[activeCacheEv];
+      const cls = st.startsWith("SKIP") ? "hit-skip" : "hit-rebuild";
+      return `<tr class="${cls}"><td><code>${r.name}</code></td><td><code>${r.mod}</code></td><td><code>${r.key}</code></td><td>${st}</td></tr>`;
+    }).join("");
+  }
+  renderCacheMatrix();
+  drawInkCanvas();
+
+  // ---------------------------------------------------------------------------
+  // Tab 4: Reload Generation Transaction Stepper + Capability Matrix
+  // ---------------------------------------------------------------------------
+  const TX_COMMIT = [
+    { sn: "STEP 1", title: "PollTick (200ms)", desc: "Watch cadence detects modified source snapshot (init.js / .js / .json) or updated scene.nodes props in config.json." },
+    { sn: "STEP 2", title: "Candidate Generation", desc: "Allocates a new monotonic generation ID and boots a fresh isolated PsychoScript VM (caps: [], zero FFI)." },
+    { sn: "STEP 3", title: "Staged ScriptBridge", desc: "Clones a staged view of host registries with HistorySession recording_enabled = false so reload never pollutes user undo history." },
+    { sn: "STEP 4", title: "saveHotState / loadHotState", desc: "Optional hot state JSON transfers across generations before enter(props?) and ready() execute." },
+    { sn: "STEP 5", title: "Atomic Commit & Prune", desc: "Disposes old-gen node_vms, prunes stale elements/signals/tools/contexts, and drops old-gen registry transforms." },
+    { sn: "STEP 6", title: "State.reload()", desc: "CommandRegistry, SlotRegistry, and OverlayRegistry replay sorted transforms deterministically (priority, owner, seq)." }
+  ];
+  const TX_ROLLBACK = [
+    { sn: "STEP 1", title: "PollTick (200ms)", desc: "Watch cadence detects modified source snapshot or changed scene.nodes props." },
+    { sn: "STEP 2", title: "Candidate Generation", desc: "Allocates a candidate generation and boots a fresh VM against a staged ScriptBridge clone." },
+    { sn: "STEP 3", title: "Compile / Runtime Error", desc: "Syntax error, thrown exception, or limit exceeded (timeout 250ms, 5M steps, 64MB heap) aborts candidate boot." },
+    { sn: "STEP 4", title: "Discard Candidate", desc: "Candidate bridge, staged transforms, and candidate node VMs are dropped completely. Live HostState is untouched." },
+    { sn: "STEP 5", title: "Keep Last-Good Live VM", desc: "Existing live generation, elements, commands, slots, and overlays keep running without interruption." },
+    { sn: "STEP 6", title: "Bounded Error Surface", desc: "Logs bounded diagnostic (MAX_SCRIPT_ERROR_BYTES = 512). On failed initial mount, renders editor.content.error card." }
+  ];
+  let txMode = "commit";
+  let txIdx = 0;
+
+  function renderTx() {
+    const arr = txMode === "commit" ? TX_COMMIT : TX_ROLLBACK;
+    document.getElementById("tx-mode-commit").classList.toggle("active", txMode === "commit");
+    document.getElementById("tx-mode-rollback").classList.toggle("active", txMode === "rollback");
+    document.getElementById("tx-steps").innerHTML = arr.map((s, i) =>
+      `<button type="button" class="step-box ${txMode === "rollback" ? "rollback" : ""} ${i === txIdx ? "current" : ""}" data-tx="${i}">
+        <div class="sn">${s.sn}</div><div><strong>${s.title}</strong></div>
+      </button>`
+    ).join("");
+    document.querySelectorAll("[data-tx]").forEach((el) => {
+      el.addEventListener("click", () => { txIdx = parseInt(el.getAttribute("data-tx"), 10); renderTx(); });
+    });
+    const cur = arr[txIdx];
+    const det = document.getElementById("tx-detail");
+    det.style.borderLeftColor = txMode === "rollback" ? "var(--rose)" : "var(--purple)";
+    det.innerHTML = `<strong>${cur.sn} — ${cur.title}:</strong> ${cur.desc}`;
+  }
+  document.getElementById("tx-mode-commit").addEventListener("click", () => { txMode = "commit"; txIdx = 0; renderTx(); });
+  document.getElementById("tx-mode-rollback").addEventListener("click", () => { txMode = "rollback"; txIdx = 0; renderTx(); });
+  document.getElementById("tx-prev").addEventListener("click", () => { txIdx = (txIdx + 5) % 6; renderTx(); });
+  document.getElementById("tx-next").addEventListener("click", () => { txIdx = (txIdx + 1) % 6; renderTx(); });
+  renderTx();
+
+  const CAPS = [
+    ["@rune/ui", "Yes", "Yes", "box, row, col, stack, scroll, grid, split, text, button, input, canvas (≤512 prims), mouseFilter, focusMode, $token theme colors, 19 ui.kit controls"],
+    ["@app/camera", "Yes", "Yes", "get(), panByScreenDelta, zoomAtScreen, fitBounds, focusPoint, reset"],
+    ["@app/config", "Yes", "Yes", "get() (raw valid config.json) and changed signal"],
+    ["@app/nodes", "Yes (owned + controllers)", "Subtree only", "Scene snapshots, Background/Grid controllers (content only), Element CRUD, pause/resume/wake, groups"],
+    ["@app/signals", "Yes (owned Elements)", "Subtree only", "Generation-tagged plain-JSON signal ports, connections, FIFO delivery queue"],
+    ["@app/tools", "Yes", "No", "register(name, handlerExportName?), session(), selectNode, focusNode"],
+    ["@app/commands", "Yes", "No", "register(id, handlerExportName, { lane?, fallback?, priority? }), unregister, run, list"],
+    ["@app/slots", "Yes", "No", "contribute, patch, hide, remove, list (filterWhen) via State transforms"],
+    ["@app/overlays", "Yes", "No", "open, update, patch, close, list — screen-space editor.overlays"],
+    ["@app/ink", "Yes", "No", "getStyle/setStyle, count, list, hitTest, selected/select, translateStroke, restyleStroke, removeStroke, undo/redo, clear"],
+    ["@app/history", "Yes", "No", "undo, redo, goto, drop, cherryPick, rebase, switchBranch, begin/commit/abort, record, tree, onChange, clear"],
+    ["@app/selection", "Yes", "No", "get, select, focus, selectAt, clear (owner/visibility scoped)"],
+    ["@app/input", "Yes (narrow)", "No", "setContext/clearContext/getContext (reserved keys protected), leader(), onLeaderChange"],
+    ["FS / Net / Process / Coding-Agent", "Blocked", "Blocked", "Not exposed; vendor/psychoscript runs with caps: [] and zero FFI"]
+  ];
+  document.getElementById("cap-tbody").innerHTML = CAPS.map(([m, c, n, d]) =>
+    `<tr><td><code>${m}</code></td><td>${c}</td><td>${n}</td><td>${d}</td></tr>`
+  ).join("");
+
+  // ---------------------------------------------------------------------------
+  // Tab 5: Unified Undo Tree Interactive Sandbox
+  // ---------------------------------------------------------------------------
+  let utNodes = [];
+  let utCurrent = 0;
+  let utNextId = 1;
+  let utLogMsg = "";
+
+  function resetUndoTree() {
+    utNodes = [
+      { id: 0, parent: null, children: [1], activeChild: 1, label: "Root (empty)", domain: "root", sourceId: null },
+      { id: 1, parent: 0, children: [2, 4], activeChild: 2, label: "Draw stroke A", domain: "ink", sourceId: null },
+      { id: 2, parent: 1, children: [3], activeChild: 3, label: "Restyle A blue", domain: "ink", sourceId: null },
+      { id: 3, parent: 2, children: [], activeChild: null, label: "Attach note", domain: "scene", sourceId: null },
+      { id: 4, parent: 1, children: [], activeChild: null, label: "Erase stroke A", domain: "ink", sourceId: null }
+    ];
+    utCurrent = 3;
+    utNextId = 5;
+    utLogMsg = "Seeded branching tree. Try Undo, Drop Current (1,2,3 → 1,3'), or click off-branch node #4 to goto (LCA).";
+    renderUndoTree();
+  }
+  function getNode(id) { return utNodes.find((n) => n.id === id); }
+  function activePathSet() {
+    const s = new Set([0]);
+    let cur = getNode(utCurrent);
+    while (cur && cur.parent !== null) {
+      s.add(cur.id);
+      cur = getNode(cur.parent);
+    }
+    return s;
+  }
+  function addEdit(label, domain, sourceId) {
+    const parent = getNode(utCurrent);
+    const id = utNextId++;
+    utNodes.push({ id, parent: parent.id, children: [], activeChild: null, label, domain, sourceId: sourceId ?? null });
+    parent.children.push(id);
+    parent.activeChild = id;
+    utCurrent = id;
+    utLogMsg = `Recorded #${id} "${label}" [${domain}]${sourceId !== undefined && sourceId !== null ? " (cherry-picked from #" + sourceId + ")" : ""}.`;
+    renderUndoTree();
+  }
+  function renderUndoTree() {
+    const onPath = activePathSet();
+    const cur = getNode(utCurrent);
+    const canUndo = cur.parent !== null;
+    const canRedo = cur.children.length > 0;
+    document.getElementById("ut-undo").disabled = !canUndo;
+    document.getElementById("ut-redo").disabled = !canRedo;
+    document.getElementById("ut-drop").disabled = utCurrent === 0;
+    document.getElementById("ut-prev-br").disabled = cur.children.length < 2;
+    document.getElementById("ut-next-br").disabled = cur.children.length < 2;
+
+    const rows = [];
+    function walk(id, depth) {
+      const n = getNode(id);
+      if (!n) return;
+      rows.push({ n, depth });
+      n.children.forEach((cid) => walk(cid, depth + 1));
+    }
+    walk(0, 0);
+
+    document.getElementById("ut-stats").innerHTML = `
+      <span class="stat-pill">Nodes: <strong>${utNodes.length}</strong> / 1024</span>
+      <span class="stat-pill">Current: <strong>#${utCurrent}</strong></span>
+      <span class="stat-pill">Active Path Length: <strong>${onPath.size}</strong></span>
+    `;
+    document.getElementById("ut-log").textContent = utLogMsg;
+
+    document.getElementById("ut-list").innerHTML = rows.map(({ n, depth }) => {
+      const isCur = n.id === utCurrent;
+      const inPath = onPath.has(n.id);
+      const prov = n.sourceId !== null ? ` <- #${n.sourceId}` : "";
+      const btn = (!inPath && n.id !== 0)
+        ? `<button type="button" class="btn sm" data-pick="${n.id}">Cherry-Pick</button>`
+        : "";
+      return `<div class="undo-row ${isCur ? "current" : (inPath ? "active-path" : "")}" data-go="${n.id}" style="padding-left:${depth * 18 + 8}px;">
+        <span>${isCur ? "* " : (inPath ? "| " : "  ")}#${n.id} ${n.label} <span class="kind-pill tag-${n.domain === "ink" ? "host" : (n.domain === "scene" ? "render" : "shell")}">${n.domain}</span>${prov}</span>
+        ${btn}
+      </div>`;
+    }).join("");
+
+    document.querySelectorAll("[data-go]").forEach((el) => {
+      el.addEventListener("click", (ev) => {
+        if (ev.target.closest("[data-pick]")) return;
+        const target = parseInt(el.getAttribute("data-go"), 10);
+        const from = utCurrent;
+        utCurrent = target;
+        // Update activeChild along path to root
+        let p = getNode(target);
+        while (p && p.parent !== null) {
+          getNode(p.parent).activeChild = p.id;
+          p = getNode(p.parent);
+        }
+        utLogMsg = `plan_goto(#${from} → #${target}): computed shortest LCA walk and updated active_child pointers.`;
+        renderUndoTree();
+      });
+    });
+    document.querySelectorAll("[data-pick]").forEach((el) => {
+      el.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const sid = parseInt(el.getAttribute("data-pick"), 10);
+        const src = getNode(sid);
+        addEdit(src.label + " (copy)", src.domain, sid);
+      });
+    });
+  }
+
+  document.getElementById("ut-undo").addEventListener("click", () => {
+    const cur = getNode(utCurrent);
+    if (cur.parent !== null) {
+      const prev = cur.id;
+      utCurrent = cur.parent;
+      utLogMsg = `Undo: stepped backward #${prev} → #${utCurrent}.`;
+      renderUndoTree();
+    }
+  });
+  document.getElementById("ut-redo").addEventListener("click", () => {
+    const cur = getNode(utCurrent);
+    if (cur.children.length > 0) {
+      const next = cur.activeChild !== null ? cur.activeChild : cur.children[0];
+      utCurrent = next;
+      utLogMsg = `Redo: stepped forward along activeChild → #${utCurrent}.`;
+      renderUndoTree();
+    }
+  });
+  function switchBranch(delta) {
+    const cur = getNode(utCurrent);
+    if (cur.children.length < 2) return;
+    const idx = Math.max(0, cur.children.indexOf(cur.activeChild));
+    const nextIdx = (idx + delta + cur.children.length) % cur.children.length;
+    cur.activeChild = cur.children[nextIdx];
+    utLogMsg = `switchBranch(${delta}): node #${cur.id} activeChild → #${cur.activeChild}.`;
+    renderUndoTree();
+  }
+  document.getElementById("ut-prev-br").addEventListener("click", () => switchBranch(-1));
+  document.getElementById("ut-next-br").addEventListener("click", () => switchBranch(1));
+  document.getElementById("ut-add-ink").addEventListener("click", () => addEdit("Ink stroke #" + utNextId, "ink"));
+  document.getElementById("ut-add-scene").addEventListener("click", () => addEdit("Patch element #" + utNextId, "scene"));
+  document.getElementById("ut-drop").addEventListener("click", () => {
+    if (utCurrent === 0) return;
+    const dropped = getNode(utCurrent);
+    const parent = getNode(dropped.parent);
+    const oldChildren = dropped.children.slice();
+    parent.children = parent.children.filter((c) => c !== dropped.id);
+    if (oldChildren.length === 0) {
+      utCurrent = parent.id;
+      parent.activeChild = parent.children[0] ?? null;
+      utLogMsg = `plan_drop(#${dropped.id}): dropped leaf node; moved current to #${utCurrent}.`;
+    } else {
+      // Re-attach descendants directly onto parent (simulating replay 1,2,3 -> 1,3')
+      oldChildren.forEach((cid) => {
+        const ch = getNode(cid);
+        ch.parent = parent.id;
+        ch.label = ch.label.replace(/'$/, "") + "'";
+        parent.children.push(cid);
+      });
+      utCurrent = oldChildren[0];
+      parent.activeChild = utCurrent;
+      utLogMsg = `plan_drop(#${dropped.id}): replayed descendants onto #${parent.id} without dropped edit (1,2,3 → 1,3').`;
+    }
+    renderUndoTree();
+  });
+  document.getElementById("ut-reset").addEventListener("click", resetUndoTree);
+  resetUndoTree();
+
+  // ---------------------------------------------------------------------------
+  // Searchable Module Map (all 24 src/*.blood + 8 scripts/**)
+  // ---------------------------------------------------------------------------
+  const MODULES = [
+    ["src/main.blood", "Entry & Config", 144, "Runner.open, PollTick, FrameTick", "Desktop ui.app.Runner loop, watch/timer arming, HIPPOCOMPASS_SEED_STROKES"],
+    ["src/paths.blood", "Entry & Config", 117, "Paths, ENV_DRAW_LOG", "CLI flag and env var resolution; empty workspace defaults"],
+    ["src/config.blood", "Entry & Config", 108, "ConfigStore", "200 ms config.json polling and cached encoded JSON string"],
+    ["src/draw_diag.blood", "Entry & Config", 746, "DrawDiag, rolling", "Zero-work-when-disabled HIPPOCOMPASS_DRAW_LOG monitor"],
+    ["src/input.blood", "Input & Keymap", 1075, "PointerGestureRecognizer, InputStateMachine, LeaderState", "Layer-1 Raw/Managed pointer lanes, sub-slop replay, immediate pointer.move, wheel math"],
+    ["src/bindings.blood", "Input & Keymap", 495, "Keymap, KeymapState, parse_keymap", "input.keymap parser + legacy input.bindings translation"],
+    ["src/host.blood", "Core & Scene", 2203, "HostState, ActiveDrag, dispatch_pointer_action", "Layer-2 coordinator wiring registries, caches, units, and undo tree"],
+    ["src/viewport.blood", "Core & Scene", 186, "Rect, Viewport, ViewTransform, LayerTransform", "Canonical world <-> viewport transform and visible_world_rect"],
+    ["src/camera.blood", "Core & Scene", 421, "Camera, CameraController, ViewState", "Camera pose [0.1..=8.0], incremental pan drag, atomic state/workspace-view.json"],
+    ["src/world.blood", "Core & Scene", 91, "World", "Id-only runtime world record"],
+    ["src/scene.blood", "Core & Scene", 1824, "RootScene, NodeSpec, SceneOp, restore_subtree", "7-kind node tree, pre-order render_nodes, Background/Grid controllers"],
+    ["src/selection.blood", "Core & Scene", 69, "hit_test_element", "Bounds-based Element click hit-testing and outline eligibility"],
+    ["src/tools.blood", "Core & Scene", 1488, "ToolLayer, CommandRegistry, SlotRegistry, MenuState", "Commands (fallback/priority), Slots (Upsert/Patch/Hide), State.reload(), hold menu"],
+    ["src/overlays.blood", "Core & Scene", 553, "OverlayRegistry, OverlayEntry", "Generation-tagged screen overlays with Open/Patch transforms and reload()"],
+    ["src/history.blood", "Core & Scene", 876, "UndoTree<T>, HistoryBatch, HistorySession", "1,024-node branching undo tree with LCA goto, drop, cherryPick, rebase"],
+    ["src/view.blood", "Render & Ink", 3287, "host_draw, InkPrimCache, GridPrimCache, RenderPlanCache", "Retained pkg/ui view, 4-LOD 1024×1024 tiles, sync_active_only, begin_memo"],
+    ["src/grid.blood", "Render & Ink", 191, "GridGeometry, GridCache", "Adaptive world-aligned minor/major grid geometry cache"],
+    ["src/drawing.blood", "Render & Ink", 1454, "DrawingDocument, ActiveStrokeFilter, InkLod, InkOp", "Raw strokes, Stage-1 streamline, Stage-2 Bézier, prefix-stable streaming LOD"],
+    ["src/content.blood", "Scripting & VMs", 1326, "ScriptUnit, UnitOrigin, MAX_COMMAND_RUN_DEPTH", "Unified reload generation transactions for --tool, --extensions, scene.nodes"],
+    ["src/extensions.blood", "Scripting & VMs", 409, "ExtensionsPipeline, SceneNodesPipeline", "Thin source reconcilers for --extensions and config.json scene.nodes"],
+    ["src/node_runtime.blood", "Scripting & VMs", 1725, "NodeVmEntry, UiSurfaceNode, UiMouseFilter, UiColorSpec", "Per-Element node VMs, virtual clocks, pause/wake, @rune/ui descriptors"],
+    ["src/script_bridge.blood", "Scripting & VMs", 2465, "ScriptBridge, SignalGraph, HippoPsHost", "Zero-clone O(1) take/return bridge exposing @rune/ui + 12 @app/* modules"],
+    ["src/perf_tests.blood", "Tests", 1088, "perf_tests", "LOD parity, prefix stability, tiling/culling, and scaling probes"],
+    ["src/psychoscript_tests.blood", "Tests", 1139, "psychoscript_tests", "End-to-end VM, scene.nodes, State.reload(), ui primitives, and undo-tree tests"],
+    ["scripts/nodes/help-button/init.js", "Reference Scripts", 100, "exports.enter, onHelpToggle", "Configurable bottom-right round '?' button with fallback help.toggle stub"],
+    ["scripts/extensions/composer/init.js", "Reference Scripts", 261, "composer.open, renderNote", "Floating multi-line composer (mouseFilter: 'stop') + canvas text notes"],
+    ["scripts/extensions/hold-menu/init.js", "Reference Scripts", 87, "holdMenu.open/close", "Slot-driven screen-space hold menu consuming menu.hold"],
+    ["scripts/extensions/ink-editor/init.js", "Reference Scripts", 47, "inkEditor.*", "Pen/move/erase modes, restyle presets, undo/redo slot items"],
+    ["scripts/extensions/leader-hud/init.js", "Reference Scripts", 61, "onLeader", "Live leader-key prefix & completions overlay HUD"],
+    ["scripts/extensions/undo-tree/init.js", "Reference Scripts", 276, "undoTree.toggle/open/close", "Non-modal undo-tree explorer with ui.canvas connectors, Drop, and Apply"],
+    ["scripts/proof/init.js", "Reference Scripts", 354, "cardScene, saveHotState/loadHotState", "Proof content unit mounting 2 scripted card roots + 14 plain children"],
+    ["scripts/proof/card.js", "Reference Scripts", 511, "renderCard, onTimeSync/Stop", "Per-card isolated node VM with stopwatch, pause toggle, and @app/signals"]
+  ];
+
+  const MOD_CATS = ["All", "Entry & Config", "Input & Keymap", "Core & Scene", "Render & Ink", "Scripting & VMs", "Tests", "Reference Scripts"];
+  let activeModCat = "All";
+  let modQuery = "";
+
+  function renderModFilters() {
+    const el = document.getElementById("mod-filters");
+    el.innerHTML = "";
+    MOD_CATS.forEach((cat) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "btn sm" + (cat === activeModCat ? " active" : "");
+      b.textContent = cat;
+      b.addEventListener("click", () => { activeModCat = cat; renderModFilters(); renderModTable(); });
+      el.appendChild(b);
+    });
+  }
+  function renderModTable() {
+    const q = modQuery.trim().toLowerCase();
+    const filtered = MODULES.filter(([f, c, , s, d]) => {
+      if (activeModCat !== "All" && c !== activeModCat) return false;
+      if (!q) return true;
+      return (f + " " + c + " " + s + " " + d).toLowerCase().includes(q);
+    });
+    const totalLoc = filtered.reduce((acc, r) => acc + r[2], 0);
+    document.getElementById("mod-count").textContent = `Showing ${filtered.length} of ${MODULES.length} files (${totalLoc.toLocaleString()} LOC)`;
+    document.getElementById("mod-tbody").innerHTML = filtered.map(([f, c, loc, s, d]) =>
+      `<tr>
+        <td><code>${f}</code></td>
+        <td><span class="kind-pill tag-shell">${c}</span></td>
+        <td class="mono">${loc.toLocaleString()}</td>
+        <td><code>${s}</code></td>
+        <td>${d}</td>
+      </tr>`
+    ).join("");
+  }
+  document.getElementById("mod-search").addEventListener("input", (ev) => { modQuery = ev.target.value; renderModTable(); });
+  renderModFilters();
+  renderModTable();
+
+  // ---------------------------------------------------------------------------
+  // CLI Quick Reference with Copy buttons
+  // ---------------------------------------------------------------------------
+  const CLI_CMDS = [
+    ["Type-check workspace", "blood check ."],
+    ["Lint (0 findings in src/*.blood)", "blood lint ."],
+    ["Run native test suite", "blood test 'hippocompass.' --engine native"],
+    ["Launch empty workspace (release)", "blood run --release"],
+    ["Mount proof content unit", "blood run --release -- --tool scripts/proof"],
+    ["Mount opt-in reference extensions", "blood run --release -- --extensions scripts/extensions"]
+  ];
+  document.getElementById("cli-grid").innerHTML = CLI_CMDS.map(([label, cmd], i) =>
+    `<div>
+      <div class="cmd-label">${label}</div>
+      <div class="cmd-card">
+        <pre><code>${cmd}</code></pre>
+        <button type="button" class="btn sm" data-copy="${i}">Copy</button>
+      </div>
+    </div>`
+  ).join("");
+  document.querySelectorAll("[data-copy]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cmd = CLI_CMDS[parseInt(btn.getAttribute("data-copy"), 10)][1];
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(cmd).then(() => {
+          btn.textContent = "Copied";
+          setTimeout(() => { btn.textContent = "Copy"; }, 1200);
+        }).catch(() => {});
+      }
+    });
+  });
+})();
+</script>
+</body>
+</html>
