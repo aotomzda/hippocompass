@@ -2005,6 +2005,11 @@ exports.onMainAction = function () {
             return
         }
         assert icon0.kind == .MorphIcon && !icon0.open && icon0.text_color == .Some(.Token { token: .Text })
+        let .Some(title0) = find_surface_node_by_key(btn_surf, "menu.title") else {
+            std.test.fail_msg("menu.title node missing when closed")
+            return
+        }
+        assert title0.opacity == 0.0 && title0.animate && !title0.fade_exit
 
         // 2. Click center (40, 40) over the decorative hamburger bars -> morphs menu.frame open in place (non-modal).
         let sc = ui.Scene.open<HostMsg>(256, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
@@ -2025,7 +2030,12 @@ exports.onMainAction = function () {
                 std.test.fail_msg("menu.frame missing after click")
                 return
             }
-            assert open_frame.w == 280.0 && open_frame.radius == 14.0
+            assert open_frame.w == 280.0 && open_frame.radius == 20.0
+            let .Some(open_title) = find_surface_node_by_key(psurf, "menu.title") else {
+                std.test.fail_msg("menu.title missing when open")
+                return
+            }
+            assert open_title.opacity == 1.0 && open_title.animate && !open_title.fade_exit
             let .Some(open_icon) = find_surface_node_by_key(psurf, "menu.icon") else {
                 std.test.fail_msg("menu.icon missing when open")
                 return
@@ -2156,6 +2166,7 @@ exports.onMainAction = function () {
         }
         assert find_surface_node_by_key(collapsed_surf, "menu.frame") is .Some(cf2) && cf2.w == 40.0 && cf2.h == 40.0 && cf2.radius == 20.0
         assert find_surface_node_by_key(collapsed_surf, "menu.icon") is .Some(ci) && ci.kind == .MorphIcon && !ci.open
+        assert find_surface_node_by_key(collapsed_surf, "menu.title") is .Some(ct) && ct.opacity == 0.0
 
         // 9. Disabling menu-button removes overlay and command cleanly.
         std.sys.write_text("config.json", """

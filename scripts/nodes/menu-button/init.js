@@ -380,7 +380,6 @@ function renderOverlay() {
       size: activeCfg.size,
       panelWidth: activeCfg.panelWidth,
       panelHeight: resolvedH,
-      panelRadius: 14,
       title: activeCfg.title,
       onToggle: () => {
         cmds.run(activeCfg.command);

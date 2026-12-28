@@ -2359,7 +2359,7 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
       const sz = typeof o.size === "number" && isFinite(o.size) && o.size >= 16 ? o.size : 40;
       const panelW = typeof o.panelWidth === "number" && isFinite(o.panelWidth) && o.panelWidth >= sz ? o.panelWidth : 280;
       const panelH = typeof o.panelHeight === "number" && isFinite(o.panelHeight) && o.panelHeight >= sz ? o.panelHeight : 460;
-      const panelR = typeof o.panelRadius === "number" && isFinite(o.panelRadius) && o.panelRadius >= 0 ? o.panelRadius : 14;
+      const panelR = typeof o.panelRadius === "number" && isFinite(o.panelRadius) && o.panelRadius >= 0 ? o.panelRadius : sz / 2;
       const title = typeof o.title === "string" ? o.title : "";
       const fill = typeof o.fill === "string" && o.fill.length > 0 ? o.fill : "$$surface.overlay";
       const border = typeof o.border === "string" && o.border.length > 0 ? o.border : "$$border";
@@ -2391,21 +2391,22 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
         __uiMod.morphIcon({ key: p + ".icon", open, size: sz, color: iconColor }),
       ]);
       const headerChildren = [toggleWrap];
-      if (open && title.length > 0) {
+      if (title.length > 0) {
         headerChildren.push(
           __uiMod.text(title, {
             key: p + ".title",
             color: "$$text",
             size: 14,
             face: "semibold",
-            fadeEnter: true,
-            fadeExit: true,
+            opacity: open ? 1 : 0,
+            animate: true,
+            mouseFilter: "ignore",
           })
         );
       }
       const frameChildren = [
         __uiMod.row(
-          { key: p + ".header", w: "fill", h: sz, align: "center", gap: 6 },
+          { key: p + ".header", w: panelW, h: sz, align: "center", gap: 6 },
           headerChildren
         ),
       ];
@@ -2414,13 +2415,12 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
           __uiMod.scroll(
             {
               key: p + ".scroll",
-              w: "fill",
+              w: panelW,
               h: "fill",
               padX: 14,
               padY: 10,
               gap: 10,
               fadeEnter: true,
-              fadeExit: true,
             },
             Array.isArray(bodyChildren) ? bodyChildren : []
           )

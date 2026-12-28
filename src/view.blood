@@ -4295,7 +4295,7 @@ priv fn make_morph_test_surface_json(open: bool) -> str {
       "key": "menu.frame",
       "w": 280,
       "h": 420,
-      "radius": 14,
+      "radius": 20,
       "fill": "$$surface.overlay",
       "border": "$$border",
       "borderWidth": 1,
@@ -4307,9 +4307,10 @@ priv fn make_morph_test_surface_json(open: bool) -> str {
         {
           "kind": "row",
           "key": "menu.header",
-          "w": "fill",
+          "w": 280,
           "h": 40,
           "align": "center",
+          "gap": 6,
           "children": [
             {
               "kind": "stack",
@@ -4339,6 +4340,17 @@ priv fn make_morph_test_surface_json(open: bool) -> str {
                   "mouseFilter": "ignore"
                 }
               ]
+            },
+            {
+              "kind": "text",
+              "key": "menu.title",
+              "text": "Menu",
+              "color": "$$text",
+              "size": 14,
+              "face": "semibold",
+              "opacity": 1,
+              "animate": true,
+              "mouseFilter": "ignore"
             }
           ]
         }
@@ -4375,9 +4387,10 @@ priv fn make_morph_test_surface_json(open: bool) -> str {
         {
           "kind": "row",
           "key": "menu.header",
-          "w": "fill",
+          "w": 280,
           "h": 40,
           "align": "center",
+          "gap": 6,
           "children": [
             {
               "kind": "stack",
@@ -4407,6 +4420,17 @@ priv fn make_morph_test_surface_json(open: bool) -> str {
                   "mouseFilter": "ignore"
                 }
               ]
+            },
+            {
+              "kind": "text",
+              "key": "menu.title",
+              "text": "Menu",
+              "color": "$$text",
+              "size": 14,
+              "face": "semibold",
+              "opacity": 0,
+              "animate": true,
+              "mouseFilter": "ignore"
             }
           ]
         }
@@ -4475,7 +4499,16 @@ test "headless morphPanel springs frame size/radius and bar rotations under Moti
     let f_rad = sc.slab.shown.style[frame_ix].radius
     std.test.assert_msg(fr.w > 40.0 && fr.w < 280.0, "expected springing frame width in (40,280), got ${fr.w}")
     std.test.assert_msg(fr.h > 40.0 && fr.h < 420.0, "expected springing frame height in (40,420), got ${fr.h}")
-    std.test.assert_msg(f_rad > 14.0 && f_rad < 20.0, "expected springing frame radius in (14,20), got ${f_rad}")
+    std.test.assert_msg(f_rad == 20.0, "expected frame radius matching button (20.0), got ${f_rad}")
+
+    let title_id = frame_id.child("menu.header").child("menu.title")
+    let .Some(mid_t_ix) = sc.slab.shown.find(title_id) else {
+        std.test.fail_msg("menu.title missing in shown slab at t=64ms")
+        return
+    }
+    let mid_t_alpha = sc.slab.shown.alpha[mid_t_ix]
+    let mid_t_h = sc.slab.shown.presented[mid_t_ix].h
+    std.test.assert_msg(mid_t_alpha > 0.0 && mid_t_alpha < 1.0, "expected menu.title alpha in (0,1) at t=64ms, got ${mid_t_alpha}")
 
     // Direct-fold morphIcon geometry checks across p = 0 (≡), p = 0.5, and p = 1 (←).
     let g0 = morph_icon_bars(40.0, 0.0)
@@ -4502,8 +4535,14 @@ test "headless morphPanel springs frame size/radius and bar rotations under Moti
     }
     let sfr = sc.slab.shown.presented[s_frame_ix]
     std.test.assert_msg(sfr.w == 280.0 && sfr.h == 420.0, "expected settled (280,420), got (${sfr.w},${sfr.h})")
-    assert sc.slab.shown.style[s_frame_ix].radius == 14.0
+    assert sc.slab.shown.style[s_frame_ix].radius == 20.0
     assert !sc.slab.v.springs.moving
+    let .Some(end_t_ix) = sc.slab.shown.find(title_id) else {
+        std.test.fail_msg("settled menu.title missing in shown slab")
+        return
+    }
+    std.test.assert_msg(sc.slab.shown.alpha[end_t_ix] == 1.0, "expected settled menu.title alpha 1.0, got ${sc.slab.shown.alpha[end_t_ix]}")
+    std.test.assert_msg(sc.slab.shown.presented[end_t_ix].h == mid_t_h, "expected menu.title single-line height unchanged during morph")
     let cam_before = state.camera.camera.center
     let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_DOWN, 0u32, 160.0, 220.0), mut sc, mut state, host_draw, host_on_scene)
     let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_MOVE, 0u32, 220.0, 260.0), mut sc, mut state, host_draw, host_on_scene)
@@ -4515,4 +4554,24 @@ test "headless morphPanel springs frame size/radius and bar rotations under Moti
     let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_MOVE, 0u32, 580.0, 260.0), mut sc, mut state, host_draw, host_on_scene)
     let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_UP, 0u32, 580.0, 260.0), mut sc, mut state, host_draw, host_on_scene)
     assert state.drawing.strokes.len() == 1u64
+
+    // Collapsing back to closed leaves zero floating exit ghosts.
+    let .Some(close_surf) = parse_ui_surface_json(make_morph_test_surface_json(false)) else {
+        std.test.fail_msg("failed to parse closing morph surface")
+        return
+    }
+    assert state.overlays.open(OverlayEntry {
+        id: "scene.menu-button"
+        owner_content: NodeId.new(91u64)
+        generation: 1u64
+        anchor_x: 0.0
+        anchor_y: 0.0
+        modal: false
+        blocks_input: false
+        z_order: 40i64
+        surface: .Some(move close_surf)
+    })
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    assert sc.slab.shown.id.len() == sc.slab.shown.exiting_from.to_u64()
 }
