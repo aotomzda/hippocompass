@@ -38,6 +38,7 @@ Documentation map for Hippocompass (native Blood host with embedded pure-Blood P
 ## References
 
 - [Code Mode](references/codemode.md): agent tool-execution reference.
+- [OpenCode Reloaded](references/opencode-reloaded.md): hot-reloading plugins and registries via composable `State` transformations.
 
 ## Decision log (`.agents/notes/`)
 
