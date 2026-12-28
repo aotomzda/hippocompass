@@ -7,6 +7,19 @@
   "scene": {
     "nodes": [
       {
+        "id": "menu-button",
+        "script": "scripts/nodes/menu-button",
+        "enabled": true,
+        "props": {
+          "anchor": "top-left",
+          "margin": 20,
+          "size": 40,
+          "title": "Menu",
+          "command": "menu.toggle",
+          "slot": "menu.main"
+        }
+      },
+      {
         "id": "help-button",
         "script": "scripts/nodes/help-button",
         "enabled": true,

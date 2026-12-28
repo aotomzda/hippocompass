@@ -4003,3 +4003,138 @@ test "headless ui.Scene lifts SVG <text> overlays as native text nodes" {
         .child("t")
     assert sc.slab.shown.find(txt_id) is .Some(_)
 }
+
+test "headless ui top-left round hamburger menu button geometry, decorative icon click-through, and canvas pass-through" {
+    let state = HostState.new_in_memory(Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+    let surf_json = """
+{
+  "kind": "col",
+  "key": "menu.anchor",
+  "w": "fill",
+  "h": "fill",
+  "align": "start",
+  "justify": "start",
+  "pad": 20,
+  "children": [
+    {
+      "kind": "stack",
+      "key": "menu.btn.wrap",
+      "w": 40,
+      "h": 40,
+      "children": [
+        {
+          "kind": "box",
+          "key": "menu.btn",
+          "w": 40,
+          "h": 40,
+          "radius": 20,
+          "fill": "$$surface.overlay",
+          "hoverBg": "$$surface.selected",
+          "pressedBg": "$$surface.raised",
+          "border": "$$border",
+          "borderWidth": 1,
+          "role": "button",
+          "label": "",
+          "actionId": 1
+        },
+        {
+          "kind": "col",
+          "key": "menu.icon",
+          "w": 40,
+          "h": 40,
+          "gap": 4,
+          "align": "center",
+          "justify": "center",
+          "mouseFilter": "ignore",
+          "children": [
+            { "kind": "box", "key": "menu.bar.0", "w": 16, "h": 2, "radius": 1, "fill": "$$text", "mouseFilter": "ignore" },
+            { "kind": "box", "key": "menu.bar.1", "w": 16, "h": 2, "radius": 1, "fill": "$$text", "mouseFilter": "ignore" },
+            { "kind": "box", "key": "menu.bar.2", "w": 16, "h": 2, "radius": 1, "fill": "$$text", "mouseFilter": "ignore" }
+          ]
+        }
+      ]
+    }
+  ]
+}
+"""
+    let .Some(surf) = parse_ui_surface_json(surf_json) else {
+        std.test.fail_msg("failed to parse menu button surface json")
+        return
+    }
+    assert state.overlays.open(OverlayEntry {
+        id: "scene.menu-button"
+        owner_content: NodeId.new(88u64)
+        generation: 1u64
+        anchor_x: 0.0
+        anchor_y: 0.0
+        modal: false
+        blocks_input: false
+        z_order: 40i64
+        surface: .Some(move surf)
+    })
+
+    // At 960x640, top-left 40x40 with 20px margin lands at (20, 20).
+    let sc = ui.Scene.open<HostMsg>(256, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+    let sh = ui.FakeShell {}
+    sc.prefer(.Instant)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let wrap_id = ui.Id.root()
+        .child(VIEWPORT_KEY)
+        .child(OVERLAYS_KEY)
+        .child("scene.menu-button")
+        .child("menu.anchor")
+        .child("menu.btn.wrap")
+    let btn_id = wrap_id.child("menu.btn")
+    let .Some(btn_ix) = sc.slab.shown.find(btn_id) else {
+        std.test.fail_msg("menu.btn not found in shown slab")
+        return
+    }
+    let r = sc.slab.shown.presented[btn_ix]
+    std.test.assert_msg(
+        r.w == 40.0 && r.h == 40.0 && r.x == 20.0 && r.y == 20.0,
+        "expected (20,20,40,40) at 960x640, got (${r.x},${r.y},${r.w},${r.h})",
+    )
+
+    // Verify all 3 hamburger bars are laid out inside (20..60, 20..60).
+    let icon_id = wrap_id.child("menu.icon")
+    for i in 0u64..3u64 {
+        let bar_id = icon_id.child("menu.bar.$i")
+        let .Some(bar_ix) = sc.slab.shown.find(bar_id) else {
+            std.test.fail_msg("menu.bar.$i not found in shown slab")
+            return
+        }
+        let br = sc.slab.shown.presented[bar_ix]
+        std.test.assert_msg(
+            br.x >= 20.0 && br.y >= 20.0 && br.x + br.w <= 60.0 && br.y + br.h <= 60.0,
+            "menu.bar.$i outside button bounds: (${br.x},${br.y},${br.w},${br.h})",
+        )
+    }
+
+    // Clicking center (40, 40) hits the button underneath the decorative bars without drawing ink or panning.
+    let cam_before = state.camera.camera.center
+    sc.input_with(mut state, .Down { x: 40.0, y: 40.0 }, host_draw, host_on_scene)
+    sc.input_with(mut state, .Up { x: 40.0, y: 40.0 }, host_draw, host_on_scene)
+    assert state.drawing.is_empty()
+    assert state.camera.camera.center == cam_before
+
+    // Middle-dragging outside the button pans the canvas normally.
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_DOWN, 2u32, 200.0, 200.0), mut sc, mut state, host_draw, host_on_scene)
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_MOVE, 0u32, 260.0, 240.0), mut sc, mut state, host_draw, host_on_scene)
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_UP, 2u32, 260.0, 240.0), mut sc, mut state, host_draw, host_on_scene)
+    assert state.camera.camera.center != cam_before
+
+    // At 1280x720, top-left 40x40 with 20px margin still lands at (20, 20).
+    let _ = state.set_viewport_size(1280.0, 720.0)
+    let sc2 = ui.Scene.open<HostMsg>(256, 1280.0, 720.0)
+    sc2.prefer(.Instant)
+    let _ = sc2.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let .Some(btn_ix2) = sc2.slab.shown.find(btn_id) else {
+        std.test.fail_msg("menu.btn not found in 1280x720 shown slab")
+        return
+    }
+    let r2 = sc2.slab.shown.presented[btn_ix2]
+    std.test.assert_msg(
+        r2.w == 40.0 && r2.h == 40.0 && r2.x == 20.0 && r2.y == 20.0,
+        "expected (20,20,40,40) at 1280x720, got (${r2.x},${r2.y},${r2.w},${r2.h})",
+    )
+}
