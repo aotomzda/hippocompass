@@ -2330,6 +2330,124 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     dialog(props, children) { return { __kind: "dialog", props: props || {}, children: Array.isArray(children) ? children : [] }; },
     drawer(props, children) { return { __kind: "drawer", props: props || {}, children: Array.isArray(children) ? children : [] }; },
     popover(props, children) { return { __kind: "popover", props: props || {}, children: Array.isArray(children) ? children : [] }; },
+    morphIcon(opts) {
+      const o = opts && typeof opts === "object" ? opts : {};
+      const k = typeof o.key === "string" && o.key.length > 0 ? o.key : "morph.icon";
+      const open = Boolean(o.open);
+      const sz = typeof o.size === "number" && isFinite(o.size) && o.size >= 16 ? o.size : 40;
+      const color = typeof o.color === "string" && o.color.length > 0 ? o.color : "$$text";
+      const barH = typeof o.thickness === "number" && isFinite(o.thickness) && o.thickness > 0 ? o.thickness : 2;
+      return {
+        __kind: "morphIcon",
+        props: {
+          key: k,
+          open,
+          w: sz,
+          h: sz,
+          color,
+          thickness: barH,
+          mouseFilter: "ignore",
+        },
+      };
+    },
+    morphPanel(opts, bodyChildren) {
+      const o = opts && typeof opts === "object" ? opts : {};
+      const p = typeof o.key === "string" && o.key.length > 0 ? o.key : "morph";
+      const open = Boolean(o.open);
+      const anchor = typeof o.anchor === "string" ? o.anchor : "top-left";
+      const margin = typeof o.margin === "number" && isFinite(o.margin) && o.margin >= 0 ? o.margin : 20;
+      const sz = typeof o.size === "number" && isFinite(o.size) && o.size >= 16 ? o.size : 40;
+      const panelW = typeof o.panelWidth === "number" && isFinite(o.panelWidth) && o.panelWidth >= sz ? o.panelWidth : 280;
+      const panelH = typeof o.panelHeight === "number" && isFinite(o.panelHeight) && o.panelHeight >= sz ? o.panelHeight : 460;
+      const panelR = typeof o.panelRadius === "number" && isFinite(o.panelRadius) && o.panelRadius >= 0 ? o.panelRadius : 14;
+      const title = typeof o.title === "string" ? o.title : "";
+      const fill = typeof o.fill === "string" && o.fill.length > 0 ? o.fill : "$$surface.overlay";
+      const border = typeof o.border === "string" && o.border.length > 0 ? o.border : "$$border";
+      const hoverBg = typeof o.hoverBg === "string" && o.hoverBg.length > 0 ? o.hoverBg : "$$surface.selected";
+      const pressedBg = typeof o.pressedBg === "string" && o.pressedBg.length > 0 ? o.pressedBg : "$$surface.raised";
+      const iconColor = typeof o.iconColor === "string" && o.iconColor.length > 0 ? o.iconColor : "$$text";
+      let align = "start";
+      let justify = "start";
+      if (anchor === "top-right") { align = "end"; justify = "start"; }
+      else if (anchor === "bottom-left") { align = "start"; justify = "end"; }
+      else if (anchor === "bottom-right") { align = "end"; justify = "end"; }
+      const toggleBtn = __uiMod.box(
+        {
+          key: p + ".btn",
+          w: sz,
+          h: sz,
+          radius: sz / 2,
+          fill: "#00000000",
+          hoverBg,
+          pressedBg,
+          role: "button",
+          label: "",
+          onPress: o.onToggle,
+        },
+        []
+      );
+      const toggleWrap = __uiMod.stack({ key: p + ".btn.wrap", w: sz, h: sz }, [
+        toggleBtn,
+        __uiMod.morphIcon({ key: p + ".icon", open, size: sz, color: iconColor }),
+      ]);
+      const headerChildren = [toggleWrap];
+      if (open && title.length > 0) {
+        headerChildren.push(
+          __uiMod.text(title, {
+            key: p + ".title",
+            color: "$$text",
+            size: 14,
+            face: "semibold",
+            fadeEnter: true,
+            fadeExit: true,
+          })
+        );
+      }
+      const frameChildren = [
+        __uiMod.row(
+          { key: p + ".header", w: "fill", h: sz, align: "center", gap: 6 },
+          headerChildren
+        ),
+      ];
+      if (open) {
+        frameChildren.push(
+          __uiMod.scroll(
+            {
+              key: p + ".scroll",
+              w: "fill",
+              h: "fill",
+              padX: 14,
+              padY: 10,
+              gap: 10,
+              fadeEnter: true,
+              fadeExit: true,
+            },
+            Array.isArray(bodyChildren) ? bodyChildren : []
+          )
+        );
+      }
+      const frame = __uiMod.col(
+        {
+          key: p + ".frame",
+          w: open ? panelW : sz,
+          h: open ? panelH : sz,
+          radius: open ? panelR : sz / 2,
+          fill,
+          border,
+          borderWidth: 1,
+          shadow: open ? { blur: 18, dy: 6, alpha: 0.28 } : { blur: 6, dy: 2, alpha: 0.14 },
+          clipChildren: true,
+          animate: true,
+          springSize: true,
+          mouseFilter: "stop",
+        },
+        frameChildren
+      );
+      return __uiMod.col(
+        { key: p + ".anchor", w: "fill", h: "fill", align, justify, pad: margin },
+        [frame]
+      );
+    },
     line(x1, y1, x2, y2, opts) { return Object.assign({ op: "line", x1, y1, x2, y2 }, opts || {}); },
     quad(x0, y0, cx, cy, x1, y1, opts) { return Object.assign({ op: "quad", x0, y0, cx, cy, x1, y1 }, opts || {}); },
     cubic(x0, y0, c1x, c1y, c2x, c2y, x1, y1, opts) { return Object.assign({ op: "cubic", x0, y0, c1x, c1y, c2x, c2y, x1, y1 }, opts || {}); },
@@ -2415,6 +2533,7 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     else if (typeof p.fill === "boolean") out.fillWidth = p.fill;
     if (typeof p.border === "string") out.border = p.border;
     if (typeof p.borderWidth === "number" && isFinite(p.borderWidth)) out.borderWidth = p.borderWidth;
+    if (typeof p.thickness === "number" && isFinite(p.thickness) && p.thickness > 0) out.thickness = p.thickness;
     if (typeof p.hoverBg === "string") out.hoverBg = p.hoverBg;
     if (typeof p.pressedBg === "string") out.pressedBg = p.pressedBg;
     if (typeof p.hoverBorder === "string") out.hoverBorder = p.hoverBorder;
@@ -2451,6 +2570,11 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     if (typeof p.animate === "boolean") out.animate = p.animate;
     if (typeof p.fadeEnter === "boolean") out.fadeEnter = p.fadeEnter;
     if (typeof p.fadeExit === "boolean") out.fadeExit = p.fadeExit;
+    if (typeof p.springSize === "boolean") out.springSize = p.springSize;
+    if (typeof p.rotation === "number" && isFinite(p.rotation)) out.rotation = p.rotation;
+    if (typeof p.scale === "number" && isFinite(p.scale) && p.scale > 0) out.scale = p.scale;
+    if (typeof p.anchorX === "number" && isFinite(p.anchorX)) out.anchorX = p.anchorX;
+    if (typeof p.anchorY === "number" && isFinite(p.anchorY)) out.anchorY = p.anchorY;
     if (typeof p.face === "string") out.face = p.face;
     else if (typeof p.weight === "string") out.weight = p.weight;
     if (typeof p.textAlign === "string") out.textAlign = p.textAlign;

@@ -962,6 +962,86 @@ priv fn draw_script_svg(
     }
 }
 
+priv fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Pure direct-fold geometry for the 3 rounded-cap lines of `morphIcon` (`p = 0` is `≡`, `p = 1` is `←`).
+priv fn morph_icon_bars(sz: f32, p_raw: f32) -> [(f32, f32, f32, f32); 3] {
+    let p = if is_finite_f32(p_raw) { p_raw } else { 0.0 }
+    let s = sz / 40.0
+    let pi_4: f32 = 0.7853981633974483
+
+    let c0x = lerp_f32(20.0, 16.56, p) * s
+    let c0y = lerp_f32(15.0, 16.64, p) * s
+    let hl0 = lerp_f32(8.0, 4.75, p) * s
+    let a0 = lerp_f32(0.0, -pi_4, p)
+    let dx0 = std.f32.cos(a0) * hl0
+    let dy0 = std.f32.sin(a0) * hl0
+
+    let c1x = lerp_f32(20.0, 20.6, p) * s
+    let c1y = 20.0 * s
+    let hl1 = lerp_f32(8.0, 7.4, p) * s
+
+    let c2x = lerp_f32(20.0, 16.56, p) * s
+    let c2y = lerp_f32(25.0, 23.36, p) * s
+    let hl2 = lerp_f32(8.0, 4.75, p) * s
+    let a2 = lerp_f32(0.0, pi_4, p)
+    let dx2 = std.f32.cos(a2) * hl2
+    let dy2 = std.f32.sin(a2) * hl2
+
+    [
+        (c0x - dx0, c0y - dy0, c0x + dx0, c0y + dy0),
+        (c1x - hl1, c1y, c1x + hl1, c1y),
+        (c2x - dx2, c2y - dy2, c2x + dx2, c2y + dy2),
+    ]
+}
+
+priv fn draw_script_morph_icon_body(
+    mut v: ui.View<HostMsg>,
+    key: str,
+    surf: UiSurfaceNode,
+    sc: f32,
+    theme: ui.tokens.Theme,
+) {
+    let raw_sz = if surf.w > 0.0 { surf.w } else if surf.h > 0.0 { surf.h } else { 40.0 }
+    let sz = raw_sz * sc
+    let thickness = (if surf.border_w > 0.0 { surf.border_w } else { 2.0 }) * sc
+    let col = resolve_color_spec(surf.text_color, theme) ?? resolve_color_token(.Text, theme)
+    let target: f32 = if surf.open { 1.0 } else { 0.0 }
+    v.stack(key, ui.Box { w: .Fixed(sz), h: .Fixed(sz) }) { mut v =>
+        let p = v.spring("p", target, motion.REFLOW)
+        let bars = morph_icon_bars(sz, p)
+        let st = ui.canvas.StrokeStyle { width: thickness, ink: col, caps: ui.CAP_ROUND }
+        v.canvas_static("c", ui.Size { w: sz, h: sz }) { mut c =>
+            for i in 0u64..3u64 {
+                let (x0, y0, x1, y1) = bars[i]
+                c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), st)
+            }
+        }
+    }
+    apply_surface_mouse_filter(mut v, surf.mouse_filter)
+}
+
+priv fn draw_script_morph_icon(
+    mut v: ui.View<HostMsg>,
+    key: str,
+    surf: UiSurfaceNode,
+    lt: LayerTransform,
+    theme: ui.tokens.Theme,
+    in_flow: bool,
+) {
+    if in_flow && !surf.has_pin {
+        draw_script_morph_icon_body(mut v, key, surf, lt.scale, theme)
+    } else {
+        let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { lt.offset }
+        let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
+        v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+            draw_script_morph_icon_body(mut v, "icon", surf, lt.scale, theme)
+        }
+    }
+}
+
 priv fn draw_script_canvas(
     mut v: ui.View<HostMsg>,
     key: str,
@@ -1434,6 +1514,8 @@ priv fn make_surface_container_style(
         || surf.animate
         || surf.fade_enter
         || surf.fade_exit
+        || surf.rotation != 0.0
+        || surf.scale != 1.0
     if !has_any {
         return ui.StyleId.none()
     }
@@ -1453,6 +1535,10 @@ priv fn make_surface_container_style(
         shadow_blur: surf.shadow_blur * scale
         shadow_dy: surf.shadow_dy * scale
         shadow_alpha: surf.shadow_alpha
+        rotation: surf.rotation
+        scale: surf.scale
+        anchor_x: surf.anchor_x
+        anchor_y: surf.anchor_y
         opacity: surf.opacity
         clip_children: surf.clip_children
         animate: surf.animate
@@ -1573,6 +1659,9 @@ priv fn draw_surface_widget_body(
         .Svg => {
             draw_script_svg(mut v, key, surf, lt, cur_theme, in_flow, svg_cache)
         }
+        .MorphIcon => {
+            draw_script_morph_icon(mut v, key, surf, lt, cur_theme, in_flow)
+        }
         .Input => {
             draw_script_input(mut v, key, owner_or_node_id, is_overlay, surf, lt, focused, cur_theme, in_flow)
         }
@@ -1596,7 +1685,14 @@ priv fn draw_surface_widget_body(
                 color: .Some(col)
                 hover_color: resolve_color_spec(surf.hover_color, cur_theme)
                 pressed_color: resolve_color_spec(surf.pressed_color, cur_theme)
+                rotation: surf.rotation
+                scale: surf.scale
+                anchor_x: surf.anchor_x
+                anchor_y: surf.anchor_y
                 opacity: surf.opacity
+                animate: surf.animate
+                fade_enter: surf.fade_enter
+                fade_exit: surf.fade_exit
             })
             if in_flow && !surf.has_pin {
                 v.text(key, surf.text, st)
@@ -1624,6 +1720,7 @@ priv fn draw_surface_widget_body(
             v.row(key, b) { mut v =>
                 draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
             }
+            if surf.spring_size { v.spring_size() }
             apply_surface_mouse_filter(mut v, surf.mouse_filter)
         }
         .Col => {
@@ -1640,6 +1737,7 @@ priv fn draw_surface_widget_body(
             v.col(key, b) { mut v =>
                 draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
             }
+            if surf.spring_size { v.spring_size() }
             apply_surface_mouse_filter(mut v, surf.mouse_filter)
         }
         .Stack => {
@@ -1655,6 +1753,7 @@ priv fn draw_surface_widget_body(
             v.stack(key, b) { mut v =>
                 draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
             }
+            if surf.spring_size { v.spring_size() }
             apply_surface_mouse_filter(mut v, surf.mouse_filter)
         }
         .Scroll => {
@@ -1671,6 +1770,8 @@ priv fn draw_surface_widget_body(
             v.scroll(key, b) { mut v =>
                 draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
             }
+            if surf.spring_size { v.spring_size() }
+            apply_surface_mouse_filter(mut v, surf.mouse_filter)
         }
         .Grid => {
             let st = make_surface_container_style(mut v, surf, lt.scale, cur_theme)
@@ -1699,6 +1800,7 @@ priv fn draw_surface_widget_body(
             v.grid(key, b, track_slice) { mut v =>
                 draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
             }
+            if surf.spring_size { v.spring_size() }
             apply_surface_mouse_filter(mut v, surf.mouse_filter)
         }
         .Split => {
@@ -1985,6 +2087,20 @@ priv fn draw_surface_widget_body(
                     resolve_color_spec(surf.border, cur_theme)
                 }
                 let border_w = if is_foc { 2.0 * lt.scale } else { surf.border_w * lt.scale }
+                let gradient: Option<ui.Gradient> = match surf.gradient {
+                    .Some(gs) => {
+                        match (resolve_color_spec(.Some(gs.from), cur_theme), resolve_color_spec(.Some(gs.to), cur_theme)) {
+                            (.Some(from), .Some(to)) => .Some(ui.Gradient { from, to, vertical: gs.vertical, rim_alpha: gs.rim_alpha })
+                            _ => .None
+                        }
+                    }
+                    .None => .None
+                }
+                let radii: Option<ui.CornerRadii> = if surf.has_radii {
+                    .Some(ui.CornerRadii.new(surf.r_tl * lt.scale, surf.r_tr * lt.scale, surf.r_br * lt.scale, surf.r_bl * lt.scale))
+                } else {
+                    .None
+                }
                 let st = v.style(ui.Style {
                     font: if surf.role_button {
                         ui.Font.aligned(text_sz * lt.scale, ui.FACE_MEDIUM, .Center)
@@ -1994,12 +2110,28 @@ priv fn draw_surface_widget_body(
                     bg: resolve_color_spec(surf.fill, cur_theme)
                     hover_bg: resolve_color_spec(surf.hover_bg, cur_theme)
                     pressed_bg: resolve_color_spec(surf.pressed_bg, cur_theme)
+                    hover_border: resolve_color_spec(surf.hover_border, cur_theme)
+                    pressed_border: resolve_color_spec(surf.pressed_border, cur_theme)
+                    hover_color: resolve_color_spec(surf.hover_color, cur_theme)
+                    pressed_color: resolve_color_spec(surf.pressed_color, cur_theme)
+                    gradient
+                    radii
                     color: if surf.role_button { text_col } else { .None }
                     border: border_col
                     border_w
                     radius: surf.radius * lt.scale
+                    shadow_blur: surf.shadow_blur * lt.scale
+                    shadow_dy: surf.shadow_dy * lt.scale
+                    shadow_alpha: surf.shadow_alpha
+                    rotation: surf.rotation
+                    scale: surf.scale
+                    anchor_x: surf.anchor_x
+                    anchor_y: surf.anchor_y
                     opacity: surf.opacity
                     clip_children: surf.clip_children
+                    animate: surf.animate
+                    fade_enter: surf.fade_enter
+                    fade_exit: surf.fade_exit
                 })
                 let box_b = apply_box_constraints(ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }, surf, lt.scale)
                 if in_flow && !surf.has_pin {
@@ -2014,13 +2146,16 @@ priv fn draw_surface_widget_body(
                                 st,
                                 msg,
                             )
+                            if surf.spring_size { v.spring_size() }
                             apply_surface_mouse_filter(mut v, surf.mouse_filter)
                         } else {
                             v.rect(key, box_b)
+                            if surf.spring_size { v.spring_size() }
                             apply_surface_mouse_filter(mut v, surf.mouse_filter)
                         }
                     } else if surf.children.is_empty() {
                         v.rect(key, box_b)
+                        if surf.spring_size { v.spring_size() }
                         apply_surface_mouse_filter(mut v, surf.mouse_filter)
                     } else {
                         v.stack(key, box_b) { mut v =>
@@ -2029,6 +2164,7 @@ priv fn draw_surface_widget_body(
                                 draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[i], child_lt, i, focused.clone(), cur_theme, false, svg_cache)
                             }
                         }
+                        if surf.spring_size { v.spring_size() }
                         apply_surface_mouse_filter(mut v, surf.mouse_filter)
                     }
                 } else {
@@ -2046,15 +2182,18 @@ priv fn draw_surface_widget_body(
                                     st,
                                     msg,
                                 )
+                                if surf.spring_size { v.spring_size() }
                                 apply_surface_mouse_filter(mut v, surf.mouse_filter)
                             } else {
                                 v.rect("box", box_b)
+                                if surf.spring_size { v.spring_size() }
                                 apply_surface_mouse_filter(mut v, surf.mouse_filter)
                             }
                         } else {
                             // Keep surf.children as direct children of `key` while letting dead background
                             // inside Fixed(w) x Fixed(h) enforce `mouseFilter` (e.g. "stop" / "ignore").
                             v.stack("box", box_b) { mut _v => }
+                            if surf.spring_size { v.spring_size() }
                             apply_surface_mouse_filter(mut v, surf.mouse_filter)
                             if !surf.children.is_empty() {
                                 let child_lt = LayerTransform { offset: Vec2.zero(), scale: lt.scale }
@@ -2091,7 +2230,7 @@ priv fn draw_surface_node_flow(
 ) {
     let key = if !surf.key.is_empty() { surf.key.clone() } else { "s$idx" }
     let needs_pin_wrapper = !in_flow
-        && !(surf.kind is .Box || surf.kind is .Text || surf.kind is .Canvas || surf.kind is .Svg || surf.kind is .Input
+        && !(surf.kind is .Box || surf.kind is .Text || surf.kind is .Canvas || surf.kind is .Svg || surf.kind is .MorphIcon || surf.kind is .Input
              || surf.kind is .Dialog || surf.kind is .Drawer || surf.kind is .Popover)
         && (surf.has_pin || lt.offset.x != 0.0 || lt.offset.y != 0.0)
     if needs_pin_wrapper {
@@ -4137,4 +4276,243 @@ test "headless ui top-left round hamburger menu button geometry, decorative icon
         r2.w == 40.0 && r2.h == 40.0 && r2.x == 20.0 && r2.y == 20.0,
         "expected (20,20,40,40) at 1280x720, got (${r2.x},${r2.y},${r2.w},${r2.h})",
     )
+}
+
+priv fn make_morph_test_surface_json(open: bool) -> str {
+    if open {
+        """
+{
+  "kind": "col",
+  "key": "menu.anchor",
+  "w": "fill",
+  "h": "fill",
+  "align": "start",
+  "justify": "start",
+  "pad": 20,
+  "children": [
+    {
+      "kind": "col",
+      "key": "menu.frame",
+      "w": 280,
+      "h": 420,
+      "radius": 14,
+      "fill": "$$surface.overlay",
+      "border": "$$border",
+      "borderWidth": 1,
+      "clipChildren": true,
+      "animate": true,
+      "springSize": true,
+      "mouseFilter": "stop",
+      "children": [
+        {
+          "kind": "row",
+          "key": "menu.header",
+          "w": "fill",
+          "h": 40,
+          "align": "center",
+          "children": [
+            {
+              "kind": "stack",
+              "key": "menu.btn.wrap",
+              "w": 40,
+              "h": 40,
+              "children": [
+                {
+                  "kind": "box",
+                  "key": "menu.btn",
+                  "w": 40,
+                  "h": 40,
+                  "radius": 20,
+                  "fill": "#00000000",
+                  "role": "button",
+                  "label": "",
+                  "actionId": 1
+                },
+                {
+                  "kind": "morphIcon",
+                  "key": "menu.icon",
+                  "w": 40,
+                  "h": 40,
+                  "open": true,
+                  "color": "$$text",
+                  "thickness": 2,
+                  "mouseFilter": "ignore"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+"""
+    } else {
+        """
+{
+  "kind": "col",
+  "key": "menu.anchor",
+  "w": "fill",
+  "h": "fill",
+  "align": "start",
+  "justify": "start",
+  "pad": 20,
+  "children": [
+    {
+      "kind": "col",
+      "key": "menu.frame",
+      "w": 40,
+      "h": 40,
+      "radius": 20,
+      "fill": "$$surface.overlay",
+      "border": "$$border",
+      "borderWidth": 1,
+      "clipChildren": true,
+      "animate": true,
+      "springSize": true,
+      "mouseFilter": "stop",
+      "children": [
+        {
+          "kind": "row",
+          "key": "menu.header",
+          "w": "fill",
+          "h": 40,
+          "align": "center",
+          "children": [
+            {
+              "kind": "stack",
+              "key": "menu.btn.wrap",
+              "w": 40,
+              "h": 40,
+              "children": [
+                {
+                  "kind": "box",
+                  "key": "menu.btn",
+                  "w": 40,
+                  "h": 40,
+                  "radius": 20,
+                  "fill": "#00000000",
+                  "role": "button",
+                  "label": "",
+                  "actionId": 1
+                },
+                {
+                  "kind": "morphIcon",
+                  "key": "menu.icon",
+                  "w": 40,
+                  "h": 40,
+                  "open": false,
+                  "color": "$$text",
+                  "thickness": 2,
+                  "mouseFilter": "ignore"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+"""
+    }
+}
+
+test "headless morphPanel springs frame size/radius and bar rotations under MotionPref.Full while staying non-modal" {
+    let state = HostState.new_in_memory(Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+    let .Some(closed_surf) = parse_ui_surface_json(make_morph_test_surface_json(false)) else {
+        std.test.fail_msg("failed to parse closed morph surface")
+        return
+    }
+    assert state.overlays.open(OverlayEntry {
+        id: "scene.menu-button"
+        owner_content: NodeId.new(91u64)
+        generation: 1u64
+        anchor_x: 0.0
+        anchor_y: 0.0
+        modal: false
+        blocks_input: false
+        z_order: 40i64
+        surface: .Some(move closed_surf)
+    })
+
+    let sc = ui.Scene.open<HostMsg>(256, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+    let sh = ui.FakeShell {}
+    sc.prefer(.Full)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    sc.input_with(mut state, .Tick { now_ns: 16_000_000u64 }, host_draw, host_on_scene)
+
+    // Switch same overlay ID to expanded state with direct-fold arrow rotations.
+    let .Some(open_surf) = parse_ui_surface_json(make_morph_test_surface_json(true)) else {
+        std.test.fail_msg("failed to parse open morph surface")
+        return
+    }
+    assert state.overlays.open(OverlayEntry {
+        id: "scene.menu-button"
+        owner_content: NodeId.new(91u64)
+        generation: 1u64
+        anchor_x: 0.0
+        anchor_y: 0.0
+        modal: false
+        blocks_input: false
+        z_order: 40i64
+        surface: .Some(move open_surf)
+    })
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    assert sc.wants_frame()
+
+    // Advance into the spring curve and check intermediate frame + bar values.
+    sc.input_with(mut state, .Tick { now_ns: 64_000_000u64 }, host_draw, host_on_scene)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let ov_id = ui.Id.root().child(VIEWPORT_KEY).child(OVERLAYS_KEY).child("scene.menu-button")
+    let frame_id = ov_id.child("menu.anchor").child("menu.frame")
+    let .Some(frame_ix) = sc.slab.shown.find(frame_id) else {
+        std.test.fail_msg("menu.frame missing in shown slab")
+        return
+    }
+    let fr = sc.slab.shown.presented[frame_ix]
+    let f_rad = sc.slab.shown.style[frame_ix].radius
+    std.test.assert_msg(fr.w > 40.0 && fr.w < 280.0, "expected springing frame width in (40,280), got ${fr.w}")
+    std.test.assert_msg(fr.h > 40.0 && fr.h < 420.0, "expected springing frame height in (40,420), got ${fr.h}")
+    std.test.assert_msg(f_rad > 14.0 && f_rad < 20.0, "expected springing frame radius in (14,20), got ${f_rad}")
+
+    // Direct-fold morphIcon geometry checks across p = 0 (≡), p = 0.5, and p = 1 (←).
+    let g0 = morph_icon_bars(40.0, 0.0)
+    assert g0[0u64].1 == g0[0u64].3 && g0[1u64].1 == g0[1u64].3 && g0[2u64].1 == g0[2u64].3
+    let gm = morph_icon_bars(40.0, 0.5)
+    assert gm[0u64].3 < gm[0u64].1 && gm[2u64].3 > gm[2u64].1
+    let g1 = morph_icon_bars(40.0, 1.0)
+    assert (g1[0u64].0 - 13.2).abs() < 0.1 && (g1[0u64].1 - 20.0).abs() < 0.1
+    assert (g1[1u64].0 - 13.2).abs() < 0.1 && (g1[1u64].1 - 20.0).abs() < 0.1
+    assert (g1[2u64].0 - 13.2).abs() < 0.1 && (g1[2u64].1 - 20.0).abs() < 0.1
+    assert ((g1[0u64].3 - g1[0u64].1).abs() - (g1[0u64].2 - g1[0u64].0).abs()).abs() < 0.1
+    assert ((g1[2u64].3 - g1[2u64].1).abs() - (g1[2u64].2 - g1[2u64].0).abs()).abs() < 0.1
+
+    let icon_id = frame_id.child("menu.header").child("menu.btn.wrap").child("menu.icon")
+    assert sc.slab.shown.find(icon_id.child("c")) is .Some(_)
+    std.test.assert_msg(sc.slab.v.springs.moving, "expected morphIcon v.spring moving at t=64ms")
+
+    // Settle to expanded panel and verify non-modal interaction: dead space blocks, outside canvas draws.
+    sc.input_with(mut state, .Tick { now_ns: 2_000_000_000u64 }, host_draw, host_on_scene)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let .Some(s_frame_ix) = sc.slab.shown.find(frame_id) else {
+        std.test.fail_msg("settled menu.frame missing in shown slab")
+        return
+    }
+    let sfr = sc.slab.shown.presented[s_frame_ix]
+    std.test.assert_msg(sfr.w == 280.0 && sfr.h == 420.0, "expected settled (280,420), got (${sfr.w},${sfr.h})")
+    assert sc.slab.shown.style[s_frame_ix].radius == 14.0
+    assert !sc.slab.v.springs.moving
+    let cam_before = state.camera.camera.center
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_DOWN, 0u32, 160.0, 220.0), mut sc, mut state, host_draw, host_on_scene)
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_MOVE, 0u32, 220.0, 260.0), mut sc, mut state, host_draw, host_on_scene)
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_UP, 0u32, 220.0, 260.0), mut sc, mut state, host_draw, host_on_scene)
+    assert state.drawing.is_empty()
+    assert state.camera.camera.center == cam_before
+
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_DOWN, 0u32, 500.0, 200.0), mut sc, mut state, host_draw, host_on_scene)
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_MOVE, 0u32, 580.0, 260.0), mut sc, mut state, host_draw, host_on_scene)
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_UP, 0u32, 580.0, 260.0), mut sc, mut state, host_draw, host_on_scene)
+    assert state.drawing.strokes.len() == 1u64
 }

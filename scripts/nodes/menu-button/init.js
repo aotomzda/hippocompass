@@ -1,4 +1,5 @@
-// Configurable RootScene node: viewport-anchored round hamburger menu button + slide-out drawer.
+// Configurable RootScene node: top-left round hamburger button that morphs into a non-modal panel.
+// Uses `@rune/ui`'s reusable `ui.morphPanel` + direct-fold `ui.morphIcon` presets.
 // Configured via `scene.nodes` in `config.json`.
 const cmds = require("@app/commands");
 const overlays = require("@app/overlays");
@@ -9,8 +10,7 @@ const history = require("@app/history");
 const clipboard = require("@app/clipboard");
 const ui = require("@rune/ui");
 
-const BUTTON_OVERLAY_ID = "scene.menu-button";
-const PANEL_OVERLAY_ID = "scene.menu-panel";
+const OVERLAY_ID = "scene.menu-button";
 
 const DEFAULT_PROPS = {
   anchor: "top-left",
@@ -19,7 +19,8 @@ const DEFAULT_PROPS = {
   title: "Menu",
   command: "menu.toggle",
   slot: "menu.main",
-  drawerWidth: 280,
+  panelWidth: 280,
+  panelHeight: 500,
 };
 
 const WIDTH_PRESETS = [2, 4, 8];
@@ -33,25 +34,8 @@ const COLOR_PRESETS = [
 ];
 
 let activeCfg = DEFAULT_PROPS;
+let isOpen = false;
 let statusMsg = "";
-
-function resolveAnchor(anchor) {
-  switch (anchor) {
-    case "top-left":
-      return { align: "start", justify: "start" };
-    case "top-right":
-      return { align: "end", justify: "start" };
-    case "bottom-left":
-      return { align: "start", justify: "end" };
-    case "bottom-right":
-    default:
-      return { align: "end", justify: "end" };
-  }
-}
-
-function resolveDrawerEdge(anchor) {
-  return anchor === "top-right" || anchor === "bottom-right" ? "right" : "left";
-}
 
 function normalizeProps(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
@@ -61,20 +45,16 @@ function normalizeProps(raw) {
   const title = typeof src.title === "string" && src.title.length > 0 ? src.title : DEFAULT_PROPS.title;
   const command = typeof src.command === "string" && src.command.length > 0 ? src.command : DEFAULT_PROPS.command;
   const slot = typeof src.slot === "string" && src.slot.length > 0 ? src.slot : DEFAULT_PROPS.slot;
-  const drawerWidth =
-    typeof src.drawerWidth === "number" && isFinite(src.drawerWidth) && src.drawerWidth >= 200
-      ? src.drawerWidth
-      : DEFAULT_PROPS.drawerWidth;
-  return { anchor, margin, size, title, command, slot, drawerWidth };
-}
-
-function isPanelOpen() {
-  const list = overlays.list();
-  if (!Array.isArray(list)) return false;
-  for (let i = 0; i < list.length; i += 1) {
-    if (list[i] && list[i].id === PANEL_OVERLAY_ID) return true;
-  }
-  return false;
+  const rawW = typeof src.panelWidth === "number" ? src.panelWidth : src.drawerWidth;
+  const panelWidth =
+    typeof rawW === "number" && isFinite(rawW) && rawW >= 200
+      ? rawW
+      : DEFAULT_PROPS.panelWidth;
+  const panelHeight =
+    typeof src.panelHeight === "number" && isFinite(src.panelHeight) && src.panelHeight >= 240
+      ? src.panelHeight
+      : DEFAULT_PROPS.panelHeight;
+  return { anchor, margin, size, title, command, slot, panelWidth, panelHeight };
 }
 
 function closestWidthIndex(width) {
@@ -118,83 +98,7 @@ function colorMatchesPreset(style, preset) {
   return hex.toLowerCase() === preset.value.toLowerCase();
 }
 
-function buildButtonSurface(cfg) {
-  const pos = resolveAnchor(cfg.anchor);
-  const sz = cfg.size;
-  const barW = Math.max(12, Math.round(sz * 0.4));
-  const barH = 2;
-  const bars = [];
-  for (let i = 0; i < 3; i += 1) {
-    bars.push(
-      ui.box(
-        {
-          key: "menu.bar." + i,
-          w: barW,
-          h: barH,
-          radius: 1,
-          fill: "$text",
-          mouseFilter: "ignore",
-        },
-        []
-      )
-    );
-  }
-  return ui.col(
-    {
-      key: "menu.anchor",
-      w: "fill",
-      h: "fill",
-      align: pos.align,
-      justify: pos.justify,
-      pad: cfg.margin,
-    },
-    [
-      ui.stack(
-        {
-          key: "menu.btn.wrap",
-          w: sz,
-          h: sz,
-        },
-        [
-          ui.box(
-            {
-              key: "menu.btn",
-              w: sz,
-              h: sz,
-              radius: sz / 2,
-              fill: "$surface.overlay",
-              hoverBg: "$surface.selected",
-              pressedBg: "$surface.raised",
-              border: "$border",
-              borderWidth: 1,
-              role: "button",
-              label: "",
-              onPress: () => {
-                cmds.run(cfg.command);
-              },
-            },
-            []
-          ),
-          ui.col(
-            {
-              key: "menu.icon",
-              w: sz,
-              h: sz,
-              gap: 4,
-              align: "center",
-              justify: "center",
-              mouseFilter: "ignore",
-            },
-            bars
-          ),
-        ]
-      ),
-    ]
-  );
-}
-
-function buildMenuPanel(cfg) {
-  const cam = camera.get() || {};
+function buildMenuBody(cfg, cam) {
   const zoom = typeof cam.zoom === "number" && isFinite(cam.zoom) ? cam.zoom : 1;
   const vw = typeof cam.viewportWidth === "number" && isFinite(cam.viewportWidth) ? cam.viewportWidth : 960;
   const vh = typeof cam.viewportHeight === "number" && isFinite(cam.viewportHeight) ? cam.viewportHeight : 640;
@@ -231,7 +135,7 @@ function buildMenuPanel(cfg) {
       onPress: () => {
         cmds.run("workspace.save");
         statusMsg = "Workspace saved";
-        refreshPanel();
+        renderOverlay();
       },
     })
   );
@@ -256,7 +160,7 @@ function buildMenuPanel(cfg) {
           size: "sm",
           onPress: () => {
             camera.zoomAt(vw * 0.5, vh * 0.5, 0.8);
-            refreshPanel();
+            renderOverlay();
           },
         }),
         ui.kitButton({
@@ -266,7 +170,7 @@ function buildMenuPanel(cfg) {
           size: "sm",
           onPress: () => {
             camera.reset();
-            refreshPanel();
+            renderOverlay();
           },
         }),
         ui.kitButton({
@@ -276,7 +180,7 @@ function buildMenuPanel(cfg) {
           size: "sm",
           onPress: () => {
             camera.zoomAt(vw * 0.5, vh * 0.5, 1.25);
-            refreshPanel();
+            renderOverlay();
           },
         }),
       ]
@@ -298,7 +202,7 @@ function buildMenuPanel(cfg) {
           disabled: !canUndo,
           onPress: () => {
             history.undo();
-            refreshPanel();
+            renderOverlay();
           },
         }),
         ui.kitButton({
@@ -309,7 +213,7 @@ function buildMenuPanel(cfg) {
           disabled: !canRedo,
           onPress: () => {
             history.redo();
-            refreshPanel();
+            renderOverlay();
           },
         }),
       ]
@@ -338,7 +242,7 @@ function buildMenuPanel(cfg) {
           label: preset.label,
           onPress: () => {
             ink.setStyle({ color: preset.value });
-            refreshPanel();
+            renderOverlay();
           },
         },
         swatchKids
@@ -363,11 +267,11 @@ function buildMenuPanel(cfg) {
       key: "menu.ink.size",
       options: ["Fine", "Medium", "Bold"],
       selected: sizeIdx,
-      w: cfg.drawerWidth - 48,
+      w: cfg.panelWidth - 40,
       onChange: (ix) => {
         if (typeof ix === "number" && ix >= 0 && ix < WIDTH_PRESETS.length) {
           ink.setStyle({ width: WIDTH_PRESETS[ix] });
-          refreshPanel();
+          renderOverlay();
         }
       },
     }),
@@ -384,7 +288,7 @@ function buildMenuPanel(cfg) {
         const cur = ink.getStyle();
         const next = cur && cur.screenRelative ? "world" : "screen";
         ink.setStyle({ widthMode: next });
-        refreshPanel();
+        renderOverlay();
       },
     }),
     ui.kitButton({
@@ -401,7 +305,7 @@ function buildMenuPanel(cfg) {
         } else {
           statusMsg = "Could not copy SVG";
         }
-        refreshPanel();
+        renderOverlay();
       },
     }),
     ui.kitButton({
@@ -414,7 +318,7 @@ function buildMenuPanel(cfg) {
       onPress: () => {
         ink.clear();
         statusMsg = "Ink cleared (Undo to restore)";
-        refreshPanel();
+        renderOverlay();
       },
     })
   );
@@ -436,7 +340,7 @@ function buildMenuPanel(cfg) {
           size: "sm",
           fill: true,
           onPress: () => {
-            closeMenu();
+            setOpen(false);
             cmds.run(item.command, item.args || {});
           },
         })
@@ -454,82 +358,75 @@ function buildMenuPanel(cfg) {
       size: "sm",
       fill: true,
       onPress: () => {
-        closeMenu();
+        setOpen(false);
         cmds.run("help.toggle");
       },
     })
   );
 
-  return ui.drawer(
+  return children;
+}
+
+function renderOverlay() {
+  const cam = camera.get() || {};
+  const vh = typeof cam.viewportHeight === "number" && isFinite(cam.viewportHeight) ? cam.viewportHeight : 640;
+  const resolvedH = Math.max(240, Math.min(activeCfg.panelHeight, Math.round(vh - activeCfg.margin * 2)));
+  const surface = ui.morphPanel(
     {
-      key: "menu.drawer",
-      open: true,
-      title: cfg.title,
-      edge: resolveDrawerEdge(cfg.anchor),
-      w: cfg.drawerWidth,
-      dismissOnScrim: true,
-      dismissOnEscape: true,
-      onClose: closeMenu,
+      key: "menu",
+      open: isOpen,
+      anchor: activeCfg.anchor,
+      margin: activeCfg.margin,
+      size: activeCfg.size,
+      panelWidth: activeCfg.panelWidth,
+      panelHeight: resolvedH,
+      panelRadius: 14,
+      title: activeCfg.title,
+      onToggle: () => {
+        cmds.run(activeCfg.command);
+      },
     },
-    [
-      ui.scroll(
-        {
-          key: "menu.scroll",
-          w: "fill",
-          h: "fill",
-          gap: 10,
-        },
-        children
-      ),
-    ]
+    isOpen ? buildMenuBody(activeCfg, cam) : []
   );
-}
-
-function refreshPanel() {
-  overlays.open(PANEL_OVERLAY_ID, {
-    anchorX: 0,
-    anchorY: 0,
-    modal: true,
-    blocksInput: true,
-    zOrder: 50,
-    surface: buildMenuPanel(activeCfg),
-  });
-}
-
-function openMenu() {
-  statusMsg = "";
-  refreshPanel();
-}
-
-function closeMenu() {
-  overlays.close(PANEL_OVERLAY_ID);
-}
-
-exports.enter = function (props) {
-  const cfg = normalizeProps(props);
-  activeCfg = cfg;
-  statusMsg = "";
-  cmds.register(cfg.command, "onMenuToggle", { fallback: true });
-  closeMenu();
-  overlays.open(BUTTON_OVERLAY_ID, {
+  overlays.open(OVERLAY_ID, {
     anchorX: 0,
     anchorY: 0,
     modal: false,
     blocksInput: false,
     zOrder: 40,
-    surface: buildButtonSurface(cfg),
+    surface,
   });
+}
+
+function setOpen(next) {
+  isOpen = Boolean(next);
+  if (isOpen) statusMsg = "";
+  renderOverlay();
+}
+
+exports.enter = function (props) {
+  activeCfg = normalizeProps(props);
+  isOpen = false;
+  statusMsg = "";
+  cmds.register(activeCfg.command, "onMenuToggle", { fallback: true });
+  renderOverlay();
 };
 
 exports.onMenuToggle = function () {
-  if (isPanelOpen()) {
-    closeMenu();
-  } else {
-    openMenu();
+  setOpen(!isOpen);
+};
+
+exports.saveHotState = function () {
+  return { open: isOpen };
+};
+
+exports.loadHotState = function (state) {
+  if (state && typeof state.open === "boolean") {
+    isOpen = state.open;
+    renderOverlay();
   }
 };
 
 exports.exit = function () {
-  closeMenu();
-  overlays.close(BUTTON_OVERLAY_ID);
+  overlays.close(OVERLAY_ID);
 };

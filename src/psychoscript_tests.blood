@@ -1977,29 +1977,36 @@ exports.onMainAction = function () {
         paths.extensions = .Some("exts")
         let state = HostState.load(move paths, Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
 
-        // 1. menu-button unit mounted with fallback menu.toggle and semantic tokens.
+        // 1. menu-button unit mounted with fallback menu.toggle, single morph frame, and semantic tokens.
         let .Some(menu_owner) = find_unit_content_id(state, .SceneNode, "menu-button") else {
             std.test.fail_msg("menu-button unit missing")
             return
         }
         assert state.commands.find("menu.toggle") is .Some(mc) && mc.fallback && mc.handler_export == "onMenuToggle"
-        let .Some(btn_surf) = find_test_overlay_surface(state, "scene.menu-button") else {
+        let .Some(closed_entry) = find_test_overlay_entry(state, "scene.menu-button") else {
             std.test.fail_msg("scene.menu-button overlay missing")
             return
         }
-        let .Some(btn_node) = find_surface_node_by_key(btn_surf, "menu.btn") else {
-            std.test.fail_msg("menu.btn node missing")
+        assert !closed_entry.modal && !closed_entry.blocks_input && closed_entry.z_order == 40i64
+        let .Some(btn_surf) = closed_entry.surface else {
+            std.test.fail_msg("scene.menu-button missing surface")
             return
         }
-        assert btn_node.fill == .Some(.Token { token: .SurfaceOverlay })
-        assert btn_node.border == .Some(.Token { token: .Border })
-        let .Some(bar0) = find_surface_node_by_key(btn_surf, "menu.bar.0") else {
-            std.test.fail_msg("menu.bar.0 node missing")
+        let .Some(closed_frame) = find_surface_node_by_key(btn_surf, "menu.frame") else {
+            std.test.fail_msg("menu.frame missing")
             return
         }
-        assert bar0.fill == .Some(.Token { token: .Text })
+        assert closed_frame.w == 40.0 && closed_frame.h == 40.0 && closed_frame.radius == 20.0
+        assert closed_frame.animate && closed_frame.spring_size && closed_frame.clip_children
+        assert closed_frame.fill == .Some(.Token { token: .SurfaceOverlay })
+        assert closed_frame.border == .Some(.Token { token: .Border })
+        let .Some(icon0) = find_surface_node_by_key(btn_surf, "menu.icon") else {
+            std.test.fail_msg("menu.icon node missing")
+            return
+        }
+        assert icon0.kind == .MorphIcon && !icon0.open && icon0.text_color == .Some(.Token { token: .Text })
 
-        // 2. Click center (40, 40) directly over the decorative hamburger bars -> opens scene.menu-panel.
+        // 2. Click center (40, 40) over the decorative hamburger bars -> morphs menu.frame open in place (non-modal).
         let sc = ui.Scene.open<HostMsg>(256, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
         sc.prefer(.Instant)
         let sh = ui.FakeShell {}
@@ -2008,27 +2015,37 @@ exports.onMainAction = function () {
         sc.input_with(mut state, .Up { x: 40.0, y: 40.0 }, host_draw, host_on_scene)
         assert state.drawing.is_empty()
 
-        let .Some(panel_entry) = find_test_overlay_entry(state, "scene.menu-panel") else {
-            std.test.fail_msg("clicking hamburger button at (40,40) did not open scene.menu-panel")
+        let .Some(open_entry) = find_test_overlay_entry(state, "scene.menu-button") else {
+            std.test.fail_msg("scene.menu-button missing after click")
             return
         }
-        assert panel_entry.modal && panel_entry.blocks_input && panel_entry.z_order == 50i64
-        if panel_entry.surface is .Some(psurf) {
-            assert find_surface_node_by_key(psurf, "menu.drawer") is .Some(_)
+        assert !open_entry.modal && !open_entry.blocks_input && open_entry.z_order == 40i64
+        if open_entry.surface is .Some(psurf) {
+            let .Some(open_frame) = find_surface_node_by_key(psurf, "menu.frame") else {
+                std.test.fail_msg("menu.frame missing after click")
+                return
+            }
+            assert open_frame.w == 280.0 && open_frame.radius == 14.0
+            let .Some(open_icon) = find_surface_node_by_key(psurf, "menu.icon") else {
+                std.test.fail_msg("menu.icon missing when open")
+                return
+            }
+            assert open_icon.kind == .MorphIcon && open_icon.open
+            assert find_surface_node_by_key(psurf, "menu.scroll") is .Some(_)
             assert find_surface_node_by_key(psurf, "menu.slot.ext.mainAction") is .Some(_)
         } else {
-            std.test.fail_msg("scene.menu-panel missing surface")
+            std.test.fail_msg("scene.menu-button missing surface when open")
             return
         }
 
         // 3. Camera zoom in + reset.
-        let .Some(zin_aid) = find_panel_action_id(state, "scene.menu-panel", "menu.zoom.in", false) else {
+        let .Some(zin_aid) = find_panel_action_id(state, "scene.menu-button", "menu.zoom.in", false) else {
             std.test.fail_msg("menu.zoom.in action missing")
             return
         }
         assert invoke_overlay_action_with_payload(mut state, menu_owner, zin_aid, .None)
         assert state.camera.camera.zoom > 1.0
-        let .Some(zrst_aid) = find_panel_action_id(state, "scene.menu-panel", "menu.zoom.reset", false) else {
+        let .Some(zrst_aid) = find_panel_action_id(state, "scene.menu-button", "menu.zoom.reset", false) else {
             std.test.fail_msg("menu.zoom.reset action missing")
             return
         }
@@ -2036,44 +2053,46 @@ exports.onMainAction = function () {
         assert state.camera.camera.zoom == 1.0
 
         // 4. Toggle Screen-Relative Pen switch, select pen color swatch and width segment.
-        let .Some(wm_aid) = find_panel_action_id(state, "scene.menu-panel", "menu.ink.widthMode", true) else {
+        let .Some(wm_aid) = find_panel_action_id(state, "scene.menu-button", "menu.ink.widthMode", true) else {
             std.test.fail_msg("menu.ink.widthMode action missing")
             return
         }
         assert invoke_overlay_action_with_payload(mut state, menu_owner, wm_aid, .Bool { value: true })
         assert state.drawing.width_mode == .Screen
 
-        let .Some(col_aid) = find_panel_action_id(state, "scene.menu-panel", "menu.ink.color.blue", false) else {
+        let .Some(col_aid) = find_panel_action_id(state, "scene.menu-button", "menu.ink.color.blue", false) else {
             std.test.fail_msg("menu.ink.color.blue action missing")
             return
         }
         assert invoke_overlay_action_with_payload(mut state, menu_owner, col_aid, .None)
         let blue = ui.Color.srgb(96u8, 165u8, 250u8, 1.0)
         assert state.drawing.default_color is .Some(dc) && dc.r == blue.r && dc.g == blue.g && dc.b == blue.b
-        let .Some(blue_swatch) = find_test_overlay_surface(state, "scene.menu-panel") else {
-            std.test.fail_msg("scene.menu-panel missing after color change")
+        let .Some(blue_swatch) = find_test_overlay_surface(state, "scene.menu-button") else {
+            std.test.fail_msg("scene.menu-button missing after color change")
             return
         }
         assert find_surface_node_by_key(blue_swatch, "menu.ink.color.blue") is .Some(bs) && bs.border == .Some(.Token { token: .Accent })
 
-        let .Some(sz_aid) = find_panel_action_id(state, "scene.menu-panel", "menu.ink.size", true) else {
+        let .Some(sz_aid) = find_panel_action_id(state, "scene.menu-button", "menu.ink.size", true) else {
             std.test.fail_msg("menu.ink.size action missing")
             return
         }
         assert invoke_overlay_action_with_payload(mut state, menu_owner, sz_aid, .Index { value: 2u64 })
         assert state.drawing.default_width == 8.0
 
-        // 5. Add a stroke, Copy Ink as SVG, Clear Ink, Undo restores stroke.
-        assert state.execute_command("ink.draw", CommandCtx { world_x: 10.0, world_y: 10.0, phase: "begin" })
-        assert state.execute_command("ink.draw", CommandCtx { world_x: 60.0, world_y: 45.0, phase: "update" })
-        assert state.execute_command("ink.draw", CommandCtx { phase: "end" })
+        // 5. While expanded (non-modal), dragging on canvas outside the panel draws ink normally.
+        let sc_open = ui.Scene.open<HostMsg>(256, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+        sc_open.prefer(.Instant)
+        let _ = sc_open.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+        let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_DOWN, 0u32, 500.0, 250.0), mut sc_open, mut state, host_draw, host_on_scene)
+        let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_MOVE, 0u32, 580.0, 300.0), mut sc_open, mut state, host_draw, host_on_scene)
+        let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_UP, 0u32, 580.0, 300.0), mut sc_open, mut state, host_draw, host_on_scene)
         assert state.drawing.strokes.len() == 1u64
 
-        // Re-open menu so disabled state of exportSvg/clear refreshes with strokeCount == 1.
+        // Re-toggle so disabled state of exportSvg/clear refreshes with strokeCount == 1.
         assert state.execute_command("menu.toggle", CommandCtx {})
-        assert find_test_overlay_entry(state, "scene.menu-panel") is .None
         assert state.execute_command("menu.toggle", CommandCtx {})
-        let .Some(exp_aid) = find_panel_action_id(state, "scene.menu-panel", "menu.ink.exportSvg", false) else {
+        let .Some(exp_aid) = find_panel_action_id(state, "scene.menu-button", "menu.ink.exportSvg", false) else {
             std.test.fail_msg("menu.ink.exportSvg action missing")
             return
         }
@@ -2088,14 +2107,14 @@ exports.onMainAction = function () {
             }
         }
 
-        let .Some(clr_aid) = find_panel_action_id(state, "scene.menu-panel", "menu.ink.clear", false) else {
+        let .Some(clr_aid) = find_panel_action_id(state, "scene.menu-button", "menu.ink.clear", false) else {
             std.test.fail_msg("menu.ink.clear action missing")
             return
         }
         assert invoke_overlay_action_with_payload(mut state, menu_owner, clr_aid, .None)
         assert state.drawing.strokes.len() == 0u64
 
-        let .Some(undo_aid) = find_panel_action_id(state, "scene.menu-panel", "menu.undo", false) else {
+        let .Some(undo_aid) = find_panel_action_id(state, "scene.menu-button", "menu.undo", false) else {
             std.test.fail_msg("menu.undo action missing")
             return
         }
@@ -2104,52 +2123,46 @@ exports.onMainAction = function () {
 
         // 6. Save Workspace sets pending_workspace_save.
         state.pending_workspace_save = false
-        let .Some(save_aid) = find_panel_action_id(state, "scene.menu-panel", "menu.save", false) else {
+        let .Some(save_aid) = find_panel_action_id(state, "scene.menu-button", "menu.save", false) else {
             std.test.fail_msg("menu.save action missing")
             return
         }
         assert invoke_overlay_action_with_payload(mut state, menu_owner, save_aid, .None)
         assert state.pending_workspace_save
 
-        // 7. Contributed menu.main slot button closes drawer and runs extension command.
-        let .Some(slot_aid) = find_panel_action_id(state, "scene.menu-panel", "menu.slot.ext.mainAction", false) else {
+        // 7. Contributed menu.main slot button collapses panel and runs extension command.
+        let .Some(slot_aid) = find_panel_action_id(state, "scene.menu-button", "menu.slot.ext.mainAction", false) else {
             std.test.fail_msg("menu.slot.ext.mainAction action missing")
             return
         }
         assert invoke_overlay_action_with_payload(mut state, menu_owner, slot_aid, .None)
-        assert find_test_overlay_entry(state, "scene.menu-panel") is .None
         assert state.input_state.context_value("ext.mainCalled") == .Some("true")
+        let .Some(after_slot) = find_test_overlay_surface(state, "scene.menu-button") else {
+            std.test.fail_msg("scene.menu-button missing after slot action")
+            return
+        }
+        assert find_surface_node_by_key(after_slot, "menu.frame") is .Some(cf) && cf.w == 40.0 && cf.h == 40.0 && cf.radius == 20.0
 
-        // 8. Escape closes modal panel; next click on (40, 40) reopens immediately via overlays.list().
+        // 8. Re-open and click the back arrow at (40, 40) -> collapses back to 40x40 circle and 0° bars.
         assert state.execute_command("menu.toggle", CommandCtx {})
-        assert find_test_overlay_entry(state, "scene.menu-panel") is .Some(_)
-        let _ = state.dispatch_keymap_ctx("escape", CommandCtx {}, 100u64)
-        assert find_test_overlay_entry(state, "scene.menu-panel") is .None
         let sc2 = ui.Scene.open<HostMsg>(256, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
         sc2.prefer(.Instant)
         let _ = sc2.step_with(state, mut sh, ui.OutlineText {}, host_draw)
-        let btn_id = ui.Id.root()
-            .child(VIEWPORT_KEY)
-            .child(OVERLAYS_KEY)
-            .child("scene.menu-button")
-            .child("menu.anchor")
-            .child("menu.btn.wrap")
-            .child("menu.btn")
-        std.test.assert_msg(sc2.slab.shown.find(btn_id) is .Some(_), "menu.btn missing in sc2 after Escape")
         sc2.input_with(mut state, .Down { x: 40.0, y: 40.0 }, host_draw, host_on_scene)
         sc2.input_with(mut state, .Up { x: 40.0, y: 40.0 }, host_draw, host_on_scene)
-        std.test.assert_msg(
-            find_test_overlay_entry(state, "scene.menu-panel") is .Some(_),
-            "reopen click failed; logs=${std.text.join(state.logs, " | ")}",
-        )
+        let .Some(collapsed_surf) = find_test_overlay_surface(state, "scene.menu-button") else {
+            std.test.fail_msg("scene.menu-button missing after collapse click")
+            return
+        }
+        assert find_surface_node_by_key(collapsed_surf, "menu.frame") is .Some(cf2) && cf2.w == 40.0 && cf2.h == 40.0 && cf2.radius == 20.0
+        assert find_surface_node_by_key(collapsed_surf, "menu.icon") is .Some(ci) && ci.kind == .MorphIcon && !ci.open
 
-        // 9. Disabling menu-button removes overlays and command cleanly.
+        // 9. Disabling menu-button removes overlay and command cleanly.
         std.sys.write_text("config.json", """
 {"scene":{"nodes":[{"id":"menu-button","script":"scripts/nodes/menu-button","enabled":false}]}}
 """)?
         assert state.poll_watch_at(500u64)
         assert find_test_overlay_entry(state, "scene.menu-button") is .None
-        assert find_test_overlay_entry(state, "scene.menu-panel") is .None
         assert !state.commands.contains("menu.toggle")
     }
 }
