@@ -646,6 +646,38 @@ pub fn RootScene.node_key(scene: RootScene, id: NodeId) -> Option<str> {
     }
 }
 
+pub fn RootScene.node_id_by_key(scene: RootScene, key: str) -> Option<NodeId> {
+    let found: Option<NodeId> = .None
+    scene.nodes.for_each { _k, nv =>
+        if found is .None && nv.key == key {
+            found = .Some(nv.id)
+        }
+    }
+    found
+}
+
+pub fn RootScene.collect_host_element_records(scene: RootScene) -> Vec<(str, str, ElementState, Option<Rect>)> {
+    let preorder: Vec<NodeId> = []
+    scene.collect_preorder(scene.root, mut preorder)
+    let out: Vec<(str, str, ElementState, Option<Rect>)> = []
+    for id in preorder {
+        let .Some(node) = scene.nodes.get_view(id.raw) else { continue }
+        match node.state {
+            .Element { state } => {
+                if state.owner_content is .None {
+                    let parent_key = match node.parent {
+                        .Some(pid) => scene.node_key(pid) ?? ROOT_NODE_KEY.clone()
+                        .None => ROOT_NODE_KEY.clone()
+                    }
+                    out.push((node.key.clone(), parent_key, state.clone(), node.bounds))
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 pub fn RootScene.node_children(scene: RootScene, id: NodeId) -> Vec<NodeId> {
     match scene.nodes.get_view(id.raw) {
         .Some(n) => n.children.clone()

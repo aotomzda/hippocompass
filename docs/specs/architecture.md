@@ -8,7 +8,8 @@ Hippocompass is a thin, generic microkernel host for a 2D world-space workspace.
 
 - **`Viewport` (`src/viewport.blood`):** owns runtime surface size in logical points only (never persisted) and the canonical `ViewTransform` (`world <-> viewport`, exact inverse, `LayerTransform`, `visible_world_rect`).
 - **`CameraController` (`src/camera.blood`):** owns world-space `Camera` pose (`center`, `zoom` clamped to `0.001..=1000.0`), editor policy commands, incremental pan drag state, and atomic persistence (`state/workspace-view.json`).
-- **`World` (`src/world.blood`) and `RootScene` (`src/scene.blood`):** `World` is an id-only runtime record; `RootScene` owns the always-present 7-kind node tree (`RootScene`, `Camera`, `Background`, `Grid`, `Content`, `Controller`, `Element`) and pre-order `render_nodes()`.
+- **`World` (`src/world.blood`), `RootScene` (`src/scene.blood`), and `SpatialIndex` (`src/spatial.blood`):** `World` is an id-only runtime record; `RootScene` owns the always-present 7-kind node tree (`RootScene`, `Camera`, `Background`, `Grid`, `Content`, `Controller`, `Element`), explicit four-state `LifecycleState` (`Active`, `KeepAlive`, `Hidden`, `Suspended`), pre-order `render_nodes()`, and a 9-level power-of-4 `SpatialIndex` for O(visible) element/hit queries.
+- **`WorkspaceStore` (`src/workspace_store.blood`):** versioned atomic JSON store (`state/workspace.json`, schema v1) persisting completed ink strokes + pen defaults (`widthMode`), host-owned placed `Element` nodes, and `ScriptUnit` bounds/lifecycle flags/hot-state snapshots while preserving the Day-0 blank workspace invariant.
 - **`ToolLayer` (`src/tools.blood`):** host-owned controller above the scene (not a scene node) owning built-in native tools (`navigation`, `middle-pan`, `hold-menu`), scripted tools, `EditorSession` (`active_tool`, `selected_node`, `focused_node`, `capture`), `CommandRegistry`, `SlotRegistry`, and the world-anchored hold-left placeholder menu (`editor.menu`).
 - **Input pipeline (`src/input.blood`, `src/bindings.blood`):** Layer-1 `PointerGestureRecognizer` owns raw screen-space pointer disambiguation (`Raw` vs. `Managed` lanes, `LONG_PRESS_CLICK_SLOP = 6.0` logical px, immediate `pointer.move`); `InputStateMachine` owns leader sequences, context guards, and capture; `KeymapState` parses `input.keymap` and translates legacy `input.bindings`.
 - **`HostState` (`src/host.blood`):** Layer-2 coordinator wiring `Viewport`, `CameraController`, `RootScene`, `ToolLayer`, `DrawingDocument`, `HistorySession` (`UndoTree<HistoryBatch>`), `OverlayRegistry`, `ConfigStore`, render caches, unified `units: Vec<ScriptUnit>` (shared across `--tool`, `--extensions`, and `scene.nodes`), thin `ExtensionsPipeline`, and config-driven `SceneNodesPipeline`. Dispatches pointer behavior strictly on resolved `PointerAction`s.
@@ -28,15 +29,15 @@ Hippocompass is a thin, generic microkernel host for a 2D world-space workspace.
 | `input.blood` | Native wheel/magnify math, `InputStateMachine`, `LeaderState`, Layer-1 `PointerGestureRecognizer` & `PointerAction` |
 | `bindings.blood` | `Keymap` / `KeymapEntry` (`trigger`, `when`, `command`, `args`, optional `lane`), `KeymapState`, legacy `input.bindings` translation |
 | `tools.blood` | `ToolLayer`, `EditorSession`, `CommandRegistry` (`CommandShape`, `PointerLane`, declarative `State` transforms + `reload()`), `SlotRegistry` (`Upsert`/`Patch`/`Hide` transforms + `reload()`), world-anchored `MenuState` |
-| `scene.blood` / `world.blood` | `World`, `RootScene` 7-kind node tree, `Background`/`Grid` controllers, selection probes, pre-order `render_nodes` |
-| `selection.blood` | Bounds-based `Element` click hit-testing and selection outline eligibility |
+| `scene.blood` / `world.blood` / `spatial.blood` | `World`, `RootScene` 7-kind node tree, `LifecycleState`, `Background`/`Grid` controllers, selection probes, pre-order `render_nodes`, 9-level power-of-4 `SpatialIndex` |
+| `selection.blood` | Spatial-index-backed bounds-based `Element` click hit-testing and selection outline eligibility |
 | `grid.blood` | Adaptive world-aligned `GridGeometry` and `GridCache` |
 | `history.blood` | Generic `UndoTree<T>` engine, `HistoryOp` (`Ink`/`Scene`/`Plugin`), `HistoryBatch`, `HistorySession` (transactions, coalescing, `drop`/`cherryPick`/`rebase`, listeners) |
 | `drawing.blood` | `DrawingDocument`, Stage-1 streamline filter, Stage-2 midpoint Bézier, prefix-stable `simplify_centerline_streaming`, `InkLod`, `ActiveStrokeFilter`, reversible `InkOp` |
 | `overlays.blood` | Generation-tagged screen-space `OverlayRegistry` (`editor.overlays`, `Open`/`Patch` transforms + `reload()`) |
 | `content.blood` / `extensions.blood` | Unified `ScriptUnit` runtime (`UnitOrigin`: `Tool`, `Extension`, `SceneNode`) with reload generation transactions, plus thin `--extensions` (`ExtensionsPipeline`) and `scene.nodes` (`SceneNodesPipeline`) source reconcilers |
 | `node_runtime.blood` / `script_bridge.blood` | Per-scripted-Element node VMs, virtual-clock pause/wake, `@app/*` and `@rune/ui` host bridge |
-| `config.blood` / `paths.blood` | `ConfigStore` (cached encoded JSON, 200 ms polling) and CLI/env `Paths` |
+| `config.blood` / `paths.blood` / `workspace_store.blood` | `ConfigStore` (cached encoded JSON, 200 ms polling), CLI/env `Paths`, and atomic schema-v1 `state/workspace.json` persistence |
 | `draw_diag.blood` | Zero-work-when-disabled `HIPPOCOMPASS_DRAW_LOG` monitor |
 
 ## Empty workspace invariant
@@ -76,8 +77,10 @@ Raw pointer input is strictly isolated from world/tool execution:
 
 ### Persistence
 
-- Only `state/workspace-view.json` (schema version `1`: `center` + `zoom`, written via atomic replacement) and `config.json` persist on disk.
-- Viewport size, ink strokes, selection, overlays, and render caches are strictly session-only in memory.
+- `state/workspace-view.json` (schema version `1`: `center` + `zoom`), `state/workspace.json` (schema version `1`: ink strokes + pen defaults, host-owned placed `Element` nodes, and `ScriptUnit` entries with bounds, lifecycle flags, and `saveHotState` snapshots), and `config.json` persist on disk via atomic replacement.
+- Day-0 empty workspace invariant: when `state/workspace.json` is absent, startup creates zero VMs, zero strokes, and zero placed elements, and writes no `workspace.json` until the workspace is mutated or `workspace.save` is invoked.
+- `HIPPOCOMPASS_SEED_STROKES` bypasses both `ViewStore` and `WorkspaceStore` for reproducible perf probes.
+- Viewport size, selection, overlays, and render caches remain strictly session-only in memory.
 
 ## Rendering, ink pipeline, and caches
 

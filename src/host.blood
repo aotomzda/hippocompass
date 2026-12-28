@@ -82,6 +82,14 @@ pub struct HostState {
     pub pending_clipboard_text: Option<str> = .None
     pub history: HistorySession = HistorySession.new()
     pub frame_armed: bool = false
+    pub workspace_store: Option<WorkspaceStore> = .None
+    pub workspace_last_saved_ink_rev: u64 = 0u64
+    pub workspace_last_saved_scene_rev: u64 = 0u64
+    pub workspace_ever_saved: bool = false
+    pub pending_workspace_save: bool = false
+    pub persisted_scene_hot_states: Map<str, str> = Map.new()
+    pub persisted_node_hot_states: Map<str, str> = Map.new()
+    pub persisted_extra_scenes: Vec<PersistedSceneRecord> = []
 }
 
 /// Pure in-memory host state (no filesystem access, no script VMs).
@@ -114,11 +122,15 @@ pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs 
     let config = ConfigStore.load(paths.config, mut logs)
     let keymap = KeymapState.new()
     let _ = keymap.apply_config(config.value, mut logs)
-    let camera = if parse_seed_strokes(paths.seed_strokes) is .Some(_) {
-        CameraController.new(Camera.new(), .None)
+    let is_seeded = parse_seed_strokes(paths.seed_strokes) is .Some(_)
+    let (camera, ws_store_opt, ws_snap_opt): (CameraController, Option<WorkspaceStore>, Option<WorkspaceSnapshot>) = if is_seeded {
+        (CameraController.new(Camera.new(), .None), .None, .None)
     } else {
         let store = ViewStore.new(paths.state)
-        CameraController.from_store(.Some(move store), mut logs)
+        let cam = CameraController.from_store(.Some(move store), mut logs)
+        let wstore = WorkspaceStore.new(paths.resolved_workspace_path())
+        let wsnap = wstore.load(mut logs)
+        (move cam, .Some(move wstore), move wsnap)
     }
     let tool_opt = paths.tool.clone()
     let ext_opt = paths.extensions.clone()
@@ -128,6 +140,11 @@ pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs 
     state.keymap = move keymap
     state.input_state.leader_timeout_ms = state.keymap.current.leader_timeout_ms
     state.logs = move logs
+    state.workspace_store = move ws_store_opt
+    if ws_snap_opt is .Some(ws_snap) {
+        state.workspace_ever_saved = true
+        apply_workspace_snapshot_base(mut state, move ws_snap)
+    }
     if tool_opt is .Some(dir) {
         let (sources, fp) = scan_source_dir(dir)
         state.tool_dir = .Some(dir.clone())
@@ -155,6 +172,13 @@ pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs 
         let _ = resolve_element_runtimes(mut state, sn_now)
         refresh_element_surfaces(mut state, sn_now)
     }
+    if !state.persisted_extra_scenes.is_empty() {
+        mount_persisted_extra_scenes(mut state, host_clock_ms())
+        let _ = resolve_element_runtimes(mut state, host_clock_ms())
+        refresh_element_surfaces(mut state, host_clock_ms())
+    }
+    state.workspace_last_saved_ink_rev = state.drawing.completed_revision
+    state.workspace_last_saved_scene_rev = state.root_scene.revision
     state.sync_caches()
     state
 }
@@ -946,6 +970,41 @@ pub fn HostState.flush_camera(mut state: HostState, force: bool) needs { std.sys
     state.camera.flush(force, mut state.logs)
 }
 
+/// Immediately persist the living workspace snapshot (ink, placed nodes, scenes, hot states).
+pub fn HostState.save_workspace(mut state: HostState) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(store) = state.workspace_store.clone() else { return false }
+    let snap = capture_workspace_snapshot(mut state)
+    let ok = store.save(snap) catch {
+        err => {
+            state.logs.push("hippocompass: could not save workspace state at ${store.path}: $err")
+            return false
+        }
+    }
+    let _ = ok
+    state.workspace_ever_saved = true
+    state.pending_workspace_save = false
+    state.workspace_last_saved_ink_rev = state.drawing.completed_revision
+    state.workspace_last_saved_scene_rev = state.root_scene.revision
+    true
+}
+
+/// Persist workspace state when dirty (or explicitly requested via `workspace.save`).
+/// Preserves Day-0 empty workspace invariant: never creates `workspace.json` while empty and unmodified.
+pub fn HostState.flush_workspace(mut state: HostState, force: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if state.workspace_store is .None { return }
+    let dirty = state.pending_workspace_save
+        || state.drawing.completed_revision != state.workspace_last_saved_ink_rev
+        || state.root_scene.revision != state.workspace_last_saved_scene_rev
+    if !dirty && !force { return }
+    if !state.workspace_ever_saved && !state.pending_workspace_save {
+        let snap_empty = state.drawing.strokes.is_empty()
+            && state.root_scene.collect_host_element_records().is_empty()
+            && state.units.is_empty()
+        if snap_empty { return }
+    }
+    let _ = state.save_workspace()
+}
+
 test "host state click selection, draw precedence, middle pan, and hold menu" {
     let state = HostState.new_in_memory(Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
     let el = state.root_scene.attach_node(state.root_scene.root, NodeSpec {
@@ -1619,6 +1678,9 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
             .None => { let _ = state.drawing.toggle_width_mode() }
         }
         return true
+    } else if id == CMD_WORKSPACE_SAVE {
+        state.pending_workspace_save = true
+        return true
     }
     false
 }
@@ -2266,4 +2328,34 @@ test "ink.toggleWidthMode switches between world and screen-relative stroke widt
 
     assert state.execute_command("ink.toggleWidthMode", CommandCtx { args: "{\"mode\":\"world\"}" })
     assert state.drawing.width_mode == .World
+}
+
+test "day-0 empty workspace creates no workspace.json and workspace.save flags pending flush" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("config.json", "{}")?
+        let state = HostState.load(Paths.for_root("."), Viewport.new(960.0, 640.0))
+        assert state.drawing.strokes.is_empty()
+        assert state.units.is_empty()
+        assert state.root_scene.collect_host_element_records().is_empty()
+        assert state.logs.is_empty()
+
+        let ws_path = state.paths.resolved_workspace_path()
+        let exists0 = std.sys.Fs.exists(ws_path) catch { std.sys.IoError { .. } => false }
+        assert !exists0
+
+        state.flush_workspace(false)
+        let exists1 = std.sys.Fs.exists(ws_path) catch { std.sys.IoError { .. } => false }
+        assert !exists1
+
+        state.flush_workspace(true)
+        let exists2 = std.sys.Fs.exists(ws_path) catch { std.sys.IoError { .. } => false }
+        assert !exists2
+
+        assert state.execute_command(CMD_WORKSPACE_SAVE, CommandCtx {})
+        assert state.pending_workspace_save
+        state.flush_workspace(false)
+        assert !state.pending_workspace_save
+        let exists3 = std.sys.Fs.exists(ws_path) catch { std.sys.IoError { .. } => false }
+        assert exists3
+    }
 }

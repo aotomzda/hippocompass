@@ -7,7 +7,7 @@ Contract between the native Blood host (`src/*.blood`) and embedded pure-Blood P
 - **Explicit mounting only:** by default (`Paths.tool == None`, `Paths.extensions == None`, and omitted/empty `scene.nodes`), no script VM exists and no script directory is scanned.
   - `--tool DIR` / `HIPPOCOMPASS_TOOL=DIR`: mounts one `Content` node (`UnitOrigin.Tool` in `src/content.blood`).
   - `--extensions DIR` / `HIPPOCOMPASS_EXTENSIONS=DIR`: reconciles immediate subdirectories in sorted order as independent `Content` nodes (`UnitOrigin.Extension`) with isolated VMs (`ExtensionsPipeline` in `src/extensions.blood`). Reference extensions live in `scripts/extensions/{composer,hold-menu,ink-editor,leader-hud,undo-tree}`.
-  - `scene.nodes` in `config.json`: declaratively reconciles `{ id, script, enabled?, props? }` entries as independent `Content` nodes (`UnitOrigin.SceneNode`, `editor.scene.<id>`) with isolated VMs (`SceneNodesPipeline` in `src/extensions.blood`), passing `props` into `exports.enter(props)` and hot-reloading on source or `props` edits. Reference node: `scripts/nodes/help-button/init.js` (registers its default stub with `{ fallback: true }`).
+  - `scene.nodes` in `config.json`: declaratively reconciles `{ id, script, enabled?, props?, bounds?, keepAlive?, hidden?, suspended?, hibernateMs? }` entries as independent `Content` nodes (`UnitOrigin.SceneNode`, `editor.scene.<id>`) with isolated VMs (`SceneNodesPipeline` in `src/extensions.blood`), passing `props` into `exports.enter(props)` and hot-reloading on source, `props`, or lifecycle edits. Reference node: `scripts/nodes/help-button/init.js` (registers its default stub with `{ fallback: true }`).
 - **Snapshot loading:** each unit loads `init.js` (or `init.ts`) and recursive `.js`/`.json` sources from its directory. Keep `config.json` outside script directories so config edits do not trigger source reloads.
 - **Sandbox:** `vendor/psychoscript/` runs with `caps: []` and zero FFI. Scripts receive `@rune/ui` plus only the `@app/*` modules granted to their VM scope. No filesystem, network, process, or coding-agent capability is granted.
 
@@ -56,7 +56,8 @@ Retired in microkernel Phase 4 (`src/input_hooks.blood` and `--hooks`/`HIPPOCOMP
 
 ### `@app/nodes`
 
-- Plain snapshots: `root()`, `get(id)`, `list()`.
+- Plain snapshots: `root()`, `get(id)`, `list()`. `.Content` and `.Element` snapshots include explicit `lifecycleState` (`"active" | "keep_alive" | "hidden" | "suspended"`).
+- Host persistence command: `workspace.save` flags an immediate atomic write of `state/workspace.json` (ink, host-owned placed nodes, and `ScriptUnit` hot states).
 - Controllers (content/extension VMs only): `attachController(parentId, label?)` under `Background`/`Grid`, `removeController(id)`, `command(id, command, payload)`.
 - Elements: `attachElement(parentId, export, props?, options?)`, `setElement(id, payload)`, `removeElement(id)` where `options`/`payload` accept `bounds`, `pause` (`{ mode: "off"|"render"|"full" [default "full"], timeoutMs, manual: "none"|"render"|"full", keepAlive, hibernateMs [default 30000] }`), top-level `keepAlive`/`hibernateMs`/`hidden`/`suspended` shorthands, `groups`, and attach-only `script` (path-confined snapshot module).
 - Pause/wake & groups: `pauseElement`, `resumeElement`, `wakeElement`, `pauseGroup`, `resumeGroup`, `wakeGroup`, `nodesInGroup`. Groups are owner-scoped tags only (never VM or inheritance boundaries).

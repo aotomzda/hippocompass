@@ -592,6 +592,37 @@ pub struct DrawingDocument {
 
 pub fn DrawingDocument.new() -> DrawingDocument { DrawingDocument {} }
 
+/// Replace completed strokes and pen defaults from a restored workspace snapshot.
+pub fn DrawingDocument.restore_persisted(
+    mut doc: DrawingDocument,
+    default_width: f32,
+    default_color: Option<ui.Color>,
+    width_mode: PenWidthMode,
+    move strokes: Vec<Stroke>,
+) {
+    let max_id = 0u64
+    for i in 0u64..strokes.len() {
+        if strokes[i].id > max_id {
+            max_id = strokes[i].id
+        }
+    }
+    doc.default_width = if is_finite_f32(default_width) && default_width > 0.0 {
+        clamp_f32(default_width, MIN_PEN_WIDTH, MAX_PEN_WIDTH)
+    } else {
+        DEFAULT_STROKE_WIDTH
+    }
+    doc.default_color = default_color
+    doc.width_mode = width_mode
+    doc.strokes = move strokes
+    doc.active = .None
+    doc.selected_stroke = .None
+    doc.next_id = max_id + 1u64
+    doc.rebuild_spatial()
+    doc.revision += 1u64
+    doc.completed_revision += 1u64
+    doc.mutated_revision += 1u64
+}
+
 priv fn sync_stroke_spatial(mut doc: DrawingDocument, stroke: Stroke) {
     match stroke_padded_bounds(stroke) {
         .Some(b) => doc.spatial.upsert(stroke.id, b)

@@ -29,7 +29,7 @@ Today, simply lifting `MIN_ZOOM = 0.1` / `MAX_ZOOM = 8.0` in `src/camera.blood` 
 2. **Zoom-out traversal explosion:** Flat viewport-rect culling returns the entire workspace when zoomed out orders of magnitude, causing unbounded draw calls and active node overhead unless sub-pixel subtrees are pruned and aggregated.
 3. **Single-scale ink tiling:** `InkPrimCache` (`src/view.blood`) partitions all completed strokes into one fixed `1024×1024` world-space tile grid (`INK_TILE_WORLD_SIZE`), which explodes tile counts on deep zoom-out and collapses all micro-strokes into a single tile on deep zoom-in.
 
-This note is a **proposal only** (no code changes yet) and complements [living persistent workspace and off-screen VM hibernation](2026-12-28-living-workspace-persistence-and-hibernation.md).
+This note is a **proposal only** (no code changes yet) and complements [living persistent workspace and off-screen VM hibernation](../../implemented/architecture/2026-12-28-living-workspace-persistence-and-hibernation.md).
 
 ## Decision
 
@@ -58,7 +58,7 @@ Proposed staged architecture unifying ZUI screen-size tree culling, semantic zoo
 
 - **Remove `MIN_ZOOM` / `MAX_ZOOM` while keeping flat `f32` coordinates and single-scale `1024×1024` tiles** — strongest case: smallest diff. Rejected because `f32` precision breaks quickly, `pkg/ui` offsets overflow/jitter, and zoom-out tile counts explode quadratically.
 - **Make screen-relative pen width always-on (non-togglable) or cosmetic hairline at render time** — strongest case: simpler single mode. Rejected because the user explicitly asked for pen-width screen-relativity to be togglable, and render-time cosmetic hairlines detach stroke thickness from canvas proportions when zooming.
-- **Keep screen-size render culling independent from VM hibernation** — strongest case: simpler decoupling between rendering and scripting. Rejected because invisible sub-pixel subtrees would keep VMs burning CPU and RAM; unifying both on the same screen-size thresholds matches [living persistent workspace and off-screen VM hibernation](2026-12-28-living-workspace-persistence-and-hibernation.md).
+- **Keep screen-size render culling independent from VM hibernation** — strongest case: simpler decoupling between rendering and scripting. Rejected because invisible sub-pixel subtrees would keep VMs burning CPU and RAM; unifying both on the same screen-size thresholds matches [living persistent workspace and off-screen VM hibernation](../../implemented/architecture/2026-12-28-living-workspace-persistence-and-hibernation.md).
 - **Wait for `f64` GPU shaders and upstream `pkg/ui` `f64` coordinates** — strongest case: avoids camera-relative projection math in Hippocompass. Rejected because tile/frame-local `f32` with CPU `f64` camera-relative rebasing works immediately on existing `f32` `pkg/ui`.
 
 ## Consequences

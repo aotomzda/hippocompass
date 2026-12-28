@@ -3,6 +3,7 @@ namespace hippocompass
 
 pub const ENV_CONFIG: str = "HIPPOCOMPASS_CONFIG"
 pub const ENV_STATE: str = "HIPPOCOMPASS_STATE"
+pub const ENV_WORKSPACE_STATE: str = "HIPPOCOMPASS_WORKSPACE"
 pub const ENV_TOOL: str = "HIPPOCOMPASS_TOOL"
 pub const ENV_EXTENSIONS: str = "HIPPOCOMPASS_EXTENSIONS"
 pub const ENV_DRAW_LOG: str = "HIPPOCOMPASS_DRAW_LOG"
@@ -11,12 +12,14 @@ pub const ENV_SEED_STROKES: str = "HIPPOCOMPASS_SEED_STROKES"
 pub const CONFIG_FILE: str = "config.json"
 pub const STATE_DIR: str = "state"
 pub const VIEW_STATE_FILE: str = "workspace-view.json"
+pub const WORKSPACE_STATE_FILE: str = "workspace.json"
 
 /// Resolved host paths. `tool` and `extensions` default to `.None` (no script VMs, no dir scans).
 @derive(Eq, Show)
 pub struct Paths {
     pub config: str
     pub state: str
+    pub workspace: Option<str> = .None
     pub tool: Option<str> = .None
     pub extensions: Option<str> = .None
     pub draw_log: Option<str> = .None
@@ -29,9 +32,23 @@ pub fn Paths.for_root(root: str) -> Paths {
     Paths {
         config: std.path.join(root, CONFIG_FILE)
         state: std.path.join(state_dir, VIEW_STATE_FILE)
+        workspace: .Some(std.path.join(state_dir, WORKSPACE_STATE_FILE))
         tool: .None
         extensions: .None
     }
+}
+
+/// Resolved path for the versioned durable workspace store (`workspace.json`).
+pub fn Paths.resolved_workspace_path(p: Paths) -> str {
+    if p.workspace is .Some(w) {
+        if !w.is_empty() { return w.clone() }
+    }
+    if (try std.path.parent(p.state)).ok() is .Some(parent) {
+        if !parent.is_empty() && parent != "." {
+            return std.path.join(parent, WORKSPACE_STATE_FILE)
+        }
+    }
+    WORKSPACE_STATE_FILE.clone()
 }
 
 priv fn parse_dir_arg(args: [str], flag: str) -> Option<str> {
@@ -83,6 +100,10 @@ pub fn Paths.from_env_at_and_args(root: str, args: [str]) -> Paths needs { std.s
     let base = Paths.for_root(root)
     let config = non_empty_env(ENV_CONFIG) ?? base.config
     let state = non_empty_env(ENV_STATE) ?? base.state
+    let workspace: Option<str> = match non_empty_env(ENV_WORKSPACE_STATE) {
+        .Some(v) => .Some(v)
+        .None => base.workspace
+    }
     let tool: Option<str> = match parse_tool_arg(args) {
         .Some(v) => .Some(v)
         .None => non_empty_env(ENV_TOOL)
@@ -93,7 +114,7 @@ pub fn Paths.from_env_at_and_args(root: str, args: [str]) -> Paths needs { std.s
     }
     let draw_log = non_empty_env(ENV_DRAW_LOG)
     let seed_strokes = non_empty_env(ENV_SEED_STROKES)
-    Paths { config, state, tool, extensions, draw_log, seed_strokes }
+    Paths { config, state, workspace, tool, extensions, draw_log, seed_strokes }
 }
 
 /// Resolve paths relative to the current working directory using env and process args.
@@ -106,6 +127,8 @@ test "paths defaults and CLI parsing" {
     let p = Paths.for_root("/work/hippo")
     assert p.config == "/work/hippo/config.json"
     assert p.state == "/work/hippo/state/workspace-view.json"
+    assert p.workspace == .Some("/work/hippo/state/workspace.json")
+    assert p.resolved_workspace_path() == "/work/hippo/state/workspace.json"
     assert p.tool is .None
     assert p.extensions is .None
     assert parse_tool_arg(["--tool", "scripts/proof"]) == .Some("scripts/proof")

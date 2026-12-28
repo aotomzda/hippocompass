@@ -21,7 +21,7 @@ supersedes: []
 
 ## Problem
 
-After examining what would block recreating [architecture.html](../../../../docs/reports/architecture.html) inside Hippocompass as a PsychoScript unit (rather than native `src/*.blood`), we found that most roadblocks stem from our current host bridge rather than from Blood `v0.0.25` itself. The user asked to draft a proposal and then approved tackling both phases of the bridge gap-clearing mission before returning to the parked living-workspace proposal ([2026-12-28-living-workspace-persistence-and-hibernation.md](../../proposed/architecture/2026-12-28-living-workspace-persistence-and-hibernation.md)).
+After examining what would block recreating [architecture.html](../../../../docs/reports/architecture.html) inside Hippocompass as a PsychoScript unit (rather than native `src/*.blood`), we found that most roadblocks stem from our current host bridge rather than from Blood `v0.0.25` itself. The user asked to draft a proposal and then approved tackling both phases of the bridge gap-clearing mission before returning to the parked living-workspace proposal ([2026-12-28-living-workspace-persistence-and-hibernation.md](2026-12-28-living-workspace-persistence-and-hibernation.md)).
 
 Previously, our bridge ([src/node_runtime.blood](../../../../src/node_runtime.blood), [src/script_bridge.blood](../../../../src/script_bridge.blood), [src/view.blood](../../../../src/view.blood), [src/content.blood](../../../../src/content.blood), [src/main.blood](../../../../src/main.blood)) left several defects and unexposed Blood `v0.0.25` capabilities:
 

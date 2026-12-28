@@ -1,0 +1,882 @@
+/// Durable versioned JSON persistence (`state/workspace.json`, schema v1) for the
+/// living workspace: placed host-owned `Element` nodes, `ScriptUnit` scenes with
+/// bounds/lifecycle flags and hot-state snapshots, and freehand ink strokes.
+///
+/// Preserves the Day-0 empty workspace invariant: a missing `workspace.json` loads
+/// silently as `.None` and nothing is written until the workspace is mutated.
+namespace hippocompass
+
+pub const WORKSPACE_SCHEMA_VERSION: u64 = 1u64
+
+@derive(Eq)
+pub struct PersistedInk {
+    pub default_width: f32 = DEFAULT_STROKE_WIDTH
+    pub default_color: Option<ui.Color> = .None
+    pub width_mode: PenWidthMode = .World
+    pub strokes: Vec<Stroke> = []
+}
+
+@derive(Eq)
+pub struct PersistedSceneRecord {
+    pub id: str
+    pub script: str
+    pub bounds: Option<Rect> = .None
+    pub props_json: str = "{}"
+    pub keep_alive: bool = false
+    pub hidden: bool = false
+    pub suspended: bool = false
+    pub hibernate_ms: f64 = DEFAULT_HIBERNATE_MS
+    pub hot_state_json: Option<str> = .None
+    pub node_hot_states: Map<str, str> = Map.new()
+}
+
+@derive(Eq)
+pub struct PersistedNodeRecord {
+    pub key: str
+    pub parent_key: str
+    pub label: str = ""
+    pub fill: Option<ui.Color> = .None
+    pub bounds: Option<Rect> = .None
+    pub owner_key: Option<str> = .None
+    pub export_name: str = ""
+    pub props_json: str = "{}"
+    pub script: Option<str> = .None
+    pub groups: Vec<str> = []
+    pub pause: ElementPause = ElementPause {}
+    pub hot_state_json: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct WorkspaceSnapshot {
+    pub schema_version: u64 = WORKSPACE_SCHEMA_VERSION
+    pub ink: PersistedInk = PersistedInk {}
+    pub scenes: Vec<PersistedSceneRecord> = []
+    pub nodes: Vec<PersistedNodeRecord> = []
+}
+
+@derive(Eq, Show)
+pub struct WorkspaceDecodeError {
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct WorkspaceStore {
+    pub path: str
+}
+
+pub fn WorkspaceStore.new(path: str) -> WorkspaceStore {
+    WorkspaceStore { path: path.clone() }
+}
+
+priv fn WorkspaceSnapshot.is_empty(s: WorkspaceSnapshot) -> bool {
+    s.ink.strokes.is_empty() && s.scenes.is_empty() && s.nodes.is_empty()
+}
+
+priv fn push_json_color(mut buf: std.bytes.Bytes, c: ui.Color) {
+    let r = finite_or_f32(c.r, 0.0)
+    let g = finite_or_f32(c.g, 0.0)
+    let b = finite_or_f32(c.b, 0.0)
+    let a = finite_or_f32(c.a, 1.0)
+    buf.push_str("{\"r\":$r,\"g\":$g,\"b\":$b,\"a\":$a}")
+}
+
+priv fn push_json_opt_color(mut buf: std.bytes.Bytes, c_opt: Option<ui.Color>) {
+    match c_opt {
+        .Some(c) => push_json_color(mut buf, c)
+        .None => buf.push_str("null")
+    }
+}
+
+priv fn push_json_opt_rect(mut buf: std.bytes.Bytes, r_opt: Option<Rect>) {
+    match r_opt {
+        .Some(r) if r.is_valid() => {
+            buf.push_str("{\"x\":${r.x},\"y\":${r.y},\"width\":${r.width},\"height\":${r.height}}")
+        }
+        _ => buf.push_str("null")
+    }
+}
+
+priv fn push_json_opt_str(mut buf: std.bytes.Bytes, s_opt: Option<str>) {
+    match s_opt {
+        .Some(s) => buf.push_str(json_escape_str(s))
+        .None => buf.push_str("null")
+    }
+}
+
+priv fn push_json_stroke(mut buf: std.bytes.Bytes, s: Stroke) {
+    let cz = normalize_capture_zoom(s.capture_zoom)
+    let sim = if s.simulate_pressure { "true" } else { "false" }
+    let var_s = match s.style.variability {
+        .Constant => "constant"
+        .Variable => "variable"
+    }
+    let w = finite_or_f32(s.style.width, DEFAULT_STROKE_WIDTH)
+    let op = finite_or_f32(s.style.opacity, DEFAULT_STROKE_OPACITY)
+    let sl = finite_or_f32(s.style.streamline, DEFAULT_STREAMLINE)
+    buf.push_str("{\"id\":${s.id},\"captureZoom\":$cz,\"simulatePressure\":$sim,\"style\":{\"color\":")
+    push_json_color(mut buf, s.style.color)
+    buf.push_str(",\"width\":$w,\"opacity\":$op,\"variability\":\"$var_s\",\"streamline\":$sl},\"points\":[")
+    for i in 0u64..s.points.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let p = s.points[i]
+        let px = finite_or_f32(p.x, 0.0)
+        let py = finite_or_f32(p.y, 0.0)
+        buf.push_str("[$px,$py]")
+    }
+    buf.push_str("],\"pressures\":[")
+    for i in 0u64..s.pressures.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let pr = finite_or_f32(s.pressures[i], 0.5)
+        buf.push_str("$pr")
+    }
+    buf.push_str("]}")
+}
+
+pub fn WorkspaceSnapshot.encode(snap: WorkspaceSnapshot) -> str {
+    let buf = std.bytes.Bytes.new()
+    let dw = finite_or_f32(snap.ink.default_width, DEFAULT_STROKE_WIDTH)
+    buf.push_str("{\"schema_version\":${snap.schema_version},\"ink\":{\"defaultWidth\":$dw,\"defaultColor\":")
+    push_json_opt_color(mut buf, snap.ink.default_color)
+    buf.push_str(",\"widthMode\":\"${snap.ink.width_mode.as_str()}\",\"strokes\":[")
+    for i in 0u64..snap.ink.strokes.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        push_json_stroke(mut buf, snap.ink.strokes[i])
+    }
+    buf.push_str("]},\"scenes\":[")
+    for i in 0u64..snap.scenes.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let sc = snap.scenes[i]
+        let ka = if sc.keep_alive { "true" } else { "false" }
+        let hid = if sc.hidden { "true" } else { "false" }
+        let sus = if sc.suspended { "true" } else { "false" }
+        let hm = if is_finite_f32(sc.hibernate_ms.to_f32()) && sc.hibernate_ms >= 0.0 { sc.hibernate_ms } else { DEFAULT_HIBERNATE_MS }
+        buf.push_str("{\"id\":")
+        buf.push_str(json_escape_str(sc.id))
+        buf.push_str(",\"script\":")
+        buf.push_str(json_escape_str(sc.script))
+        buf.push_str(",\"bounds\":")
+        push_json_opt_rect(mut buf, sc.bounds)
+        buf.push_str(",\"props\":")
+        buf.push_str(if sc.props_json.is_empty() { "{}" } else { sc.props_json })
+        buf.push_str(",\"keepAlive\":$ka,\"hidden\":$hid,\"suspended\":$sus,\"hibernateMs\":$hm,\"hotState\":")
+        push_json_opt_str(mut buf, sc.hot_state_json)
+        buf.push_str(",\"nodeHotStates\":{")
+        let nkeys: Vec<str> = []
+        sc.node_hot_states.for_each { k, _v => nkeys.push(k.clone()) }
+        nkeys.sort()
+        for j in 0u64..nkeys.len() {
+            if j > 0u64 { buf.push_byte(',') }
+            let nk = nkeys[j]
+            buf.push_str(json_escape_str(nk))
+            buf.push_byte(':')
+            let val = match sc.node_hot_states.get_view(nk) {
+                .Some(sv) => sv.to_owned()
+                .None => ""
+            }
+            buf.push_str(json_escape_str(val))
+        }
+        buf.push_str("}}")
+    }
+    buf.push_str("],\"nodes\":[")
+    for i in 0u64..snap.nodes.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let nd = snap.nodes[i]
+        let pka = if nd.pause.keep_alive { "true" } else { "false" }
+        let ptm = if is_finite_f32(nd.pause.timeout_ms.to_f32()) && nd.pause.timeout_ms >= 0.0 { nd.pause.timeout_ms } else { 0.0 }
+        let phm = if is_finite_f32(nd.pause.hibernate_ms.to_f32()) && nd.pause.hibernate_ms >= 0.0 { nd.pause.hibernate_ms } else { DEFAULT_HIBERNATE_MS }
+        buf.push_str("{\"key\":")
+        buf.push_str(json_escape_str(nd.key))
+        buf.push_str(",\"parentKey\":")
+        buf.push_str(json_escape_str(nd.parent_key))
+        buf.push_str(",\"label\":")
+        buf.push_str(json_escape_str(nd.label))
+        buf.push_str(",\"fill\":")
+        push_json_opt_color(mut buf, nd.fill)
+        buf.push_str(",\"bounds\":")
+        push_json_opt_rect(mut buf, nd.bounds)
+        buf.push_str(",\"ownerKey\":")
+        push_json_opt_str(mut buf, nd.owner_key)
+        buf.push_str(",\"exportName\":")
+        buf.push_str(json_escape_str(nd.export_name))
+        buf.push_str(",\"props\":")
+        buf.push_str(if nd.props_json.is_empty() { "{}" } else { nd.props_json })
+        buf.push_str(",\"script\":")
+        push_json_opt_str(mut buf, nd.script)
+        buf.push_str(",\"groups\":[")
+        for g in 0u64..nd.groups.len() {
+            if g > 0u64 { buf.push_byte(',') }
+            buf.push_str(json_escape_str(nd.groups[g]))
+        }
+        buf.push_str("],\"pause\":{\"mode\":\"${nd.pause.mode.as_str()}\",\"timeoutMs\":$ptm,\"manual\":\"${nd.pause.manual.as_str()}\",\"keepAlive\":$pka,\"hibernateMs\":$phm},\"hotState\":")
+        push_json_opt_str(mut buf, nd.hot_state_json)
+        buf.push_byte('}')
+    }
+    buf.push_str("]}")
+    let raw = buf.to_str() catch { std.Malformed { .. } => "{\"schema_version\":1,\"ink\":{\"strokes\":[]},\"scenes\":[],\"nodes\":[]}" }
+    let pretty = std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+    let out = pretty
+    out.push("\n")
+    out
+}
+
+priv fn decode_color_obj(v: std.json.Value) -> Option<ui.Color> {
+    if !v.is_object() { return .None }
+    let .Some(rv) = v.get_view("r") else { return .None }
+    let .Some(gv) = v.get_view("g") else { return .None }
+    let .Some(bv) = v.get_view("b") else { return .None }
+    let .Some(av) = v.get_view("a") else { return .None }
+    let .Some(rf) = rv.as_f64() else { return .None }
+    let .Some(gf) = gv.as_f64() else { return .None }
+    let .Some(bf) = bv.as_f64() else { return .None }
+    let .Some(af) = av.as_f64() else { return .None }
+    let r = rf.to_f32()
+    let g = gf.to_f32()
+    let b = bf.to_f32()
+    let a = af.to_f32()
+    if !is_finite_f32(r) || !is_finite_f32(g) || !is_finite_f32(b) || !is_finite_f32(a) {
+        return .None
+    }
+    .Some(ui.Color { r, g, b, a })
+}
+
+priv fn decode_opt_color(v: std.json.Value, key: str) -> Option<ui.Color> fails { WorkspaceDecodeError } {
+    let .Some(cv) = v.get_view(key) else { return .None }
+    if cv.is_null() { return .None }
+    match decode_color_obj(cv) {
+        .Some(c) => .Some(c)
+        .None => fail WorkspaceDecodeError { message: "invalid color field '$key'" }
+    }
+}
+
+priv fn decode_opt_rect(v: std.json.Value, key: str) -> Option<Rect> fails { WorkspaceDecodeError } {
+    let .Some(rv) = v.get_view(key) else { return .None }
+    if rv.is_null() { return .None }
+    match parse_bounds_obj(rv) {
+        .Some(r) => .Some(r)
+        .None => fail WorkspaceDecodeError { message: "invalid rect field '$key'" }
+    }
+}
+
+priv fn decode_opt_str_field(v: std.json.Value, key: str) -> Option<str> fails { WorkspaceDecodeError } {
+    let .Some(sv) = v.get_view(key) else { return .None }
+    if sv.is_null() { return .None }
+    match sv.as_str() {
+        .Some(s) => .Some(s.clone())
+        .None => fail WorkspaceDecodeError { message: "field '$key' must be string or null" }
+    }
+}
+
+priv fn decode_stroke(v: std.json.Value) -> Stroke fails { WorkspaceDecodeError } {
+    if !v.is_object() { fail WorkspaceDecodeError { message: "stroke entry must be an object" } }
+    let .Some(idv) = v.get_view("id") else { fail WorkspaceDecodeError { message: "stroke missing id" } }
+    let .Some(id) = idv.as_u64() else { fail WorkspaceDecodeError { message: "stroke id must be numeric" } }
+    let cz: f32 = match v.get_view("captureZoom") {
+        .Some(cv) => match cv.as_f64() {
+            .Some(f) => {
+                let ff = f.to_f32()
+                if !is_finite_f32(ff) || f <= 0.0 {
+                    fail WorkspaceDecodeError { message: "stroke captureZoom must be positive finite number" }
+                }
+                normalize_capture_zoom(ff)
+            }
+            .None => fail WorkspaceDecodeError { message: "stroke captureZoom must be positive finite number" }
+        }
+        .None => DEFAULT_ZOOM
+    }
+    let sim = match v.get_view("simulatePressure") {
+        .Some(sv) => match sv.as_bool() {
+            .Some(b) => b
+            .None => fail WorkspaceDecodeError { message: "stroke simulatePressure must be boolean" }
+        }
+        .None => true
+    }
+    let .Some(stv) = v.get_view("style") else { fail WorkspaceDecodeError { message: "stroke missing style" } }
+    if !stv.is_object() { fail WorkspaceDecodeError { message: "stroke style must be an object" } }
+    let .Some(col_v) = stv.get_view("color") else { fail WorkspaceDecodeError { message: "stroke style missing color" } }
+    let .Some(color) = decode_color_obj(col_v) else { fail WorkspaceDecodeError { message: "stroke style invalid color" } }
+    let width: f32 = match stv.get_view("width") {
+        .Some(wv) => match wv.as_f64() {
+            .Some(f) => {
+                let ff = f.to_f32()
+                if !is_finite_f32(ff) || f <= 0.0 {
+                    fail WorkspaceDecodeError { message: "stroke style width must be positive finite number" }
+                }
+                ff
+            }
+            .None => fail WorkspaceDecodeError { message: "stroke style width must be positive finite number" }
+        }
+        .None => DEFAULT_STROKE_WIDTH
+    }
+    let opacity: f32 = match stv.get_view("opacity") {
+        .Some(ov) => match ov.as_f64() {
+            .Some(f) => {
+                let ff = f.to_f32()
+                if !is_finite_f32(ff) {
+                    fail WorkspaceDecodeError { message: "stroke style opacity must be finite number" }
+                }
+                clamp_f32(ff, 0.0, 1.0)
+            }
+            .None => fail WorkspaceDecodeError { message: "stroke style opacity must be finite number" }
+        }
+        .None => DEFAULT_STROKE_OPACITY
+    }
+    let variability: StrokeVariability = match stv.get_view("variability") {
+        .Some(vv) => match vv.as_str() {
+            .Some("constant") => .Constant
+            .Some("variable") => .Variable
+            _ => fail WorkspaceDecodeError { message: "invalid stroke variability" }
+        }
+        .None => .Constant
+    }
+    let streamline: f32 = match stv.get_view("streamline") {
+        .Some(slv) => match slv.as_f64() {
+            .Some(f) => {
+                let ff = f.to_f32()
+                if !is_finite_f32(ff) {
+                    fail WorkspaceDecodeError { message: "stroke streamline must be finite number" }
+                }
+                ff
+            }
+            .None => fail WorkspaceDecodeError { message: "stroke streamline must be finite number" }
+        }
+        .None => DEFAULT_STREAMLINE
+    }
+    let .Some(ptv) = v.get_view("points") else { fail WorkspaceDecodeError { message: "stroke missing points" } }
+    if !ptv.is_array() { fail WorkspaceDecodeError { message: "stroke points must be array" } }
+    let points: Vec<Vec2> = Vec.with_capacity(ptv.len())
+    for i in 0u64..ptv.len() {
+        let .Some(pv) = ptv.at_view(i) else { fail WorkspaceDecodeError { message: "invalid stroke point" } }
+        if !pv.is_array() || pv.len() != 2u64 {
+            fail WorkspaceDecodeError { message: "stroke point must be [x,y]" }
+        }
+        let .Some(xv) = pv.at_view(0u64) else { fail WorkspaceDecodeError { message: "invalid point x" } }
+        let .Some(yv) = pv.at_view(1u64) else { fail WorkspaceDecodeError { message: "invalid point y" } }
+        let .Some(xf) = xv.as_f64() else { fail WorkspaceDecodeError { message: "point x must be number" } }
+        let .Some(yf) = yv.as_f64() else { fail WorkspaceDecodeError { message: "point y must be number" } }
+        let px = xf.to_f32()
+        let py = yf.to_f32()
+        if !is_finite_f32(px) || !is_finite_f32(py) {
+            fail WorkspaceDecodeError { message: "stroke point coordinates must be finite" }
+        }
+        points.push(Vec2.new(px, py))
+    }
+    let pressures: Vec<f32> = []
+    if v.get_view("pressures") is .Some(prv) {
+        if !prv.is_array() { fail WorkspaceDecodeError { message: "stroke pressures must be array" } }
+        for i in 0u64..prv.len() {
+            let .Some(item) = prv.at_view(i) else { fail WorkspaceDecodeError { message: "invalid pressure" } }
+            let .Some(pf) = item.as_f64() else { fail WorkspaceDecodeError { message: "pressure must be number" } }
+            let pv = pf.to_f32()
+            if !is_finite_f32(pv) { fail WorkspaceDecodeError { message: "pressure must be finite" } }
+            pressures.push(pv)
+        }
+    }
+    Stroke {
+        id
+        points
+        pressures
+        simulate_pressure: sim
+        capture_zoom: cz
+        style: StrokeStyle { color, width, opacity, variability, streamline }
+    }
+}
+
+pub fn WorkspaceSnapshot.decode(text: str) -> WorkspaceSnapshot fails { WorkspaceDecodeError } {
+    let root = std.json.Value.parse(text) catch {
+        e => fail WorkspaceDecodeError { message: "invalid JSON: ${e.format()}" }
+    }
+    if !root.is_object() { fail WorkspaceDecodeError { message: "workspace state must be a JSON object" } }
+    let .Some(vv) = root.get_view("schema_version") else {
+        fail WorkspaceDecodeError { message: "missing numeric schema_version" }
+    }
+    let .Some(ver) = vv.as_u64() else {
+        fail WorkspaceDecodeError { message: "missing numeric schema_version" }
+    }
+    if ver != WORKSPACE_SCHEMA_VERSION {
+        fail WorkspaceDecodeError { message: "unsupported workspace schema version $ver" }
+    }
+
+    let ink = PersistedInk {}
+    if root.get_view("ink") is .Some(iv) {
+        if !iv.is_object() { fail WorkspaceDecodeError { message: "ink must be an object" } }
+        if iv.get_view("defaultWidth") is .Some(dwv) {
+            let .Some(dwf) = dwv.as_f64() else { fail WorkspaceDecodeError { message: "ink.defaultWidth must be number" } }
+            if !is_finite_f32(dwf.to_f32()) || dwf <= 0.0 {
+                fail WorkspaceDecodeError { message: "ink.defaultWidth must be positive finite number" }
+            }
+            ink.default_width = clamp_f32(dwf.to_f32(), MIN_PEN_WIDTH, MAX_PEN_WIDTH)
+        }
+        ink.default_color = decode_opt_color(iv, "defaultColor")?
+        if iv.get_view("widthMode") is .Some(wmv) {
+            let .Some(wms) = wmv.as_str() else { fail WorkspaceDecodeError { message: "ink.widthMode must be string" } }
+            let .Some(wm) = PenWidthMode.parse(wms) else { fail WorkspaceDecodeError { message: "invalid ink.widthMode '$wms'" } }
+            ink.width_mode = wm
+        }
+        if iv.get_view("strokes") is .Some(stv) {
+            if !stv.is_array() { fail WorkspaceDecodeError { message: "ink.strokes must be array" } }
+            for i in 0u64..stv.len() {
+                let .Some(item) = stv.at_view(i) else { fail WorkspaceDecodeError { message: "invalid stroke item" } }
+                ink.strokes.push(decode_stroke(item)?)
+            }
+        }
+    }
+
+    let scenes: Vec<PersistedSceneRecord> = []
+    if root.get_view("scenes") is .Some(scv) {
+        if !scv.is_array() { fail WorkspaceDecodeError { message: "scenes must be array" } }
+        for i in 0u64..scv.len() {
+            let .Some(item) = scv.at_view(i) else { fail WorkspaceDecodeError { message: "invalid scene entry" } }
+            if !item.is_object() { fail WorkspaceDecodeError { message: "scene entry must be object" } }
+            let .Some(id) = decode_opt_str_field(item, "id")? else { fail WorkspaceDecodeError { message: "scene missing id" } }
+            let .Some(script) = decode_opt_str_field(item, "script")? else { fail WorkspaceDecodeError { message: "scene missing script" } }
+            let bounds = decode_opt_rect(item, "bounds")?
+            let props_json = match item.get_view("props") {
+                .Some(pv) => pv.encode()
+                .None => "{}"
+            }
+            let keep_alive = match item.get_view("keepAlive") {
+                .Some(bv) => match bv.as_bool() {
+                    .Some(b) => b
+                    .None => fail WorkspaceDecodeError { message: "scene.keepAlive must be boolean" }
+                }
+                .None => false
+            }
+            let hidden = match item.get_view("hidden") {
+                .Some(bv) => match bv.as_bool() {
+                    .Some(b) => b
+                    .None => fail WorkspaceDecodeError { message: "scene.hidden must be boolean" }
+                }
+                .None => false
+            }
+            let suspended = match item.get_view("suspended") {
+                .Some(bv) => match bv.as_bool() {
+                    .Some(b) => b
+                    .None => fail WorkspaceDecodeError { message: "scene.suspended must be boolean" }
+                }
+                .None => false
+            }
+            let hibernate_ms = match item.get_view("hibernateMs") {
+                .Some(hv) => match hv.as_f64() {
+                    .Some(f) => {
+                        if !is_finite_f32(f.to_f32()) || f < 0.0 {
+                            fail WorkspaceDecodeError { message: "scene.hibernateMs must be non-negative finite number" }
+                        }
+                        f
+                    }
+                    .None => fail WorkspaceDecodeError { message: "scene.hibernateMs must be non-negative finite number" }
+                }
+                .None => DEFAULT_HIBERNATE_MS
+            }
+            let hot_state_json = decode_opt_str_field(item, "hotState")?
+            let node_hot_states: Map<str, str> = Map.new()
+            if item.get_view("nodeHotStates") is .Some(nhv) {
+                let std.json.Value.Object { keys, values } = nhv else {
+                    fail WorkspaceDecodeError { message: "scene.nodeHotStates must be object" }
+                }
+                for j in 0u64..keys.len() {
+                    let .Some(vs) = values[j].as_str() else {
+                        fail WorkspaceDecodeError { message: "scene.nodeHotStates value must be string" }
+                    }
+                    node_hot_states.insert(keys[j].clone(), vs.clone())
+                }
+            }
+            scenes.push(PersistedSceneRecord {
+                id
+                script
+                bounds
+                props_json
+                keep_alive
+                hidden
+                suspended
+                hibernate_ms
+                hot_state_json
+                node_hot_states
+            })
+        }
+    }
+
+    let nodes: Vec<PersistedNodeRecord> = []
+    if root.get_view("nodes") is .Some(nv) {
+        if !nv.is_array() { fail WorkspaceDecodeError { message: "nodes must be array" } }
+        for i in 0u64..nv.len() {
+            let .Some(item) = nv.at_view(i) else { fail WorkspaceDecodeError { message: "invalid node entry" } }
+            if !item.is_object() { fail WorkspaceDecodeError { message: "node entry must be object" } }
+            let .Some(key) = decode_opt_str_field(item, "key")? else { fail WorkspaceDecodeError { message: "node missing key" } }
+            let parent_key = decode_opt_str_field(item, "parentKey")? ?? ROOT_NODE_KEY.clone()
+            let label = decode_opt_str_field(item, "label")? ?? ""
+            let fill = decode_opt_color(item, "fill")?
+            let bounds = decode_opt_rect(item, "bounds")?
+            let owner_key = decode_opt_str_field(item, "ownerKey")?
+            let export_name = decode_opt_str_field(item, "exportName")? ?? ""
+            let props_json = match item.get_view("props") {
+                .Some(pv) => pv.encode()
+                .None => "{}"
+            }
+            let script = decode_opt_str_field(item, "script")?
+            let groups: Vec<str> = []
+            if item.get_view("groups") is .Some(gv) {
+                if !gv.is_array() { fail WorkspaceDecodeError { message: "node.groups must be array" } }
+                for j in 0u64..gv.len() {
+                    let .Some(gi) = gv.at_view(j) else { fail WorkspaceDecodeError { message: "invalid group entry" } }
+                    let .Some(gs) = gi.as_str() else { fail WorkspaceDecodeError { message: "group entry must be string" } }
+                    groups.push(gs.clone())
+                }
+            }
+            let pause = ElementPause {}
+            if item.get_view("pause") is .Some(pv) {
+                match parse_pause_patch(pv, ElementPause {}) {
+                    .Some(ep) => { pause = ep }
+                    .None => fail WorkspaceDecodeError { message: "invalid node.pause" }
+                }
+            }
+            let hot_state_json = decode_opt_str_field(item, "hotState")?
+            nodes.push(PersistedNodeRecord {
+                key
+                parent_key
+                label
+                fill
+                bounds
+                owner_key
+                export_name
+                props_json
+                script
+                groups
+                pause
+                hot_state_json
+            })
+        }
+    }
+
+    WorkspaceSnapshot { schema_version: WORKSPACE_SCHEMA_VERSION, ink, scenes, nodes }
+}
+
+pub fn WorkspaceStore.load(store: WorkspaceStore, mut logs: Vec<str>) -> Option<WorkspaceSnapshot> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(store.path) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is std.sys.IoKind.NotFound) {
+                logs.push("hippocompass: could not read workspace state at ${store.path}")
+            }
+            return .None
+        }
+        std.Malformed { .. } => {
+            logs.push("hippocompass: invalid UTF-8 workspace state at ${store.path}")
+            return .None
+        }
+    }
+    let decoded = WorkspaceSnapshot.decode(raw) catch {
+        err => {
+            logs.push("hippocompass: ignoring invalid workspace state at ${store.path}: ${err.message}")
+            return .None
+        }
+    }
+    .Some(move decoded)
+}
+
+pub fn WorkspaceStore.save(store: WorkspaceStore, snap: WorkspaceSnapshot) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(store.path)).ok() is .Some(parent) {
+        if !parent.is_empty() && parent != "." {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    let encoded = snap.encode()
+    std.sys.Fs.write_atomic(store.path, encoded)?
+}
+
+priv fn snapshot_live_unit_hot_state(mut state: HostState, content_id: NodeId) -> (Option<str>, Map<str, str>) needs { std.sys.Clock } {
+    let unit_hs: Option<str> = .None
+    let node_hs: Map<str, str> = Map.new()
+    let meta_opt: Option<(u64, bool)> = .None
+    let live_vm_ids: Vec<u64> = []
+    for u in state.units {
+        if u.content_id == content_id {
+            meta_opt = .Some((u.generation, u.live))
+            unit_hs = u.hibernated_unit_state.clone()
+            u.persisted_key_hot_states.for_each { k, v => node_hs.insert(k.clone(), v.clone()) }
+            u.hibernated_states.for_each { nid_raw, sv =>
+                if state.root_scene.node_key(NodeId.new(nid_raw)) is .Some(nk) {
+                    node_hs.insert(nk, sv.clone())
+                }
+            }
+            u.node_vms.for_each { k, vm =>
+                if vm.live && vm.supports_hot_state {
+                    live_vm_ids.push(k)
+                }
+            }
+            break
+        }
+    }
+    let .Some((gen, live)) = meta_opt else { return (move unit_hs, move node_hs) }
+    if live {
+        if unit_take_rt(mut state, content_id) is .Some(rt) {
+            let bridge = Shared.new_mutex(bridge_take_from_state(
+                mut state,
+                .Content { content_id, generation: gen, is_candidate: false },
+            ))
+            let (saved_opt, b_back) = call_optional_export(mut rt, "saveHotState", "[]", move bridge)
+            if unwrap_bridge(move b_back) is .Some(b) {
+                bridge_return_to_state(mut state, move b)
+            }
+            unit_put_rt(mut state, content_id, move rt)
+            if saved_opt is .Some(val) {
+                if val != "null" && val != "undefined" && val.len() <= MAX_HIBERNATED_STATE_BYTES {
+                    unit_hs = .Some(val)
+                }
+            }
+        }
+        for nid_raw in live_vm_ids {
+            let key_opt = state.root_scene.node_key(NodeId.new(nid_raw))
+            if unit_remove_node_vm(mut state, content_id, nid_raw) is .Some(vm) {
+                let saved_val: Option<str> = .None
+                if vm.live && vm.supports_hot_state {
+                    let bridge = Shared.new_mutex(bridge_take_from_state(
+                        mut state,
+                        .NodeVm { content_id, root_element: vm.node_id, generation: vm.generation, is_candidate: false },
+                    ))
+                    let (sv_opt, b_back) = call_optional_export(mut vm.rt, "saveHotState", "[]", move bridge)
+                    if unwrap_bridge(move b_back) is .Some(b) {
+                        bridge_return_to_state(mut state, move b)
+                    }
+                    if sv_opt is .Some(val) {
+                        if val != "null" && val != "undefined" && val.len() <= MAX_HIBERNATED_STATE_BYTES {
+                            saved_val = .Some(val)
+                        }
+                    }
+                }
+                unit_insert_node_vm(mut state, content_id, nid_raw, move vm)
+                if key_opt is .Some(nk) {
+                    if saved_val is .Some(sv) {
+                        node_hs.insert(nk, sv)
+                    }
+                }
+            }
+        }
+    }
+    (move unit_hs, move node_hs)
+}
+
+/// Capture a durable `WorkspaceSnapshot` of ink, host-owned nodes, and `ScriptUnit` hot states.
+pub fn capture_workspace_snapshot(mut state: HostState) -> WorkspaceSnapshot needs { std.sys.Clock } {
+    let strokes: Vec<Stroke> = Vec.with_capacity(state.drawing.strokes.len())
+    for i in 0u64..state.drawing.strokes.len() {
+        strokes.push(clone_stroke(state.drawing.strokes[i]))
+    }
+    let ink = PersistedInk {
+        default_width: state.drawing.default_width
+        default_color: state.drawing.default_color
+        width_mode: state.drawing.width_mode
+        strokes
+    }
+
+    let host_elems = state.root_scene.collect_host_element_records()
+    let nodes: Vec<PersistedNodeRecord> = Vec.with_capacity(host_elems.len())
+    for rec in move host_elems {
+        let es = rec.2
+        nodes.push(PersistedNodeRecord {
+            key: rec.0
+            parent_key: rec.1
+            label: es.label
+            fill: es.fill
+            bounds: rec.3
+            owner_key: .None
+            export_name: es.export_name
+            props_json: es.props_json
+            script: es.script
+            groups: es.groups
+            pause: es.pause
+            hot_state_json: .None
+        })
+    }
+
+    let unit_entries: Vec<(NodeId, str, str, Option<Rect>, str, bool, bool, bool, f64)> = []
+    for u in state.units {
+        if u.origin is .SceneNode || u.origin is .Tool {
+            unit_entries.push((
+                u.content_id,
+                u.id.clone(),
+                u.dir.clone(),
+                u.bounds,
+                u.props_json.clone(),
+                u.keep_alive,
+                u.hidden,
+                u.suspended,
+                u.hibernate_ms,
+            ))
+        }
+    }
+    let scenes: Vec<PersistedSceneRecord> = []
+    for ue in move unit_entries {
+        let (unit_hs, node_hs) = snapshot_live_unit_hot_state(mut state, ue.0)
+        scenes.push(PersistedSceneRecord {
+            id: ue.1
+            script: ue.2
+            bounds: ue.3
+            props_json: ue.4
+            keep_alive: ue.5
+            hidden: ue.6
+            suspended: ue.7
+            hibernate_ms: ue.8
+            hot_state_json: move unit_hs
+            node_hot_states: move node_hs
+        })
+    }
+
+    WorkspaceSnapshot { schema_version: WORKSPACE_SCHEMA_VERSION, ink, scenes, nodes }
+}
+
+/// Apply persisted ink, host-owned placed nodes, and hot-state maps onto `state`.
+/// Extra persisted scenes not configured in `config.json` are mounted afterward by
+/// `mount_persisted_extra_scenes`.
+pub fn apply_workspace_snapshot_base(mut state: HostState, move snap: WorkspaceSnapshot) {
+    state.drawing.restore_persisted(
+        snap.ink.default_width,
+        snap.ink.default_color,
+        snap.ink.width_mode,
+        move snap.ink.strokes,
+    )
+    for nd in snap.nodes {
+        if nd.owner_key is .Some(_) { continue }
+        let parent_id = state.root_scene.node_id_by_key(nd.parent_key) ?? state.root_scene.root
+        let res = try state.root_scene.attach_node(parent_id, NodeSpec {
+            key: .Some(nd.key.clone())
+            bounds: nd.bounds
+            state: .Element {
+                state: ElementState {
+                    label: nd.label.clone()
+                    fill: nd.fill
+                    owner_content: .None
+                    export_name: nd.export_name.clone()
+                    props_json: nd.props_json.clone()
+                    pause: nd.pause
+                    groups: nd.groups.clone()
+                    script: nd.script.clone()
+                }
+            }
+        })
+        match res {
+            .Ok(_) => {}
+            .Err(err) => { state.logs.push("hippocompass: skipped persisted node '${nd.key}': $err") }
+        }
+    }
+    for sc in move snap.scenes {
+        if sc.hot_state_json is .Some(hs) {
+            state.persisted_scene_hot_states.insert(sc.id.clone(), hs.clone())
+        }
+        sc.node_hot_states.for_each { nk, sv =>
+            state.persisted_node_hot_states.insert("${sc.id}::$nk", sv.clone())
+        }
+        state.persisted_extra_scenes.push(move sc)
+    }
+}
+
+/// Mount any persisted `.SceneNode` entries that were not already loaded from `config.json`
+/// or `--tool`. Off-screen or suspended scenes stay lazily hibernated on startup.
+pub fn mount_persisted_extra_scenes(mut state: HostState, now_ms: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let extras = std.mem.take(mut state.persisted_extra_scenes)
+    for sc in move extras {
+        if sc.id == CONTENT_NODE_KEY { continue }
+        let already = for u in state.units {
+            if u.id == sc.id { break true }
+        } else { false }
+        if already { continue }
+        let exists = std.sys.Fs.exists(sc.script) catch { std.sys.IoError { .. } => false }
+        if !exists { continue }
+        let (srcs, fp) = scan_source_dir(sc.script)
+        let _ = mount_or_reload_unit(
+            mut state,
+            UnitSpec {
+                origin: .SceneNode
+                id: sc.id.clone()
+                node_key: "editor.scene.${sc.id}"
+                dir: sc.script.clone()
+                props_json: sc.props_json.clone()
+                pass_props_to_enter: true
+                sources: move srcs
+                fingerprint: fp
+                bounds: sc.bounds
+                keep_alive: sc.keep_alive
+                hidden: sc.hidden
+                suspended: sc.suspended
+                hibernate_ms: sc.hibernate_ms
+            },
+            false,
+            now_ms,
+        )
+    }
+}
+
+test "workspace snapshot encode/decode round-trip and atomic MemFs store" {
+    let nhs: Map<str, str> = Map.new()
+    nhs.insert("el.counter", "{\"count\":7}")
+    let snap = WorkspaceSnapshot {
+        ink: PersistedInk {
+            default_width: 3.5
+            default_color: .Some(ui.Color.srgb(20u8, 40u8, 60u8, 1.0))
+            width_mode: .Screen
+            strokes: [
+                Stroke {
+                    id: 5u64
+                    points: [Vec2.new(1.0, 2.0), Vec2.new(10.0, 20.0)]
+                    pressures: [0.4, 0.8]
+                    simulate_pressure: false
+                    capture_zoom: 2.0
+                    style: StrokeStyle { color: ui.Color.srgb(20u8, 40u8, 60u8, 1.0), width: 1.75 }
+                }
+            ]
+        }
+        scenes: [
+            PersistedSceneRecord {
+                id: "desk"
+                script: "scenes/desk"
+                bounds: .Some(Rect.new(100.0, 200.0, 500.0, 300.0))
+                props_json: "{\"title\":\"Desk\"}"
+                keep_alive: true
+                hidden: false
+                suspended: false
+                hibernate_ms: 1500.0
+                hot_state_json: .Some("{\"visits\":3}")
+                node_hot_states: nhs
+            }
+        ]
+        nodes: [
+            PersistedNodeRecord {
+                key: "note.1"
+                parent_key: ROOT_NODE_KEY.clone()
+                label: "Hello"
+                fill: .Some(ui.Color.srgb(255u8, 255u8, 0u8, 1.0))
+                bounds: .Some(Rect.new(0.0, 0.0, 120.0, 80.0))
+                groups: ["notes"]
+                pause: ElementPause { mode: .Full, timeout_ms: 500.0, manual: .Render, keep_alive: false, hibernate_ms: 2000.0 }
+            }
+        ]
+    }
+    let encoded = snap.encode()
+    let decoded = WorkspaceSnapshot.decode(encoded)?
+    assert decoded.schema_version == WORKSPACE_SCHEMA_VERSION
+    assert decoded.ink.width_mode == .Screen
+    assert decoded.ink.default_width == 3.5
+    assert decoded.ink.strokes.len() == 1u64
+    assert decoded.ink.strokes[0].id == 5u64
+    assert decoded.ink.strokes[0].capture_zoom == 2.0
+    assert decoded.scenes.len() == 1u64
+    assert decoded.scenes[0].id == "desk" && decoded.scenes[0].keep_alive
+    assert decoded.scenes[0].hot_state_json == .Some("{\"visits\":3}")
+    assert decoded.scenes[0].node_hot_states.get_view("el.counter") == .Some("{\"count\":7}")
+    assert decoded.nodes.len() == 1u64
+    assert decoded.nodes[0].key == "note.1" && decoded.nodes[0].pause.manual == .Render
+
+    // Reject unsupported schema version and malformed JSON.
+    assert (try WorkspaceSnapshot.decode("{\"schema_version\":99}")).is_err()
+    assert (try WorkspaceSnapshot.decode("{not-json")).is_err()
+
+    // Atomic MemFs save/load round-trip.
+    provide { std.sys.MemFs } {
+        let store = WorkspaceStore.new("state/workspace.json")
+        let logs: Vec<str> = []
+        assert store.load(mut logs) is .None
+        assert logs.is_empty()
+        store.save(snap)?
+        let loaded = store.load(mut logs)
+        assert loaded is .Some(_)
+        assert logs.is_empty()
+    }
+}

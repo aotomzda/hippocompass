@@ -1093,11 +1093,12 @@ pub fn boot_scripted_elements(
     now_ms: u64,
     move bridge: Shared<Mutex<ScriptBridge>>,
     mut logs: Vec<str>,
+    mut persisted_key_states: Map<str, str>,
 ) -> Shared<Mutex<ScriptBridge>> needs { std.sys.Clock } {
     let guard: u64 = 0u64
     while guard < 128u64 {
         guard += 1u64
-        let next_opt: Option<(NodeId, str, bool, bool)> = bridge.with_mutex { mut b =>
+        let next_opt: Option<(NodeId, str, Option<str>, bool, bool)> = bridge.with_mutex { mut b =>
             if b.newly_scripted_elements.is_empty() {
                 .None
             } else {
@@ -1114,7 +1115,8 @@ pub fn boot_scripted_elements(
                                 || (es.pause.mode is .Off)
                                 || (!(es.pause.manual is .Full) && (screen_lod is .Full))
                             let is_vis = !(screen_lod is .Culled)
-                            .Some((nid, sp.clone(), eager, is_vis))
+                            let nkey = b.scene.node_key(nid)
+                            .Some((nid, sp.clone(), nkey, eager, is_vis))
                         }
                         .None => .None
                     }
@@ -1122,7 +1124,7 @@ pub fn boot_scripted_elements(
                 }
             }
         }
-        let .Some((nid, script_path, eager, is_vis)) = next_opt else { break }
+        let .Some((nid, script_path, nkey_opt, eager, is_vis)) = next_opt else { break }
         if node_vms.contains(nid.raw) { continue }
         if !eager {
             let rt_err: Option<str> = bridge.with_mutex { mut b =>
@@ -1143,6 +1145,10 @@ pub fn boot_scripted_elements(
             }
             continue
         }
+        let saved_hs: Option<str> = match nkey_opt {
+            .Some(nk) => persisted_key_states.remove(nk)
+            .None => .None
+        }
         let (unit_opt, _failed, b_back) = boot_one_node_vm(
             nid,
             script_path,
@@ -1150,7 +1156,7 @@ pub fn boot_scripted_elements(
             generation,
             is_candidate,
             sources,
-            .None,
+            saved_hs,
             now_ms,
             move bridge,
             mut logs,
@@ -1211,6 +1217,19 @@ priv fn rehydrate_node_vm(
     let .Some(es) = state.root_scene.element_state_copy(id) else { return false }
     let .Some(script_path) = es.script else { return false }
     let saved = unit_take_hibernated_state(mut state, content_id, id.raw)
+    if saved is .None {
+        if state.root_scene.node_key(id) is .Some(nkey) {
+            let list_kh = std.mem.take(mut state.units)
+            let out_kh: Vec<ScriptUnit> = []
+            for c in move list_kh {
+                if c.content_id == content_id {
+                    saved = c.persisted_key_hot_states.remove(nkey)
+                }
+                out_kh.push(move c)
+            }
+            state.units = move out_kh
+        }
+    }
     let bridge = Shared.new_mutex(bridge_take_from_state(
         mut state,
         .Content { content_id, generation: gen, is_candidate: false },
@@ -1944,6 +1963,16 @@ pub fn apply_lifecycle_lists(
 
     if !newly_scripted.is_empty() {
         let srcs = unit_sources_copy(state, owner_content)
+        let key_hs: Map<str, str> = Map.new()
+        let list_kh2 = std.mem.take(mut state.units)
+        let out_kh2: Vec<ScriptUnit> = []
+        for c in move list_kh2 {
+            if c.content_id == owner_content {
+                key_hs = std.mem.replace(mut c.persisted_key_hot_states, Map.new())
+            }
+            out_kh2.push(move c)
+        }
+        state.units = move out_kh2
         let boot_bridge = bridge_take_from_state(
             mut state,
             .Content { content_id: owner_content, generation: gen, is_candidate: false },
@@ -1961,6 +1990,7 @@ pub fn apply_lifecycle_lists(
             now_ms,
             move shared,
             mut logs,
+            mut key_hs,
         )
         for l in logs {
             if state.logs.len() < MAX_BRIDGE_LOGS { state.logs.push(l.clone()) }
@@ -1968,10 +1998,14 @@ pub fn apply_lifecycle_lists(
         if unwrap_bridge(move shared_back) is .Some(final_b) {
             bridge_return_to_state(mut state, move final_b)
         }
+        let pending_kh: Option<Map<str, str>> = .Some(move key_hs)
         let list_ns = std.mem.take(mut state.units)
         let out_ns: Vec<ScriptUnit> = []
         for c in move list_ns {
             if c.content_id == owner_content {
+                if std.mem.take(mut pending_kh) is .Some(rem_kh) {
+                    c.persisted_key_hot_states = move rem_kh
+                }
                 let tk: Vec<u64> = []
                 temp_vms.for_each { k, _v => tk.push(k) }
                 for k in tk {

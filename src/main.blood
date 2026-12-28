@@ -130,6 +130,9 @@ pub fn main() -> u8 {
                 if is_wheel || is_up {
                     s.flush_camera(false)
                 }
+                if is_up || is_tick || s.pending_workspace_save {
+                    s.flush_workspace(false)
+                }
                 if s.draw_diag.enabled {
                     s.draw_diag.flush()
                 }
@@ -146,6 +149,7 @@ pub fn main() -> u8 {
             }
         }
         if !opened && !runner.is_open(ui.app.MAIN) { return 2u8 }
+        state.flush_workspace(true)
         0u8
     }
 }

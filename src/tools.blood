@@ -495,6 +495,7 @@ pub const CMD_INK_UNDO: str = "ink.undo"
 pub const CMD_INK_REDO: str = "ink.redo"
 pub const CMD_INK_CLEAR: str = "ink.clear"
 pub const CMD_INK_TOGGLE_WIDTH_MODE: str = "ink.toggleWidthMode"
+pub const CMD_WORKSPACE_SAVE: str = "workspace.save"
 pub const CMD_HISTORY_UNDO: str = "history.undo"
 pub const CMD_HISTORY_REDO: str = "history.redo"
 pub const CMD_HISTORY_GOTO: str = "history.goto"
@@ -595,6 +596,7 @@ priv fn command_registry_initial() -> Vec<CommandEntry> {
         CommandEntry { id: CMD_INK_REDO, shape: .Instant },
         CommandEntry { id: CMD_INK_CLEAR, shape: .Instant },
         CommandEntry { id: CMD_INK_TOGGLE_WIDTH_MODE, shape: .Instant },
+        CommandEntry { id: CMD_WORKSPACE_SAVE, shape: .Instant },
         CommandEntry { id: CMD_HISTORY_UNDO, shape: .Instant },
         CommandEntry { id: CMD_HISTORY_REDO, shape: .Instant },
         CommandEntry { id: CMD_HISTORY_GOTO, shape: .Instant },

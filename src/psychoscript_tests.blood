@@ -1625,3 +1625,142 @@ exports.exit = function () {
         let _ = resolve_element_runtimes(mut state, 650u64)
     }
 }
+
+test "living workspace Phase B2: durable versioned workspace store survives restart and honors deletions" {
+    let init_src = """
+const commands = require("@app/commands");
+const nodes = require("@app/nodes");
+const signals = require("@app/signals");
+const ui = require("@hippo/ui");
+
+let counterId = null;
+
+exports.enter = function () {
+  const rootId = nodes.root().id;
+  counterId = nodes.attachElement(rootId, "renderCounter", {}, {
+    key: "p2.counter",
+    script: "counter.js",
+    bounds: { x: 20, y: 20, width: 140, height: 80 }
+  });
+  signals.declareSignal(counterId, "inc");
+  signals.connect(counterId, "inc", counterId, "onInc");
+  commands.register("p2.inc", "onIncCmd");
+};
+
+exports.onIncCmd = function () {
+  signals.emit(counterId, "inc", {});
+};
+
+exports.renderCounter = function () {
+  return ui.text("counter");
+};
+"""
+    let counter_src = """
+let count = 0;
+
+exports.saveHotState = function () {
+  return { count };
+};
+
+exports.loadHotState = function (saved) {
+  if (saved && typeof saved.count === "number") count = saved.count;
+};
+
+exports.enter = function () {
+  console.log("p2.enter:" + count);
+};
+
+exports.onInc = function () {
+  count += 1;
+  console.log("p2.count:" + count);
+};
+"""
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("p2tool")?
+        std.sys.write_text("p2tool/init.js", init_src)?
+        std.sys.write_text("p2tool/counter.js", counter_src)?
+        std.sys.write_text("config.json", "{}")?
+
+        // Session 1: draw World + Screen strokes, place host-owned nodes with lifecycle flags, bump VM counter.
+        let s1 = HostState.load(
+            Paths { config: "config.json", state: "state/workspace-view.json", workspace: .Some("state/workspace.json"), tool: .Some("p2tool") },
+            Viewport.new(960.0, 640.0),
+        )
+        assert s1.execute_command("ink.draw", CommandCtx { world_x: 0.0, world_y: 0.0, phase: "begin" })
+        assert s1.execute_command("ink.draw", CommandCtx { world_x: 40.0, world_y: 10.0, phase: "update" })
+        assert s1.execute_command("ink.draw", CommandCtx { phase: "end" })
+        assert s1.execute_command("ink.toggleWidthMode", CommandCtx {})
+        assert s1.execute_command("ink.draw", CommandCtx { world_x: 100.0, world_y: 100.0, phase: "begin" })
+        assert s1.execute_command("ink.draw", CommandCtx { world_x: 160.0, world_y: 120.0, phase: "update" })
+        assert s1.execute_command("ink.draw", CommandCtx { phase: "end" })
+        let stroke1_id = s1.drawing.strokes[0].id
+        assert s1.drawing.strokes.len() == 2u64
+
+        let _ = s1.root_scene.attach_node(s1.root_scene.root, NodeSpec {
+            key: .Some("host.hidden")
+            bounds: .Some(Rect.new(10.0, 10.0, 80.0, 60.0))
+            state: .Element {
+                state: ElementState {
+                    label: "Hidden Card"
+                    fill: .Some(ui.Color.srgb(12u8, 34u8, 56u8, 1.0))
+                    groups: ["cards"]
+                    pause: ElementPause { mode: .Full, timeout_ms: 0.0, manual: .Render, keep_alive: false, hibernate_ms: 1000.0 }
+                }
+            }
+        })?
+        let _ = s1.root_scene.attach_node(s1.root_scene.root, NodeSpec {
+            key: .Some("host.suspended")
+            bounds: .Some(Rect.new(200.0, 10.0, 80.0, 60.0))
+            state: .Element {
+                state: ElementState {
+                    label: "Suspended Card"
+                    pause: ElementPause { mode: .Full, timeout_ms: 0.0, manual: .Full, keep_alive: true, hibernate_ms: 500.0 }
+                }
+            }
+        })?
+
+        assert s1.execute_command("p2.inc", CommandCtx {})
+        assert s1.execute_command("p2.inc", CommandCtx {})
+        assert s1.execute_command("p2.inc", CommandCtx {})
+        let _ = s1.poll_frame(100u64)
+        std.test.assert_msg(s1.logs.contains("p2.count:3"), "expected p2.count:3: ${std.text.join(s1.logs, " | ")}")
+        assert s1.save_workspace()
+
+        // Session 2: fresh HostState.load on same MemFs restores strokes, width mode, placed nodes, and VM hot state.
+        let s2 = HostState.load(
+            Paths { config: "config.json", state: "state/workspace-view.json", workspace: .Some("state/workspace.json"), tool: .Some("p2tool") },
+            Viewport.new(960.0, 640.0),
+        )
+        assert s2.drawing.width_mode == .Screen
+        assert s2.drawing.strokes.len() == 2u64
+        let hid_id = s2.root_scene.node_id_by_key("host.hidden") ?? NodeId.new(0u64)
+        assert hid_id.raw != 0u64
+        let hid_es = s2.root_scene.element_state_copy(hid_id)
+        assert hid_es is .Some(_)
+        if hid_es is .Some(es) {
+            assert es.label == "Hidden Card"
+            assert es.pause.manual == .Render
+            assert es.groups.contains("cards")
+        }
+        let sus_id = s2.root_scene.node_id_by_key("host.suspended") ?? NodeId.new(0u64)
+        assert sus_id.raw != 0u64
+        if s2.root_scene.element_state_copy(sus_id) is .Some(es) {
+            assert es.pause.manual == .Full && es.pause.keep_alive && es.pause.hibernate_ms == 500.0
+        }
+        std.test.assert_msg(s2.logs.contains("p2.enter:3"), "expected p2.enter:3 after restart: ${std.text.join(s2.logs, " | ")}")
+
+        // Delete stroke 1 and host.hidden, save, and verify Session 3 keeps them deleted.
+        assert s2.drawing.remove_stroke_op(stroke1_id) is .Some(_)
+        s2.root_scene.detach_node(hid_id)?
+        s2.flush_workspace(true)
+
+        let s3 = HostState.load(
+            Paths { config: "config.json", state: "state/workspace-view.json", workspace: .Some("state/workspace.json"), tool: .Some("p2tool") },
+            Viewport.new(960.0, 640.0),
+        )
+        assert s3.drawing.strokes.len() == 1u64
+        assert s3.drawing.strokes[0].id != stroke1_id
+        assert s3.root_scene.node_id_by_key("host.hidden") is .None
+        assert s3.root_scene.node_id_by_key("host.suspended") is .Some(_)
+    }
+}

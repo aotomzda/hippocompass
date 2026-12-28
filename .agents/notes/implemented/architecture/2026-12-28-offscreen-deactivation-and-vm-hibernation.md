@@ -16,7 +16,7 @@ supersedes: []
 
 ## Problem
 
-This implements **Phase A** of [living persistent workspace and off-screen VM hibernation](../../proposed/architecture/2026-12-28-living-workspace-persistence-and-hibernation.md), plugging directly into `ElementScreenLod` from [unlimited zoom Stage 1 and togglable pen width mode](2026-12-28-unlimited-zoom-stage1-and-pen-width-mode.md). Previously, `ElementPause.mode` defaulted to `.Off`, every attached scripted `Element` eagerly booted a VM at startup regardless of visibility or screen size, and paused node VMs retained their PsychoScript heaps in RAM indefinitely. Phase B (durable versioned workspace disk persistence + spatial index) remains proposed.
+This implements **Phase A** of [living persistent workspace and off-screen VM hibernation](2026-12-28-living-workspace-persistence-and-hibernation.md), plugging directly into `ElementScreenLod` from [unlimited zoom Stage 1 and togglable pen width mode](2026-12-28-unlimited-zoom-stage1-and-pen-width-mode.md). Previously, `ElementPause.mode` defaulted to `.Off`, every attached scripted `Element` eagerly booted a VM at startup regardless of visibility or screen size, and paused node VMs retained their PsychoScript heaps in RAM indefinitely. Phase B (durable versioned workspace disk persistence + spatial index) remains proposed.
 
 ## Decision
 

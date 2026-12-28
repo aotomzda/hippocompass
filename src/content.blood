@@ -544,6 +544,22 @@ pub fn mount_or_reload_unit(
             break
         }
     }
+    if prev_hib_unit_state is .None {
+        prev_hib_unit_state = state.persisted_scene_hot_states.remove(unit_id)
+    }
+    let prefix = "$unit_id::"
+    let matched_pkeys: Vec<str> = []
+    state.persisted_node_hot_states.for_each { k, _v =>
+        if k.starts_with(prefix) {
+            matched_pkeys.push(k.clone())
+        }
+    }
+    for mk in matched_pkeys {
+        if state.persisted_node_hot_states.remove(mk) is .Some(sv) {
+            let elem_key: view str = mk[prefix.len()..mk.len()]
+            prev_key_hot_states.insert(elem_key.to_owned(), sv)
+        }
+    }
 
     let vt_mount = state.view_transform()
     let vis_mount = vt_mount.visible_world_rect(0.0)
@@ -662,6 +678,7 @@ pub fn mount_or_reload_unit(
         now_ms,
         move cand_bridge,
         mut boot_logs,
+        mut prev_key_hot_states,
     )
     for line in boot_logs {
         if state.logs.len() < MAX_BRIDGE_LOGS { state.logs.push(line.clone()) }
@@ -686,6 +703,7 @@ pub fn mount_or_reload_unit(
         now_ms,
         move cand_bridge,
         mut ready_boot_logs,
+        mut prev_key_hot_states,
     )
     for line in ready_boot_logs {
         if state.logs.len() < MAX_BRIDGE_LOGS { state.logs.push(line.clone()) }
