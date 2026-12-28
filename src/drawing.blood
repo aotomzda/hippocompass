@@ -16,6 +16,9 @@ pub const DEFAULT_STREAMLINE: f32 = 0.5
 pub const STREAMLINE_ALPHA: f32 = 0.45
 priv const CORNER_DEFLECT_COS: f64 = 0.5
 priv const CORNER_MIN_LAG_PX: f64 = 2.0
+priv const CORNER_ZOOMED_OUT_LAG_PX: f64 = 2.5
+priv const CORNER_ZOOMED_OUT_OUT_PX: f64 = 2.5
+priv const QUANT_MIDPOINT_STEP_PX: f64 = 2.0
 priv const MICRO_MOVE_MIN_PX: f32 = 0.5
 priv const MICRO_MOVE_BASE_WIDTH_PX: f32 = 4.5
 pub const INK_BOUNDS_EXTRA_MARGIN: f32 = 1.25
@@ -27,7 +30,7 @@ pub enum StrokeVariability {
     Variable
 }
 
-pub fn StrokeVariability.as_str(v: StrokeVariability) -> str {
+priv fn StrokeVariability.as_str(v: StrokeVariability) -> str {
     match v {
         .Constant => "constant"
         .Variable => "variable"
@@ -72,11 +75,12 @@ pub struct Stroke {
     pub points: Vec<Vec2>
     pub pressures: Vec<f32> = []
     pub simulate_pressure: bool = true
+    pub capture_zoom: f32 = DEFAULT_ZOOM
     pub style: StrokeStyle
 }
 
 /// Plain JSON representation of one stroke (raw samples + style, no derived geometry).
-pub fn Stroke.to_json(s: Stroke) -> str {
+priv fn Stroke.to_json(s: Stroke) -> str {
     let buf = std.bytes.Bytes.new()
     buf.push_str("{\"id\":")
     buf.push_u64(s.id)
@@ -92,7 +96,7 @@ pub fn Stroke.to_json(s: Stroke) -> str {
         buf.push_str("${s.pressures[i]}")
     }
     let sim = if s.simulate_pressure { "true" } else { "false" }
-    buf.push_str("],\"simulatePressure\":$sim,\"style\":{\"color\":{\"r\":${s.style.color.r},\"g\":${s.style.color.g},\"b\":${s.style.color.b},\"a\":${s.style.color.a}},\"width\":${s.style.width},\"opacity\":${s.style.opacity},\"variability\":\"${s.style.variability.as_str()}\",\"streamline\":${s.style.streamline}}}")
+    buf.push_str("],\"simulatePressure\":$sim,\"captureZoom\":${s.capture_zoom},\"style\":{\"color\":{\"r\":${s.style.color.r},\"g\":${s.style.color.g},\"b\":${s.style.color.b},\"a\":${s.style.color.a}},\"width\":${s.style.width},\"opacity\":${s.style.opacity},\"variability\":\"${s.style.variability.as_str()}\",\"streamline\":${s.style.streamline}}}")
     buf.to_str() catch { std.Malformed { .. } => "{}" }
 }
 
@@ -136,29 +140,64 @@ priv fn is_sharp_corner(prev: Vec2, cur: Vec2, next: Vec2) -> bool {
     (ux * vx + uy * vy) < CORNER_DEFLECT_COS * lu * lv
 }
 
-priv fn filter_step_point(prev: Vec2, cur: Vec2, next_raw: Vec2, width: f32, threshold: f64) -> Vec2 {
+priv fn normalize_capture_zoom(zoom: f32) -> f32 {
+    if is_finite_f32(zoom) && zoom > 0.0 {
+        sanitize_zoom(zoom)
+    } else {
+        DEFAULT_ZOOM
+    }
+}
+
+priv fn filter_step_point(
+    prev: Vec2,
+    cur: Vec2,
+    next_raw: Vec2,
+    width: f32,
+    threshold: f64,
+    capture_zoom: f32,
+) -> Vec2 {
     let ux = cur.x.to_f64() - prev.x.to_f64()
     let uy = cur.y.to_f64() - prev.y.to_f64()
     let vx = next_raw.x.to_f64() - cur.x.to_f64()
     let vy = next_raw.y.to_f64() - cur.y.to_f64()
     let lu = std.f64.hypot(ux, uy)
     let lv = std.f64.hypot(vx, vy)
-    let min_lag = if is_finite_f32(width) && width.to_f64() > CORNER_MIN_LAG_PX {
-        width.to_f64()
+    let cz = normalize_capture_zoom(capture_zoom)
+    if cz < 1.0 {
+        let px_world = 1.0 / cz.to_f64()
+        let w_lag = if is_finite_f32(width) { width.to_f64() } else { 0.0 }
+        let zoom_lag = CORNER_ZOOMED_OUT_LAG_PX * px_world
+        let min_lag = if w_lag > zoom_lag { w_lag } else { zoom_lag }
+        let out_lag = CORNER_ZOOMED_OUT_OUT_PX * px_world
+        let min_out = if threshold > out_lag { threshold } else { out_lag }
+        if lu >= min_lag && lv >= min_out && (ux * vx + uy * vy) < CORNER_DEFLECT_COS * lu * lv {
+            cur
+        } else {
+            let target = if lv <= QUANT_MIDPOINT_STEP_PX * px_world {
+                point_mid(cur, next_raw)
+            } else {
+                cur
+            }
+            point_lerp(prev, target, STREAMLINE_ALPHA)
+        }
     } else {
-        CORNER_MIN_LAG_PX
-    }
-    if lu >= min_lag && lv >= threshold && (ux * vx + uy * vy) < CORNER_DEFLECT_COS * lu * lv {
-        cur
-    } else {
-        point_lerp(prev, cur, STREAMLINE_ALPHA)
+        let min_lag = if is_finite_f32(width) && width.to_f64() > CORNER_MIN_LAG_PX {
+            width.to_f64()
+        } else {
+            CORNER_MIN_LAG_PX
+        }
+        if lu >= min_lag && lv >= threshold && (ux * vx + uy * vy) < CORNER_DEFLECT_COS * lu * lv {
+            cur
+        } else {
+            point_lerp(prev, cur, STREAMLINE_ALPHA)
+        }
     }
 }
 
-/// Stage 1 of constant-width ink smoothing: Hex-style exponential streamline low-pass filter
-/// in world coordinates with fixed alpha `0.45`, exact first/last finite anchors, sharp corner
-/// apex preservation, and width-relative micro-move dropping.
-pub fn filter_centerline(points: [Vec2], width: f32) -> Vec<Vec2> {
+/// Stage 1 of constant-width ink smoothing with capture-zoom-aware corner guards and
+/// quantization-step midpoint pre-averaging when `capture_zoom < 1.0`.
+pub fn filter_centerline_at_zoom(points: [Vec2], width: f32, capture_zoom: f32) -> Vec<Vec2> {
+    let cz = normalize_capture_zoom(capture_zoom)
     let finite: Vec<Vec2> = []
     for p in points {
         if p.is_finite() { finite.push(p) }
@@ -173,7 +212,7 @@ pub fn filter_centerline(points: [Vec2], width: f32) -> Vec<Vec2> {
     let mid_end = finite.len() - 1u64
     for i in 1u64..mid_end {
         let prev = filtered[filtered.len() - 1u64]
-        let next = filter_step_point(prev, finite[i], finite[i + 1u64], width, threshold)
+        let next = filter_step_point(prev, finite[i], finite[i + 1u64], width, threshold, cz)
         if next == prev || !next.is_finite() { continue }
         if point_dist(prev, next) >= threshold {
             filtered.push(next)
@@ -194,6 +233,13 @@ pub fn filter_centerline(points: [Vec2], width: f32) -> Vec<Vec2> {
         }
     }
     filtered
+}
+
+/// Stage 1 of constant-width ink smoothing: Hex-style exponential streamline low-pass filter
+/// in world coordinates with fixed alpha `0.45`, exact first/last finite anchors, sharp corner
+/// apex preservation, and width-relative micro-move dropping (at `DEFAULT_ZOOM`).
+priv fn filter_centerline(points: [Vec2], width: f32) -> Vec<Vec2> {
+    filter_centerline_at_zoom(points, width, DEFAULT_ZOOM)
 }
 
 /// One segment of a smoothed world-space centerline.
@@ -420,8 +466,8 @@ pub fn simplify_filtered_lod(filtered: [Vec2], width: f32, lod: InkLod) -> Optio
 
 /// Stages 1 and 2 of constant-width ink smoothing returning `(centerline, filtered_points, segments)`.
 /// Unsimplified so it matches `ActiveStrokeFilter` bit-for-bit.
-pub fn stroke_centerline_stats(points: [Vec2], width: f32) -> (Option<SmoothedCenterline>, u64, u64) {
-    let filtered = filter_centerline(points, width)
+pub fn stroke_centerline_stats_at_zoom(points: [Vec2], width: f32, capture_zoom: f32) -> (Option<SmoothedCenterline>, u64, u64) {
+    let filtered = filter_centerline_at_zoom(points, width, capture_zoom)
     let flen = filtered.len()
     match centerline_from_filtered(filtered) {
         .Some(cl) => {
@@ -432,10 +478,16 @@ pub fn stroke_centerline_stats(points: [Vec2], width: f32) -> (Option<SmoothedCe
     }
 }
 
-/// Stages 1 (streamline filter), RDP simplification at `lod`, and Stage 2 (quadratic Bézier).
+/// Stages 1 and 2 of constant-width ink smoothing returning `(centerline, filtered_points, segments)`.
+/// Unsimplified so it matches `ActiveStrokeFilter` bit-for-bit (at `DEFAULT_ZOOM`).
+priv fn stroke_centerline_stats(points: [Vec2], width: f32) -> (Option<SmoothedCenterline>, u64, u64) {
+    stroke_centerline_stats_at_zoom(points, width, DEFAULT_ZOOM)
+}
+
+/// Stages 1 (capture-zoom-aware streamline filter), streaming simplification at `lod`, and Stage 2.
 /// Returns `(centerline, filtered_points, segments)`.
-pub fn stroke_centerline_lod_stats(points: [Vec2], width: f32, lod: InkLod) -> (Option<SmoothedCenterline>, u64, u64) {
-    let filtered = filter_centerline(points, width)
+pub fn stroke_centerline_lod_stats_at_zoom(points: [Vec2], width: f32, capture_zoom: f32, lod: InkLod) -> (Option<SmoothedCenterline>, u64, u64) {
+    let filtered = filter_centerline_at_zoom(points, width, capture_zoom)
     let flen = filtered.len()
     match simplify_filtered_lod(filtered, width, lod) {
         .Some(cl) => {
@@ -446,11 +498,22 @@ pub fn stroke_centerline_lod_stats(points: [Vec2], width: f32, lod: InkLod) -> (
     }
 }
 
+/// Stages 1 (streamline filter), RDP simplification at `lod`, and Stage 2 (quadratic Bézier).
+/// Returns `(centerline, filtered_points, segments)` (at `DEFAULT_ZOOM`).
+priv fn stroke_centerline_lod_stats(points: [Vec2], width: f32, lod: InkLod) -> (Option<SmoothedCenterline>, u64, u64) {
+    stroke_centerline_lod_stats_at_zoom(points, width, DEFAULT_ZOOM, lod)
+}
+
+/// Stages 1 and 2 of constant-width ink smoothing at `capture_zoom`.
+priv fn smoothed_centerline_at_zoom(points: [Vec2], width: f32, capture_zoom: f32) -> Option<SmoothedCenterline> {
+    let (cl, _, _) = stroke_centerline_stats_at_zoom(points, width, capture_zoom)
+    cl
+}
+
 /// Stages 1 and 2 of constant-width ink smoothing: `filter_centerline` followed by midpoint
 /// quadratic Bézier segments. Returns `.None` when fewer than two distinct points remain.
 priv fn smoothed_centerline(points: [Vec2], width: f32) -> Option<SmoothedCenterline> {
-    let (cl, _, _) = stroke_centerline_stats(points, width)
-    cl
+    smoothed_centerline_at_zoom(points, width, DEFAULT_ZOOM)
 }
 
 /// Conservative padded world-space bounds for culling a stroke against `visible_world_rect`.
@@ -506,6 +569,7 @@ priv fn clone_stroke(s: Stroke) -> Stroke {
         points: move pts
         pressures: move prs
         simulate_pressure: s.simulate_pressure
+        capture_zoom: s.capture_zoom
         style: s.style
     }
 }
@@ -963,18 +1027,24 @@ pub fn DrawingDocument.is_empty(doc: DrawingDocument) -> bool {
     doc.strokes.is_empty() && doc.active is .None
 }
 
-/// Begin an in-progress stroke at a finite world point. Monotonic ids are never reused.
-pub fn DrawingDocument.begin(mut doc: DrawingDocument, world_point: Vec2, style: StrokeStyle) -> bool {
+/// Begin an in-progress stroke at a finite world point with the camera zoom active at capture.
+pub fn DrawingDocument.begin_at_zoom(mut doc: DrawingDocument, world_point: Vec2, style: StrokeStyle, capture_zoom: f32) -> bool {
     if doc.active is .Some(_) || !world_point.is_finite() { return false }
     let id = doc.next_id
     doc.next_id += 1u64
     doc.active = .Some(Stroke {
         id
         points: [world_point]
+        capture_zoom: normalize_capture_zoom(capture_zoom)
         style
     })
     doc.revision += 1u64
     true
+}
+
+/// Begin an in-progress stroke at a finite world point. Monotonic ids are never reused.
+pub fn DrawingDocument.begin(mut doc: DrawingDocument, world_point: Vec2, style: StrokeStyle) -> bool {
+    doc.begin_at_zoom(world_point, style, DEFAULT_ZOOM)
 }
 
 /// Append a finite world point if distinct from the last sample.
@@ -1047,10 +1117,11 @@ pub struct CachedStrokeWorld {
 
 /// Incremental Stage-1 filter for the active freehand stroke.
 /// Processes each newly finalized interior point in O(1) while producing bit-exact identical
-/// output to `smoothed_centerline(stroke.points, stroke.style.width)`.
+/// output to `smoothed_centerline_at_zoom(stroke.points, stroke.style.width, stroke.capture_zoom)`.
 pub struct ActiveStrokeFilter {
     priv stroke_id: u64 = 0u64
     priv width: f32 = 0.0
+    priv capture_zoom: f32 = DEFAULT_ZOOM
     priv threshold: f64 = 0.0
     priv scanned_raw: u64 = 0u64
     priv prefix: Vec<Vec2> = []
@@ -1062,6 +1133,7 @@ pub fn ActiveStrokeFilter.new() -> ActiveStrokeFilter { ActiveStrokeFilter {} }
 pub fn ActiveStrokeFilter.reset(mut f: ActiveStrokeFilter) {
     f.stroke_id = 0u64
     f.width = 0.0
+    f.capture_zoom = DEFAULT_ZOOM
     f.threshold = 0.0
     f.scanned_raw = 0u64
     f.prefix.clear()
@@ -1070,9 +1142,11 @@ pub fn ActiveStrokeFilter.reset(mut f: ActiveStrokeFilter) {
 
 pub fn ActiveStrokeFilter.centerline_with_stats(mut f: ActiveStrokeFilter, stroke: Stroke) -> (Option<SmoothedCenterline>, u64, u64) {
     let n = stroke.points.len()
-    if stroke.id != f.stroke_id || stroke.style.width != f.width || n < f.scanned_raw {
+    let cz = normalize_capture_zoom(stroke.capture_zoom)
+    if stroke.id != f.stroke_id || stroke.style.width != f.width || cz != f.capture_zoom || n < f.scanned_raw {
         f.stroke_id = stroke.id
         f.width = stroke.style.width
+        f.capture_zoom = cz
         f.threshold = micro_move_threshold(stroke.style.width)
         f.scanned_raw = 0u64
         f.prefix.clear()
@@ -1086,7 +1160,7 @@ pub fn ActiveStrokeFilter.centerline_with_stats(mut f: ActiveStrokeFilter, strok
             f.prefix.push(p)
         } else if f.pending_last is .Some(prev_last) {
             let prev = f.prefix[f.prefix.len() - 1u64]
-            let next = filter_step_point(prev, prev_last, p, f.width, f.threshold)
+            let next = filter_step_point(prev, prev_last, p, f.width, f.threshold, f.capture_zoom)
             if next != prev && next.is_finite() && point_dist(prev, next) >= f.threshold {
                 f.prefix.push(next)
             }
@@ -1221,7 +1295,7 @@ pub fn InkWorldCache.sync_visible(mut cache: InkWorldCache, doc: DrawingDocument
         }
         if !b.intersects(visible) { continue }
         let st = doc.strokes[i]
-        let filt = filter_centerline(st.points, st.style.width)
+        let filt = filter_centerline_at_zoom(st.points, st.style.width, st.capture_zoom)
         let cl = centerline_from_filtered(filt)
         cache.entries[i].filtered = move filt
         cache.entries[i].centerline = move cl
@@ -1451,4 +1525,39 @@ test "drawing document pen style, hit_test, remove_stroke, undo, clear, and list
     let .Some(op_cl) = op_cl_opt else { assert false; return }
     doc.apply_ink_op_backward(op_cl)
     assert doc.strokes.len() == 2u64
+}
+
+test "stroke capture_zoom normalizes invalid inputs, serializes, and survives undo/redo" {
+    let doc = DrawingDocument.new()
+    let style = StrokeStyle.theme_default(true)
+
+    assert doc.begin_at_zoom(Vec2.new(0.0, 0.0), style, 0.1)
+    assert doc.extend(Vec2.new(10.0, 0.0))
+    let .Some((id1, op1)) = doc.finish_op() else { assert false; return }
+    assert doc.strokes[0].capture_zoom == 0.1
+    assert doc.strokes[0].to_json().contains("\"captureZoom\":0.1")
+
+    // Invalid capture zoom inputs fall back to DEFAULT_ZOOM (1.0).
+    assert doc.begin_at_zoom(Vec2.new(0.0, 10.0), style, 0.0)
+    let _ = doc.extend(Vec2.new(10.0, 10.0))
+    assert doc.finish() is .Some(_)
+    assert doc.strokes[1].capture_zoom == DEFAULT_ZOOM
+
+    assert doc.begin_at_zoom(Vec2.new(0.0, 20.0), style, 0.0 / 0.0)
+    let _ = doc.extend(Vec2.new(10.0, 20.0))
+    assert doc.finish() is .Some(_)
+    assert doc.strokes[2].capture_zoom == DEFAULT_ZOOM
+
+    // Undo/redo and reapply preserve capture_zoom via clone_stroke.
+    doc.apply_ink_op_backward(clone_ink_op(op1))
+    assert doc.strokes.len() == 2u64
+    doc.apply_ink_op_forward(clone_ink_op(op1))
+    assert doc.strokes.len() == 3u64
+    assert doc.strokes[2].id == id1 && doc.strokes[2].capture_zoom == 0.1
+
+    let .Some(op_rm) = doc.remove_stroke_op(id1) else { assert false; return }
+    let .Some(op_re) = doc.reapply_ink_op(op1) else { assert false; return }
+    let _ = op_rm
+    let _ = op_re
+    assert doc.strokes[2].id == id1 && doc.strokes[2].capture_zoom == 0.1
 }

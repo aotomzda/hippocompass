@@ -250,7 +250,7 @@ pub fn HostState.sync_caches_timed(mut state: HostState, view_start_ns: u64) nee
 priv fn active_stroke_diag_geom(doc: DrawingDocument) -> (u64, u64, DrawStrokeGeom) {
     match doc.active {
         .Some(st) => {
-            let (_, flen, slen) = stroke_centerline_stats(st.points, st.style.width)
+            let (_, flen, slen) = stroke_centerline_stats_at_zoom(st.points, st.style.width, st.capture_zoom)
             (st.id, st.points.len(), DrawStrokeGeom { id: st.id, filtered: flen, segments: slen })
         }
         .None => (0u64, 0u64, DrawStrokeGeom {})
@@ -452,7 +452,7 @@ priv fn HostState.begin_active_drag(
     // Bound mouse drag drawing takes precedence over native pan, move, and erase.
     if drag_cmd == .Some(CMD_INK_DRAW) {
         let style = state.drawing.effective_style(state.system_dark)
-        if state.drawing.begin(start_world, style) {
+        if state.drawing.begin_at_zoom(start_world, style, vt.zoom) {
             state.active_drag = .Some(.Draw)
             state.input_state.begin_gesture(drag_trigger, CMD_INK_DRAW, now_ns / 1_000_000u64)
             if state.draw_diag.enabled {
@@ -1472,7 +1472,7 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
     } else if id == CMD_INK_DRAW {
         let wp = Vec2.new(ctx.world_x, ctx.world_y)
         if ctx.phase == "begin" {
-            if state.drawing.begin(wp, state.drawing.effective_style(state.system_dark)) {
+            if state.drawing.begin_at_zoom(wp, state.drawing.effective_style(state.system_dark), state.camera.camera.zoom) {
                 state.sync_caches()
             }
         } else if ctx.phase == "update" {

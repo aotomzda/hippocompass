@@ -14,6 +14,7 @@ Unchecked items are explicitly deferred or next-idea candidates, not commitments
 
 - [ ] Real-window desktop smoke test and GPU paint timing capture via `HIPPOCOMPASS_DRAW_LOG=stderr blood run --release -- --tool scripts/proof` (see [Open problems](problems.md)).
 - [ ] OS-level cursor/pointer lock past viewport edges for unpressed `pointer.move` once upstream `pkg/ui` exposes it.
+- [ ] Raw/relative hardware pointer deltas (`XI_RawMotion` / `zwp_relative_pointer_v1` / `WM_INPUT` / `CGEvent`) for sub-pixel raw mouse ink registration once upstream `pkg/ui` exposes them (screen-pixel quantization is currently smoothed via `Stroke.capture_zoom`).
 - [ ] Retire `vendor/psychoscript/` and the extra workspace member in `workspace.blood` once upstream `anomalyco/psychoscript` addresses `#512` (pure-Blood `ps.Host` session API) and `#513` (direct `.Git`/`blood pkg lock` consumption); see [upstream-updates.md](../guides/upstream-updates.md).
 
 ### Architecture and promotion

@@ -315,7 +315,7 @@ priv fn sync_lod_layer(
                 }
             }
         } else {
-            let (cl_opt, flen, slen) = stroke_centerline_lod_stats(st.points, st.style.width, lod)
+            let (cl_opt, flen, slen) = stroke_centerline_lod_stats_at_zoom(st.points, st.style.width, st.capture_zoom, lod)
             filtered_pts = flen
             seg_count = slen
             if cl_opt is .Some(cl) {
