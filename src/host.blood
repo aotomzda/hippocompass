@@ -78,6 +78,8 @@ pub struct HostState {
     pub pointer: PointerGestureRecognizer = PointerGestureRecognizer.new()
     pub active_drag: Option<ActiveDrag> = .None
     pub focused_widget: Option<FocusedWidget> = .None
+    pub last_now_ms: u64 = 0u64
+    pub pending_clipboard_text: Option<str> = .None
     pub history: HistorySession = HistorySession.new()
     pub frame_armed: bool = false
 }
@@ -163,10 +165,13 @@ pub fn HostState.view_transform(state: HostState) -> ViewTransform {
     state.camera.view_transform(state.viewport)
 }
 
-/// Update the runtime viewport size (never persisted) and refresh caches when changed.
+/// Update the runtime viewport size (never persisted), refresh caches, and notify listeners when changed.
 pub fn HostState.set_viewport_size(mut state: HostState, width: f32, height: f32) -> bool {
     if state.viewport.set_size(width, height) {
         state.sync_caches()
+        if !state.units.is_empty() {
+            units_fire_viewport_changed(mut state)
+        }
         true
     } else {
         false
@@ -874,11 +879,14 @@ pub fn HostState.handle_menu_item(mut state: HostState, index: u8) -> bool {
     state.tools.close_menu()
 }
 
-/// Advance host-managed node runtimes, due virtual-clock timers, queued signals/events, and
-/// Element surface caches at `now_ms`.
+/// Advance `ScriptUnit` timers, host-managed node runtimes, due virtual-clock timers, queued
+/// signals/events, and Element surface caches at `now_ms`.
 pub fn HostState.poll_frame(mut state: HostState, now_ms: u64) -> bool needs { std.sys.Clock } {
+    state.last_now_ms = now_ms
     if state.units.is_empty() { return false }
-    let changed = poll_node_vms(mut state, now_ms)
+    let unit_changed = poll_unit_timers(mut state, now_ms)
+    let node_changed = poll_node_vms(mut state, now_ms)
+    let changed = unit_changed || node_changed
     if changed {
         state.sync_caches()
     }

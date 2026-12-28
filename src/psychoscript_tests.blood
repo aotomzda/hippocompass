@@ -504,6 +504,15 @@ test "composer extension opens floating overlay, submits multiline text into edi
     }
 }
 
+priv fn find_test_overlay_entry(s: HostState, id: str) -> Option<OverlayEntry> {
+    for ov in s.overlays.sorted_entries() {
+        if ov.id == id {
+            return .Some(ov.clone())
+        }
+    }
+    .None
+}
+
 priv fn find_test_overlay_surface(s: HostState, id: str) -> Option<UiSurfaceNode> {
     for ov in s.overlays.sorted_entries() {
         if ov.id == id {
@@ -997,7 +1006,12 @@ exports.enter = open;
         std.test.assert_msg(state.logs.contains("prim.click:1"), "logs=${std.text.join(state.logs, " | ")}")
 
         // 5. Split change callback receives clamped ActionPayload.Number.
-        let .Some(sp_aid) = sp.change_action_id else {
+        // Re-fetch after p.btn re-rendered ext.prim (clearing stale overlay action IDs).
+        let .Some(prim_surf2) = find_test_overlay_surface(state, "ext.prim") else {
+            std.test.fail_msg("missing ext.prim overlay after rerender")
+            return
+        }
+        let .Some(sp_aid) = prim_surf2.children[1u64].change_action_id else {
             std.test.fail_msg("missing split changeActionId")
             return
         }
@@ -1135,5 +1149,161 @@ exports.onVerify = function () {
         assert extensions_load_or_reload(mut state, 200u64)
         let _ = state.history_undo()
         let _ = state.history_redo(.None)
+    }
+}
+
+test "bridge parity: overlay action cleanup, canvas pointer/drag, ScriptUnit timers, viewport resize, and clipboard" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("exts/parity")?
+        let script = """
+const ui = require("@rune/ui");
+const overlays = require("@app/overlays");
+const cmds = require("@app/commands");
+const cam = require("@app/camera");
+const nodes = require("@app/nodes");
+const clip = require("@app/clipboard");
+
+let counter = 0;
+let timerHits = 0;
+
+function renderPanel() {
+  const surf = ui.col({ key: "bp.root", w: 300, h: 180, gap: 6 }, [
+    ui.text("Count: " + counter, { key: "bp.txt", size: 16, face: "mono" }),
+    ui.box({ key: "bp.btn", w: 80, h: 28, role: "button", onPress: () => { counter += 1; renderPanel(); } }, [
+      ui.text("Inc", { color: "$$text" })
+    ]),
+    ui.canvas({
+      key: "bp.cv",
+      w: 120,
+      h: 80,
+      fill: "#111827",
+      onPointer: (ev) => { console.log("bp.ptr:" + ev.phase + ":" + ev.x + ":" + ev.y); },
+      onDrag: (ev) => { console.log("bp.drag:" + ev.phase + ":" + ev.x + ":" + ev.y); }
+    }, [])
+  ]);
+  overlays.open("ext.parity", { anchorX: 10, anchorY: 10, modal: false, blocksInput: false, zOrder: 10, surface: surf });
+}
+
+exports.enter = function () {
+  cam.viewportChanged.Connect((info) => {
+    console.log("bp.vp:" + info.viewportWidth + "x" + info.viewportHeight);
+  });
+  cmds.register("bp.rerender", "onRerender");
+  cmds.register("bp.close", "onClose");
+  cmds.register("bp.clipOk", "onClipOk");
+  cmds.register("bp.clipEmpty", "onClipEmpty");
+  cmds.register("bp.clipBig", "onClipBig");
+  cmds.register("bp.startTimer", "onStartTimer");
+  cmds.register("bp.spawnNode", "onSpawnNode");
+  renderPanel();
+};
+exports.onRerender = function () { renderPanel(); };
+exports.onClose = function () { overlays.close("ext.parity"); };
+exports.onClipOk = function () { console.log("bp.clipOk:" + clip.writeText("blood check .")); };
+exports.onClipEmpty = function () { console.log("bp.clipEmpty:" + clip.writeText("")); };
+exports.onClipBig = function () {
+  let s = "";
+  for (let i = 0; i < 700; i += 1) { s += "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"; }
+  console.log("bp.clipBig:" + clip.writeText(s));
+};
+exports.onStartTimer = function () {
+  setTimeout(() => { timerHits += 1; console.log("bp.timer:" + timerHits); }, 50);
+};
+exports.onSpawnNode = function () {
+  const rootId = nodes.root().id;
+  nodes.attachElement(rootId, "render", {}, { key: "bp.node", script: "node_clip.js", bounds: { x: 0, y: 0, width: 100, height: 100 } });
+};
+"""
+        std.sys.write_text("exts/parity/init.js", script)?
+        std.sys.write_text("exts/parity/node_clip.js", """
+exports.enter = function () {
+  try {
+    require("@app/clipboard");
+    console.log("bp.nodeClip:allowed");
+  } catch (e) {
+    console.log("bp.nodeClip:blocked");
+  }
+};
+exports.render = function () { return null; };
+""")?
+
+        let paths = Paths.for_root(".")
+        paths.extensions = .Some("exts")
+        let state = HostState.load(move paths, Viewport.new(800.0, 600.0))
+
+        // Locate parity unit owner and initial button/canvas action IDs.
+        let .Some(ov1) = find_test_overlay_entry(state, "ext.parity") else {
+            std.test.fail_msg("ext.parity overlay did not open")
+            return
+        }
+        let owner = ov1.owner_content
+        let .Some(surf1) = ov1.surface else {
+            std.test.fail_msg("ext.parity surface missing")
+            return
+        }
+        let old_btn_aid = surf1.children[1u64].action_id ?? 0u64
+        let ptr_aid = surf1.children[2u64].pointer_action_id ?? 0u64
+        let drag_aid = surf1.children[2u64].drag_action_id ?? 0u64
+        assert old_btn_aid > 0u64 && ptr_aid > 0u64 && drag_aid > 0u64
+
+        // Canvas onPointer & onDrag round-trip with ActionPayload.Pointer.
+        assert invoke_overlay_action_with_payload(mut state, owner, ptr_aid, .Pointer { phase: 0u8, x: 10.0, y: 20.0 })
+        assert invoke_overlay_action_with_payload(mut state, owner, drag_aid, .Pointer { phase: 5u8, x: 30.0, y: 40.0 })
+        std.test.assert_msg(state.logs.contains("bp.ptr:down:10:20"), "logs=${std.text.join(state.logs, " | ")}")
+        std.test.assert_msg(state.logs.contains("bp.drag:move:30:40"), "logs=${std.text.join(state.logs, " | ")}")
+
+        // Re-render overlay -> old button action ID was purged from __actionsByNode[0], new ID works!
+        assert state.execute_command("bp.rerender", CommandCtx {})
+        let .Some(ov2) = find_test_overlay_entry(state, "ext.parity") else {
+            std.test.fail_msg("ext.parity missing after rerender")
+            return
+        }
+        let .Some(surf2) = ov2.surface else {
+            std.test.fail_msg("ext.parity surface missing after rerender")
+            return
+        }
+        let new_btn_aid = surf2.children[1u64].action_id ?? 0u64
+        assert new_btn_aid > 0u64 && new_btn_aid != old_btn_aid
+        assert !invoke_overlay_action_with_payload(mut state, owner, old_btn_aid, .None)
+        assert invoke_overlay_action_with_payload(mut state, owner, new_btn_aid, .None)
+
+        // Closing overlay purges its active action IDs too.
+        let .Some(ov3) = find_test_overlay_entry(state, "ext.parity") else {
+            std.test.fail_msg("ext.parity missing after inc")
+            return
+        }
+        let .Some(surf3) = ov3.surface else {
+            std.test.fail_msg("ext.parity surface missing after inc")
+            return
+        }
+        let latest_btn_aid = surf3.children[1u64].action_id ?? 0u64
+        assert state.execute_command("bp.close", CommandCtx {})
+        assert !invoke_overlay_action_with_payload(mut state, owner, latest_btn_aid, .None)
+
+        // Viewport resize signal fires when dimensions change, skips when unchanged.
+        assert state.set_viewport_size(1024.0, 768.0)
+        std.test.assert_msg(state.logs.contains("bp.vp:1024x768"), "logs=${std.text.join(state.logs, " | ")}")
+
+        // Write-only @app/clipboard queues valid text, rejects empty and > 64 KiB.
+        assert state.execute_command("bp.clipOk", CommandCtx {})
+        assert state.pending_clipboard_text == .Some("blood check .")
+        std.test.assert_msg(state.logs.contains("bp.clipOk:true"), "logs=${std.text.join(state.logs, " | ")}")
+        assert state.execute_command("bp.clipEmpty", CommandCtx {})
+        std.test.assert_msg(state.logs.contains("bp.clipEmpty:false"), "logs=${std.text.join(state.logs, " | ")}")
+        assert state.execute_command("bp.clipBig", CommandCtx {})
+        std.test.assert_msg(state.logs.contains("bp.clipBig:false"), "logs=${std.text.join(state.logs, " | ")}")
+
+        // ScriptUnit setTimeout schedules next_timer_wake_ms and fires via poll_frame.
+        assert state.execute_command("bp.startTimer", CommandCtx {})
+        let wake0 = next_timer_wake_ms(state, 0u64)
+        assert wake0 is .Some(w) && w <= 50u64
+        assert !state.poll_frame(20u64)
+        assert state.poll_frame(60u64)
+        std.test.assert_msg(state.logs.contains("bp.timer:1"), "logs=${std.text.join(state.logs, " | ")}")
+        assert next_timer_wake_ms(state, 60u64) is .None
+
+        // NodeVm scope rejects @app/clipboard.
+        assert state.execute_command("bp.spawnNode", CommandCtx {})
+        std.test.assert_msg(state.logs.contains("bp.nodeClip:blocked"), "logs=${std.text.join(state.logs, " | ")}")
     }
 }

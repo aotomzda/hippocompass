@@ -5,8 +5,8 @@
 namespace hippocompass
 
 pub const MAX_SURFACE_DEPTH: u32 = 32u32
-pub const MAX_SURFACE_CHILDREN: u64 = 128u64
-pub const MAX_SCRIPT_CANVAS_PRIMS: u64 = 512u64
+pub const MAX_SURFACE_CHILDREN: u64 = 512u64
+pub const MAX_SCRIPT_CANVAS_PRIMS: u64 = 2048u64
 
 /// Scalar `Copy` payload carried by `HostMsg.ElementAction` / `HostMsg.OverlayAction`.
 @derive(Copy, Eq, Show)
@@ -15,6 +15,20 @@ pub enum ActionPayload {
     Bool { value: bool }
     Index { value: u64 }
     Number { value: f32 }
+    Pointer { phase: u8, x: f32, y: f32 }
+}
+
+priv fn pointer_phase_name(phase: u8) -> str {
+    match phase {
+        0u8 => "down"
+        1u8 => "move"
+        2u8 => "up"
+        3u8 => "cancel"
+        4u8 => "start"
+        5u8 => "move"
+        6u8 => "end"
+        _ => "cancel"
+    }
 }
 
 pub fn ActionPayload.to_json_arg(p: ActionPayload) -> Option<str> {
@@ -23,6 +37,12 @@ pub fn ActionPayload.to_json_arg(p: ActionPayload) -> Option<str> {
         .Bool { value } => .Some(if value { "true" } else { "false" })
         .Index { value } => .Some("$value")
         .Number { value } => .Some(if is_finite_f32(value) { "$value" } else { "0" })
+        .Pointer { phase, x, y } => {
+            let sx = if is_finite_f32(x) { "$x" } else { "0" }
+            let sy = if is_finite_f32(y) { "$y" } else { "0" }
+            let pn = pointer_phase_name(phase)
+            .Some("{\"phase\":\"$pn\",\"x\":$sx,\"y\":$sy}")
+        }
     }
 }
 
@@ -153,14 +173,35 @@ pub enum UiJustifyMode {
     SpaceEvenly
 }
 
-/// One finite-sanitized 2D canvas primitive produced by `@rune/ui` `ui.canvas(props, prims)`.
+/// 2-stop linear gradient specification supporting literal hex colors and semantic tokens.
 @derive(Copy, Eq)
+pub struct UiGradientSpec {
+    pub from: UiColorSpec
+    pub to: UiColorSpec
+    pub vertical: bool = false
+    pub rim_alpha: f32 = 0.0
+}
+
+/// Stroke styling for `ui.canvas` primitives matching `ui.canvas.StrokeStyle`.
+@derive(Copy, Eq)
+pub struct UiCanvasStroke {
+    pub width: f32 = 1.5
+    pub color: ui.Color
+    pub dash_period: f32 = 0.0
+    pub dash_duty: f32 = 1.0
+    pub s0: f32 = 0.0
+    pub s1: f32 = 1.0
+    pub drift: ui.canvas.Drift = ui.canvas.Drift.Still
+}
+
+/// One finite-sanitized 2D canvas primitive produced by `@rune/ui` `ui.canvas(props, prims)`.
+@derive(Eq)
 pub enum UiCanvasPrim {
-    Line { x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: ui.Color }
-    Quad { x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32, width: f32, color: ui.Color }
-    Cubic { x0: f32, y0: f32, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x1: f32, y1: f32, width: f32, color: ui.Color }
-    Arc { cx: f32, cy: f32, radius: f32, a0: f32, a1: f32, width: f32, color: ui.Color }
-    Ring { cx: f32, cy: f32, radius: f32, a0: f32, a1: f32, level: f32, width: f32, color: ui.Color }
+    Line { x1: f32, y1: f32, x2: f32, y2: f32, stroke: UiCanvasStroke }
+    Quad { x0: f32, y0: f32, cx: f32, cy: f32, x1: f32, y1: f32, stroke: UiCanvasStroke }
+    Cubic { x0: f32, y0: f32, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x1: f32, y1: f32, stroke: UiCanvasStroke }
+    Arc { cx: f32, cy: f32, radius: f32, a0: f32, a1: f32, stroke: UiCanvasStroke }
+    Ring { cx: f32, cy: f32, radius: f32, a0: f32, a1: f32, level: f32, stroke: UiCanvasStroke }
     Tri { x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, color: ui.Color }
 }
 
@@ -188,7 +229,14 @@ pub struct UiSurfaceNode {
     pub change_action_id: Option<u64> = .None
     pub submit_action_id: Option<u64> = .None
     pub text_size: f32 = 14.0
+    pub has_text_size: bool = false
+    pub text_face: u8 = 0u8
+    pub has_text_face: bool = false
+    pub text_align: Option<ui.TextAlign> = .None
+    pub text_line_height: f32 = 0.0
     pub text_color: Option<UiColorSpec> = .None
+    pub pointer_action_id: Option<u64> = .None
+    pub drag_action_id: Option<u64> = .None
     pub w_mode: UiSizeMode = .Auto
     pub h_mode: UiSizeMode = .Auto
     pub min_w: f32 = 0.0
@@ -202,6 +250,22 @@ pub struct UiSurfaceNode {
     pub justify: UiJustifyMode = .Start
     pub hover_bg: Option<UiColorSpec> = .None
     pub pressed_bg: Option<UiColorSpec> = .None
+    pub hover_border: Option<UiColorSpec> = .None
+    pub pressed_border: Option<UiColorSpec> = .None
+    pub hover_color: Option<UiColorSpec> = .None
+    pub pressed_color: Option<UiColorSpec> = .None
+    pub gradient: Option<UiGradientSpec> = .None
+    pub shadow_blur: f32 = 0.0
+    pub shadow_dy: f32 = 0.0
+    pub shadow_alpha: f32 = 0.0
+    pub has_radii: bool = false
+    pub r_tl: f32 = 0.0
+    pub r_tr: f32 = 0.0
+    pub r_br: f32 = 0.0
+    pub r_bl: f32 = 0.0
+    pub animate: bool = false
+    pub fade_enter: bool = false
+    pub fade_exit: bool = false
     pub mouse_filter: UiMouseFilter = .Auto
     pub focus_mode: UiFocusMode = .Auto
     pub grid_cols: Vec<UiGridTrack> = []
@@ -378,19 +442,61 @@ priv fn sanitize_nonneg_f32(v: std.json.Value, key: str) -> f32 {
     if is_finite_f32(raw) && raw > 0.0 { raw } else { 0.0 }
 }
 
+priv fn clamp_unit_f32(raw: f32, fallback: f32) -> f32 {
+    if !is_finite_f32(raw) { return fallback }
+    if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+}
+
+priv fn parse_canvas_drift(v: std.json.Value) -> ui.canvas.Drift {
+    let .Some(dv) = v.get_view("drift") else { return .Still }
+    if dv.as_str() is .Some(s) {
+        if s == "still" { return .Still }
+        return .Still
+    }
+    if !dv.is_object() { return .Still }
+    let .Some(kind) = json_str(dv, "kind") else { return .Still }
+    let period_ms_raw = json_f64(dv, "periodMs") ?? 1000.0
+    let period_ns: u64 = if is_finite_f32(period_ms_raw.to_f32()) && period_ms_raw > 0.0 {
+        let clamped = if period_ms_raw > 3_600_000.0 { 3_600_000.0 } else { period_ms_raw }
+        (clamped * 1_000_000.0).to_u64()
+    } else {
+        1_000_000_000u64
+    }
+    if kind == "slide" {
+        .Slide { period_ns }
+    } else if kind == "fill" {
+        .Fill { period_ns }
+    } else if kind == "breathe" {
+        let low = clamp_unit_f32(json_num(dv, "low") ?? 0.35, 0.35)
+        .Breathe { period_ns, low }
+    } else if kind == "spin" {
+        let raw_rps = json_num(dv, "radPerSec") ?? 1.0
+        let rad_per_s = if is_finite_f32(raw_rps) { raw_rps } else { 1.0 }
+        .Spin { rad_per_s }
+    } else {
+        .Still
+    }
+}
+
 priv fn parse_canvas_prim(v: std.json.Value) -> Option<UiCanvasPrim> {
     if !v.is_object() { return .None }
     let .Some(op) = json_str(v, "op") else { return .None }
     let col = parse_surface_color(v, "color") ?? ui.Color.srgb(220u8, 226u8, 236u8, 1.0)
     let raw_w = json_num(v, "width") ?? 1.5
     let width = if is_finite_f32(raw_w) && raw_w > 0.0 { raw_w } else { 1.5 }
+    let dash_period = sanitize_nonneg_f32(v, "dashPeriod")
+    let dash_duty = clamp_unit_f32(json_num(v, "dashDuty") ?? 1.0, 1.0)
+    let s0 = clamp_unit_f32(json_num(v, "s0") ?? 0.0, 0.0)
+    let s1 = clamp_unit_f32(json_num(v, "s1") ?? 1.0, 1.0)
+    let drift = parse_canvas_drift(v)
+    let stroke = UiCanvasStroke { width, color: col, dash_period, dash_duty, s0, s1, drift }
     if op == "line" {
         let .Some(x1) = json_num(v, "x1") else { return .None }
         let .Some(y1) = json_num(v, "y1") else { return .None }
         let .Some(x2) = json_num(v, "x2") else { return .None }
         let .Some(y2) = json_num(v, "y2") else { return .None }
         if !is_finite_f32(x1) || !is_finite_f32(y1) || !is_finite_f32(x2) || !is_finite_f32(y2) { return .None }
-        return .Some(.Line { x1, y1, x2, y2, width, color: col })
+        return .Some(.Line { x1, y1, x2, y2, stroke })
     } else if op == "quad" {
         let .Some(x0) = json_num(v, "x0") else { return .None }
         let .Some(y0) = json_num(v, "y0") else { return .None }
@@ -399,7 +505,7 @@ priv fn parse_canvas_prim(v: std.json.Value) -> Option<UiCanvasPrim> {
         let .Some(x1) = json_num(v, "x1") else { return .None }
         let .Some(y1) = json_num(v, "y1") else { return .None }
         if !is_finite_f32(x0) || !is_finite_f32(y0) || !is_finite_f32(cx) || !is_finite_f32(cy) || !is_finite_f32(x1) || !is_finite_f32(y1) { return .None }
-        return .Some(.Quad { x0, y0, cx, cy, x1, y1, width, color: col })
+        return .Some(.Quad { x0, y0, cx, cy, x1, y1, stroke })
     } else if op == "cubic" {
         let .Some(x0) = json_num(v, "x0") else { return .None }
         let .Some(y0) = json_num(v, "y0") else { return .None }
@@ -410,7 +516,7 @@ priv fn parse_canvas_prim(v: std.json.Value) -> Option<UiCanvasPrim> {
         let .Some(x1) = json_num(v, "x1") else { return .None }
         let .Some(y1) = json_num(v, "y1") else { return .None }
         if !is_finite_f32(x0) || !is_finite_f32(y0) || !is_finite_f32(c1x) || !is_finite_f32(c1y) || !is_finite_f32(c2x) || !is_finite_f32(c2y) || !is_finite_f32(x1) || !is_finite_f32(y1) { return .None }
-        return .Some(.Cubic { x0, y0, c1x, c1y, c2x, c2y, x1, y1, width, color: col })
+        return .Some(.Cubic { x0, y0, c1x, c1y, c2x, c2y, x1, y1, stroke })
     } else if op == "arc" {
         let .Some(cx) = json_num(v, "cx") else { return .None }
         let .Some(cy) = json_num(v, "cy") else { return .None }
@@ -418,7 +524,7 @@ priv fn parse_canvas_prim(v: std.json.Value) -> Option<UiCanvasPrim> {
         let .Some(a0) = json_num(v, "a0") else { return .None }
         let .Some(a1) = json_num(v, "a1") else { return .None }
         if !is_finite_f32(cx) || !is_finite_f32(cy) || !is_finite_f32(radius) || radius <= 0.0 || !is_finite_f32(a0) || !is_finite_f32(a1) { return .None }
-        return .Some(.Arc { cx, cy, radius, a0, a1, width, color: col })
+        return .Some(.Arc { cx, cy, radius, a0, a1, stroke })
     } else if op == "ring" {
         let .Some(cx) = json_num(v, "cx") else { return .None }
         let .Some(cy) = json_num(v, "cy") else { return .None }
@@ -427,7 +533,7 @@ priv fn parse_canvas_prim(v: std.json.Value) -> Option<UiCanvasPrim> {
         let .Some(a1) = json_num(v, "a1") else { return .None }
         let level = json_num(v, "level") ?? 1.0
         if !is_finite_f32(cx) || !is_finite_f32(cy) || !is_finite_f32(radius) || radius <= 0.0 || !is_finite_f32(a0) || !is_finite_f32(a1) || !is_finite_f32(level) { return .None }
-        return .Some(.Ring { cx, cy, radius, a0, a1, level, width, color: col })
+        return .Some(.Ring { cx, cy, radius, a0, a1, level, stroke })
     } else if op == "tri" {
         let .Some(x0) = json_num(v, "x0") else { return .None }
         let .Some(y0) = json_num(v, "y0") else { return .None }
@@ -439,6 +545,80 @@ priv fn parse_canvas_prim(v: std.json.Value) -> Option<UiCanvasPrim> {
         return .Some(.Tri { x0, y0, x1, y1, x2, y2, color: col })
     }
     .None
+}
+
+priv fn parse_text_face(v: std.json.Value) -> Option<u8> {
+    let raw: Option<str> = match json_str(v, "face") {
+        .Some(s) => .Some(s)
+        .None => json_str(v, "weight")
+    }
+    let .Some(s) = raw else { return .None }
+    if s == "regular" { .Some(ui.FACE_REGULAR) }
+    else if s == "medium" { .Some(ui.FACE_MEDIUM) }
+    else if s == "semibold" { .Some(ui.FACE_SEMIBOLD) }
+    else if s == "bold" { .Some(ui.FACE_BOLD) }
+    else if s == "mono" { .Some(ui.FACE_MONO) }
+    else if s == "light" { .Some(ui.FACE_LIGHT) }
+    else if s == "tabular" || s == "tabularMono" { .Some(ui.FACE_TABULAR_MONO) }
+    else { .None }
+}
+
+priv fn parse_text_align(v: std.json.Value, kind: UiSurfaceKind) -> Option<ui.TextAlign> {
+    let raw: Option<str> = match json_str(v, "textAlign") {
+        .Some(s) => .Some(s)
+        .None => if kind is .Text { json_str(v, "align") } else { .None }
+    }
+    let .Some(s) = raw else { return .None }
+    if s == "left" || s == "start" { .Some(.Left) }
+    else if s == "center" { .Some(.Center) }
+    else if s == "right" || s == "end" { .Some(.Right) }
+    else { .None }
+}
+
+priv fn parse_gradient_spec(v: std.json.Value) -> Option<UiGradientSpec> {
+    let .Some(gv) = v.get_view("gradient") else { return .None }
+    if !gv.is_object() { return .None }
+    let .Some(from) = parse_surface_color_spec(gv, "from") else { return .None }
+    let .Some(to) = parse_surface_color_spec(gv, "to") else { return .None }
+    let vertical = json_bool(gv, "vertical") ?? false
+    let rim_alpha = clamp_unit_f32(json_num(gv, "rimAlpha") ?? 0.0, 0.0)
+    .Some(UiGradientSpec { from, to, vertical, rim_alpha })
+}
+
+priv fn parse_shadow_spec(v: std.json.Value) -> (f32, f32, f32) {
+    if v.get_view("shadow") is .Some(sv) && sv.is_object() {
+        let blur = sanitize_nonneg_f32(sv, "blur")
+        let dy_raw = json_num(sv, "dy") ?? 0.0
+        let dy = if is_finite_f32(dy_raw) { dy_raw } else { 0.0 }
+        let alpha = clamp_unit_f32(json_num(sv, "alpha") ?? 0.0, 0.0)
+        return (blur, dy, alpha)
+    }
+    let blur = sanitize_nonneg_f32(v, "shadowBlur")
+    let dy_raw = json_num(v, "shadowDy") ?? 0.0
+    let dy = if is_finite_f32(dy_raw) { dy_raw } else { 0.0 }
+    let alpha = clamp_unit_f32(json_num(v, "shadowAlpha") ?? 0.0, 0.0)
+    (blur, dy, alpha)
+}
+
+priv fn parse_radii_spec(v: std.json.Value) -> (bool, f32, f32, f32, f32) {
+    let .Some(rv) = v.get_view("radii") else { return (false, 0.0, 0.0, 0.0, 0.0) }
+    if rv.is_array() && rv.len() == 4u64 {
+        let tl = match rv.at_view(0u64) { .Some(x) => if x.as_f64() is .Some(f) && is_finite_f32(f.to_f32()) && f.to_f32() > 0.0 { f.to_f32() } else { 0.0 }, .None => 0.0 }
+        let tr = match rv.at_view(1u64) { .Some(x) => if x.as_f64() is .Some(f) && is_finite_f32(f.to_f32()) && f.to_f32() > 0.0 { f.to_f32() } else { 0.0 }, .None => 0.0 }
+        let br = match rv.at_view(2u64) { .Some(x) => if x.as_f64() is .Some(f) && is_finite_f32(f.to_f32()) && f.to_f32() > 0.0 { f.to_f32() } else { 0.0 }, .None => 0.0 }
+        let bl = match rv.at_view(3u64) { .Some(x) => if x.as_f64() is .Some(f) && is_finite_f32(f.to_f32()) && f.to_f32() > 0.0 { f.to_f32() } else { 0.0 }, .None => 0.0 }
+        return (true, tl, tr, br, bl)
+    }
+    if rv.is_object() {
+        return (
+            true,
+            sanitize_nonneg_f32(rv, "tl"),
+            sanitize_nonneg_f32(rv, "tr"),
+            sanitize_nonneg_f32(rv, "br"),
+            sanitize_nonneg_f32(rv, "bl"),
+        )
+    }
+    (false, 0.0, 0.0, 0.0, 0.0)
 }
 
 priv fn parse_surface_kind(s: str) -> UiSurfaceKind {
@@ -609,6 +789,19 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceN
     let split_max = if is_finite_f32(split_max_raw) { split_max_raw } else { 0.9 }
     let split_grabber_raw = json_num(v, "grabberSize") ?? 6.0
     let split_grabber = if is_finite_f32(split_grabber_raw) && split_grabber_raw > 0.0 { split_grabber_raw } else { 6.0 }
+    let raw_text_sz = json_num(v, "size")
+    let has_text_size = match raw_text_sz {
+        .Some(sz) => is_finite_f32(sz) && sz > 0.0
+        .None => false
+    }
+    let text_size = if has_text_size { raw_text_sz ?? 14.0 } else { 14.0 }
+    let parsed_face = parse_text_face(v)
+    let has_text_face = parsed_face is .Some(_)
+    let text_face = parsed_face ?? ui.FACE_REGULAR
+    let text_align = parse_text_align(v, kind)
+    let text_line_height = sanitize_nonneg_f32(v, "lineHeight")
+    let (shadow_blur, shadow_dy, shadow_alpha) = parse_shadow_spec(v)
+    let (has_radii, r_tl, r_tr, r_br, r_bl) = parse_radii_spec(v)
     .Some(UiSurfaceNode {
         kind
         key: json_str(v, "key") ?? ""
@@ -630,8 +823,15 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceN
         multiline: json_bool(v, "multiline") ?? false
         change_action_id: json_u64(v, "changeActionId")
         submit_action_id: json_u64(v, "submitActionId")
-        text_size: json_num(v, "size") ?? 14.0
+        text_size
+        has_text_size
+        text_face
+        has_text_face
+        text_align
+        text_line_height
         text_color: parse_surface_color_spec(v, "color")
+        pointer_action_id: json_u64(v, "pointerActionId")
+        drag_action_id: json_u64(v, "dragActionId")
         w_mode
         h_mode
         min_w: sanitize_nonneg_f32(v, "minW")
@@ -645,6 +845,22 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceN
         justify: parse_justify_mode(v)
         hover_bg: parse_surface_color_spec(v, "hoverBg")
         pressed_bg: parse_surface_color_spec(v, "pressedBg")
+        hover_border: parse_surface_color_spec(v, "hoverBorder")
+        pressed_border: parse_surface_color_spec(v, "pressedBorder")
+        hover_color: parse_surface_color_spec(v, "hoverColor")
+        pressed_color: parse_surface_color_spec(v, "pressedColor")
+        gradient: parse_gradient_spec(v)
+        shadow_blur
+        shadow_dy
+        shadow_alpha
+        has_radii
+        r_tl
+        r_tr
+        r_br
+        r_bl
+        animate: json_bool(v, "animate") ?? false
+        fade_enter: json_bool(v, "fadeEnter") ?? false
+        fade_exit: json_bool(v, "fadeExit") ?? false
         mouse_filter: parse_mouse_filter(v)
         focus_mode: parse_focus_mode(v)
         grid_cols: move grid_cols
@@ -755,13 +971,21 @@ priv fn query_vm_deadline(
     }
 }
 
-/// Minimum milliseconds until the next live awake node VM timer fires across all `state.units` (`.None` when idle).
+/// Minimum milliseconds until the next live awake node VM or `ScriptUnit` timer fires across all `state.units` (`.None` when idle).
 pub fn next_timer_wake_ms(state: HostState, now_ms: u64) -> Option<u64> {
     if state.units.is_empty() { return .None }
     let best: Option<u64> = .None
     for c in state.units {
         if !c.live { continue }
         if !c.signals.queue.is_empty() { return .Some(0u64) }
+        if c.next_deadline_ms is .Some(unit_due) {
+            let elapsed = if now_ms > c.origin_ms { now_ms - c.origin_ms } else { 0u64 }
+            let wait = if unit_due > elapsed { unit_due - elapsed } else { 0u64 }
+            best = match best {
+                .Some(prev) => if wait < prev { .Some(wait) } else { .Some(prev) }
+                .None => .Some(wait)
+            }
+        }
         c.node_vms.for_each { _k, u =>
             if !u.live || u.pause_started_ms is .Some(_) { return }
             if u.next_deadline_ms is .Some(due) {
@@ -1722,4 +1946,146 @@ test "parse_ui_surface_json parses mouseFilter, focusMode, tokens, constraints, 
     assert root.children[4u64].effective_focus_mode() == .None
     assert root.children[5u64].mouse_filter == .Ignore
     assert root.children[5u64].effective_focus_mode() == .None
+}
+
+test "parse_ui_surface_json parses typography, canvas stroke/drift, style parity, ActionPayload.Pointer, and raised caps" {
+    assert MAX_SURFACE_CHILDREN == 512u64
+    assert MAX_SCRIPT_CANVAS_PRIMS == 2048u64
+
+    let .Some(ptr_s0) = ActionPayload.Pointer { phase: 0u8, x: 12.5, y: 24.0 }.to_json_arg() else {
+        std.test.fail_msg("pointer json missing")
+        return
+    }
+    let ptr_v0 = std.json.Value.parse(ptr_s0) catch {
+        std.json.Bad { .. } => {
+            std.test.fail_msg("invalid pointer json")
+            return
+        }
+    }
+    assert json_str(ptr_v0, "phase") == .Some("down") && json_num(ptr_v0, "x") == .Some(12.5) && json_num(ptr_v0, "y") == .Some(24.0)
+
+    let .Some(ptr_s4) = ActionPayload.Pointer { phase: 4u8, x: 1.0, y: 2.0 }.to_json_arg() else {
+        std.test.fail_msg("pointer start json missing")
+        return
+    }
+    let ptr_v4 = std.json.Value.parse(ptr_s4) catch {
+        std.json.Bad { .. } => {
+            std.test.fail_msg("invalid pointer start json")
+            return
+        }
+    }
+    assert json_str(ptr_v4, "phase") == .Some("start") && json_num(ptr_v4, "x") == .Some(1.0) && json_num(ptr_v4, "y") == .Some(2.0)
+
+    let .Some(ptr_s6) = ActionPayload.Pointer { phase: 6u8, x: 3.0, y: 4.0 }.to_json_arg() else {
+        std.test.fail_msg("pointer end json missing")
+        return
+    }
+    let ptr_v6 = std.json.Value.parse(ptr_s6) catch {
+        std.json.Bad { .. } => {
+            std.test.fail_msg("invalid pointer end json")
+            return
+        }
+    }
+    assert json_str(ptr_v6, "phase") == .Some("end") && json_num(ptr_v6, "x") == .Some(3.0) && json_num(ptr_v6, "y") == .Some(4.0)
+
+    let json = """
+{
+  "kind": "col",
+  "key": "styled",
+  "gradient": { "from": "$$surface.base", "to": "#102030", "vertical": true, "rimAlpha": 0.4 },
+  "shadow": { "blur": 12, "dy": 4, "alpha": 0.35 },
+  "hoverBorder": "$$accent",
+  "pressedBorder": "#ff0000",
+  "hoverColor": "$$text",
+  "pressedColor": "$$muted",
+  "radii": [8, 12, 4, 0],
+  "animate": true,
+  "fadeEnter": true,
+  "fadeExit": true,
+  "children": [
+    { "kind": "text", "key": "t", "text": "Code", "size": 18, "face": "mono", "align": "center", "lineHeight": 24 },
+    {
+      "kind": "canvas",
+      "key": "cv",
+      "w": 120,
+      "h": 80,
+      "pointerActionId": 7,
+      "dragActionId": 9,
+      "prims": [
+        { "op": "line", "x1": 0, "y1": 0, "x2": 100, "y2": 0, "width": 2, "dashPeriod": 10, "dashDuty": 0.5, "s0": 0.1, "s1": 0.9, "drift": { "kind": "slide", "periodMs": 1200 } },
+        { "op": "arc", "cx": 40, "cy": 40, "radius": 20, "a0": 0, "a1": 3.14, "drift": { "kind": "spin", "radPerSec": 2.5 } },
+        { "op": "ring", "cx": 40, "cy": 40, "radius": 12, "a0": 0, "a1": 6.28, "level": 0.5, "drift": { "kind": "breathe", "periodMs": 800, "low": 0.2 } },
+        { "op": "line", "x1": 0, "y1": 10, "x2": 50, "y2": 10, "drift": { "kind": "fill", "periodMs": 500 } }
+      ]
+    }
+  ]
+}
+"""
+    let .Some(root) = parse_ui_surface_json(json) else {
+        std.test.fail_msg("failed to parse bridge parity surface json")
+        return
+    }
+    assert root.gradient is .Some(g) && g.vertical && g.rim_alpha == 0.4 && g.from == .Token { token: .SurfaceBase }
+    assert root.shadow_blur == 12.0 && root.shadow_dy == 4.0 && root.shadow_alpha == 0.35
+    assert root.hover_border == .Some(.Token { token: .Accent })
+    assert root.pressed_border is .Some(.Literal { .. })
+    assert root.hover_color == .Some(.Token { token: .Text })
+    assert root.pressed_color == .Some(.Token { token: .Muted })
+    assert root.has_radii && root.r_tl == 8.0 && root.r_tr == 12.0 && root.r_br == 4.0 && root.r_bl == 0.0
+    assert root.animate && root.fade_enter && root.fade_exit
+
+    let t = root.children[0u64]
+    assert t.has_text_size && t.text_size == 18.0
+    assert t.has_text_face && t.text_face == ui.FACE_MONO
+    assert t.text_align == .Some(.Center)
+    assert t.text_line_height == 24.0
+
+    let cv = root.children[1u64]
+    assert cv.pointer_action_id == .Some(7u64) && cv.drag_action_id == .Some(9u64)
+    assert cv.prims.len() == 4u64
+    assert cv.prims[0u64] is .Line { stroke: s0, .. }
+        && s0.dash_period == 10.0 && s0.dash_duty == 0.5 && s0.s0 == 0.1 && s0.s1 == 0.9
+        && s0.drift == .Slide { period_ns: 1_200_000_000u64 }
+    assert cv.prims[1u64] is .Arc { stroke: s1, .. } && s1.drift == .Spin { rad_per_s: 2.5 }
+    assert cv.prims[2u64] is .Ring { stroke: s2, .. } && s2.drift == .Breathe { period_ns: 800_000_000u64, low: 0.2 }
+    assert cv.prims[3u64] is .Line { stroke: s3, .. } && s3.drift == .Fill { period_ns: 500_000_000u64 }
+
+    // Verify caps above old 128 children / 512 prims limits are accepted cleanly.
+    let kids_buf = std.bytes.Bytes.new()
+    kids_buf.push_str("{\"kind\":\"col\",\"children\":[")
+    for i in 0u64..150u64 {
+        if i > 0u64 { kids_buf.push_byte(',') }
+        kids_buf.push_str("{\"kind\":\"text\",\"text\":\"x\"}")
+    }
+    kids_buf.push_str("]}")
+    let big_kids = kids_buf.to_str() catch {
+        std.Malformed { .. } => {
+            std.test.fail_msg("invalid utf8 in big_kids")
+            return
+        }
+    }
+    let .Some(big_root) = parse_ui_surface_json(big_kids) else {
+        std.test.fail_msg("failed to parse 150-child surface")
+        return
+    }
+    assert big_root.children.len() == 150u64
+
+    let prims_buf = std.bytes.Bytes.new()
+    prims_buf.push_str("{\"kind\":\"canvas\",\"w\":200,\"h\":200,\"prims\":[")
+    for i in 0u64..600u64 {
+        if i > 0u64 { prims_buf.push_byte(',') }
+        prims_buf.push_str("{\"op\":\"line\",\"x1\":0,\"y1\":0,\"x2\":10,\"y2\":10}")
+    }
+    prims_buf.push_str("]}")
+    let big_prims = prims_buf.to_str() catch {
+        std.Malformed { .. } => {
+            std.test.fail_msg("invalid utf8 in big_prims")
+            return
+        }
+    }
+    let .Some(big_cv) = parse_ui_surface_json(big_prims) else {
+        std.test.fail_msg("failed to parse 600-prim canvas")
+        return
+    }
+    assert big_cv.prims.len() == 600u64
 }

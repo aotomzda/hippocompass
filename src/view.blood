@@ -31,6 +31,7 @@ pub enum HostMsg {
     ElementAction { node_id: u64, action_id: u64, payload: ActionPayload }
     OverlayAction { owner_id: u64, action_id: u64, payload: ActionPayload }
     SurfaceInputFocus { owner_or_node_id: u64, is_overlay: bool, change_action_id: u64, submit_action_id: u64, multiline: bool }
+    ViewportChanged { w: f32, h: f32 }
     FrameTick
     PollTick
 }
@@ -702,21 +703,38 @@ priv fn draw_grid_node(
     draw_grid_geom(mut v, key, grid_geometry(vt), minor, major, vt, size)
 }
 
-priv fn draw_script_canvas(
+priv fn canvas_stroke_style(s: UiCanvasStroke, sc: f32) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle {
+        width: s.width * sc
+        ink: s.color
+        s0: s.s0
+        s1: s.s1
+        dash_period: s.dash_period * sc
+        dash_duty: s.dash_duty
+        caps: ui.CAP_ROUND
+        drift: s.drift
+    }
+}
+
+priv fn draw_script_canvas_body(
     mut v: ui.View<HostMsg>,
     key: str,
+    owner_or_node_id: u64,
+    is_overlay: bool,
     surf: UiSurfaceNode,
-    lt: LayerTransform,
+    sc: f32,
+    theme: ui.tokens.Theme,
 ) {
-    if surf.prims.is_empty() || surf.w <= 0.0 || surf.h <= 0.0 { return }
-    let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { lt.offset }
-    let w = surf.w * lt.scale
-    let h = surf.h * lt.scale
-    let sc = lt.scale
-    let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
+    let w = surf.w * sc
+    let h = surf.h * sc
+    let inv_sc = if sc > 0.0 { sc } else { 1.0 }
     let total = surf.prims.len()
     let chunk = ui.canvas.CTX_TRIS
-    v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+    let st = make_surface_container_style(mut v, surf, sc, theme)
+    let inner_box = apply_box_constraints(ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }, surf, sc)
+    let drag_aid = surf.drag_action_id
+    let ptr_aid = surf.pointer_action_id
+    v.stack(key, inner_box) { mut v =>
         let batch_idx: u64 = 0u64
         let offset: u64 = 0u64
         while offset < total {
@@ -728,47 +746,47 @@ priv fn draw_script_canvas(
             v.canvas_static(ckey, ui.Size { w, h }) { mut c =>
                 for i in start..stop {
                     match surf.prims[i] {
-                        .Line { x1, y1, x2, y2, width, color } => {
+                        .Line { x1, y1, x2, y2, stroke } => {
                             c.line(
                                 ui.canvas.Pt.new(x1 * sc, y1 * sc),
                                 ui.canvas.Pt.new(x2 * sc, y2 * sc),
-                                ui.canvas.StrokeStyle { width: width * sc, ink: color, caps: ui.CAP_ROUND },
+                                canvas_stroke_style(stroke, sc),
                             )
                         }
-                        .Quad { x0, y0, cx, cy, x1, y1, width, color } => {
+                        .Quad { x0, y0, cx, cy, x1, y1, stroke } => {
                             c.quad_bezier(
                                 ui.canvas.Pt.new(x0 * sc, y0 * sc),
                                 ui.canvas.Pt.new(cx * sc, cy * sc),
                                 ui.canvas.Pt.new(x1 * sc, y1 * sc),
-                                ui.canvas.StrokeStyle { width: width * sc, ink: color, caps: ui.CAP_ROUND },
+                                canvas_stroke_style(stroke, sc),
                             )
                         }
-                        .Cubic { x0, y0, c1x, c1y, c2x, c2y, x1, y1, width, color } => {
+                        .Cubic { x0, y0, c1x, c1y, c2x, c2y, x1, y1, stroke } => {
                             c.cubic_bezier(
                                 ui.canvas.Pt.new(x0 * sc, y0 * sc),
                                 ui.canvas.Pt.new(c1x * sc, c1y * sc),
                                 ui.canvas.Pt.new(c2x * sc, c2y * sc),
                                 ui.canvas.Pt.new(x1 * sc, y1 * sc),
-                                ui.canvas.StrokeStyle { width: width * sc, ink: color, caps: ui.CAP_ROUND },
+                                canvas_stroke_style(stroke, sc),
                             )
                         }
-                        .Arc { cx, cy, radius, a0, a1, width, color } => {
+                        .Arc { cx, cy, radius, a0, a1, stroke } => {
                             c.arc(
                                 ui.canvas.Pt.new(cx * sc, cy * sc),
                                 radius * sc,
                                 a0,
                                 a1,
-                                ui.canvas.StrokeStyle { width: width * sc, ink: color, caps: ui.CAP_ROUND },
+                                canvas_stroke_style(stroke, sc),
                             )
                         }
-                        .Ring { cx, cy, radius, a0, a1, level, width, color } => {
+                        .Ring { cx, cy, radius, a0, a1, level, stroke } => {
                             c.ring(
                                 ui.canvas.Pt.new(cx * sc, cy * sc),
                                 radius * sc,
                                 a0,
                                 a1,
                                 level,
-                                ui.canvas.StrokeStyle { width: width * sc, ink: color, caps: ui.CAP_ROUND },
+                                canvas_stroke_style(stroke, sc),
                             )
                         }
                         .Tri { x0, y0, x1, y1, x2, y2, color } => {
@@ -785,6 +803,68 @@ priv fn draw_script_canvas(
             }
             offset = end
             batch_idx += 1u64
+        }
+        if drag_aid is .Some(daid) {
+            v.on_drag(|ev: ui.DragEvent| -> Option<HostMsg> {
+                let phase: u8 = match ev.kind {
+                    .Start => 4u8
+                    .Move => 5u8
+                    .End => 6u8
+                    .Cancel => 7u8
+                }
+                let lx = (ev.x - ev.rect.x) / inv_sc
+                let ly = (ev.y - ev.rect.y) / inv_sc
+                .Some(make_surface_action_msg(owner_or_node_id, is_overlay, .Some(daid), .Pointer { phase, x: lx, y: ly }))
+            })
+        }
+    }
+    if ptr_aid is .Some(paid) {
+        v.on_input { move ev =>
+            let phase_opt: Option<u8> = match ev.kind {
+                .Down { .. } => .Some(0u8)
+                .Move => .Some(1u8)
+                .Up { .. } => .Some(2u8)
+                .Cancel => .Some(3u8)
+                _ => .None
+            }
+            match phase_opt {
+                .Some(phase) => {
+                    let lx = ev.x / inv_sc
+                    let ly = ev.y / inv_sc
+                    .Send(make_surface_action_msg(owner_or_node_id, is_overlay, .Some(paid), .Pointer { phase, x: lx, y: ly }))
+                }
+                .None => .Pass
+            }
+        }
+    } else {
+        apply_surface_mouse_filter(mut v, surf.mouse_filter)
+    }
+}
+
+priv fn draw_script_canvas(
+    mut v: ui.View<HostMsg>,
+    key: str,
+    owner_or_node_id: u64,
+    is_overlay: bool,
+    surf: UiSurfaceNode,
+    lt: LayerTransform,
+    theme: ui.tokens.Theme,
+    in_flow: bool,
+) {
+    if surf.w <= 0.0 || surf.h <= 0.0 { return }
+    let has_interactive_or_style = surf.pointer_action_id is .Some(_)
+        || surf.drag_action_id is .Some(_)
+        || surf.fill is .Some(_)
+        || surf.border is .Some(_)
+        || surf.gradient is .Some(_)
+    if surf.prims.is_empty() && !has_interactive_or_style { return }
+    if in_flow && !surf.has_pin {
+        draw_script_canvas_body(mut v, key, owner_or_node_id, is_overlay, surf, lt.scale, theme)
+    } else {
+        let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { lt.offset }
+        let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
+        v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+            draw_script_canvas_body(mut v, "canvas", owner_or_node_id, is_overlay, surf, lt.scale, theme)
         }
     }
 }
@@ -942,8 +1022,8 @@ priv fn draw_script_input(
     lt: LayerTransform,
     focused: Option<FocusedWidget>,
     theme: ui.tokens.Theme,
+    in_flow: bool,
 ) {
-    let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { lt.offset }
     let raw_w = if surf.w > 0.0 { surf.w } else { 240.0 }
     let raw_h = if surf.h > 0.0 { surf.h } else if surf.multiline { 96.0 } else { 32.0 }
     let w = raw_w * lt.scale
@@ -981,11 +1061,16 @@ priv fn draw_script_input(
         resolve_color_spec(surf.text_color, theme) ?? ui.Color.srgb(241u8, 245u8, 249u8, 1.0)
     }
     let text_st = v.style(ui.Style { color: .Some(text_col) })
-    let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
     let inner_pad = ui.Insets.all(6.0 * lt.scale)
     let multi = surf.multiline
-    v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
-        v.stack("field", ui.Box { w: .Fixed(w), h: .Fixed(h), pad: inner_pad, style: box_st }) { mut v =>
+    if in_flow && !surf.has_pin {
+        let fb = apply_box_constraints(ui.Box {
+            w: resolve_surface_sizing(surf.w_mode, raw_w, lt.scale, .Fixed(w))
+            h: resolve_surface_sizing(surf.h_mode, raw_h, lt.scale, .Fixed(h))
+            pad: inner_pad
+            style: box_st
+        }, surf, lt.scale)
+        v.stack(key, fb) { mut v =>
             if multi {
                 let lines = split_lines_owned(display_val)
                 v.col("lines", ui.Box { w: .Fill, h: .Fill, gap: 2.0 * lt.scale }) { mut v =>
@@ -1040,6 +1125,68 @@ priv fn draw_script_input(
                 })
                 .Blur => .Send(.Blur)
                 _ => .Pass
+            }
+        }
+    } else {
+        let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { lt.offset }
+        let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
+        v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+            v.stack("field", ui.Box { w: .Fixed(w), h: .Fixed(h), pad: inner_pad, style: box_st }) { mut v =>
+                if multi {
+                    let lines = split_lines_owned(display_val)
+                    v.col("lines", ui.Box { w: .Fill, h: .Fill, gap: 2.0 * lt.scale }) { mut v =>
+                        for line in lines {
+                            v.label_styled(line, text_st)
+                        }
+                    }
+                } else {
+                    v.label_styled(display_val, text_st)
+                }
+            }
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Down { .. } => .Send(.SurfaceInputFocus {
+                        owner_or_node_id
+                        is_overlay
+                        change_action_id: cid
+                        submit_action_id: sid
+                        multiline: multi
+                    })
+                    .Up { .. } => .Take
+                    .Text { text } => {
+                        match decode_first_utf8_codepoint(text) {
+                            .Some(ch) => .Send(.KeyDown {
+                                key: .Char { ch }
+                                ctrl: false
+                                shift: false
+                                alt: false
+                                time_ms: ev.time_ns / 1_000_000u64
+                                vw: ev.rect.w
+                                vh: ev.rect.h
+                            })
+                            .None => .Take
+                        }
+                    }
+                    .Key { key: k, .. } => .Send(.KeyDown {
+                        key: k
+                        ctrl: ev.mods.ctrl || ev.mods.cmd
+                        shift: ev.mods.shift
+                        alt: ev.mods.opt
+                        time_ms: ev.time_ns / 1_000_000u64
+                        vw: ev.rect.w
+                        vh: ev.rect.h
+                    })
+                    .KeyUp { key: k } => .Send(.KeyUp {
+                        key: k
+                        ctrl: ev.mods.ctrl || ev.mods.cmd
+                        shift: ev.mods.shift
+                        alt: ev.mods.opt
+                        vw: ev.rect.w
+                        vh: ev.rect.h
+                    })
+                    .Blur => .Send(.Blur)
+                    _ => .Pass
+                }
             }
         }
     }
@@ -1129,14 +1276,43 @@ priv fn make_surface_container_style(
     let hover_bg = resolve_color_spec(surf.hover_bg, theme)
     let pressed_bg = resolve_color_spec(surf.pressed_bg, theme)
     let border = resolve_color_spec(surf.border, theme)
+    let hover_border = resolve_color_spec(surf.hover_border, theme)
+    let pressed_border = resolve_color_spec(surf.pressed_border, theme)
+    let hover_color = resolve_color_spec(surf.hover_color, theme)
+    let pressed_color = resolve_color_spec(surf.pressed_color, theme)
+    let gradient: Option<ui.Gradient> = match surf.gradient {
+        .Some(gs) => {
+            match (resolve_color_spec(.Some(gs.from), theme), resolve_color_spec(.Some(gs.to), theme)) {
+                (.Some(from), .Some(to)) => .Some(ui.Gradient { from, to, vertical: gs.vertical, rim_alpha: gs.rim_alpha })
+                _ => .None
+            }
+        }
+        .None => .None
+    }
+    let radii: Option<ui.CornerRadii> = if surf.has_radii {
+        .Some(ui.CornerRadii.new(surf.r_tl * scale, surf.r_tr * scale, surf.r_br * scale, surf.r_bl * scale))
+    } else {
+        .None
+    }
+    let has_shadow = surf.shadow_alpha > 0.0 && (surf.shadow_blur > 0.0 || surf.shadow_dy != 0.0)
     let has_any = fill is .Some(_)
         || border is .Some(_)
         || hover_bg is .Some(_)
         || pressed_bg is .Some(_)
+        || hover_border is .Some(_)
+        || pressed_border is .Some(_)
+        || hover_color is .Some(_)
+        || pressed_color is .Some(_)
+        || gradient is .Some(_)
+        || radii is .Some(_)
+        || has_shadow
         || surf.radius > 0.0
         || surf.border_w > 0.0
         || surf.opacity < 1.0
         || surf.clip_children
+        || surf.animate
+        || surf.fade_enter
+        || surf.fade_exit
     if !has_any {
         return ui.StyleId.none()
     }
@@ -1145,10 +1321,22 @@ priv fn make_surface_container_style(
         hover_bg
         pressed_bg
         border
+        hover_border
+        pressed_border
+        hover_color
+        pressed_color
+        gradient
+        radii
         border_w: surf.border_w * scale
         radius: surf.radius * scale
+        shadow_blur: surf.shadow_blur * scale
+        shadow_dy: surf.shadow_dy * scale
+        shadow_alpha: surf.shadow_alpha
         opacity: surf.opacity
         clip_children: surf.clip_children
+        animate: surf.animate
+        fade_enter: surf.fade_enter
+        fade_exit: surf.fade_exit
     })
 }
 
@@ -1257,14 +1445,33 @@ priv fn draw_surface_widget_body(
     let cur_theme = resolve_surface_theme(surf.theme, theme)
     match surf.kind {
         .Canvas => {
-            draw_script_canvas(mut v, key, surf, lt)
+            draw_script_canvas(mut v, key, owner_or_node_id, is_overlay, surf, lt, cur_theme, in_flow)
         }
         .Input => {
-            draw_script_input(mut v, key, owner_or_node_id, is_overlay, surf, lt, focused, cur_theme)
+            draw_script_input(mut v, key, owner_or_node_id, is_overlay, surf, lt, focused, cur_theme, in_flow)
         }
         .Text => {
             let col = resolve_color_spec(surf.text_color, cur_theme) ?? ui.Color.srgb(240u8, 244u8, 248u8, 1.0)
-            let st = v.style(ui.Style { color: .Some(col), opacity: surf.opacity })
+            let has_font = surf.has_text_size || surf.has_text_face || surf.text_align is .Some(_) || surf.text_line_height > 0.0
+            let font = if has_font {
+                ui.Font {
+                    size_pt: if surf.has_text_size { surf.text_size * lt.scale } else { 0.0 }
+                    face: surf.text_face
+                    explicit_face: surf.has_text_face
+                    align: surf.text_align ?? .Left
+                    line_height: if surf.text_line_height > 0.0 { surf.text_line_height * lt.scale } else { 0.0 }
+                }
+            } else {
+                ui.Font.body()
+            }
+            let st = v.style(ui.Style {
+                font
+                text_align: surf.text_align
+                color: .Some(col)
+                hover_color: resolve_color_spec(surf.hover_color, cur_theme)
+                pressed_color: resolve_color_spec(surf.pressed_color, cur_theme)
+                opacity: surf.opacity
+            })
             if in_flow && !surf.has_pin {
                 v.text(key, surf.text, st)
                 apply_surface_mouse_filter(mut v, surf.mouse_filter)
@@ -2493,6 +2700,9 @@ pub fn host_on(mut s: HostState, move msg: HostMsg, mut cmds: ui.Cmds<HostMsg>) 
                 })
             }
         }
+        .ViewportChanged { w, h } => {
+            if w > 0.0 && h > 0.0 { let _ = s.set_viewport_size(w, h) }
+        }
         .FrameTick => {}
         .PollTick => {}
     }
@@ -3284,4 +3494,117 @@ test "headless Tab and Shift+Tab cycle focusable widgets with text context scope
     host_on(mut state, .KeyDown { key: .Escape, ctrl: false, shift: false, alt: false, time_ms: 6u64, vw: 960.0, vh: 640.0 }, mut cmds)
     assert state.focused_widget is .None
     assert state.input_state.context_value("text") == .Some("false")
+}
+
+test "headless ui text font, flow input/canvas, empty interactive canvas, and style parity" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    let surf_json = """
+{
+  "kind": "row",
+  "key": "parity.root",
+  "w": 600,
+  "h": 200,
+  "gap": 12,
+  "gradient": { "from": "#101828", "to": "#1d2939", "vertical": true },
+  "shadow": { "blur": 10, "dy": 4, "alpha": 0.4 },
+  "hoverBorder": "#38bdf8",
+  "radii": [10, 10, 4, 4],
+  "animate": true,
+  "children": [
+    { "kind": "text", "key": "p.txt", "text": "Title", "size": 20, "face": "mono", "align": "center", "lineHeight": 26, "color": "$$text" },
+    { "kind": "input", "key": "p.in", "w": 180, "h": 34, "value": "abc", "changeActionId": 11 },
+    { "kind": "canvas", "key": "p.cv", "w": 160, "h": 120, "fill": "#0f172a", "pointerActionId": 22 }
+  ]
+}
+"""
+    let .Some(surf) = parse_ui_surface_json(surf_json) else {
+        std.test.fail_msg("failed to parse parity surface json")
+        return
+    }
+    assert state.overlays.open(OverlayEntry {
+        id: "test.parity"
+        owner_content: NodeId.new(64u64)
+        anchor_x: 20.0
+        anchor_y: 20.0
+        modal: false
+        blocks_input: false
+        z_order: 10i64
+        surface: .Some(move surf)
+    })
+
+    let sc = ui.Scene.open<HostMsg>(256, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+    let sh = ui.FakeShell {}
+    sc.prefer(.Instant)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+
+    let root_id = ui.Id.root()
+        .child(VIEWPORT_KEY)
+        .child(OVERLAYS_KEY)
+        .child("test.parity")
+        .child("parity.root")
+        .child("body")
+    let txt_id = root_id.child("p.txt")
+    let in_id = root_id.child("p.in")
+    let cv_id = root_id.child("p.cv")
+
+    let .Some(r_ix) = sc.slab.shown.find(root_id) else {
+        std.test.fail_msg("parity.root not shown")
+        return
+    }
+    let .Some(t_ix) = sc.slab.shown.find(txt_id) else {
+        std.test.fail_msg("p.txt not shown")
+        return
+    }
+    let .Some(in_ix) = sc.slab.shown.find(in_id) else {
+        std.test.fail_msg("p.in not shown")
+        return
+    }
+    let .Some(cv_ix) = sc.slab.shown.find(cv_id) else {
+        std.test.fail_msg("p.cv not shown")
+        return
+    }
+
+    // Verify container Style parity (gradient, shadow, hover_border, radii, animate).
+    let r_st = sc.slab.shown.style[r_ix]
+    assert r_st.gradient is .Some(g) && g.vertical
+    assert r_st.shadow_blur == 10.0 && r_st.shadow_dy == 4.0 && r_st.shadow_alpha == 0.4
+    assert r_st.hover_border is .Some(_)
+    assert r_st.radii is .Some(rd) && rd.tl == 10.0 && rd.tr == 10.0 && rd.br == 4.0 && rd.bl == 4.0
+    assert r_st.animate
+    assert sc.slab.shown.presented[r_ix].w == 600.0 && sc.slab.shown.presented[r_ix].h == 200.0
+
+    // Verify .Text font wiring (size_pt, mono face, center align, line_height).
+    let t_st = sc.slab.shown.style[t_ix]
+    assert t_st.font.size_pt == 20.0
+    assert t_st.font.face == ui.FACE_MONO && t_st.font.explicit_face
+    assert t_st.font.align == .Center
+    assert t_st.font.line_height == 26.0
+    assert t_st.text_align == .Some(.Center)
+
+    // Verify flow-mode input & canvas keep their explicit widths (NOT full-fill 960x640).
+    let in_rect = sc.slab.shown.presented[in_ix]
+    let cv_rect = sc.slab.shown.presented[cv_ix]
+    assert in_rect.w == 180.0 && in_rect.h == 34.0
+    assert cv_rect.w == 160.0 && cv_rect.h == 120.0
+    // Canvas sits to the right of input (flow row layout).
+    assert cv_rect.x > in_rect.x
+
+    // Clicking inside the empty interactive canvas produces OverlayAction with local Pointer payload.
+    let click_x = cv_rect.x + 15.0
+    let click_y = cv_rect.y + 25.0
+    let _ = sc.input_with(
+        mut state,
+        .Down { x: click_x, y: click_y },
+        host_draw,
+        |mut s, move msg, move cmds| {
+            if msg is .OverlayAction { owner_id: 64u64, action_id: 22u64, payload: .Pointer { phase: 0u8, x, y } } {
+                if x == 15.0 && y == 25.0 {
+                    s.logs.push("canvas.ptr:ok")
+                }
+            }
+            host_on(mut s, move msg, mut cmds)
+            cmds
+        },
+    )
+    assert state.logs.contains("canvas.ptr:ok")
 }

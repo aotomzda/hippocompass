@@ -15,6 +15,7 @@ pub const MAX_NODE_GROUPS: u64 = 32u64
 pub const MAX_TAG_LEN: u64 = 64u64
 pub const MAX_EXPORT_LEN: u64 = 128u64
 pub const MAX_PENDING_COMMAND_RUNS: u64 = 64u64
+pub const MAX_CLIPBOARD_WRITE_BYTES: u64 = 65_536u64
 pub const SCRIPT_HOST_FN: str = "__hippo_call"
 
 /// Capability scope bound to a single PsychoScript VM execution.
@@ -225,6 +226,7 @@ pub struct ScriptBridge {
     pub system_dark: bool = true
     pub active_leader: LeaderState = LeaderState {}
     pub pending_command_runs: Vec<(str, str)> = []
+    pub pending_clipboard_text: Option<str> = .None
     pub signals: SignalGraph
     pub sources: Map<str, str>
     pub logs: Vec<str> = []
@@ -320,6 +322,9 @@ pub fn bridge_return_to_state(mut state: HostState, move b: ScriptBridge) {
     if b.history.recording_enabled {
         b.history.abort_all_tx()
         state.history = move b.history
+    }
+    if b.pending_clipboard_text is .Some(clip_text) {
+        state.pending_clipboard_text = .Some(clip_text)
     }
     unit_put_signals_and_sources(mut state, cid, move b.signals, move b.sources)
     for line in b.logs {
@@ -632,6 +637,16 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         let msg = json_str(payload, "message") ?? ""
         bridge_push_log(mut b, msg)
         return .Value { value: ps.str("null") }
+    }
+    if op == "clipboard.writeText" {
+        let is_content_clip = match b.scope { .Content { .. } => true, .NodeVm { .. } => false }
+        if !is_content_clip { return .Value { value: ps.str("false") } }
+        let .Some(text) = json_str(payload, "text") else { return .Value { value: ps.str("false") } }
+        if text.is_empty() || text.len() > MAX_CLIPBOARD_WRITE_BYTES {
+            return .Value { value: ps.str("false") }
+        }
+        b.pending_clipboard_text = .Some(text)
+        return .Value { value: ps.str("true") }
     }
     if op == "module.read" {
         let spec = json_str(payload, "spec") ?? ""
@@ -1980,6 +1995,7 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
   }
   const __configChanged = __makeSignal();
   const __nodeEvents = __makeSignal();
+  const __viewportChanged = __makeSignal();
   const __camMod = {
     get() { return __hc("camera.get"); },
     panBy(dx, dy) { return __hc("camera.panBy", { dx, dy }); },
@@ -1987,6 +2003,12 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     focusBounds(x, y, w, h, padding) { return __hc("camera.focusBounds", { x, y, w, h, padding }); },
     focusPoint(x, y, zoom) { return __hc("camera.focusPoint", { x, y, zoom }); },
     reset() { return __hc("camera.reset"); },
+    viewportChanged: __viewportChanged,
+  };
+  const __clipboardMod = {
+    writeText(text) {
+      return __hc("clipboard.writeText", { text: typeof text === "string" ? text : "" });
+    },
   };
   const __cfgMod = {
     get() { return __hc("config.get"); },
@@ -2067,13 +2089,33 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     leader() { return __hc("input.leader"); },
     onLeaderChange(handler) { return __hc("input.onLeaderChange", { handler }); },
   };
+  const __overlayActionIds = {};
+  function __clearOverlayActions(id) {
+    const prev = __overlayActionIds[id];
+    if (!Array.isArray(prev)) return;
+    const bucket = __actionsByNode[0];
+    if (bucket) {
+      for (let i = 0; i < prev.length; i += 1) {
+        delete bucket[prev[i]];
+      }
+    }
+    delete __overlayActionIds[id];
+  }
+  function __serializeOverlaySurface(id, surfaceNode) {
+    __clearOverlayActions(id);
+    if (!surfaceNode) return null;
+    const bucket = __actionsByNode[0] || (__actionsByNode[0] = {});
+    const ids = [];
+    const surf = __serializeUi(surfaceNode, bucket, ids);
+    __overlayActionIds[id] = ids;
+    return surf;
+  }
   const __overlaysMod = {
     open(id, opts) {
       const o = opts && typeof opts === "object" ? opts : {};
       let surf = null;
       if (o.surface) {
-        const bucket = __actionsByNode[0] || (__actionsByNode[0] = {});
-        surf = __serializeUi(o.surface, bucket);
+        surf = __serializeOverlaySurface(id, o.surface);
       }
       return __hc("overlays.open", {
         id,
@@ -2086,8 +2128,7 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
       });
     },
     update(id, surfaceNode) {
-      const bucket = __actionsByNode[0] || (__actionsByNode[0] = {});
-      const surf = surfaceNode ? __serializeUi(surfaceNode, bucket) : null;
+      const surf = __serializeOverlaySurface(id, surfaceNode);
       return __hc("overlays.update", { id, surface: surf });
     },
     patch(id, patch, opts) {
@@ -2095,7 +2136,10 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
       if (opts && typeof opts.priority === "number" && isFinite(opts.priority)) p.priority = opts.priority;
       return __hc("overlays.patch", p);
     },
-    close(id) { return __hc("overlays.close", { id }); },
+    close(id) {
+      __clearOverlayActions(id);
+      return __hc("overlays.close", { id });
+    },
     list() { return __hc("overlays.list"); },
   };
   const __inkMod = {
@@ -2195,14 +2239,15 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
   };
   const __actionsByNode = {};
   let __nextActionId = 1;
-  function __regAction(bucket, fn) {
+  function __regAction(bucket, fn, collector) {
     if (typeof fn !== "function") return undefined;
     const id = __nextActionId;
     __nextActionId += 1;
     bucket[id] = fn;
+    if (collector) collector.push(id);
     return id;
   }
-  function __serializeUi(node, bucket) {
+  function __serializeUi(node, bucket, collector) {
     if (!node || typeof node !== "object") return null;
     const p = node.props || {};
     const k = typeof node.__kind === "string" ? node.__kind : "box";
@@ -2216,14 +2261,18 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     } else if (typeof p.placeholder === "string") {
       out.placeholder = p.placeholder;
     }
-    const cid = __regAction(bucket, p.onChange);
+    const cid = __regAction(bucket, p.onChange, collector);
     if (cid !== undefined) out.changeActionId = cid;
-    const sid = __regAction(bucket, p.onSubmit);
+    const sid = __regAction(bucket, p.onSubmit, collector);
     if (sid !== undefined) out.submitActionId = sid;
-    const clid = __regAction(bucket, p.onClose || p.onToggle);
+    const clid = __regAction(bucket, p.onClose || p.onToggle, collector);
     if (clid !== undefined) out.closeActionId = clid;
-    const aid = __regAction(bucket, p.onPress);
+    const aid = __regAction(bucket, p.onPress, collector);
     if (aid !== undefined) out.actionId = aid;
+    const paid = __regAction(bucket, p.onPointer, collector);
+    if (paid !== undefined) out.pointerActionId = paid;
+    const daid = __regAction(bucket, p.onDrag, collector);
+    if (daid !== undefined) out.dragActionId = daid;
     if (typeof p.key === "string") out.key = p.key;
     if (p.pin && typeof p.pin === "object") {
       if (typeof p.pin.left === "number" && isFinite(p.pin.left)) out.pinLeft = p.pin.left;
@@ -2263,6 +2312,44 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     if (typeof p.borderWidth === "number" && isFinite(p.borderWidth)) out.borderWidth = p.borderWidth;
     if (typeof p.hoverBg === "string") out.hoverBg = p.hoverBg;
     if (typeof p.pressedBg === "string") out.pressedBg = p.pressedBg;
+    if (typeof p.hoverBorder === "string") out.hoverBorder = p.hoverBorder;
+    if (typeof p.pressedBorder === "string") out.pressedBorder = p.pressedBorder;
+    if (typeof p.hoverColor === "string") out.hoverColor = p.hoverColor;
+    if (typeof p.pressedColor === "string") out.pressedColor = p.pressedColor;
+    if (p.gradient && typeof p.gradient === "object" && typeof p.gradient.from === "string" && typeof p.gradient.to === "string") {
+      const grad = { from: p.gradient.from, to: p.gradient.to };
+      if (typeof p.gradient.vertical === "boolean") grad.vertical = p.gradient.vertical;
+      if (typeof p.gradient.rimAlpha === "number" && isFinite(p.gradient.rimAlpha)) grad.rimAlpha = p.gradient.rimAlpha;
+      out.gradient = grad;
+    }
+    if (p.shadow && typeof p.shadow === "object") {
+      const sh = {};
+      if (typeof p.shadow.blur === "number" && isFinite(p.shadow.blur)) sh.blur = p.shadow.blur;
+      if (typeof p.shadow.dy === "number" && isFinite(p.shadow.dy)) sh.dy = p.shadow.dy;
+      if (typeof p.shadow.alpha === "number" && isFinite(p.shadow.alpha)) sh.alpha = p.shadow.alpha;
+      out.shadow = sh;
+    } else {
+      if (typeof p.shadowBlur === "number" && isFinite(p.shadowBlur)) out.shadowBlur = p.shadowBlur;
+      if (typeof p.shadowDy === "number" && isFinite(p.shadowDy)) out.shadowDy = p.shadowDy;
+      if (typeof p.shadowAlpha === "number" && isFinite(p.shadowAlpha)) out.shadowAlpha = p.shadowAlpha;
+    }
+    if (Array.isArray(p.radii) && p.radii.length === 4) {
+      out.radii = [p.radii[0], p.radii[1], p.radii[2], p.radii[3]];
+    } else if (p.radii && typeof p.radii === "object") {
+      out.radii = {
+        tl: typeof p.radii.tl === "number" && isFinite(p.radii.tl) ? p.radii.tl : 0,
+        tr: typeof p.radii.tr === "number" && isFinite(p.radii.tr) ? p.radii.tr : 0,
+        br: typeof p.radii.br === "number" && isFinite(p.radii.br) ? p.radii.br : 0,
+        bl: typeof p.radii.bl === "number" && isFinite(p.radii.bl) ? p.radii.bl : 0,
+      };
+    }
+    if (typeof p.animate === "boolean") out.animate = p.animate;
+    if (typeof p.fadeEnter === "boolean") out.fadeEnter = p.fadeEnter;
+    if (typeof p.fadeExit === "boolean") out.fadeExit = p.fadeExit;
+    if (typeof p.face === "string") out.face = p.face;
+    else if (typeof p.weight === "string") out.weight = p.weight;
+    if (typeof p.textAlign === "string") out.textAlign = p.textAlign;
+    if (typeof p.lineHeight === "number" && isFinite(p.lineHeight)) out.lineHeight = p.lineHeight;
     if (typeof p.opacity === "number" && isFinite(p.opacity)) out.opacity = p.opacity;
     if (typeof p.clipChildren === "boolean") out.clipChildren = p.clipChildren;
     if (typeof p.theme === "string") out.theme = p.theme;
@@ -2307,7 +2394,7 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     if (Array.isArray(node.children) && node.children.length > 0) {
       const kids = [];
       for (let i = 0; i < node.children.length; i += 1) {
-        const s = __serializeUi(node.children[i], bucket);
+        const s = __serializeUi(node.children[i], bucket, collector);
         if (s !== null) kids.push(s);
       }
       if (kids.length > 0) out.children = kids;
@@ -2330,7 +2417,8 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
       if (__ALLOW_TOOLS__ && spec === "@app/ink") return __inkMod;
       if (__ALLOW_TOOLS__ && spec === "@app/history") return __historyMod;
       if (__ALLOW_TOOLS__ && spec === "@app/selection") return __selectionMod;
-      if (!__ALLOW_TOOLS__ && (spec === "@app/tools" || spec === "@app/commands" || spec === "@app/slots" || spec === "@app/input" || spec === "@app/overlays" || spec === "@app/ink" || spec === "@app/history" || spec === "@app/selection")) {
+      if (__ALLOW_TOOLS__ && spec === "@app/clipboard") return __clipboardMod;
+      if (!__ALLOW_TOOLS__ && (spec === "@app/tools" || spec === "@app/commands" || spec === "@app/slots" || spec === "@app/input" || spec === "@app/overlays" || spec === "@app/ink" || spec === "@app/history" || spec === "@app/selection" || spec === "@app/clipboard")) {
         throw new Error("module '" + spec + "' is not available in node VM scope");
       }
     }
@@ -2409,6 +2497,12 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
   };
   __exp.__hippo_has_node_event_listeners = function() {
     return __nodeEvents.__hasListeners();
+  };
+  __exp.__hippo_fire_viewport = function(info) {
+    __viewportChanged.__fire(info);
+  };
+  __exp.__hippo_has_viewport_listeners = function() {
+    return __viewportChanged.__hasListeners();
   };
   __exp.__hippo_has_export = function(name) {
     return typeof __exp[name] === "function";
