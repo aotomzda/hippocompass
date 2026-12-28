@@ -83,8 +83,8 @@ function buildSurface(cfg) {
 
 exports.enter = function (props) {
   const cfg = normalizeProps(props);
-  // Registers a default stub if no other node/extension owns this command.
-  cmds.register(cfg.command, "onHelpToggle");
+  // Registers a default fallback stub superseded by any extension/node owning this command.
+  cmds.register(cfg.command, "onHelpToggle", { fallback: true });
   overlays.open(OVERLAY_ID, {
     anchorX: 0,
     anchorY: 0,

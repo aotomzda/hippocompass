@@ -52,7 +52,8 @@ pub struct HostState {
     pub ink_cache: InkWorldCache
     pub ink_prim_cache: InkPrimCache = InkPrimCache.new()
     pub render_plan_cache: RenderPlanCache = RenderPlanCache.new()
-    pub content: Option<ContentUnit> = .None
+    pub tool_dir: Option<str> = .None
+    pub units: Vec<ScriptUnit> = []
     pub extensions: ExtensionsPipeline = ExtensionsPipeline.empty()
     pub scene_nodes: SceneNodesPipeline = SceneNodesPipeline.empty()
     pub system_dark: bool = true
@@ -110,7 +111,20 @@ pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs 
     state.logs = move logs
     if tool_opt is .Some(dir) {
         let (sources, fp) = scan_source_dir(dir)
-        let _ = mount_or_reload_content(mut state, dir, sources, fp, false, host_clock_ms())
+        state.tool_dir = .Some(dir.clone())
+        let _ = mount_or_reload_unit(
+            mut state,
+            UnitSpec {
+                origin: .Tool
+                id: CONTENT_NODE_KEY.clone()
+                node_key: CONTENT_NODE_KEY.clone()
+                dir
+                sources: move sources
+                fingerprint: fp
+            },
+            false,
+            host_clock_ms(),
+        )
     }
     if ext_opt is .Some(edir) {
         state.extensions.root_dir = .Some(edir)
@@ -826,7 +840,7 @@ pub fn HostState.handle_menu_item(mut state: HostState, index: u8) -> bool {
 /// Advance host-managed node runtimes, due virtual-clock timers, queued signals/events, and
 /// Element surface caches at `now_ms`.
 pub fn HostState.poll_frame(mut state: HostState, now_ms: u64) -> bool needs { std.sys.Clock } {
-    if state.content is .None { return false }
+    if state.units.is_empty() { return false }
     let changed = poll_node_vms(mut state, now_ms)
     if changed {
         state.sync_caches()
@@ -842,13 +856,12 @@ pub fn HostState.poll_watch_at(mut state: HostState, now_ms: u64) -> bool needs 
             let _ = state.keymap.apply_config(value, mut state.logs)
             let _ = state.scene_nodes.apply_config(value, mut state.logs)
             state.input_state.leader_timeout_ms = state.keymap.current.leader_timeout_ms
-            content_fire_config_changed(mut state, now_ms)
-            extensions_fire_config_changed(mut state)
+            units_fire_config_changed(mut state, now_ms)
             changed = true
         }
         _ => {}
     }
-    if content_poll_sources(mut state, now_ms) {
+    if tool_poll_sources(mut state, now_ms) {
         changed = true
     }
     if extensions_load_or_reload(mut state, now_ms) {

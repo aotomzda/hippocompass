@@ -24,6 +24,13 @@ pub enum ScriptScope {
     NodeVm { content_id: NodeId, root_element: NodeId, generation: u64, is_candidate: bool }
 }
 
+pub fn ScriptScope.content_id(s: ScriptScope) -> NodeId {
+    match s {
+        .Content { content_id, .. } => content_id
+        .NodeVm { content_id, .. } => content_id
+    }
+}
+
 /// Runtime-only signal declaration on a content-owned `Element`.
 @derive(Eq, Show)
 pub struct SignalDecl {
@@ -228,9 +235,13 @@ pub struct ScriptBridge {
 
 /// Snapshot a `ScriptBridge` from `HostState` (clones state; used for isolated candidate reloads).
 pub fn bridge_from_state(state: HostState, scope: ScriptScope, sources: Map<str, str>) -> ScriptBridge {
-    let sigs = match state.content {
-        .Some(c) => SignalGraph.clone_graph(c.signals)
-        .None => SignalGraph.new()
+    let cid = scope.content_id()
+    let sigs = SignalGraph.new()
+    for u in state.units {
+        if u.content_id == cid {
+            sigs = SignalGraph.clone_graph(u.signals)
+            break
+        }
     }
     ScriptBridge {
         scope
@@ -256,11 +267,12 @@ pub fn bridge_from_state(state: HostState, scope: ScriptScope, sources: Map<str,
     }
 }
 
-/// Move live `RootScene`, `ToolLayer`, `CommandRegistry`, `SlotRegistry`, `InputStateMachine`,
-/// `SignalGraph`, `sources`, and `CameraController` into a `ScriptBridge` in O(1) with zero deep cloning.
-/// Caller must restore with `bridge_return_to_state`.
+/// Move live `RootScene`, `ToolLayer`, `CommandRegistry`, `SlotRegistry`, `OverlayRegistry`,
+/// `InputStateMachine`, unit `SignalGraph`, unit `sources`, and `CameraController` into a
+/// `ScriptBridge` in O(1) with zero deep cloning. Caller must restore with `bridge_return_to_state`.
 pub fn bridge_take_from_state(mut state: HostState, scope: ScriptScope) -> ScriptBridge {
     let world_id = state.world.id
+    let cid = scope.content_id()
     let scene = std.mem.replace(mut state.root_scene, RootScene.empty_placeholder(world_id))
     let tools = std.mem.replace(mut state.tools, ToolLayer.new())
     let commands = std.mem.replace(mut state.commands, CommandRegistry.new())
@@ -270,15 +282,7 @@ pub fn bridge_take_from_state(mut state: HostState, scope: ScriptScope) -> Scrip
     let drawing = std.mem.replace(mut state.drawing, DrawingDocument.new())
     let active_leader = state.active_leader.clone()
     let camera = std.mem.replace(mut state.camera, CameraController.new(Camera.new(), .None))
-    let (signals, sources): (SignalGraph, Map<str, str>) = match std.mem.replace(mut state.content, .None) {
-        .Some(c) => {
-            let sg = std.mem.replace(mut c.signals, SignalGraph.new())
-            let srcs = std.mem.replace(mut c.sources, Map.new())
-            state.content = .Some(move c)
-            (move sg, move srcs)
-        }
-        .None => (SignalGraph.new(), Map.new())
-    }
+    let (signals, sources) = unit_take_signals_and_sources(mut state, cid)
     ScriptBridge {
         scope
         viewport: state.viewport
@@ -300,6 +304,7 @@ pub fn bridge_take_from_state(mut state: HostState, scope: ScriptScope) -> Scrip
 
 /// Move live state back out of a `ScriptBridge` in O(1) with zero deep cloning.
 pub fn bridge_return_to_state(mut state: HostState, move b: ScriptBridge) {
+    let cid = b.scope.content_id()
     state.camera = move b.camera
     state.root_scene = move b.scene
     state.tools = move b.tools
@@ -308,11 +313,7 @@ pub fn bridge_return_to_state(mut state: HostState, move b: ScriptBridge) {
     state.overlays = move b.overlays
     state.input_state = move b.input_state
     state.drawing = move b.drawing
-    if std.mem.replace(mut state.content, .None) is .Some(c) {
-        c.signals = move b.signals
-        c.sources = move b.sources
-        state.content = .Some(move c)
-    }
+    unit_put_signals_and_sources(mut state, cid, move b.signals, move b.sources)
     for line in b.logs {
         if state.logs.len() < MAX_BRIDGE_LOGS {
             state.logs.push(line.clone())
@@ -1133,7 +1134,12 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
             }
             .None => PointerLane.Managed
         }
-        let ok = b.commands.register_script(id, handler, lane, generation, content_id)
+        let fallback = json_bool(payload, "fallback") ?? false
+        let priority: i64 = match payload.get_view("priority") {
+            .Some(v) => match v.as_f64() { .Some(n) => n.to_i64(), .None => 0i64 }
+            .None => 0i64
+        }
+        let ok = b.commands.register_script_opts(id, handler, lane, fallback, priority, generation, content_id)
         return .Value { value: ps.str(if ok { "true" } else { "false" }) }
     }
     if op == "commands.unregister" {
@@ -1202,6 +1208,44 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
             generation
             owner_content: content_id
         })
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "slots.patch" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let .Some(slot) = json_str(payload, "slot") else { return .Value { value: ps.str("false") } }
+        let .Some(id) = json_str(payload, "id") else { return .Value { value: ps.str("false") } }
+        let patch_v = payload.get_view("patch")
+        let label_opt: Option<str> = match patch_v {
+            .Some(pv) => json_str(pv, "label")
+            .None => .None
+        }
+        let when_opt: Option<str> = match patch_v {
+            .Some(pv) => json_str(pv, "when")
+            .None => .None
+        }
+        let order_opt: Option<i64> = match patch_v {
+            .Some(pv) => match pv.get_view("order") {
+                .Some(ov) => match ov.as_f64() { .Some(n) => .Some(n.to_i64()), .None => .None }
+                .None => .None
+            }
+            .None => .None
+        }
+        let priority: i64 = match payload.get_view("priority") {
+            .Some(v) => match v.as_f64() { .Some(n) => n.to_i64(), .None => 0i64 }
+            .None => 0i64
+        }
+        let ok = b.slots.patch(slot, id, label_opt, when_opt, order_opt, priority, generation, content_id)
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "slots.hide" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let .Some(slot) = json_str(payload, "slot") else { return .Value { value: ps.str("false") } }
+        let .Some(id) = json_str(payload, "id") else { return .Value { value: ps.str("false") } }
+        let priority: i64 = match payload.get_view("priority") {
+            .Some(v) => match v.as_f64() { .Some(n) => n.to_i64(), .None => 0i64 }
+            .None => 0i64
+        }
+        let ok = b.slots.hide(slot, id, priority, generation, content_id)
         return .Value { value: ps.str(if ok { "true" } else { "false" }) }
     }
     if op == "slots.remove" {
@@ -1291,6 +1335,27 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
             _ => .None
         }
         let ok = b.overlays.update_surface(id, content_id, surface)
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "overlays.patch" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
+        let .Some(id) = json_str(payload, "id") else { return .Value { value: ps.str("false") } }
+        let patch_v = payload.get_view("patch")
+        let ax_opt: Option<f32> = match patch_v { .Some(pv) => json_num(pv, "anchorX"), .None => .None }
+        let ay_opt: Option<f32> = match patch_v { .Some(pv) => json_num(pv, "anchorY"), .None => .None }
+        let z_opt: Option<i64> = match patch_v {
+            .Some(pv) => match pv.get_view("zOrder") {
+                .Some(zv) => match zv.as_f64() { .Some(n) => .Some(n.to_i64()), .None => .None }
+                .None => .None
+            }
+            .None => .None
+        }
+        let hidden_opt: Option<bool> = match patch_v { .Some(pv) => json_bool(pv, "hidden"), .None => .None }
+        let priority: i64 = match payload.get_view("priority") {
+            .Some(v) => match v.as_f64() { .Some(n) => n.to_i64(), .None => 0i64 }
+            .None => 0i64
+        }
+        let ok = b.overlays.patch(id, ax_opt, ay_opt, z_opt, hidden_opt, priority, generation, content_id)
         return .Value { value: ps.str(if ok { "true" } else { "false" }) }
     }
     if op == "overlays.close" {
@@ -1765,6 +1830,8 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     register(id, handler, opts) {
       const p = { id, handler };
       if (opts && typeof opts.lane === "string") p.lane = opts.lane;
+      if (opts && typeof opts.fallback === "boolean") p.fallback = opts.fallback;
+      if (opts && typeof opts.priority === "number" && isFinite(opts.priority)) p.priority = opts.priority;
       return __hc("commands.register", p);
     },
     unregister(id) { return __hc("commands.unregister", { id }); },
@@ -1773,6 +1840,16 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
   };
   const __slotsMod = {
     contribute(entry) { return __hc("slots.contribute", entry || {}); },
+    patch(slot, id, patch, opts) {
+      const p = { slot, id, patch: patch || {} };
+      if (opts && typeof opts.priority === "number" && isFinite(opts.priority)) p.priority = opts.priority;
+      return __hc("slots.patch", p);
+    },
+    hide(slot, id, opts) {
+      const p = { slot, id };
+      if (opts && typeof opts.priority === "number" && isFinite(opts.priority)) p.priority = opts.priority;
+      return __hc("slots.hide", p);
+    },
     remove(slot, id) { return __hc("slots.remove", { slot, id }); },
     list(slot, opts) { return __hc("slots.list", { slot, filterWhen: !!(opts && opts.filterWhen) }); },
   };
@@ -1805,6 +1882,11 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
       const bucket = __actionsByNode[0] || (__actionsByNode[0] = {});
       const surf = surfaceNode ? __serializeUi(surfaceNode, bucket) : null;
       return __hc("overlays.update", { id, surface: surf });
+    },
+    patch(id, patch, opts) {
+      const p = { id, patch: patch || {} };
+      if (opts && typeof opts.priority === "number" && isFinite(opts.priority)) p.priority = opts.priority;
+      return __hc("overlays.patch", p);
     },
     close(id) { return __hc("overlays.close", { id }); },
     list() { return __hc("overlays.list"); },

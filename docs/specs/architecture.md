@@ -11,7 +11,7 @@ Hippocompass is a thin, generic microkernel host for a 2D world-space workspace.
 - **`World` (`src/world.blood`) and `RootScene` (`src/scene.blood`):** `World` is an id-only runtime record; `RootScene` owns the always-present 7-kind node tree (`RootScene`, `Camera`, `Background`, `Grid`, `Content`, `Controller`, `Element`) and pre-order `render_nodes()`.
 - **`ToolLayer` (`src/tools.blood`):** host-owned controller above the scene (not a scene node) owning built-in native tools (`navigation`, `middle-pan`, `hold-menu`), scripted tools, `EditorSession` (`active_tool`, `selected_node`, `focused_node`, `capture`), `CommandRegistry`, `SlotRegistry`, and the world-anchored hold-left placeholder menu (`editor.menu`).
 - **Input pipeline (`src/input.blood`, `src/bindings.blood`):** Layer-1 `PointerGestureRecognizer` owns raw screen-space pointer disambiguation (`Raw` vs. `Managed` lanes, `LONG_PRESS_CLICK_SLOP = 6.0` logical px, immediate `pointer.move`); `InputStateMachine` owns leader sequences, context guards, and capture; `KeymapState` parses `input.keymap` and translates legacy `input.bindings`.
-- **`HostState` (`src/host.blood`):** Layer-2 coordinator wiring `Viewport`, `CameraController`, `RootScene`, `ToolLayer`, `DrawingDocument`, `OverlayRegistry`, `ConfigStore`, render caches, optional `ContentUnit`, optional `ExtensionsPipeline`, and config-driven `SceneNodesPipeline`. Dispatches pointer behavior strictly on resolved `PointerAction`s.
+- **`HostState` (`src/host.blood`):** Layer-2 coordinator wiring `Viewport`, `CameraController`, `RootScene`, `ToolLayer`, `DrawingDocument`, `OverlayRegistry`, `ConfigStore`, render caches, unified `units: Vec<ScriptUnit>` (shared across `--tool`, `--extensions`, and `scene.nodes`), thin `ExtensionsPipeline`, and config-driven `SceneNodesPipeline`. Dispatches pointer behavior strictly on resolved `PointerAction`s.
 - **Session-only ink (`src/drawing.blood`):** `DrawingDocument` stores raw world-space stroke samples, style, selected stroke, and a bounded 128-op undo/redo stack (`InkHistoryOp`). Derived geometry uses `ActiveStrokeFilter`, `InkWorldCache`, and prefix-stable streaming LOD simplification (`Detail`/`Fine`/`Medium`/`Coarse`).
 - **View & entry point (`src/view.blood`, `src/main.blood`):** `main.blood` drives `ui.app.Runner` with declarative `PollTick` (200 ms watch cadence) and `FrameTick` (node-VM timer wake). `host_draw` renders `RootScene` in tree order followed by non-interactive overlays and topmost UI.
 
@@ -26,13 +26,13 @@ Hippocompass is a thin, generic microkernel host for a 2D world-space workspace.
 | `camera.blood` | `Camera`, `CameraController`, `ViewState` JSON v1 atomic persistence |
 | `input.blood` | Native wheel/magnify math, `InputStateMachine`, `LeaderState`, Layer-1 `PointerGestureRecognizer` & `PointerAction` |
 | `bindings.blood` | `Keymap` / `KeymapEntry` (`trigger`, `when`, `command`, `args`, optional `lane`), `KeymapState`, legacy `input.bindings` translation |
-| `tools.blood` | `ToolLayer`, `EditorSession`, `CommandRegistry` (`CommandShape`, `PointerLane`), `SlotRegistry`, world-anchored `MenuState` |
+| `tools.blood` | `ToolLayer`, `EditorSession`, `CommandRegistry` (`CommandShape`, `PointerLane`, declarative `State` transforms + `reload()`), `SlotRegistry` (`Upsert`/`Patch`/`Hide` transforms + `reload()`), world-anchored `MenuState` |
 | `scene.blood` / `world.blood` | `World`, `RootScene` 7-kind node tree, `Background`/`Grid` controllers, selection probes, pre-order `render_nodes` |
 | `selection.blood` | Bounds-based `Element` click hit-testing and selection outline eligibility |
 | `grid.blood` | Adaptive world-aligned `GridGeometry` and `GridCache` |
 | `drawing.blood` | `DrawingDocument`, Stage-1 streamline filter, Stage-2 midpoint Bézier, prefix-stable `simplify_centerline_streaming`, `InkLod`, `InkWorldCache`, `ActiveStrokeFilter`, undo/redo |
-| `overlays.blood` | Generation-tagged screen-space `OverlayRegistry` (`editor.overlays`) |
-| `content.blood` / `extensions.blood` | Single `--tool` `ContentUnit`, multi-directory `--extensions` `ExtensionsPipeline`, and config-driven `SceneNodesPipeline` with reload generation transactions |
+| `overlays.blood` | Generation-tagged screen-space `OverlayRegistry` (`editor.overlays`, `Open`/`Patch` transforms + `reload()`) |
+| `content.blood` / `extensions.blood` | Unified `ScriptUnit` runtime (`UnitOrigin`: `Tool`, `Extension`, `SceneNode`) with reload generation transactions, plus thin `--extensions` (`ExtensionsPipeline`) and `scene.nodes` (`SceneNodesPipeline`) source reconcilers |
 | `node_runtime.blood` / `script_bridge.blood` | Per-scripted-Element node VMs, virtual-clock pause/wake, `@app/*` and `@rune/ui` host bridge |
 | `config.blood` / `paths.blood` | `ConfigStore` (cached encoded JSON, 200 ms polling) and CLI/env `Paths` |
 | `draw_diag.blood` | Zero-work-when-disabled `HIPPOCOMPASS_DRAW_LOG` monitor |
@@ -103,7 +103,7 @@ The host interprets `scene.nodes` (`src/extensions.blood`) as an optional array 
 
 - Relative `script` paths resolve against the directory of `config.json` (rejecting `..` traversal and NUL bytes); omitted `enabled` defaults to `true`; optional `props` are passed to `exports.enter(props)` and trigger transactional reload on change.
 - Empty or omitted `scene.nodes` mounts nothing (zero filesystem scans). Invalid `scene.nodes` sections are rejected wholesale, preserving the last accepted specs with one bounded diagnostic per distinct invalid snapshot.
-- CLI `--extensions` load before `scene.nodes` reconciliation on startup and watch ticks so configured nodes can coexist with extensions and defer default command stubs.
+- `CommandRegistry` (`fallback: true` / `priority`), `SlotRegistry` (`Upsert`/`Patch`/`Hide`), and `OverlayRegistry` (`Open`/`Patch`) resolve deterministically from pure-Blood `State` transforms on `reload()`, so command fallback/override precedence and cross-plugin patches are independent of startup or hot-reload order.
 
 ### Reserved `input.bindings` exception
 

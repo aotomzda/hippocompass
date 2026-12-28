@@ -5,9 +5,9 @@ Contract between the native Blood host (`src/*.blood`) and embedded pure-Blood P
 ## Host/script boundary
 
 - **Explicit mounting only:** by default (`Paths.tool == None`, `Paths.extensions == None`, and omitted/empty `scene.nodes`), no script VM exists and no script directory is scanned.
-  - `--tool DIR` / `HIPPOCOMPASS_TOOL=DIR`: mounts one `Content` node (`src/content.blood`).
-  - `--extensions DIR` / `HIPPOCOMPASS_EXTENSIONS=DIR`: loads immediate subdirectories in sorted order as independent `Content` nodes with isolated VMs (`src/extensions.blood`). Reference extensions live in `scripts/extensions/{composer,hold-menu,ink-editor,leader-hud}`.
-  - `scene.nodes` in `config.json`: declaratively mounts `{ id, script, enabled?, props? }` entries as independent `Content` nodes (`editor.scene.<id>`) with isolated VMs (`SceneNodesPipeline` in `src/extensions.blood`), passing `props` into `exports.enter(props)` and hot-reloading on source or `props` edits. Reference node: `scripts/nodes/help-button/init.js`.
+  - `--tool DIR` / `HIPPOCOMPASS_TOOL=DIR`: mounts one `Content` node (`UnitOrigin.Tool` in `src/content.blood`).
+  - `--extensions DIR` / `HIPPOCOMPASS_EXTENSIONS=DIR`: reconciles immediate subdirectories in sorted order as independent `Content` nodes (`UnitOrigin.Extension`) with isolated VMs (`ExtensionsPipeline` in `src/extensions.blood`). Reference extensions live in `scripts/extensions/{composer,hold-menu,ink-editor,leader-hud}`.
+  - `scene.nodes` in `config.json`: declaratively reconciles `{ id, script, enabled?, props? }` entries as independent `Content` nodes (`UnitOrigin.SceneNode`, `editor.scene.<id>`) with isolated VMs (`SceneNodesPipeline` in `src/extensions.blood`), passing `props` into `exports.enter(props)` and hot-reloading on source or `props` edits. Reference node: `scripts/nodes/help-button/init.js` (registers its default stub with `{ fallback: true }`).
 - **Snapshot loading:** each unit loads `init.js` (or `init.ts`) and recursive `.js`/`.json` sources from its directory. Keep `config.json` outside script directories so config edits do not trigger source reloads.
 - **Sandbox:** `vendor/psychoscript/` runs with `caps: []` and zero FFI. Scripts receive `@rune/ui` plus only the `@app/*` modules granted to their VM scope. No filesystem, network, process, or coding-agent capability is granted.
 
@@ -42,9 +42,9 @@ Retired in microkernel Phase 4 (`src/input_hooks.blood` and `--hooks`/`HIPPOCOMP
 | `@app/nodes` | Yes (owned + controllers) | Subtree only | Scene snapshots, `Background`/`Grid` controllers (content only), `Element` CRUD, pause/resume/wake, group queries, `node-event` |
 | `@app/signals` | Yes (owned Elements) | Subtree only | Runtime-only generation-tagged plain-JSON signal declarations, connections, and FIFO queued deliveries |
 | `@app/tools` | Yes | No | `register(name, handlerExportName?)`, `session()`, `selectNode(id\|null)`, `focusNode(id\|null)` |
-| `@app/commands` | Yes | No | `register(id, handlerExportName, { lane? })`, `unregister(id)`, `run(id, args?)`, `list()` |
-| `@app/slots` | Yes | No | `contribute(entry)`, `remove(slot, id)`, `list(slot, { filterWhen? })` |
-| `@app/overlays` | Yes | No | `open(id, opts)`, `update(id, opts)`, `close(id)`, `list()` — screen-space `editor.overlays` |
+| `@app/commands` | Yes | No | `register(id, handlerExportName, { lane?, fallback?, priority? })`, `unregister(id)`, `run(id, args?)`, `list()` |
+| `@app/slots` | Yes | No | `contribute(entry)`, `patch(slot, id, patch, { priority? })`, `hide(slot, id, { priority? })`, `remove(slot, id)`, `list(slot, { filterWhen? })` |
+| `@app/overlays` | Yes | No | `open(id, opts)`, `update(id, opts)`, `patch(id, patch, { priority? })`, `close(id)`, `list()` — screen-space `editor.overlays` |
 | `@app/ink` | Yes | No | `getStyle`/`setStyle`, `count`, `list`, `hitTest`, `selected`/`select`, `translateStroke`, `restyleStroke`, `removeStroke`, `undo`/`redo`/`canUndo`/`canRedo`, `clear` |
 | `@app/selection` | Yes | No | `get()`, `select(id\|null)`, `focus(id\|null)`, `selectAt(wx, wy)`, `clear()` (owner/visibility-scoped) |
 | `@app/input` | Yes (narrow) | No | `setContext`/`clearContext`/`getContext` (reserved host keys protected), `leader()`, `onLeaderChange(handlerExportName)` — never raw global input events |
@@ -67,9 +67,9 @@ Retired in microkernel Phase 4 (`src/input_hooks.blood` and `--hooks`/`HIPPOCOMP
 ### `@app/tools`, `@app/commands`, `@app/slots`, and `@app/overlays`
 
 - **`@app/tools`:** registers content-owned scripted tools (e.g. wheel consumers) and exposes `session()`, `selectNode`, and `focusNode`.
-- **`@app/commands`:** registers script commands owned by the unit's generation (`MAX_COMMAND_RUN_DEPTH = 8` bounded re-entrancy). The second argument must be a **string export name** present on `module.exports` (not a function reference). Optional `{ lane: "raw" | "managed" }` declares the command's default Layer-1 `PointerLane` (`"managed"` by default) for button `.drag` triggers; keymap entries in `config.json` may override `"lane"` per rule. When invoked by `"pointer.move"`, the handler receives plain JSON `{ x, y, dx, dy, worldX, worldY }`.
-- **`@app/slots`:** contributes menu/UI entries to named slots (e.g. `menu.hold`) with optional `when` context guards and ordering; `list(slot, { filterWhen: true })` returns currently active contributions.
-- **`@app/overlays`:** mounts generation-tagged screen-space surfaces (`anchorX`, `anchorY`, `modal`, `blocksInput`, `zOrder`, `surface`) rendered in `editor.overlays`; `modal` overlays dismiss on `escape` and sync the built-in `overlay` context.
+- **`@app/commands`:** registers declarative command transforms owned by the unit's generation (`MAX_COMMAND_RUN_DEPTH = 8` bounded re-entrancy). The second argument must be a **string export name** present on `module.exports` (not a function reference). Optional `{ lane: "raw" | "managed", fallback?: boolean, priority?: number }` configures the Layer-1 `PointerLane` (default `"managed"`), fallback precedence (`fallback: true` only populates `id` when no built-in or non-fallback provider exists), and deterministic priority override (default `0`; built-ins remain immutable; equal-priority foreign non-fallback collisions fail closed). Keymap entries in `config.json` may override `"lane"` per rule. When invoked by `"pointer.move"`, the handler receives plain JSON `{ x, y, dx, dy, worldX, worldY }`.
+- **`@app/slots`:** contributes menu/UI entries to named slots (e.g. `menu.hold`) via `Upsert` transforms (`contribute`), plus cross-plugin `patch(slot, id, { label?, when?, order? }, { priority? })` and `hide(slot, id, { priority? })` transforms that survive upstream plugin hot-reloads; `list(slot, { filterWhen: true })` returns currently active contributions.
+- **`@app/overlays`:** mounts generation-tagged screen-space surfaces (`anchorX`, `anchorY`, `modal`, `blocksInput`, `zOrder`, `surface`) rendered in `editor.overlays`, plus declarative `patch(id, { anchorX?, anchorY?, zOrder?, hidden? }, { priority? })` transforms; `modal` overlays dismiss on `escape` (dropping their `Open` transform so `reload()` does not resurrect them) and sync the built-in `overlay` context.
 
 ### `@app/ink`, `@app/selection`, and `@app/input`
 
@@ -79,12 +79,13 @@ Retired in microkernel Phase 4 (`src/input_hooks.blood` and `--hooks`/`HIPPOCOMP
 
 ## Reload generation transactions
 
-`ContentUnit` (`src/content.blood`) and `ExtensionsPipeline` (`src/extensions.blood`) reload modified source snapshots transactionally on the 200 ms watch cadence:
+All `--tool`, `--extensions`, and `scene.nodes` units share the unified `ScriptUnit` runtime (`src/content.blood`) and reload modified source (or `props`) snapshots transactionally on the 200 ms watch cadence:
 
+- Every unit supports optional `saveHotState`/`loadHotState`, `enter(props?)`, `ready()`, `exit()` (on unmount/disable only), `@app/config.changed`, `@app/signals`, per-Element `node_vms`, and `@app/nodes.events`.
 - Each reload allocates a candidate generation and boots a fresh VM against a staged view of host registries.
-- On success, the candidate commits atomically, pruning prior-generation owned controllers, Elements, node VMs, signals, tools, commands, slots, overlays, dynamic contexts, and leader listeners.
-- On load/compile/runtime error, the transaction rolls back cleanly, preserving the last-good live VM and registries while surfacing a screen-space error card (`editor.content.error`) for failed initial mounts.
-- Unmounting runs cleanup bottom-up and invokes optional `exit` once (never on reload).
+- On success, the candidate commits atomically, pruning prior-generation owned controllers, Elements, node VMs, signals, tools, and dynamic contexts/leader listeners, and dropping prior-generation transforms on `CommandRegistry`, `SlotRegistry`, and `OverlayRegistry` before calling deterministic `reload()`.
+- On load/compile/runtime error, the transaction rolls back cleanly, discarding candidate transforms and preserving the last-good live VM and registries while surfacing a screen-space error card (`editor.content.error`, keyed uniquely for additional failed nodes) for failed initial mounts.
+- Unmounting runs cleanup bottom-up, invokes optional `exit` once (never on reload), drops all transforms owned by the unit, and calls `reload()` on affected registries.
 
 ## Proof contract (`scripts/proof/`)
 

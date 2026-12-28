@@ -1,11 +1,33 @@
-/// Mounted PsychoScript `ContentUnit` with per-VM reload generation transactions,
-/// lockstep scripted-Element node VMs, hot-state handoff (`saveHotState` / `loadHotState`),
-/// error-card recovery, O(N) host-mediated `@app/signals` FIFO drain, cached
-/// `@app/nodes.events` listener check, and zero-clone live `@app/tools` dispatch.
+/// Unified mounted PsychoScript `ScriptUnit` runtime shared across `--tool`, `--extensions`,
+/// and `scene.nodes`. Provides per-VM reload generation transactions, lockstep scripted-Element
+/// node VMs, hot-state handoff (`saveHotState` / `loadHotState`), error-card recovery, O(N)
+/// host-mediated `@app/signals` FIFO drain, cached `@app/nodes.events` listener check,
+/// unified `@app/config.changed` delivery, and zero-clone live `@app/tools` / command dispatch.
 namespace hippocompass
 
 pub const MAX_SOURCE_FILES: u64 = 256u64
 pub const MAX_SIGNAL_DRAIN_BATCH: u64 = 128u64
+pub const MAX_COMMAND_RUN_DEPTH: u64 = 8u64
+
+/// Source origin for a unified `ScriptUnit`.
+@derive(Copy, Eq, Show)
+pub enum UnitOrigin {
+    Tool
+    Extension
+    SceneNode
+}
+
+/// Desired declarative specification reconciled against `state.units`.
+pub struct UnitSpec {
+    pub origin: UnitOrigin
+    pub id: str
+    pub node_key: str
+    pub dir: str
+    pub props_json: str = "{}"
+    pub pass_props_to_enter: bool = false
+    pub sources: Map<str, str>
+    pub fingerprint: str
+}
 
 /// Recursively scan `dir` for `.js`, `.ts`, `.jsx`, `.tsx` (excluding `.d.ts`), and `.json`
 /// files, returning `(relative_path -> content)` map and a deterministic fingerprint string.
@@ -72,11 +94,16 @@ pub fn find_entry_source(sources: Map<str, str>) -> Option<str> {
     .None
 }
 
-/// Mounted PsychoScript content unit backed by a real `Content` node in `RootScene`.
-pub struct ContentUnit {
-    pub tool_dir: str
+/// Unified mounted PsychoScript unit backed by a real `Content` node in `RootScene`.
+/// Shared across `--tool`, `--extensions`, and `scene.nodes`.
+pub struct ScriptUnit {
+    pub origin: UnitOrigin
+    pub id: str
+    pub node_key: str
+    pub dir: str
     pub content_id: NodeId
     pub generation: u64 = 0u64
+    pub props_json: str = "{}"
     pub rt: Option<ps.Runtime> = .None
     pub live: bool = false
     pub last_error: Option<str> = .None
@@ -159,111 +186,289 @@ pub fn unwrap_bridge(move shared: Shared<Mutex<ScriptBridge>>) -> Option<ScriptB
     }
 }
 
-pub fn content_take_rt(mut state: HostState) -> Option<ps.Runtime> {
-    match std.mem.replace(mut state.content, .None) {
-        .Some(c) => {
-            let rt = std.mem.replace(mut c.rt, .None)
-            state.content = .Some(move c)
-            rt
+// --- Zero-clone ownership-safe `state.units` helpers ---
+
+priv fn find_unit_content_id(state: HostState, origin: UnitOrigin, id: str) -> Option<NodeId> {
+    for u in state.units {
+        if u.origin == origin && u.id == id {
+            return .Some(u.content_id)
         }
-        .None => .None
     }
+    .None
 }
 
-pub fn content_put_rt(mut state: HostState, move rt: ps.Runtime) {
-    if std.mem.replace(mut state.content, .None) is .Some(c) {
-        c.rt = .Some(move rt)
-        state.content = .Some(move c)
-    }
-}
-
-pub fn content_remove_node_vm(mut state: HostState, id_raw: u64) -> Option<NodeVmUnit> {
-    match std.mem.replace(mut state.content, .None) {
-        .Some(c) => {
-            let u = c.node_vms.remove(id_raw)
-            state.content = .Some(move c)
-            u
+priv fn primary_tool_content_id(state: HostState) -> Option<NodeId> {
+    for u in state.units {
+        if u.origin == .Tool {
+            return .Some(u.content_id)
         }
-        .None => .None
     }
+    .None
 }
 
-pub fn content_insert_node_vm(mut state: HostState, id_raw: u64, move unit: NodeVmUnit) {
-    if std.mem.replace(mut state.content, .None) is .Some(c) {
-        c.node_vms.insert(id_raw, move unit)
-        state.content = .Some(move c)
+pub fn HostState.unit_count(state: HostState, origin: UnitOrigin) -> u64 {
+    let count: u64 = 0u64
+    for u in state.units {
+        if u.origin == origin { count += 1u64 }
     }
+    count
 }
 
-pub fn content_remove_bg_wake(mut state: HostState, id_raw: u64) {
-    if std.mem.replace(mut state.content, .None) is .Some(c) {
-        let _ = c.bg_wakes.remove(id_raw)
-        state.content = .Some(move c)
-    }
-}
-
-priv fn content_record_failure(mut state: HostState, content_id: NodeId, fingerprint: str, err_msg: str, had_live: bool) {
-    if std.mem.replace(mut state.content, .None) is .Some(c) {
-        c.last_bad_fingerprint = .Some(fingerprint.clone())
-        if !had_live {
-            c.live = false
-            c.last_error = .Some(err_msg.clone())
-            let _ = state.root_scene.update_content_status(content_id, false, .Some(err_msg.clone()))
+pub fn unit_take_rt(mut state: HostState, content_id: NodeId) -> Option<ps.Runtime> {
+    let taken: Option<ps.Runtime> = .None
+    let list = std.mem.take(mut state.units)
+    let out: Vec<ScriptUnit> = []
+    for u in move list {
+        if taken is .None && u.content_id == content_id {
+            taken = std.mem.replace(mut u.rt, .None)
         }
-        state.content = .Some(move c)
+        out.push(move u)
+    }
+    state.units = move out
+    taken
+}
+
+priv fn unit_upsert(mut state: HostState, move unit: ScriptUnit) {
+    let un = state.units.len()
+    for ui_idx in 0u64..un {
+        if state.units[ui_idx].origin == unit.origin && state.units[ui_idx].id == unit.id {
+            state.units[ui_idx] = move unit
+            return
+        }
+    }
+    state.units.push(move unit)
+}
+
+pub fn unit_put_rt(mut state: HostState, content_id: NodeId, move rt: ps.Runtime) {
+    let n = state.units.len()
+    for i in 0u64..n {
+        if state.units[i].content_id == content_id {
+            state.units[i].rt = .Some(move rt)
+            return
+        }
     }
 }
 
-/// Mount content at `dir` (initial start) or reload existing `state.content`.
-/// Uses isolated candidate `ScriptBridge`, `ps.Runtime`, and candidate `node_vms` map so
-/// failed reloads roll back cleanly leaving last-good VM, Elements, node VMs, and signals intact.
-pub fn mount_or_reload_content(
+pub fn unit_take_signals_and_sources(mut state: HostState, content_id: NodeId) -> (SignalGraph, Map<str, str>) {
+    let sigs = SignalGraph.new()
+    let srcs: Map<str, str> = Map.new()
+    let found = false
+    let list = std.mem.take(mut state.units)
+    let out: Vec<ScriptUnit> = []
+    for u in move list {
+        if !found && u.content_id == content_id {
+            sigs = std.mem.replace(mut u.signals, SignalGraph.new())
+            srcs = std.mem.replace(mut u.sources, Map.new())
+            found = true
+        }
+        out.push(move u)
+    }
+    state.units = move out
+    (move sigs, move srcs)
+}
+
+pub fn unit_put_signals_and_sources(
     mut state: HostState,
-    dir: str,
-    sources: Map<str, str>,
-    fingerprint: str,
+    content_id: NodeId,
+    move signals: SignalGraph,
+    move sources: Map<str, str>,
+) {
+    let n = state.units.len()
+    for i in 0u64..n {
+        if state.units[i].content_id == content_id {
+            state.units[i].signals = move signals
+            state.units[i].sources = move sources
+            return
+        }
+    }
+}
+
+pub fn unit_sources_copy(state: HostState, content_id: NodeId) -> Map<str, str> {
+    for u in state.units {
+        if u.content_id == content_id {
+            return u.sources.clone()
+        }
+    }
+    Map.new()
+}
+
+pub fn unit_remove_node_vm(mut state: HostState, content_id: NodeId, id_raw: u64) -> Option<NodeVmUnit> {
+    let taken: Option<NodeVmUnit> = .None
+    let found = false
+    let list = std.mem.take(mut state.units)
+    let out: Vec<ScriptUnit> = []
+    for u in move list {
+        if !found && u.content_id == content_id {
+            taken = u.node_vms.remove(id_raw)
+            found = true
+        }
+        out.push(move u)
+    }
+    state.units = move out
+    taken
+}
+
+pub fn unit_insert_node_vm(mut state: HostState, content_id: NodeId, id_raw: u64, move unit: NodeVmUnit) {
+    let n = state.units.len()
+    for i in 0u64..n {
+        if state.units[i].content_id == content_id {
+            state.units[i].node_vms.insert(id_raw, move unit)
+            return
+        }
+    }
+}
+
+pub fn unit_remove_bg_wake(mut state: HostState, content_id: NodeId, id_raw: u64) {
+    let found = false
+    let list = std.mem.take(mut state.units)
+    let out: Vec<ScriptUnit> = []
+    for u in move list {
+        if !found && u.content_id == content_id {
+            let _ = u.bg_wakes.remove(id_raw)
+            found = true
+        }
+        out.push(move u)
+    }
+    state.units = move out
+}
+
+pub fn unit_insert_bg_wake(mut state: HostState, content_id: NodeId, id_raw: u64, now_ms: u64) {
+    let found = false
+    let list = std.mem.take(mut state.units)
+    let out: Vec<ScriptUnit> = []
+    for u in move list {
+        if !found && u.content_id == content_id {
+            u.bg_wakes.insert(id_raw, now_ms)
+            found = true
+        }
+        out.push(move u)
+    }
+    state.units = move out
+}
+
+priv fn unit_record_failure(
+    mut state: HostState,
+    spec: UnitSpec,
+    content_id: NodeId,
+    err_msg: str,
+    had_live: bool,
+) {
+    let found = false
+    let list = std.mem.take(mut state.units)
+    let out: Vec<ScriptUnit> = []
+    for u in move list {
+        if !found && u.content_id == content_id {
+            u.last_bad_fingerprint = .Some(spec.fingerprint.clone())
+            if !had_live {
+                u.live = false
+                u.last_error = .Some(err_msg.clone())
+            }
+            found = true
+        }
+        out.push(move u)
+    }
+    if !found {
+        out.push(ScriptUnit {
+            origin: spec.origin
+            id: spec.id.clone()
+            node_key: spec.node_key.clone()
+            dir: spec.dir.clone()
+            content_id
+            generation: 0u64
+            props_json: spec.props_json.clone()
+            live: false
+            last_error: .Some(err_msg.clone())
+            last_bad_fingerprint: .Some(spec.fingerprint.clone())
+        })
+    }
+    state.units = move out
+    if !had_live && content_id.raw != 0u64 {
+        let _ = state.root_scene.update_content_status(content_id, false, .Some(err_msg.clone()))
+    }
+}
+
+priv fn unit_meta(state: HostState, content_id: NodeId) -> Option<(u64, bool)> {
+    for u in state.units {
+        if u.content_id == content_id {
+            return .Some((u.generation, u.live))
+        }
+    }
+    .None
+}
+
+priv fn unit_meta_by_origin_id(state: HostState, origin: UnitOrigin, id: str) -> Option<(NodeId, u64, bool, Option<str>)> {
+    for u in state.units {
+        if u.origin == origin && u.id == id {
+            return .Some((u.content_id, u.generation, u.live, u.last_bad_fingerprint.clone()))
+        }
+    }
+    .None
+}
+
+/// Mount or reload any `ScriptUnit` (`--tool`, `--extensions`, `scene.nodes`) inside an isolated
+/// candidate transaction. On failure, the candidate bridge and candidate-generation registry
+/// transforms are discarded, leaving the last-good live VM, Elements, node VMs, and signals intact.
+pub fn mount_or_reload_unit(
+    mut state: HostState,
+    move spec: UnitSpec,
     is_reload: bool,
     now_ms: u64,
 ) -> bool needs { std.sys.Clock } {
-    let content_id: NodeId = match state.content {
-        .Some(c) => {
-            if is_reload && c.last_bad_fingerprint == .Some(fingerprint.clone()) {
+    let origin = spec.origin
+    let unit_id = spec.id.clone()
+    let node_key = spec.node_key.clone()
+    let dir = spec.dir.clone()
+    let props_json = spec.props_json.clone()
+    let fingerprint = spec.fingerprint.clone()
+    let sources = spec.sources.clone()
+    let pass_props = spec.pass_props_to_enter
+
+    let existing_meta = unit_meta_by_origin_id(state, origin, unit_id)
+    let (content_id, prev_gen, had_live): (NodeId, u64, bool) = match existing_meta {
+        .Some((cid, pgen, live, bad_fp)) => {
+            if is_reload && bad_fp == .Some(fingerprint.clone()) {
                 return false
             }
-            c.content_id
+            if cid.raw != 0u64 && state.root_scene.contains(cid) {
+                (cid, pgen, live)
+            } else {
+                let ncid = state.root_scene.attach_node(state.root_scene.root, NodeSpec {
+                    key: .Some(node_key.clone())
+                    state: .Content { tool_dir: dir.clone(), live: false, error: .None }
+                }) catch {
+                    err => {
+                        state.logs.push("hippocompass: failed to attach content node '$unit_id': $err")
+                        return false
+                    }
+                }
+                (ncid, pgen, false)
+            }
         }
         .None => {
-            let cid = state.root_scene.attach_node(state.root_scene.root, NodeSpec {
-                key: .Some(CONTENT_NODE_KEY.clone())
+            let ncid = state.root_scene.attach_node(state.root_scene.root, NodeSpec {
+                key: .Some(node_key.clone())
                 state: .Content { tool_dir: dir.clone(), live: false, error: .None }
             }) catch {
                 err => {
-                    state.logs.push("hippocompass: failed to attach content node: $err")
+                    state.logs.push("hippocompass: failed to attach content node '$unit_id': $err")
                     return false
                 }
             }
-            state.content = .Some(ContentUnit {
-                tool_dir: dir.clone()
-                content_id: cid
-            })
-            cid
+            (ncid, 0u64, false)
         }
     }
 
-    let prev_gen: u64 = match state.content { .Some(c) => c.generation, .None => 0u64 }
-    let had_live: bool = match state.content { .Some(c) => c.live, .None => false }
-
     let .Some(entry_code) = find_entry_source(sources) else {
         let err_msg = "missing init.js (or init.ts) in $dir"
-        state.logs.push("hippocompass: content reload failed: $err_msg")
-        content_record_failure(mut state, content_id, fingerprint, err_msg, had_live)
+        state.logs.push("hippocompass: unit '$unit_id' reload failed: $err_msg")
+        unit_record_failure(mut state, spec, content_id, err_msg, had_live)
         return !had_live
     }
 
     // Step 1: capture optional hot state from previous live VM before constructing candidate.
     let hot_state_json: Option<str> = .None
     if is_reload && had_live {
-        if content_take_rt(mut state) is .Some(old_rt) {
+        if unit_take_rt(mut state, content_id) is .Some(old_rt) {
             let hs_bridge = Shared.new_mutex(bridge_take_from_state(
                 mut state,
                 .Content { content_id, generation: prev_gen, is_candidate: false },
@@ -273,7 +478,7 @@ pub fn mount_or_reload_content(
             if unwrap_bridge(move hs_back) is .Some(b) {
                 bridge_return_to_state(mut state, move b)
             }
-            content_put_rt(mut state, move old_rt)
+            unit_put_rt(mut state, content_id, move old_rt)
         }
     }
 
@@ -293,9 +498,9 @@ pub fn mount_or_reload_content(
     }
     if !start_out.ok {
         let err_msg = bound_diag(start_out.error.message)
-        state.logs.push("hippocompass: content reload failed: $err_msg")
+        state.logs.push("hippocompass: unit '$unit_id' reload failed: $err_msg")
         Shared.release_mutex(move cand_bridge)
-        content_record_failure(mut state, content_id, fingerprint, err_msg, had_live)
+        unit_record_failure(mut state, spec, content_id, err_msg, had_live)
         return !had_live
     }
 
@@ -305,13 +510,14 @@ pub fn mount_or_reload_content(
         cand_bridge = move b2
     }
 
-    // Step 4: optional enter() -> boot candidate scripted Element node VMs -> optional ready().
-    let (enter_err, b3) = call_required_or_optional_lifecycle(mut cand_rt, "enter", "[]", move cand_bridge)
+    // Step 4: optional enter(props?) -> boot candidate scripted Element node VMs -> optional ready().
+    let enter_args = if pass_props { "[$props_json]" } else { "[]" }
+    let (enter_err, b3) = call_required_or_optional_lifecycle(mut cand_rt, "enter", enter_args, move cand_bridge)
     cand_bridge = move b3
     if enter_err is .Some(err_msg) {
-        state.logs.push("hippocompass: content reload failed in enter(): $err_msg")
+        state.logs.push("hippocompass: unit '$unit_id' reload failed in enter(): $err_msg")
         Shared.release_mutex(move cand_bridge)
-        content_record_failure(mut state, content_id, fingerprint, err_msg, had_live)
+        unit_record_failure(mut state, spec, content_id, err_msg, had_live)
         return !had_live
     }
 
@@ -333,9 +539,9 @@ pub fn mount_or_reload_content(
     let (ready_err, b4) = call_required_or_optional_lifecycle(mut cand_rt, "ready", "[]", move cand_bridge)
     cand_bridge = move b4
     if ready_err is .Some(err_msg) {
-        state.logs.push("hippocompass: content reload failed in ready(): $err_msg")
+        state.logs.push("hippocompass: unit '$unit_id' reload failed in ready(): $err_msg")
         Shared.release_mutex(move cand_bridge)
-        content_record_failure(mut state, content_id, fingerprint, err_msg, had_live)
+        unit_record_failure(mut state, spec, content_id, err_msg, had_live)
         return !had_live
     }
 
@@ -359,16 +565,24 @@ pub fn mount_or_reload_content(
     }
     let has_ev_listeners = lis_out.ok && lis_out.value_json == "true"
 
-    // Step 5: COMMIT — dispose old-gen node VMs, remove old-gen nodes/tools/signals, promote candidate.
+    // Step 5: COMMIT — dispose old-gen node VMs, drop prior-gen owned state & transforms (reloading registries), promote candidate.
     let .Some(final_b) = unwrap_bridge(move cand_bridge) else {
-        state.logs.push("hippocompass: content reload failed: bridge unwrap error")
+        state.logs.push("hippocompass: unit '$unit_id' reload failed: bridge unwrap error")
         return false
     }
+
     let old_node_vms: Map<u64, NodeVmUnit> = Map.new()
-    if std.mem.replace(mut state.content, .None) is .Some(c) {
-        old_node_vms = std.mem.replace(mut c.node_vms, Map.new())
-        state.content = .Some(move c)
+    let prev_reload_count: u64 = 0u64
+    let list_pre = std.mem.take(mut state.units)
+    let kept_pre: Vec<ScriptUnit> = []
+    for u in move list_pre {
+        if u.content_id == content_id {
+            old_node_vms = std.mem.replace(mut u.node_vms, Map.new())
+            prev_reload_count = u.reload_count
+        }
+        kept_pre.push(move u)
     }
+    state.units = move kept_pre
     dispose_all_node_vms(mut old_node_vms, content_id, mut state)
 
     let _ = final_b.scene.remove_owned_except(content_id, .Some(cand_gen))
@@ -392,30 +606,42 @@ pub fn mount_or_reload_content(
         }
     }
 
+    let pending_cmds = std.mem.take(mut final_b.pending_command_runs)
+    let committed_signals = std.mem.replace(mut final_b.signals, SignalGraph.new())
+    let _ = std.mem.replace(mut final_b.sources, Map.new())
     bridge_return_to_state(mut state, move final_b)
-    if std.mem.replace(mut state.content, .None) is .Some(c) {
-        c.generation = cand_gen
-        c.rt = .Some(move cand_rt)
-        c.live = true
-        c.last_error = .None
-        c.last_fingerprint = fingerprint.clone()
-        c.last_bad_fingerprint = .None
-        c.sources = sources.clone()
-        c.node_vms = move cand_node_vms
-        c.surfaces = Map.new()
-        c.surface_versions = Map.new()
-        c.surfaces_revision = 0u64
-        c.last_resolved_rev = .None
-        c.last_resolved_vis = .None
-        c.has_node_event_listeners = has_ev_listeners
-        c.offscreen_since = Map.new()
-        c.bg_wakes = Map.new()
-        c.tool_diag_seen.clear()
-        if is_reload { c.reload_count += 1u64 }
-        state.content = .Some(move c)
+
+    let committed_unit = ScriptUnit {
+        origin
+        id: unit_id
+        node_key
+        dir
+        content_id
+        generation: cand_gen
+        props_json
+        rt: .Some(move cand_rt)
+        live: true
+        last_error: .None
+        last_fingerprint: fingerprint
+        last_bad_fingerprint: .None
+        sources: sources.clone()
+        signals: move committed_signals
+        node_vms: move cand_node_vms
+        has_node_event_listeners: has_ev_listeners
+        reload_count: if is_reload { prev_reload_count + 1u64 } else { prev_reload_count }
     }
+
+    unit_upsert(mut state, move committed_unit)
+
+    // Drain any queued command runs outside the VM call frame.
+    if !pending_cmds.is_empty() {
+        for pair in pending_cmds {
+            let _ = state.execute_command(pair.0, CommandCtx { id: pair.0.clone(), args: pair.1.clone() })
+        }
+    }
+
     let _ = resolve_element_runtimes(mut state, now_ms)
-    drain_content_signals(mut state, now_ms)
+    drain_unit_signals(mut state, now_ms)
     drain_node_events(mut state, now_ms)
     let _ = resolve_element_runtimes(mut state, now_ms)
     refresh_element_surfaces(mut state, now_ms)
@@ -423,21 +649,145 @@ pub fn mount_or_reload_content(
     true
 }
 
-/// Drain bounded FIFO queued `@app/signals` deliveries in O(N) using a head index
-/// (no `Vec.remove(0)` shifting), moving live state into the bridge with zero cloning.
-pub fn drain_content_signals(mut state: HostState, now_ms: u64) needs { std.sys.Clock } {
-    let taken_queue: Vec<QueuedSignal> = match std.mem.replace(mut state.content, .None) {
-        .Some(c) => {
-            let q: Vec<QueuedSignal> = if !c.live || c.signals.queue.is_empty() {
-                []
-            } else {
-                std.mem.take(mut c.signals.queue)
-            }
-            state.content = .Some(move c)
-            move q
+/// Unmount a single `ScriptUnit`: dispose all node VMs (bottom-up `exit()`), invoke unit `exit()`
+/// once, remove all owned nodes/tools/signals and drop all owned `State` transforms (reloading
+/// registries), detach `Content` node, and leave user session state (`DrawingDocument`) untouched.
+pub fn unmount_unit(mut state: HostState, content_id: NodeId) needs { std.sys.Clock } {
+    let meta_opt = unit_meta(state, content_id)
+    let .Some((gen, live)) = meta_opt else { return }
+
+    let node_vms_taken: Map<u64, NodeVmUnit> = Map.new()
+    let list0 = std.mem.take(mut state.units)
+    let out0: Vec<ScriptUnit> = []
+    for u in move list0 {
+        if u.content_id == content_id {
+            node_vms_taken = std.mem.replace(mut u.node_vms, Map.new())
         }
-        .None => []
+        out0.push(move u)
     }
+    state.units = move out0
+    dispose_all_node_vms(mut node_vms_taken, content_id, mut state)
+
+    if live {
+        if unit_take_rt(mut state, content_id) is .Some(rt) {
+            let bridge = Shared.new_mutex(bridge_take_from_state(
+                mut state,
+                .Content { content_id, generation: gen, is_candidate: false },
+            ))
+            let (_, b_back) = call_required_or_optional_lifecycle(mut rt, "exit", "[]", move bridge)
+            if unwrap_bridge(move b_back) is .Some(b) {
+                bridge_return_to_state(mut state, move b)
+            }
+            unit_put_rt(mut state, content_id, move rt)
+        }
+    }
+
+    let _ = state.root_scene.remove_owned_except(content_id, .None)
+    state.root_scene.purge_events_except(content_id, .None)
+    state.tools.remove_owned_except(content_id, .None)
+    let _ = state.commands.remove_owned_except(content_id, .None)
+    let _ = state.slots.remove_owned_except(content_id, .None)
+    let _ = state.overlays.remove_owned_except(content_id, .None)
+    let _ = state.input_state.remove_owned_except(content_id, .None)
+    if state.root_scene.contains(content_id) {
+        match (try state.root_scene.detach_node(content_id)) {
+            .Ok(_) => {}
+            .Err(err) => { state.logs.push("hippocompass: detach content node error: $err") }
+        }
+    }
+    if state.tools.session.selected_node is .Some(sel) {
+        if !state.root_scene.contains(sel) { state.tools.session.selected_node = .None }
+    }
+    if state.tools.session.focused_node is .Some(foc) {
+        if !state.root_scene.contains(foc) { state.tools.session.focused_node = .None }
+    }
+
+    let list1 = std.mem.take(mut state.units)
+    let kept: Vec<ScriptUnit> = []
+    for u in move list1 {
+        if u.content_id != content_id {
+            kept.push(move u)
+        }
+    }
+    state.units = move kept
+    state.sync_caches()
+}
+
+/// Unmount the primary `--tool` unit if present.
+priv fn unmount_content(mut state: HostState) needs { std.sys.Clock } {
+    if primary_tool_content_id(state) is .Some(cid) {
+        unmount_unit(mut state, cid)
+    }
+}
+
+/// Reconcile desired `UnitSpec`s for `origin` against `state.units`.
+/// Unchanged live units stay untouched; modified or new units reload/mount via `mount_or_reload_unit`;
+/// removed units unmount cleanly via `unmount_unit`.
+pub fn reconcile_origin_units(
+    mut state: HostState,
+    origin: UnitOrigin,
+    move desired: Vec<UnitSpec>,
+    now_ms: u64,
+) -> bool needs { std.sys.Clock } {
+    let any_changed = false
+    let desired_ids: Set<str> = Set.new()
+    for sp in move desired {
+        desired_ids.insert(sp.id.clone())
+        let matched_unchanged = false
+        let existed = false
+        for u in state.units {
+            if u.origin == origin && u.id == sp.id {
+                existed = true
+                if u.live && u.dir == sp.dir && u.last_fingerprint == sp.fingerprint && u.props_json == sp.props_json {
+                    matched_unchanged = true
+                }
+                break
+            }
+        }
+        if !matched_unchanged {
+            if mount_or_reload_unit(mut state, move sp, existed, now_ms) {
+                any_changed = true
+            }
+        }
+    }
+    let stale_cids: Vec<NodeId> = []
+    for u in state.units {
+        if u.origin == origin && !desired_ids.contains(u.id) {
+            stale_cids.push(u.content_id)
+        }
+    }
+    for cid in stale_cids {
+        unmount_unit(mut state, cid)
+        any_changed = true
+    }
+    any_changed
+}
+
+/// Drain bounded FIFO queued `@app/signals` deliveries in O(N) across all live `ScriptUnit`s.
+pub fn drain_unit_signals(mut state: HostState, now_ms: u64) needs { std.sys.Clock } {
+    if state.units.is_empty() { return }
+    let unit_cids: Vec<NodeId> = []
+    for u in state.units {
+        if u.live && !u.signals.queue.is_empty() {
+            unit_cids.push(u.content_id)
+        }
+    }
+    for content_id in unit_cids {
+        drain_signals_for_unit(mut state, content_id, now_ms)
+    }
+}
+
+priv fn drain_signals_for_unit(mut state: HostState, content_id: NodeId, now_ms: u64) needs { std.sys.Clock } {
+    let taken_queue: Vec<QueuedSignal> = []
+    let list0 = std.mem.take(mut state.units)
+    let out0: Vec<ScriptUnit> = []
+    for u in move list0 {
+        if u.content_id == content_id && u.live && !u.signals.queue.is_empty() {
+            taken_queue = std.mem.take(mut u.signals.queue)
+        }
+        out0.push(move u)
+    }
+    state.units = move out0
     if taken_queue.is_empty() { return }
 
     let total = taken_queue.len()
@@ -446,10 +796,14 @@ pub fn drain_content_signals(mut state: HostState, now_ms: u64) needs { std.sys.
     while idx < total && steps < MAX_SIGNAL_DRAIN_BATCH {
         let sig = taken_queue[idx].clone()
         idx += 1u64
-        let .Some((content_id, gen, conn_valid)) = (match state.content {
-            .Some(c) => .Some((c.content_id, c.generation, c.signals.has_connection(sig.conn_id)))
-            .None => .None
-        }) else { break }
+        let valid_opt: Option<(u64, bool)> = .None
+        for u in state.units {
+            if u.content_id == content_id && u.live {
+                valid_opt = .Some((u.generation, u.signals.has_connection(sig.conn_id)))
+                break
+            }
+        }
+        let .Some((gen, conn_valid)) = valid_opt else { break }
         if !conn_valid || sig.generation != gen
             || !state.root_scene.contains(sig.src)
             || !state.root_scene.contains(sig.dst)
@@ -470,7 +824,7 @@ pub fn drain_content_signals(mut state: HostState, now_ms: u64) needs { std.sys.
         ))
         match host_vm_root {
             .Some(vm_id) => {
-                if content_remove_node_vm(mut state, vm_id.raw) is .Some(unit) {
+                if unit_remove_node_vm(mut state, content_id, vm_id.raw) is .Some(unit) {
                     if unit.live {
                         let vnow = unit.virtual_now_ms(now_ms)
                         bridge = sync_vm_clock_dedup(mut unit, vnow, move bridge)
@@ -484,18 +838,18 @@ pub fn drain_content_signals(mut state: HostState, now_ms: u64) needs { std.sys.
                         unit.next_deadline_ms = due
                         bridge = move b2
                     }
-                    content_insert_node_vm(mut state, vm_id.raw, move unit)
+                    unit_insert_node_vm(mut state, content_id, vm_id.raw, move unit)
                 }
             }
             .None => {
-                if content_take_rt(mut state) is .Some(rt) {
+                if unit_take_rt(mut state, content_id) is .Some(rt) {
                     let out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
                         ps.rt_session_call(mut rt, "__hippo_invoke_signal", args)
                     }
                     if !out.ok {
                         out_err = .Some(bound_diag(out.error.message))
                     }
-                    content_put_rt(mut state, move rt)
+                    unit_put_rt(mut state, content_id, move rt)
                 }
             }
         }
@@ -510,51 +864,57 @@ pub fn drain_content_signals(mut state: HostState, now_ms: u64) needs { std.sys.
 
     // Preserve any un-drained tail ahead of newly enqueued follow-up signals (FIFO order).
     if idx < total {
-        if std.mem.replace(mut state.content, .None) is .Some(c) {
-            let newly_queued = std.mem.take(mut c.signals.queue)
-            let merged: Vec<QueuedSignal> = Vec.with_capacity((total - idx) + newly_queued.len())
-            for k in idx..total {
-                merged.push(taken_queue[k].clone())
+        let list1 = std.mem.take(mut state.units)
+        let out1: Vec<ScriptUnit> = []
+        for u in move list1 {
+            if u.content_id == content_id {
+                let newly_queued = std.mem.take(mut u.signals.queue)
+                let merged: Vec<QueuedSignal> = Vec.with_capacity((total - idx) + newly_queued.len())
+                for k in idx..total {
+                    merged.push(taken_queue[k].clone())
+                }
+                for q in newly_queued {
+                    merged.push(q.clone())
+                }
+                u.signals.queue = move merged
             }
-            for q in newly_queued {
-                merged.push(q.clone())
-            }
-            c.signals.queue = move merged
-            state.content = .Some(move c)
+            out1.push(move u)
         }
+        state.units = move out1
     }
 }
 
-/// Drain queued `@app/nodes.events` (`node-event`) lifecycle events into the content VM.
+/// Drain queued `@app/nodes.events` (`node-event`) lifecycle events into their owning unit VMs.
 /// Uses cached `has_node_event_listeners` so idle/listener-less VMs are never entered.
 pub fn drain_node_events(mut state: HostState, now_ms: u64) needs { std.sys.Clock } {
     if state.root_scene.pending_events.is_empty() { return }
-    let .Some((content_id, gen, has_listener)) = (match state.content {
-        .Some(c) => if c.live { .Some((c.content_id, c.generation, c.has_node_event_listeners)) } else { .None }
-        .None => .None
-    }) else {
-        state.root_scene.pending_events.clear()
-        return
-    }
-    if !has_listener {
+    if state.units.is_empty() {
         state.root_scene.pending_events.clear()
         return
     }
     let batch = std.mem.take(mut state.root_scene.pending_events)
     for ev in batch {
-        if ev.owner_content != content_id || ev.generation != gen { continue }
+        let target: Option<(u64, bool)> = .None
+        for u in state.units {
+            if u.content_id == ev.owner_content && u.live {
+                target = .Some((u.generation, u.has_node_event_listeners))
+                break
+            }
+        }
+        let .Some((gen, has_listener)) = target else { continue }
+        if !has_listener || ev.generation != gen { continue }
         let ev_json = "{\"phase\":${json_escape_str(ev.phase.as_str())},\"controller\":${ev.node_id.raw},\"ownerContent\":${ev.owner_content.raw},\"snapshot\":${ev.snapshot_json}}"
         let bridge = Shared.new_mutex(bridge_take_from_state(
             mut state,
-            .Content { content_id, generation: gen, is_candidate: false },
+            .Content { content_id: ev.owner_content, generation: gen, is_candidate: false },
         ))
         let err_opt: Option<str> = .None
-        if content_take_rt(mut state) is .Some(rt) {
+        if unit_take_rt(mut state, ev.owner_content) is .Some(rt) {
             let out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
                 ps.rt_session_call(mut rt, "__hippo_fire_node_event", "[$ev_json]")
             }
             if !out.ok { err_opt = .Some(bound_diag(out.error.message)) }
-            content_put_rt(mut state, move rt)
+            unit_put_rt(mut state, ev.owner_content, move rt)
         }
         if unwrap_bridge(move bridge) is .Some(b) {
             bridge_return_to_state(mut state, move b)
@@ -563,70 +923,83 @@ pub fn drain_node_events(mut state: HostState, now_ms: u64) needs { std.sys.Cloc
             state.logs.push("hippocompass: node-event error: $msg")
         }
     }
-    drain_content_signals(mut state, now_ms)
+    drain_unit_signals(mut state, now_ms)
 }
 
-/// Notify live content VM and all live awake (non-logic-paused) node VMs of a valid config change.
-pub fn content_fire_config_changed(mut state: HostState, now_ms: u64) needs { std.sys.Clock } {
-    let .Some((content_id, gen)) = (match state.content {
-        .Some(c) => if c.live { .Some((c.content_id, c.generation)) } else { .None }
-        .None => .None
-    }) else { return }
-    let cfg_json = state.config.encoded.clone()
-    let bridge = Shared.new_mutex(bridge_take_from_state(
-        mut state,
-        .Content { content_id, generation: gen, is_candidate: false },
-    ))
-    let err_opt: Option<str> = .None
-    if content_take_rt(mut state) is .Some(rt) {
-        let out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
-            ps.rt_session_call(mut rt, "__hippo_fire_config", "[$cfg_json]")
+/// Notify all live `ScriptUnit` VMs and their awake (non-logic-paused) node VMs of a valid config change.
+/// Always invokes `"__hippo_fire_config"` matching `script_bridge.blood`.
+pub fn units_fire_config_changed(mut state: HostState, now_ms: u64) needs { std.sys.Clock } {
+    if state.units.is_empty() { return }
+    let targets: Vec<(NodeId, u64)> = []
+    for u in state.units {
+        if u.live {
+            targets.push((u.content_id, u.generation))
         }
-        if !out.ok {
-            err_opt = .Some(bound_diag(out.error.message))
-        }
-        content_put_rt(mut state, move rt)
     }
-    if unwrap_bridge(move bridge) is .Some(b) {
-        bridge_return_to_state(mut state, move b)
-    }
-    if err_opt is .Some(msg) {
-        state.logs.push("hippocompass: config-changed error: $msg")
-    }
+    if targets.is_empty() { return }
 
-    let vm_ids: Vec<u64> = []
-    if state.content is .Some(c) {
-        c.node_vms.for_each { k, _v => vm_ids.push(k) }
-    }
-    vm_ids.sort()
-    for id_raw in vm_ids {
-        let nid = NodeId.new(id_raw)
-        let .Some(es) = state.root_scene.element_state_copy(nid) else { continue }
-        if es.runtime.logic_paused { continue }
-        let .Some(unit) = content_remove_node_vm(mut state, id_raw) else { continue }
-        if unit.live {
-            let nb = Shared.new_mutex(bridge_take_from_state(
-                mut state,
-                .NodeVm { content_id, root_element: nid, generation: gen, is_candidate: false },
-            ))
-            let vnow = unit.virtual_now_ms(now_ms)
-            nb = sync_vm_clock_dedup(mut unit, vnow, move nb)
-            let out = provide { HippoPsHost(nb.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
-                ps.rt_session_call(mut unit.rt, "__hippo_fire_config", "[$cfg_json]")
+    let cfg_json = state.config.encoded.clone()
+    for pair in targets {
+        let content_id = pair.0
+        let gen = pair.1
+        let bridge = Shared.new_mutex(bridge_take_from_state(
+            mut state,
+            .Content { content_id, generation: gen, is_candidate: false },
+        ))
+        let err_opt: Option<str> = .None
+        if unit_take_rt(mut state, content_id) is .Some(rt) {
+            let out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
+                ps.rt_session_call(mut rt, "__hippo_fire_config", "[$cfg_json]")
             }
             if !out.ok {
-                state.logs.push("hippocompass: node VM config-changed error: ${bound_diag(out.error.message)}")
+                err_opt = .Some(bound_diag(out.error.message))
             }
-            let (due, nb2) = query_vm_deadline(mut unit.rt, move nb)
-            unit.next_deadline_ms = due
-            if unwrap_bridge(move nb2) is .Some(b) {
-                bridge_return_to_state(mut state, move b)
+            unit_put_rt(mut state, content_id, move rt)
+        }
+        if unwrap_bridge(move bridge) is .Some(b) {
+            bridge_return_to_state(mut state, move b)
+        }
+        if err_opt is .Some(msg) {
+            state.logs.push("hippocompass: config-changed error: $msg")
+        }
+
+        let vm_ids: Vec<u64> = []
+        for u in state.units {
+            if u.content_id == content_id {
+                u.node_vms.for_each { k, _v => vm_ids.push(k) }
+                break
             }
         }
-        content_insert_node_vm(mut state, id_raw, move unit)
+        vm_ids.sort()
+        for id_raw in vm_ids {
+            let nid = NodeId.new(id_raw)
+            let .Some(es) = state.root_scene.element_state_copy(nid) else { continue }
+            if es.runtime.logic_paused { continue }
+            let .Some(unit) = unit_remove_node_vm(mut state, content_id, id_raw) else { continue }
+            if unit.live {
+                let nb = Shared.new_mutex(bridge_take_from_state(
+                    mut state,
+                    .NodeVm { content_id, root_element: nid, generation: gen, is_candidate: false },
+                ))
+                let vnow = unit.virtual_now_ms(now_ms)
+                nb = sync_vm_clock_dedup(mut unit, vnow, move nb)
+                let out = provide { HippoPsHost(nb.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
+                    ps.rt_session_call(mut unit.rt, "__hippo_fire_config", "[$cfg_json]")
+                }
+                if !out.ok {
+                    state.logs.push("hippocompass: node VM config-changed error: ${bound_diag(out.error.message)}")
+                }
+                let (due, nb2) = query_vm_deadline(mut unit.rt, move nb)
+                unit.next_deadline_ms = due
+                if unwrap_bridge(move nb2) is .Some(b) {
+                    bridge_return_to_state(mut state, move b)
+                }
+            }
+            unit_insert_node_vm(mut state, content_id, id_raw, move unit)
+        }
     }
 
-    drain_content_signals(mut state, now_ms)
+    drain_unit_signals(mut state, now_ms)
     drain_node_events(mut state, now_ms)
     let _ = resolve_element_runtimes(mut state, now_ms)
     refresh_element_surfaces(mut state, now_ms)
@@ -652,17 +1025,46 @@ priv fn interpret_tool_result(value_json: str) -> Result<bool, str> {
     }
 }
 
-/// Dispatch a structured event JSON to active scripted tools in registration order.
+priv fn unit_note_tool_diag(mut state: HostState, content_id: NodeId, diag_key: str, log_line: str) {
+    let list = std.mem.take(mut state.units)
+    let out: Vec<ScriptUnit> = []
+    let should_log = false
+    for u in move list {
+        if u.content_id == content_id {
+            if !u.tool_diag_seen.contains(diag_key) {
+                u.tool_diag_seen.insert(diag_key.clone())
+                should_log = true
+            }
+        }
+        out.push(move u)
+    }
+    state.units = move out
+    if should_log {
+        state.logs.push(log_line.clone())
+    }
+}
+
+priv fn unit_clear_tool_diag(mut state: HostState, content_id: NodeId) {
+    let list = std.mem.take(mut state.units)
+    let out: Vec<ScriptUnit> = []
+    for u in move list {
+        if u.content_id == content_id {
+            u.tool_diag_seen.clear()
+        }
+        out.push(move u)
+    }
+    state.units = move out
+}
+
+/// Dispatch a structured event JSON to active scripted tools in registration order,
+/// routing each tool directly to its owning `ScriptUnit` in `state.units`.
 pub fn dispatch_scripted_tool_event(
     mut state: HostState,
     event_body_json: str,
     only_tool: Option<ToolId>,
     now_ms: u64,
 ) -> Option<ToolId> needs { std.sys.Clock } {
-    let .Some((content_id, gen)) = (match state.content {
-        .Some(c) => if c.live { .Some((c.content_id, c.generation)) } else { .None }
-        .None => .None
-    }) else { return .None }
+    if state.units.is_empty() || state.tools.scripted.is_empty() { return .None }
     let tools_list = state.tools.scripted.clone()
     for t in tools_list {
         if only_tool is .Some(tid) {
@@ -670,19 +1072,22 @@ pub fn dispatch_scripted_tool_event(
         } else if !t.active {
             continue
         }
+        let owner = t.owner_content
+        let .Some((gen, live)) = unit_meta(state, owner) else { continue }
+        if !live { continue }
         let full_ev = "{\"toolId\":${t.id.raw},\"toolName\":${json_escape_str(t.name)},$event_body_json}"
         let args = "[${json_escape_str(t.handler)},[$full_ev]]"
         let bridge = Shared.new_mutex(bridge_take_from_state(
             mut state,
-            .Content { content_id, generation: gen, is_candidate: false },
+            .Content { content_id: owner, generation: gen, is_candidate: false },
         ))
         let out_opt: Option<(bool, str, str)> = .None
-        if content_take_rt(mut state) is .Some(rt) {
+        if unit_take_rt(mut state, owner) is .Some(rt) {
             let out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
                 ps.rt_session_call(mut rt, "__hippo_invoke_export", args)
             }
             out_opt = .Some((out.ok, out.value_json, out.error.message))
-            content_put_rt(mut state, move rt)
+            unit_put_rt(mut state, owner, move rt)
         }
         if unwrap_bridge(move bridge) is .Some(b) {
             bridge_return_to_state(mut state, move b)
@@ -690,23 +1095,14 @@ pub fn dispatch_scripted_tool_event(
         let .Some((ok, val_json, err_msg)) = out_opt else { continue }
         if !ok {
             let diag_key = "${t.id.raw}:$err_msg"
-            if std.mem.replace(mut state.content, .None) is .Some(c) {
-                if !c.tool_diag_seen.contains(diag_key) {
-                    c.tool_diag_seen.insert(diag_key)
-                    state.logs.push("hippocompass: scripted tool '${t.name}' error: ${bound_diag(err_msg)}")
-                }
-                state.content = .Some(move c)
-            }
+            unit_note_tool_diag(mut state, owner, diag_key, "hippocompass: scripted tool '${t.name}' error: ${bound_diag(err_msg)}")
             continue
         }
         match interpret_tool_result(val_json) {
             .Ok(consumed) => {
-                if std.mem.replace(mut state.content, .None) is .Some(c) {
-                    c.tool_diag_seen.clear()
-                    state.content = .Some(move c)
-                }
+                unit_clear_tool_diag(mut state, owner)
                 if consumed {
-                    drain_content_signals(mut state, now_ms)
+                    drain_unit_signals(mut state, now_ms)
                     drain_node_events(mut state, now_ms)
                     let _ = resolve_element_runtimes(mut state, now_ms)
                     refresh_element_surfaces(mut state, now_ms)
@@ -715,112 +1111,171 @@ pub fn dispatch_scripted_tool_event(
             }
             .Err(reason) => {
                 let diag_key = "${t.id.raw}:$reason"
-                if std.mem.replace(mut state.content, .None) is .Some(c) {
-                    if !c.tool_diag_seen.contains(diag_key) {
-                        c.tool_diag_seen.insert(diag_key)
-                        state.logs.push("hippocompass: scripted tool '${t.name}' invalid result: $reason")
-                    }
-                    state.content = .Some(move c)
-                }
+                unit_note_tool_diag(mut state, owner, diag_key, "hippocompass: scripted tool '${t.name}' invalid result: $reason")
             }
         }
     }
-    drain_content_signals(mut state, now_ms)
+    drain_unit_signals(mut state, now_ms)
     drain_node_events(mut state, now_ms)
     .None
 }
 
-/// Scan mounted content directory on disk and hot-reload only when fingerprint changes.
-pub fn content_poll_sources(mut state: HostState, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let dir_opt: Option<str> = match state.content {
-        .Some(c) => .Some(c.tool_dir.clone())
-        .None => .None
-    }
-    let .Some(dir) = dir_opt else { return false }
-    let (sources, fp) = scan_source_dir(dir)
-    let prev_fp = match state.content {
-        .Some(c) => c.last_fingerprint.clone()
-        .None => ""
-    }
-    if fp == prev_fp {
+/// Invoke a script-registered export on its owning `ScriptUnit` VM with pre-formatted JSON args.
+pub fn dispatch_script_raw_args(
+    mut state: HostState,
+    owner: NodeId,
+    handler_export: str,
+    call_args: str,
+    depth: u64,
+) -> bool {
+    if depth >= MAX_COMMAND_RUN_DEPTH {
+        state.logs.push("hippocompass: command re-entrancy depth limit ($MAX_COMMAND_RUN_DEPTH) exceeded")
         return false
     }
-    mount_or_reload_content(mut state, dir, sources, fp, true, now_ms)
-}
-
-/// Unmount mounted content: dispose all node VMs (bottom-up `exit()`), remove all owned
-/// nodes/tools/signals, call content `exit()` once, detach `Content` node, and leave
-/// `DrawingDocument` untouched.
-priv fn unmount_content(mut state: HostState) needs { std.sys.Clock } {
-    let .Some(c) = state.content else { return }
-    let content_id = c.content_id
-    let gen = c.generation
-    let live = c.live
-    let node_vms_taken: Map<u64, NodeVmUnit> = Map.new()
-    if std.mem.replace(mut state.content, .None) is .Some(cu) {
-        node_vms_taken = std.mem.replace(mut cu.node_vms, Map.new())
-        state.content = .Some(move cu)
-    }
-    dispose_all_node_vms(mut node_vms_taken, content_id, mut state)
-
-    if live {
-        if content_take_rt(mut state) is .Some(rt) {
-            let bridge = Shared.new_mutex(bridge_take_from_state(
-                mut state,
-                .Content { content_id, generation: gen, is_candidate: false },
-            ))
-            let (_, b_back) = call_required_or_optional_lifecycle(mut rt, "exit", "[]", move bridge)
-            if unwrap_bridge(move b_back) is .Some(b) {
-                bridge_return_to_state(mut state, move b)
+    let .Some((gen, live)) = unit_meta(state, owner) else { return false }
+    if !live { return false }
+    let rev_before = state.root_scene.revision
+    let ok = false
+    let pending: Vec<(str, str)> = []
+    if unit_take_rt(mut state, owner) is .Some(rt) {
+        let bridge = Shared.new_mutex(bridge_take_from_state(
+            mut state,
+            .Content { content_id: owner, generation: gen, is_candidate: false },
+        ))
+        let (err_opt, b_back) = provide { std.sys.Clock.Fixed } {
+            call_required_or_optional_lifecycle(mut rt, handler_export, call_args, move bridge)
+        }
+        if unwrap_bridge(move b_back) is .Some(b) {
+            pending = std.mem.take(mut b.pending_command_runs)
+            let saved_news = b.newly_scripted_elements.clone()
+            let saved_rems = b.removed_elements.clone()
+            let saved_wakes = b.woken_elements.clone()
+            let saved_resumes = b.resumed_elements.clone()
+            bridge_return_to_state(mut state, move b)
+            provide { std.sys.Clock.Fixed } {
+                apply_lifecycle_lists(mut state, owner, move saved_news, move saved_rems, move saved_wakes, move saved_resumes, 0u64)
             }
-            content_put_rt(mut state, move rt)
+        }
+        unit_put_rt(mut state, owner, move rt)
+        ok = err_opt is .None
+        if err_opt is .Some(err_msg) {
+            state.logs.push("hippocompass: script export '$handler_export' failed: $err_msg")
         }
     }
-    let _ = state.root_scene.remove_owned_except(content_id, .None)
-    state.root_scene.purge_events_except(content_id, .None)
-    state.tools.remove_owned_except(content_id, .None)
-    let _ = state.commands.remove_owned_except(content_id, .None)
-    let _ = state.slots.remove_owned_except(content_id, .None)
-    let _ = state.overlays.remove_owned_except(content_id, .None)
-    let _ = state.input_state.remove_owned_except(content_id, .None)
-    match (try state.root_scene.detach_node(content_id)) {
-        .Ok(_) => {}
-        .Err(err) => { state.logs.push("hippocompass: detach content node error: $err") }
+    for pair in pending {
+        let _ = state.execute_command_at_depth(pair.0, CommandCtx { id: pair.0.clone(), args: pair.1.clone() }, depth + 1u64)
     }
-    if state.tools.session.selected_node is .Some(sel) {
-        if !state.root_scene.contains(sel) { state.tools.session.selected_node = .None }
+    if state.root_scene.revision != rev_before {
+        provide { std.sys.Clock.Fixed } {
+            drain_unit_signals(mut state, 0u64)
+            drain_node_events(mut state, 0u64)
+            let _ = resolve_element_runtimes(mut state, 0u64)
+            refresh_element_surfaces(mut state, 0u64)
+        }
+        state.sync_caches()
     }
-    if state.tools.session.focused_node is .Some(foc) {
-        if !state.root_scene.contains(foc) { state.tools.session.focused_node = .None }
-    }
-    state.content = .None
-    state.sync_caches()
+    ok
 }
 
-/// Query a named export on the live content VM (for tests/helpers).
+/// Invoke a script-registered command export on its owning `ScriptUnit` VM.
+pub fn dispatch_script_command(
+    mut state: HostState,
+    owner: NodeId,
+    handler_export: str,
+    args_json: str,
+    depth: u64,
+) -> bool {
+    let call_args = if args_json.is_empty() { "[{}]" } else { "[$args_json]" }
+    dispatch_script_raw_args(mut state, owner, handler_export, call_args, depth)
+}
+
+/// Invoke an interactive `onPress` action inside a screen-space overlay owned by `owner`.
+pub fn invoke_overlay_action(mut state: HostState, owner: NodeId, action_id: u64) -> bool {
+    dispatch_script_raw_args(mut state, owner, "__hippo_invoke_action", "[0,$action_id]", 0u64)
+}
+
+/// Invoke an interactive overlay callback with a typed `Copy` scalar `ActionPayload`.
+pub fn invoke_overlay_action_with_payload(
+    mut state: HostState,
+    owner: NodeId,
+    action_id: u64,
+    payload: ActionPayload,
+) -> bool {
+    let args = match payload.to_json_arg() {
+        .Some(raw) => "[0,$action_id,$raw]"
+        .None => "[0,$action_id]"
+    }
+    dispatch_script_raw_args(mut state, owner, "__hippo_invoke_action", args, 0u64)
+}
+
+/// Invoke an interactive `onChange` / `onSubmit` action inside a screen-space overlay owned by `owner`.
+pub fn invoke_overlay_action_with_str(mut state: HostState, owner: NodeId, action_id: u64, value: str) -> bool {
+    let args = "[0,$action_id,${json_escape_str(value)}]"
+    dispatch_script_raw_args(mut state, owner, "__hippo_invoke_action", args, 0u64)
+}
+
+/// Deliver `input.leader` change snapshots to registered generation-tagged listeners at host boundaries.
+pub fn dispatch_leader_change_listeners(mut state: HostState) {
+    if state.input_state.leader_listeners.is_empty() { return }
+    let snapshot_json = state.active_leader.to_json()
+    let listeners: Vec<LeaderListener> = []
+    for l in state.input_state.leader_listeners {
+        listeners.push(l.clone())
+    }
+    for l in listeners {
+        let _ = dispatch_script_command(mut state, l.owner_content, l.handler_export, snapshot_json, 0u64)
+    }
+}
+
+/// Scan `--tool` directory on disk and hot-reload only when fingerprint changes.
+pub fn tool_poll_sources(mut state: HostState, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(dir) = state.tool_dir.clone() else { return false }
+    let (sources, fp) = scan_source_dir(dir)
+    let prev_fp_opt: Option<str> = for u in state.units {
+        if u.origin == .Tool { break .Some(u.last_fingerprint.clone()) }
+    } else { .None }
+    let existed = prev_fp_opt is .Some(_)
+    if prev_fp_opt == .Some(fp.clone()) {
+        return false
+    }
+    mount_or_reload_unit(
+        mut state,
+        UnitSpec {
+            origin: .Tool
+            id: CONTENT_NODE_KEY.clone()
+            node_key: CONTENT_NODE_KEY.clone()
+            dir
+            sources: move sources
+            fingerprint: fp
+        },
+        existed,
+        now_ms,
+    )
+}
+
+/// Query a named export on the live primary `--tool` unit VM (for tests/helpers).
 priv fn content_query_json(mut state: HostState, export_name: str, args_json: str, now_ms: u64) -> Option<str> needs { std.sys.Clock } {
-    let .Some((content_id, gen)) = (match state.content {
-        .Some(c) => if c.live { .Some((c.content_id, c.generation)) } else { .None }
-        .None => .None
-    }) else { return .None }
+    let .Some(content_id) = primary_tool_content_id(state) else { return .None }
+    let .Some((gen, live)) = unit_meta(state, content_id) else { return .None }
+    if !live { return .None }
     let bridge = Shared.new_mutex(bridge_take_from_state(
         mut state,
         .Content { content_id, generation: gen, is_candidate: false },
     ))
     let result: Option<str> = .None
-    if content_take_rt(mut state) is .Some(rt) {
+    if unit_take_rt(mut state, content_id) is .Some(rt) {
         let out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
             ps.rt_session_call(mut rt, export_name, args_json)
         }
         if out.ok {
             result = .Some(out.value_json)
         }
-        content_put_rt(mut state, move rt)
+        unit_put_rt(mut state, content_id, move rt)
     }
     if unwrap_bridge(move bridge) is .Some(b) {
         bridge_return_to_state(mut state, move b)
     }
-    drain_content_signals(mut state, now_ms)
+    drain_unit_signals(mut state, now_ms)
     drain_node_events(mut state, now_ms)
     result
 }

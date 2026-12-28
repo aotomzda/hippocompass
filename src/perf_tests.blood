@@ -357,15 +357,15 @@ test "proof stopwatch tick re-renders only dirty stopwatch Elements and idle pol
         let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("proof") }
         let state = HostState.load(move paths, Viewport.new(960.0, 640.0))
 
-        let renders_after_mount = match state.content {
-            .Some(c) => c.surface_renders
-            .None => { assert false; return }
+        let renders_after_mount = match state.units.len() {
+            0u64 => { assert false; return }
+            _ => state.units[0].surface_renders
         }
         assert renders_after_mount == 16u64
 
         // Idle poll with no due timer skips resolve and performs zero renders.
         assert !state.poll_frame(10u64)
-        let renders_after_idle = match state.content { .Some(c) => c.surface_renders, .None => 0u64 }
+        let renders_after_idle = if state.units.is_empty() { 0u64 } else { state.units[0].surface_renders }
         assert renders_after_idle == renders_after_mount
 
         // Next timer wakeup reports finite wait (~100 ms), never idle None while running.
@@ -373,7 +373,7 @@ test "proof stopwatch tick re-renders only dirty stopwatch Elements and idle pol
 
         // First 100 ms stopwatch tick re-renders ONLY the 2 dirty stopwatch Elements (+2, not +16!).
         assert state.poll_frame(150u64)
-        let renders_after_tick = match state.content { .Some(c) => c.surface_renders, .None => 0u64 }
+        let renders_after_tick = if state.units.is_empty() { 0u64 } else { state.units[0].surface_renders }
         std.test.assert_msg(
             renders_after_tick == renders_after_mount + 2u64,
             "expected +2 dirty renders, got ${renders_after_tick - renders_after_mount}",
@@ -792,21 +792,19 @@ priv fn probe_now_ns() -> u64 needs { std.sys.Clock } {
 
 priv fn probe_find_btn(st: HostState, root: NodeId, btn_key: str) -> Option<(NodeId, u64)> {
     let found: Option<(NodeId, u64)> = .None
-    if st.content is .Some(c) {
-        let ids = scene_element_ids_preorder(st.root_scene, c.content_id)
+    if !st.units.is_empty() {
+        let ids = scene_element_ids_preorder(st.root_scene, st.units[0].content_id)
         for eid in ids {
             if !st.root_scene.is_descendant_or_self(root, eid) { continue }
-            if st.content is .Some(cc) {
-                if cc.surfaces.get_view(eid.raw) is .Some(surf) {
-                    if surf.key == btn_key && surf.action_id is .Some(aid) {
+            if st.units[0].surfaces.get_view(eid.raw) is .Some(surf) {
+                if surf.key == btn_key && surf.action_id is .Some(aid) {
+                    found = .Some((eid, aid))
+                    break
+                }
+                for ch in surf.children {
+                    if ch.key == btn_key && ch.action_id is .Some(aid) {
                         found = .Some((eid, aid))
                         break
-                    }
-                    for ch in surf.children {
-                        if ch.key == btn_key && ch.action_id is .Some(aid) {
-                            found = .Some((eid, aid))
-                            break
-                        }
                     }
                 }
             }
@@ -859,11 +857,11 @@ test "perf probe: proof cards with scaling ink" {
 
         let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("proof") }
         let state = HostState.load(move paths, Viewport.new(1280.0, 800.0))
-        let cid = match state.content {
-            .Some(c) => {
-                assert c.live
-                assert c.node_vms.len() == 2u64
-                c.content_id
+        let cid = match primary_tool_content_id(state) {
+            .Some(id) => {
+                assert state.units[0].live
+                assert state.units[0].node_vms.len() == 2u64
+                id
             }
             .None => { assert false; return }
         }

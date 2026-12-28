@@ -544,50 +544,320 @@ pub struct CommandEntry {
     pub handler_export: str = ""
     pub generation: u64 = 0u64
     pub owner_content: Option<NodeId> = .None
+    pub priority: i64 = 0i64
+    pub fallback: bool = false
+}
+
+/// Declarative transform op replayed during `CommandRegistry.reload()`.
+@derive(Eq, Show)
+pub enum CommandTransformOp {
+    Register { id: str, handler_export: str, lane: PointerLane, fallback: bool }
+}
+
+/// Owner- and generation-tagged transform for `CommandRegistry`.
+@derive(Eq, Show)
+pub struct CommandTransform {
+    pub owner_content: NodeId
+    pub generation: u64
+    pub priority: i64 = 0i64
+    pub seq: u64 = 0u64
+    pub op: CommandTransformOp
 }
 
 pub struct CommandRegistry {
     pub entries: Vec<CommandEntry> = []
+    pub transforms: Vec<CommandTransform> = []
+    priv extra_builtins: Vec<CommandEntry> = []
+    priv next_seq: u64 = 1u64
+}
+
+priv fn command_registry_initial() -> Vec<CommandEntry> {
+    [
+        CommandEntry { id: CMD_CAMERA_PAN, shape: .Gesture },
+        CommandEntry { id: CMD_CAMERA_ZOOM, shape: .Gesture },
+        CommandEntry { id: CMD_CAMERA_RESET, shape: .Instant },
+        CommandEntry { id: CMD_INK_DRAW, shape: .Gesture },
+        CommandEntry { id: CMD_INK_SELECT, shape: .Instant },
+        CommandEntry { id: CMD_INK_MOVE, shape: .Gesture },
+        CommandEntry { id: CMD_INK_ERASE, shape: .Gesture },
+        CommandEntry { id: CMD_INK_DELETE, shape: .Instant },
+        CommandEntry { id: CMD_INK_RESTYLE, shape: .Instant },
+        CommandEntry { id: CMD_INK_UNDO, shape: .Instant },
+        CommandEntry { id: CMD_INK_REDO, shape: .Instant },
+        CommandEntry { id: CMD_INK_CLEAR, shape: .Instant },
+        CommandEntry { id: CMD_SELECTION_SELECT, shape: .Instant },
+        CommandEntry { id: CMD_MENU_OPEN, shape: .Instant },
+    ]
+}
+
+priv fn command_transform_less(a: CommandTransform, b: CommandTransform) -> bool {
+    if a.priority != b.priority {
+        a.priority < b.priority
+    } else if a.owner_content.raw != b.owner_content.raw {
+        a.owner_content.raw < b.owner_content.raw
+    } else {
+        a.seq < b.seq
+    }
+}
+
+priv fn command_fallback_less(a: CommandTransform, b: CommandTransform) -> bool {
+    if a.priority != b.priority {
+        a.priority > b.priority
+    } else if a.owner_content.raw != b.owner_content.raw {
+        a.owner_content.raw < b.owner_content.raw
+    } else {
+        a.seq < b.seq
+    }
+}
+
+priv fn sort_command_transforms(mut list: Vec<CommandTransform>, fallback_order: bool) {
+    let n = list.len()
+    let i = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 {
+            let swap = if fallback_order {
+                command_fallback_less(list[j], list[j - 1u64])
+            } else {
+                command_transform_less(list[j], list[j - 1u64])
+            }
+            if !swap { break }
+            let tmp = list[j].clone()
+            list[j] = list[j - 1u64].clone()
+            list[j - 1u64] = move tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
 }
 
 pub fn CommandRegistry.new() -> CommandRegistry {
     let reg = CommandRegistry {}
-    let _ = reg.register(CMD_CAMERA_PAN, .Gesture, 0u64, .None)
-    let _ = reg.register(CMD_CAMERA_ZOOM, .Gesture, 0u64, .None)
-    let _ = reg.register(CMD_CAMERA_RESET, .Instant, 0u64, .None)
-    let _ = reg.register(CMD_INK_DRAW, .Gesture, 0u64, .None)
-    let _ = reg.register(CMD_INK_SELECT, .Instant, 0u64, .None)
-    let _ = reg.register(CMD_INK_MOVE, .Gesture, 0u64, .None)
-    let _ = reg.register(CMD_INK_ERASE, .Gesture, 0u64, .None)
-    let _ = reg.register(CMD_INK_DELETE, .Instant, 0u64, .None)
-    let _ = reg.register(CMD_INK_RESTYLE, .Instant, 0u64, .None)
-    let _ = reg.register(CMD_INK_UNDO, .Instant, 0u64, .None)
-    let _ = reg.register(CMD_INK_REDO, .Instant, 0u64, .None)
-    let _ = reg.register(CMD_INK_CLEAR, .Instant, 0u64, .None)
-    let _ = reg.register(CMD_SELECTION_SELECT, .Instant, 0u64, .None)
-    let _ = reg.register(CMD_MENU_OPEN, .Instant, 0u64, .None)
+    reg.reload()
     reg
 }
 
 pub fn CommandRegistry.clone_registry(src: CommandRegistry) -> CommandRegistry {
     let entries: Vec<CommandEntry> = []
     for e in src.entries { entries.push(e.clone()) }
-    CommandRegistry { entries: move entries }
+    let transforms: Vec<CommandTransform> = []
+    for t in src.transforms { transforms.push(t.clone()) }
+    let extra_builtins: Vec<CommandEntry> = []
+    for b in src.extra_builtins { extra_builtins.push(b.clone()) }
+    CommandRegistry {
+        entries: move entries
+        transforms: move transforms
+        extra_builtins: move extra_builtins
+        next_seq: src.next_seq
+    }
 }
 
-pub fn CommandRegistry.register(mut reg: CommandRegistry, id: str, shape: CommandShape, generation: u64, owner: Option<NodeId>) -> bool {
-    if id.is_empty() { return false }
-    for e in reg.entries {
-        if e.id == id { return false }
+/// Deterministically rebuild `entries` from pure host `initial()` plus ordered `transforms`.
+pub fn CommandRegistry.reload(mut reg: CommandRegistry) {
+    let out = command_registry_initial()
+    for b in reg.extra_builtins {
+        out.push(b.clone())
     }
-    reg.entries.push(CommandEntry { id: id.clone(), shape, generation, owner_content: owner })
+    let normals: Vec<CommandTransform> = []
+    let fallbacks: Vec<CommandTransform> = []
+    for t in reg.transforms {
+        match t.op {
+            .Register { fallback, .. } => {
+                if fallback {
+                    fallbacks.push(t.clone())
+                } else {
+                    normals.push(t.clone())
+                }
+            }
+        }
+    }
+    sort_command_transforms(mut normals, false)
+    sort_command_transforms(mut fallbacks, true)
+
+    // Phase 1: replay non-fallback transforms in (priority ASC, owner ASC, seq ASC).
+    for t in normals {
+        let .Register { id, handler_export, lane, .. } = t.op
+        let found_idx: Option<u64> = .None
+        for i in 0u64..out.len() {
+            if out[i].id == id {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        match found_idx {
+            .None => {
+                out.push(CommandEntry {
+                    id: id.clone()
+                    shape: .Instant
+                    lane
+                    handler_export: handler_export.clone()
+                    generation: t.generation
+                    owner_content: .Some(t.owner_content)
+                    priority: t.priority
+                    fallback: false
+                })
+            }
+            .Some(idx) => {
+                let ex = out[idx]
+                if ex.owner_content is .None {
+                    continue
+                }
+                let can_override = t.priority > ex.priority
+                    || (ex.owner_content == .Some(t.owner_content) && t.generation >= ex.generation)
+                if can_override {
+                    out[idx] = CommandEntry {
+                        id: id.clone()
+                        shape: .Instant
+                        lane
+                        handler_export: handler_export.clone()
+                        generation: t.generation
+                        owner_content: .Some(t.owner_content)
+                        priority: t.priority
+                        fallback: false
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase 2: replay fallback transforms in (priority DESC, owner ASC, seq ASC).
+    for t in fallbacks {
+        let .Register { id, handler_export, lane, .. } = t.op
+        let found_idx: Option<u64> = .None
+        for i in 0u64..out.len() {
+            if out[i].id == id {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        match found_idx {
+            .None => {
+                out.push(CommandEntry {
+                    id: id.clone()
+                    shape: .Instant
+                    lane
+                    handler_export: handler_export.clone()
+                    generation: t.generation
+                    owner_content: .Some(t.owner_content)
+                    priority: t.priority
+                    fallback: true
+                })
+            }
+            .Some(idx) => {
+                let ex = out[idx]
+                if ex.fallback && ex.owner_content == .Some(t.owner_content) && t.generation >= ex.generation {
+                    out[idx] = CommandEntry {
+                        id: id.clone()
+                        shape: .Instant
+                        lane
+                        handler_export: handler_export.clone()
+                        generation: t.generation
+                        owner_content: .Some(t.owner_content)
+                        priority: t.priority
+                        fallback: true
+                    }
+                }
+            }
+        }
+    }
+    reg.entries = move out
+}
+
+priv fn CommandRegistry.is_builtin_id(reg: CommandRegistry, id: str) -> bool {
+    let initials = command_registry_initial()
+    for b in initials {
+        if b.id == id { return true }
+    }
+    for b in reg.extra_builtins {
+        if b.id == id { return true }
+    }
+    false
+}
+
+priv fn CommandRegistry.register(mut reg: CommandRegistry, id: str, shape: CommandShape, generation: u64, owner: Option<NodeId>) -> bool {
+    if id.is_empty() { return false }
+    if reg.is_builtin_id(id) { return false }
+    match owner {
+        .None => {
+            for e in reg.entries {
+                if e.id == id { return false }
+            }
+            reg.extra_builtins.push(CommandEntry { id: id.clone(), shape, generation, owner_content: .None })
+            reg.reload()
+            true
+        }
+        .Some(o) => {
+            for t in reg.transforms {
+                let .Register { id: tid, fallback: tfb, .. } = t.op
+                if tid == id && t.owner_content == o && t.generation == generation {
+                    return false
+                }
+                if tid == id && !tfb && t.owner_content != o && t.priority >= 0i64 {
+                    return false
+                }
+            }
+            let seq = reg.next_seq
+            reg.next_seq += 1u64
+            reg.transforms.push(CommandTransform {
+                owner_content: o
+                generation
+                priority: 0i64
+                seq
+                op: .Register { id: id.clone(), handler_export: "", lane: .Managed, fallback: false }
+            })
+            reg.reload()
+            true
+        }
+    }
+}
+
+/// Register an instant-only script command transform owned by `owner` at `generation`
+/// with explicit `lane`, `fallback`, and `priority`.
+/// Built-in IDs are always immutable; duplicate registrations by the same owner in the same
+/// generation fail closed; non-fallback collisions with a foreign owner at equal/higher priority
+/// fail closed while higher-priority or non-fallback transforms supersede fallbacks deterministically.
+pub fn CommandRegistry.register_script_opts(
+    mut reg: CommandRegistry,
+    id: str,
+    handler_export: str,
+    lane: PointerLane,
+    fallback: bool,
+    priority: i64,
+    generation: u64,
+    owner: NodeId,
+) -> bool {
+    if id.is_empty() || handler_export.is_empty() { return false }
+    if reg.is_builtin_id(id) { return false }
+    for t in reg.transforms {
+        let .Register { id: tid, fallback: tfb, .. } = t.op
+        if tid != id { continue }
+        if t.owner_content == owner && t.generation == generation {
+            return false
+        }
+        if !fallback && !tfb && t.owner_content != owner && t.priority >= priority {
+            return false
+        }
+    }
+    let seq = reg.next_seq
+    reg.next_seq += 1u64
+    reg.transforms.push(CommandTransform {
+        owner_content: owner
+        generation
+        priority
+        seq
+        op: .Register {
+            id: id.clone()
+            handler_export: handler_export.clone()
+            lane
+            fallback
+        }
+    })
+    reg.reload()
     true
 }
 
-/// Register an instant-only script command owned by `owner` at `generation` with an explicit pointer lane.
-/// Rejects empty IDs, empty handler export names, duplicates within the same generation, foreign IDs,
-/// and built-in command IDs. Allows the same owner to replace its own entry across generations (reload).
-pub fn CommandRegistry.register_script(
+/// Register an instant-only script command owned by `owner` at `generation` with default priority `0` and `fallback: false`.
+priv fn CommandRegistry.register_script(
     mut reg: CommandRegistry,
     id: str,
     handler_export: str,
@@ -595,48 +865,24 @@ pub fn CommandRegistry.register_script(
     generation: u64,
     owner: NodeId,
 ) -> bool {
-    if id.is_empty() || handler_export.is_empty() { return false }
-    for i in 0u64..reg.entries.len() {
-        let e = reg.entries[i]
-        if e.id == id {
-            if e.owner_content == .Some(owner) && e.generation != generation {
-                reg.entries[i] = CommandEntry {
-                    id: id.clone()
-                    shape: .Instant
-                    lane
-                    handler_export: handler_export.clone()
-                    generation
-                    owner_content: .Some(owner)
-                }
-                return true
-            }
-            return false
-        }
-    }
-    reg.entries.push(CommandEntry {
-        id: id.clone()
-        shape: .Instant
-        lane
-        handler_export: handler_export.clone()
-        generation
-        owner_content: .Some(owner)
-    })
-    true
+    reg.register_script_opts(id, handler_export, lane, false, 0i64, generation, owner)
 }
 
-/// Unregister a script command owned by `owner`. Fails closed on built-in or foreign commands.
+/// Unregister script command transforms owned by `owner` for `id` and rebuild. Fails closed on built-in or foreign commands.
 pub fn CommandRegistry.unregister_owned(mut reg: CommandRegistry, id: str, owner: NodeId) -> bool {
     let found = false
-    let kept: Vec<CommandEntry> = []
-    for e in reg.entries {
-        if e.id == id && e.owner_content == .Some(owner) {
+    let kept: Vec<CommandTransform> = []
+    for t in reg.transforms {
+        let .Register { id: tid, .. } = t.op
+        if tid == id && t.owner_content == owner {
             found = true
         } else {
-            kept.push(e.clone())
+            kept.push(t.clone())
         }
     }
     if found {
-        reg.entries = move kept
+        reg.transforms = move kept
+        reg.reload()
     }
     found
 }
@@ -676,26 +922,30 @@ pub fn CommandRegistry.list_json(reg: CommandRegistry) -> str {
     buf.to_str() catch { std.Malformed { .. } => "[]" }
 }
 
-/// Remove commands owned by `owner_content` whose generation does not match `keep_gen`.
-/// Built-in host commands (`owner_content is .None`) are always preserved.
+/// Remove command transforms owned by `owner_content` whose generation does not match `keep_gen`,
+/// then rebuild deterministically. Built-in host commands (`owner_content is .None`) are always preserved.
 pub fn CommandRegistry.remove_owned_except(mut reg: CommandRegistry, owner_content: NodeId, keep_gen: Option<u64>) -> u64 {
-    let kept: Vec<CommandEntry> = []
+    let kept: Vec<CommandTransform> = []
     let removed = 0u64
-    for e in reg.entries {
-        let drop = match e.owner_content {
-            .Some(owner) if owner == owner_content => match keep_gen {
-                .Some(kg) => e.generation != kg
+    for t in reg.transforms {
+        let drop = if t.owner_content == owner_content {
+            match keep_gen {
+                .Some(kg) => t.generation != kg
                 .None => true
             }
-            _ => false
+        } else {
+            false
         }
         if drop {
             removed += 1u64
         } else {
-            kept.push(e.clone())
+            kept.push(t.clone())
         }
     }
-    reg.entries = move kept
+    if removed > 0u64 {
+        reg.transforms = move kept
+        reg.reload()
+    }
     removed
 }
 
@@ -753,6 +1003,39 @@ test "command registry contains built-in command IDs" {
     assert !reg.contains("ext.ping")
 }
 
+test "command registry State.reload supports order-independent fallback, priority override, and restore" {
+    let stub = NodeId.new(10u64)
+    let ext = NodeId.new(20u64)
+    let high = NodeId.new(30u64)
+
+    // Order A: fallback registered before normal provider.
+    let a = CommandRegistry.new()
+    assert a.register_script_opts("help.toggle", "stubToggle", .Managed, true, 0i64, 1u64, stub)
+    assert a.find("help.toggle") is .Some(e1) && e1.handler_export == "stubToggle" && e1.fallback
+    assert a.register_script_opts("help.toggle", "extToggle", .Managed, false, 0i64, 1u64, ext)
+    assert a.find("help.toggle") is .Some(e2) && e2.handler_export == "extToggle" && !e2.fallback
+
+    // Order B: normal provider registered before fallback yields the exact same winner.
+    let b = CommandRegistry.new()
+    assert b.register_script_opts("help.toggle", "extToggle", .Managed, false, 0i64, 1u64, ext)
+    assert b.register_script_opts("help.toggle", "stubToggle", .Managed, true, 0i64, 1u64, stub)
+    assert b.find("help.toggle") is .Some(eb) && eb.handler_export == "extToggle" && !eb.fallback
+
+    // Higher-priority non-fallback overrides lower-priority non-fallback; equal priority foreign fails closed.
+    assert !a.register_script_opts("help.toggle", "dupPri", .Managed, false, 0i64, 1u64, high)
+    assert a.register_script_opts("help.toggle", "highToggle", .Managed, false, 10i64, 1u64, high)
+    assert a.find("help.toggle") is .Some(e3) && e3.handler_export == "highToggle" && e3.owner_content == .Some(high)
+
+    // Built-in commands remain immutable even with high priority.
+    assert !a.register_script_opts(CMD_CAMERA_RESET, "hijack", .Managed, false, 100i64, 1u64, high)
+
+    // Unloading high restores ext; unloading ext restores stub fallback.
+    assert a.remove_owned_except(high, .None) == 1u64
+    assert a.find("help.toggle") is .Some(e4) && e4.handler_export == "extToggle"
+    assert a.remove_owned_except(ext, .None) == 1u64
+    assert a.find("help.toggle") is .Some(e5) && e5.handler_export == "stubToggle" && e5.fallback
+}
+
 /// Pure-data UI/menu slot contribution owned by a `Content` / extension node (`@app/slots`).
 @derive(Eq, Show)
 pub struct SlotEntry {
@@ -767,9 +1050,29 @@ pub struct SlotEntry {
     pub owner_content: NodeId
 }
 
-/// Host-owned, generation-tagged registry of declarative UI/menu slot contributions.
+/// Declarative transform op replayed during `SlotRegistry.reload()`.
+@derive(Eq, Show)
+pub enum SlotTransformOp {
+    Upsert { entry: SlotEntry }
+    Patch { slot: str, id: str, label: Option<str>, when: Option<str>, order: Option<i64> }
+    Hide { slot: str, id: str }
+}
+
+/// Owner- and generation-tagged transform for `SlotRegistry`.
+@derive(Eq, Show)
+pub struct SlotTransform {
+    pub owner_content: NodeId
+    pub generation: u64
+    pub priority: i64 = 0i64
+    pub seq: u64 = 0u64
+    pub op: SlotTransformOp
+}
+
+/// Host-owned, generation-tagged registry of declarative UI/menu slot contributions and transforms.
 pub struct SlotRegistry {
     pub entries: Vec<SlotEntry> = []
+    pub transforms: Vec<SlotTransform> = []
+    priv next_seq: u64 = 1u64
 }
 
 pub fn SlotRegistry.new() -> SlotRegistry { SlotRegistry {} }
@@ -777,7 +1080,116 @@ pub fn SlotRegistry.new() -> SlotRegistry { SlotRegistry {} }
 pub fn SlotRegistry.clone_registry(src: SlotRegistry) -> SlotRegistry {
     let entries: Vec<SlotEntry> = []
     for e in src.entries { entries.push(e.clone()) }
-    SlotRegistry { entries: move entries }
+    let transforms: Vec<SlotTransform> = []
+    for t in src.transforms { transforms.push(t.clone()) }
+    SlotRegistry {
+        entries: move entries
+        transforms: move transforms
+        next_seq: src.next_seq
+    }
+}
+
+priv fn slot_transform_less(a: SlotTransform, b: SlotTransform) -> bool {
+    if a.priority != b.priority {
+        a.priority < b.priority
+    } else if a.owner_content.raw != b.owner_content.raw {
+        a.owner_content.raw < b.owner_content.raw
+    } else {
+        a.seq < b.seq
+    }
+}
+
+priv fn sort_slot_transforms(mut list: Vec<SlotTransform>) {
+    let n = list.len()
+    let i = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && slot_transform_less(list[j], list[j - 1u64]) {
+            let tmp = list[j].clone()
+            list[j] = list[j - 1u64].clone()
+            list[j - 1u64] = move tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Deterministically rebuild `entries` from empty initial state by replaying `Upsert` then `Patch`/`Hide`.
+pub fn SlotRegistry.reload(mut reg: SlotRegistry) {
+    let upserts: Vec<SlotTransform> = []
+    let modifiers: Vec<SlotTransform> = []
+    for t in reg.transforms {
+        match t.op {
+            .Upsert { .. } => upserts.push(t.clone())
+            _ => modifiers.push(t.clone())
+        }
+    }
+    sort_slot_transforms(mut upserts)
+    sort_slot_transforms(mut modifiers)
+
+    let out: Vec<SlotEntry> = []
+    for t in upserts {
+        let .Upsert { entry } = t.op else { continue }
+        let found_idx: Option<u64> = .None
+        for i in 0u64..out.len() {
+            if out[i].slot == entry.slot && out[i].id == entry.id {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        match found_idx {
+            .None => out.push(entry.clone())
+            .Some(idx) => {
+                if out[idx].owner_content == entry.owner_content {
+                    out[idx] = entry.clone()
+                }
+            }
+        }
+    }
+
+    for t in modifiers {
+        match t.op {
+            .Patch { slot, id, label, when, order } => {
+                for i in 0u64..out.len() {
+                    if out[i].slot == slot && out[i].id == id {
+                        let cur = out[i].clone()
+                        let next_label = match label {
+                            .Some(l) if !l.is_empty() => l.clone()
+                            _ => cur.label.clone()
+                        }
+                        let next_when = match when {
+                            .Some(w) => w.clone()
+                            .None => cur.when.clone()
+                        }
+                        let next_order = order ?? cur.order
+                        out[i] = SlotEntry {
+                            slot: cur.slot.clone()
+                            id: cur.id.clone()
+                            label: next_label
+                            command: cur.command.clone()
+                            args: cur.args.clone()
+                            when: next_when
+                            order: next_order
+                            generation: cur.generation
+                            owner_content: cur.owner_content
+                        }
+                        break
+                    }
+                }
+            }
+            .Hide { slot, id } => {
+                let kept: Vec<SlotEntry> = []
+                for e in out {
+                    if !(e.slot == slot && e.id == id) {
+                        kept.push(e.clone())
+                    }
+                }
+                out = move kept
+            }
+            _ => {}
+        }
+    }
+    reg.entries = move out
 }
 
 /// Contribute or update a slot item owned by `entry.owner_content`.
@@ -786,54 +1198,135 @@ pub fn SlotRegistry.contribute(mut reg: SlotRegistry, entry: SlotEntry) -> bool 
     if entry.slot.is_empty() || entry.id.is_empty() || entry.label.is_empty() || entry.command.is_empty() {
         return false
     }
-    for e in reg.entries {
-        if e.slot == entry.slot && e.id == entry.id && e.owner_content != entry.owner_content {
-            return false
+    for t in reg.transforms {
+        if t.op is .Upsert { entry: ex } {
+            if ex.slot == entry.slot && ex.id == entry.id && ex.owner_content != entry.owner_content {
+                return false
+            }
         }
     }
-    let kept: Vec<SlotEntry> = []
-    for e in reg.entries {
-        if !(e.slot == entry.slot && e.id == entry.id) {
-            kept.push(e.clone())
+    let kept: Vec<SlotTransform> = []
+    for t in reg.transforms {
+        let same_gen_upsert = match t.op {
+            .Upsert { entry: ex } => {
+                ex.slot == entry.slot
+                    && ex.id == entry.id
+                    && t.owner_content == entry.owner_content
+                    && t.generation == entry.generation
+            }
+            _ => false
+        }
+        if !same_gen_upsert {
+            kept.push(t.clone())
         }
     }
-    kept.push(entry.clone())
-    reg.entries = move kept
+    let seq = reg.next_seq
+    reg.next_seq += 1u64
+    kept.push(SlotTransform {
+        owner_content: entry.owner_content
+        generation: entry.generation
+        priority: 0i64
+        seq
+        op: .Upsert { entry: entry.clone() }
+    })
+    reg.transforms = move kept
+    reg.reload()
     true
 }
 
-/// Remove a slot contribution owned by `owner`. Fails closed on foreign or missing items.
+/// Register a declarative patch transform adjusting another or own plugin's slot item.
+pub fn SlotRegistry.patch(
+    mut reg: SlotRegistry,
+    slot: str,
+    id: str,
+    label: Option<str>,
+    when: Option<str>,
+    order: Option<i64>,
+    priority: i64,
+    generation: u64,
+    owner: NodeId,
+) -> bool {
+    if slot.is_empty() || id.is_empty() { return false }
+    if label is .Some(l) && l.is_empty() { return false }
+    let seq = reg.next_seq
+    reg.next_seq += 1u64
+    reg.transforms.push(SlotTransform {
+        owner_content: owner
+        generation
+        priority
+        seq
+        op: .Patch { slot: slot.clone(), id: id.clone(), label: label.clone(), when: when.clone(), order }
+    })
+    reg.reload()
+    true
+}
+
+/// Register a declarative hide transform suppressing a slot item without mutating its owner.
+pub fn SlotRegistry.hide(
+    mut reg: SlotRegistry,
+    slot: str,
+    id: str,
+    priority: i64,
+    generation: u64,
+    owner: NodeId,
+) -> bool {
+    if slot.is_empty() || id.is_empty() { return false }
+    let seq = reg.next_seq
+    reg.next_seq += 1u64
+    reg.transforms.push(SlotTransform {
+        owner_content: owner
+        generation
+        priority
+        seq
+        op: .Hide { slot: slot.clone(), id: id.clone() }
+    })
+    reg.reload()
+    true
+}
+
+/// Remove slot transforms owned by `owner` targeting `(slot, id)`. Fails closed on foreign or missing items.
 pub fn SlotRegistry.remove_owned(mut reg: SlotRegistry, slot: str, id: str, owner: NodeId) -> bool {
     let found = false
-    let kept: Vec<SlotEntry> = []
-    for e in reg.entries {
-        if e.slot == slot && e.id == id && e.owner_content == owner {
+    let kept: Vec<SlotTransform> = []
+    for t in reg.transforms {
+        let matches = t.owner_content == owner && match t.op {
+            .Upsert { entry } => entry.slot == slot && entry.id == id
+            .Patch { slot: s, id: i, .. } => s == slot && i == id
+            .Hide { slot: s, id: i } => s == slot && i == id
+        }
+        if matches {
             found = true
         } else {
-            kept.push(e.clone())
+            kept.push(t.clone())
         }
     }
-    if found { reg.entries = move kept }
+    if found {
+        reg.transforms = move kept
+        reg.reload()
+    }
     found
 }
 
-/// Remove slot contributions owned by `owner` whose generation does not match `keep_gen`.
+/// Remove slot transforms owned by `owner` whose generation does not match `keep_gen`, then rebuild.
 pub fn SlotRegistry.remove_owned_except(mut reg: SlotRegistry, owner: NodeId, keep_gen: Option<u64>) -> u64 {
-    let kept: Vec<SlotEntry> = []
+    let kept: Vec<SlotTransform> = []
     let removed = 0u64
-    for e in reg.entries {
-        let drop = if e.owner_content == owner {
-            match keep_gen { .Some(kg) => e.generation != kg, .None => true }
+    for t in reg.transforms {
+        let drop = if t.owner_content == owner {
+            match keep_gen { .Some(kg) => t.generation != kg, .None => true }
         } else {
             false
         }
         if drop {
             removed += 1u64
         } else {
-            kept.push(e.clone())
+            kept.push(t.clone())
         }
     }
-    reg.entries = move kept
+    if removed > 0u64 {
+        reg.transforms = move kept
+        reg.reload()
+    }
     removed
 }
 
@@ -931,4 +1424,49 @@ test "slot registry contribute, ownership, ordering, guard filter, and generatio
     assert reg.entries.len() == 1u64 && reg.entries[0].id == "sel.item"
     assert reg.remove_owned("menu.hold", "sel.item", owner_a)
     assert reg.entries.is_empty()
+}
+
+test "slot registry State.reload composes Patch and Hide across upstream reloads" {
+    let reg = SlotRegistry.new()
+    let plugin_a = NodeId.new(10u64)
+    let policy = NodeId.new(20u64)
+
+    assert reg.contribute(SlotEntry {
+        slot: "menu.hold", id: "a.one", label: "Original", command: "camera.reset", order: 10i64, generation: 1u64, owner_content: plugin_a
+    })
+    assert reg.contribute(SlotEntry {
+        slot: "menu.hold", id: "a.two", label: "Second", command: "menu.open", order: 20i64, generation: 1u64, owner_content: plugin_a
+    })
+    assert reg.patch("menu.hold", "a.one", .Some("Relabeled"), .Some("canvas"), .Some(50i64), 0i64, 1u64, policy)
+    assert reg.hide("menu.hold", "a.two", 0i64, 1u64, policy)
+
+    assert reg.entries.len() == 1u64
+    assert reg.entries[0].id == "a.one"
+    assert reg.entries[0].label == "Relabeled"
+    assert reg.entries[0].when == "canvas"
+    assert reg.entries[0].order == 50i64
+
+    // Upstream plugin_a hot-reloads to gen 2 -> policy's Patch and Hide persist deterministically.
+    assert reg.contribute(SlotEntry {
+        slot: "menu.hold", id: "a.one", label: "UpdatedByA", command: "camera.reset", order: 10i64, generation: 2u64, owner_content: plugin_a
+    })
+    assert reg.contribute(SlotEntry {
+        slot: "menu.hold", id: "a.two", label: "SecondV2", command: "menu.open", order: 20i64, generation: 2u64, owner_content: plugin_a
+    })
+    assert reg.remove_owned_except(plugin_a, .Some(2u64)) == 2u64
+    assert reg.entries.len() == 1u64
+    assert reg.entries[0].label == "Relabeled"
+    assert reg.entries[0].order == 50i64
+
+    // Removing policy plugin restores plugin_a's raw v2 contributions.
+    assert reg.remove_owned_except(policy, .None) == 2u64
+    assert reg.entries.len() == 2u64
+    let found_one = false
+    for e in reg.entries {
+        if e.id == "a.one" {
+            assert e.label == "UpdatedByA" && e.order == 10i64 && e.when == ""
+            found_one = true
+        }
+    }
+    assert found_one
 }

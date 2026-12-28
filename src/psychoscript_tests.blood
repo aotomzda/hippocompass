@@ -92,8 +92,8 @@ module.exports = { enter, onTool, saveHotState, loadHotState, info };
 
         let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("tool") }
         let state = HostState.load(move paths, Viewport.new(960.0, 640.0))
-        assert state.content is .Some(_)
-        assert state.extensions.units.is_empty()
+        assert primary_tool_content_id(state) is .Some(_)
+        assert state.unit_count(.Extension) == 0u64
         std.test.assert_msg(state.camera.camera.center == Vec2.new(10.0, 20.0), "cam=${state.camera.camera.center.x},${state.camera.camera.center.y} logs=${std.text.join(state.logs, " | ")}")
         assert state.camera.camera.zoom == 2.0
 
@@ -147,8 +147,8 @@ module.exports = { enter, loadHotState };
         assert state.tools.scripted.is_empty()
         assert state.drawing.strokes.len() == 1u64
 
-        let cid = match state.content {
-            .Some(c) => c.content_id
+        let cid = match primary_tool_content_id(state) {
+            .Some(id) => id
             .None => { assert false; return }
         }
         let grouped = state.root_scene.nodes_in_group_scoped(cid, .None, "cards", .None)
@@ -158,7 +158,7 @@ module.exports = { enter, loadHotState };
 
         // Unmount leaves drawing intact and removes Content + Element nodes.
         unmount_content(mut state)
-        assert state.content is .None
+        assert primary_tool_content_id(state) is .None
         assert !state.root_scene.contains(cid)
         assert state.drawing.strokes.len() == 1u64
     }
@@ -170,13 +170,9 @@ test "reload generation rollback preserves last-good VM and initial failure show
         std.sys.write_text("broken/init.js", "function bad( {")?
         let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("broken") }
         let state = HostState.load(move paths, Viewport.new(960.0, 640.0))
-        match state.content {
-            .Some(c) => {
-                assert !c.live
-                assert c.last_error is .Some(_)
-            }
-            .None => assert false
-        }
+        assert state.units.len() == 1u64
+        assert !state.units[0].live
+        assert state.units[0].last_error is .Some(_)
 
         // Headless view emits error card when initial content failed.
         let sc = ui.Scene.open<HostMsg>(256, 960.0, 640.0)
@@ -196,14 +192,10 @@ function enter() {
 module.exports = { enter };
 """)?
         assert state.poll_watch_at(200u64)
-        match state.content {
-            .Some(c) => {
-                std.test.assert_msg(c.live, "not live; err=${c.last_error ?? "none"} logs=${std.text.join(state.logs, " | ")}")
-                assert c.last_error is .None
-            }
-            .None => assert false
-        }
-        let gen1 = match state.content { .Some(c) => c.generation, .None => 0u64 }
+        assert state.units.len() == 1u64
+        std.test.assert_msg(state.units[0].live, "not live; err=${state.units[0].last_error ?? "none"} logs=${std.text.join(state.logs, " | ")}")
+        assert state.units[0].last_error is .None
+        let gen1 = state.units[0].generation
 
         // Broken reload mutating camera before throwing rolls back completely.
         std.sys.write_text("broken/init.js", """
@@ -214,13 +206,9 @@ throw new Error("boom");
         let _ = state.poll_watch_at(400u64)
         assert state.camera.camera.center == Vec2.zero()
         assert state.camera.camera.zoom == 1.0
-        match state.content {
-            .Some(c) => {
-                std.test.assert_msg(c.live, "not live; err=${c.last_error ?? "none"} logs=${std.text.join(state.logs, " | ")}")
-                assert c.generation == gen1
-            }
-            .None => assert false
-        }
+        assert state.units.len() == 1u64
+        std.test.assert_msg(state.units[0].live, "not live; err=${state.units[0].last_error ?? "none"} logs=${std.text.join(state.logs, " | ")}")
+        assert state.units[0].generation == gen1
     }
 }
 
@@ -269,7 +257,7 @@ module.exports = { enter, onPing, stats };
         assert st_json.contains("\"disconnected\":true")
         assert st_json.contains("\"afterConns\":0")
         unmount_content(mut state)
-        assert state.content is .None
+        assert primary_tool_content_id(state) is .None
     }
 }
 
@@ -289,11 +277,11 @@ test "real scripts/proof init.js + card.js mounts isolated node VMs, timers, pau
 
         let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("proof") }
         let state = HostState.load(move paths, Viewport.new(960.0, 640.0))
-        let cid = match state.content {
-            .Some(c) => {
-                std.test.assert_msg(c.live, "not live; err=${c.last_error ?? "none"} logs=${std.text.join(state.logs, " | ")}")
-                assert c.node_vms.len() == 2u64
-                c.content_id
+        let cid = match primary_tool_content_id(state) {
+            .Some(id) => {
+                std.test.assert_msg(state.units[0].live, "not live; err=${state.units[0].last_error ?? "none"} logs=${std.text.join(state.logs, " | ")}")
+                assert state.units[0].node_vms.len() == 2u64
+                id
             }
             .None => { assert false; return }
         }
@@ -342,21 +330,19 @@ test "real scripts/proof init.js + card.js mounts isolated node VMs, timers, pau
         // Interactive Press button updates only original card (isolated node VMs).
         let find_btn: fn(HostState, NodeId, str) -> Option<(NodeId, u64)> = { st, root, btn_key =>
             let found: Option<(NodeId, u64)> = .None
-            if st.content is .Some(c) {
-                let ids = scene_element_ids_preorder(st.root_scene, c.content_id)
+            if !st.units.is_empty() {
+                let ids = scene_element_ids_preorder(st.root_scene, st.units[0].content_id)
                 for eid in ids {
                     if !st.root_scene.is_descendant_or_self(root, eid) { continue }
-                    if st.content is .Some(cc) {
-                        if cc.surfaces.get_view(eid.raw) is .Some(surf) {
-                            if surf.key == btn_key && surf.action_id is .Some(aid) {
+                    if st.units[0].surfaces.get_view(eid.raw) is .Some(surf) {
+                        if surf.key == btn_key && surf.action_id is .Some(aid) {
+                            found = .Some((eid, aid))
+                            break
+                        }
+                        for ch in surf.children {
+                            if ch.key == btn_key && ch.action_id is .Some(aid) {
                                 found = .Some((eid, aid))
                                 break
-                            }
-                            for ch in surf.children {
-                                if ch.key == btn_key && ch.action_id is .Some(aid) {
-                                    found = .Some((eid, aid))
-                                    break
-                                }
                             }
                         }
                     }
@@ -418,7 +404,7 @@ test "real scripts/proof init.js + card.js mounts isolated node VMs, timers, pau
 
         // Unmount disposes both card node VMs cleanly and logs proof:exit once.
         unmount_content(mut state)
-        assert state.content is .None
+        assert primary_tool_content_id(state) is .None
         std.test.assert_msg(state.logs.contains("proof:exit"), "logs=${std.text.join(state.logs, " | ")}")
     }
 }
@@ -435,8 +421,8 @@ test "composer extension opens floating overlay, submits multiline text into edi
         paths.extensions = .Some("exts")
         let state = HostState.load(move paths, Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
 
-        assert state.extensions.units.len() == 1u64
-        assert state.extensions.units[0].id == "composer" && state.extensions.units[0].live
+        assert state.unit_count(.Extension) == 1u64
+        assert state.units[0].id == "composer" && state.units[0].live
         assert state.commands.contains("composer.open")
         assert state.commands.contains("composer.newNote")
 
@@ -570,11 +556,11 @@ module.exports = { enter };
             extensions: .Some("ext")
         }
         let state = HostState.load(move paths, Viewport.new(1280.0, 720.0))
-        assert state.extensions.units.len() == 1u64
-        assert state.extensions.units[0].live
+        assert state.unit_count(.Extension) == 1u64
+        assert state.units[0].live
 
         // Verify parsed surface kinds and action IDs from JS @rune/ui constructors.
-        let owner_id = state.extensions.units[0].content_id
+        let owner_id = state.units[0].content_id
         let .Some(root0) = find_test_overlay_surface(state, "kitdemo.panel") else {
             std.test.fail_msg("kitdemo.panel overlay surface not found")
             return
@@ -628,7 +614,7 @@ test "scene.nodes mounts help-button, coexists with --extensions, hot-reloads pr
         // 1. Empty config preserves the empty workspace invariant.
         std.sys.write_text("config.json", "{}")?
         let empty_state = HostState.load(Paths { config: "config.json", state: "state/workspace-view.json" }, Viewport.new(960.0, 640.0))
-        assert empty_state.scene_nodes.units.is_empty()
+        assert empty_state.unit_count(.SceneNode) == 0u64
         assert empty_state.overlays.entries.is_empty()
         assert empty_state.root_scene.node_children(empty_state.root_scene.root).len() == 3u64
 
@@ -648,9 +634,9 @@ test "scene.nodes mounts help-button, coexists with --extensions, hot-reloads pr
 }
 """)?
         let state = HostState.load(Paths { config: "config.json", state: "state/workspace-view.json" }, Viewport.new(960.0, 640.0))
-        assert state.scene_nodes.units.len() == 1u64
-        assert state.scene_nodes.units[0].id == "help-button" && state.scene_nodes.units[0].live
-        let help_owner = state.scene_nodes.units[0].content_id
+        assert state.unit_count(.SceneNode) == 1u64
+        assert state.units[0].id == "help-button" && state.units[0].live
+        let help_owner = state.units[0].content_id
         assert state.root_scene.contains(help_owner)
         assert state.commands.contains("help.toggle")
 
@@ -685,8 +671,8 @@ test "scene.nodes mounts help-button, coexists with --extensions, hot-reloads pr
 }
 """)?
         assert state.poll_watch_at(250u64)
-        assert state.scene_nodes.units.len() == 1u64
-        assert state.scene_nodes.units[0].content_id == help_owner
+        assert state.unit_count(.SceneNode) == 1u64
+        assert find_unit_content_id(state, .SceneNode, "help-button") == .Some(help_owner)
         let .Some(surf1) = find_test_overlay_surface(state, "scene.help-button") else {
             std.test.fail_msg("scene.help-button overlay missing after props reload")
             return
@@ -726,9 +712,12 @@ exports.onHelp = function() {
             Paths { config: "config.json", state: "state/workspace-view.json", extensions: .Some("exts") },
             Viewport.new(960.0, 640.0),
         )
-        assert co_state.extensions.units.len() == 1u64 && co_state.extensions.units[0].live
-        assert co_state.scene_nodes.units.len() == 1u64 && co_state.scene_nodes.units[0].live
-        let co_help_owner = co_state.scene_nodes.units[0].content_id
+        assert co_state.unit_count(.Extension) == 1u64
+        assert co_state.unit_count(.SceneNode) == 1u64
+        let .Some(co_help_owner) = find_unit_content_id(co_state, .SceneNode, "help-button") else {
+            std.test.fail_msg("coexisting help-button unit missing")
+            return
+        }
         let .Some(co_surf) = find_test_overlay_surface(co_state, "scene.help-button") else {
             std.test.fail_msg("coexisting scene.help-button overlay missing")
             return
@@ -748,9 +737,150 @@ exports.onHelp = function() {
 }
 """)?
         assert state.poll_watch_at(500u64)
-        assert state.scene_nodes.units.is_empty()
+        assert state.unit_count(.SceneNode) == 0u64
         assert !state.root_scene.contains(help_owner)
         assert state.overlays.entries.is_empty()
         assert !state.commands.contains("custom.help")
+    }
+}
+
+test "order-independent help-button fallback, cross-plugin slot/overlay patches, config.changed, and unified ScriptUnit capabilities" {
+    let help_src = provide { std.sys.Host } {
+        std.sys.Fs.read_text("scripts/nodes/help-button/init.js")?
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("scripts/nodes/help-button")?
+        std.sys.write_text("scripts/nodes/help-button/init.js", help_src)?
+        std.sys.Fs.make_dir_all("exts/provider")?
+        std.sys.Fs.make_dir_all("exts/policy")?
+
+        std.sys.write_text("exts/provider/init.js", """
+const cmds = require("@app/commands");
+const slots = require("@app/slots");
+const overlays = require("@app/overlays");
+const config = require("@app/config");
+const input = require("@app/input");
+const nodes = require("@app/nodes");
+const signals = require("@app/signals");
+const ui = require("@rune/ui");
+
+let savedCount = 0;
+
+exports.saveHotState = function() {
+  return { savedCount: savedCount + 1 };
+};
+exports.loadHotState = function(hs) {
+  if (hs && typeof hs.savedCount === "number") savedCount = hs.savedCount;
+};
+exports.enter = function() {
+  cmds.register("help.toggle", "onExtHelp");
+  slots.contribute({ slot: "menu.hold", id: "prov.one", label: "Prov One", command: "help.toggle", order: 10 });
+  slots.contribute({ slot: "menu.hold", id: "prov.two", label: "Prov Two", command: "help.toggle", order: 20 });
+  overlays.open("prov.ov", { anchorX: 10, anchorY: 10, modal: false, blocksInput: false, zOrder: 5, surface: ui.text("ov") });
+  input.setContext("prov.saved", String(savedCount));
+  config.changed.Connect(function(cfg) {
+    if (cfg && cfg.tag) input.setContext("prov.cfg", String(cfg.tag));
+  });
+  const a = nodes.attachElement(nodes.root().id, "renderA", { v: 1 }, { bounds: { x: 0, y: 0, width: 40, height: 40 }, script: "card.js" });
+  const b = nodes.attachElement(nodes.root().id, "renderB", { v: 1 });
+  signals.declareSignal(a, "ping");
+  signals.connect(a, "ping", b, "onSig");
+  signals.emit(a, "ping", { ok: true });
+};
+exports.onExtHelp = function() {
+  input.setContext("help.winner", "extension");
+};
+exports.onSig = function() {
+  input.setContext("prov.sig", "delivered");
+};
+exports.renderA = function() { return ui.text("a"); };
+exports.renderB = function() { return ui.text("b"); };
+exports.exit = function() {
+  console.log("provider:exit");
+};
+""")?
+        std.sys.write_text("exts/provider/card.js", """
+const ui = require("@rune/ui");
+exports.render = function() { return ui.text("card"); };
+""")?
+        std.sys.write_text("exts/policy/init.js", """
+const slots = require("@app/slots");
+const overlays = require("@app/overlays");
+const config = require("@app/config");
+const input = require("@app/input");
+exports.enter = function() {
+  slots.patch("menu.hold", "prov.one", { label: "Policy One", order: 99 });
+  slots.hide("menu.hold", "prov.two");
+  overlays.patch("prov.ov", { anchorX: 77, zOrder: 88 });
+  config.changed.Connect(function(cfg) {
+    if (cfg && cfg.tag) input.setContext("policy.cfg", String(cfg.tag));
+  });
+};
+""")?
+
+        // 1. Mount help-button FIRST (no extension yet) -> fallback stub owns help.toggle.
+        std.sys.write_text("config.json", """
+{"tag":"v1","scene":{"nodes":[{"id":"help-button","script":"scripts/nodes/help-button","props":{"command":"help.toggle"}}]}}
+""")?
+        let state = HostState.load(Paths { config: "config.json", state: "state/workspace-view.json" }, Viewport.new(960.0, 640.0))
+        assert state.commands.find("help.toggle") is .Some(hc0) && hc0.fallback && hc0.handler_export == "onHelpToggle"
+
+        // 2. Mount --extensions AFTER help-button -> extension overrides help.toggle regardless of load order.
+        state.extensions.root_dir = .Some("exts")
+        assert extensions_load_or_reload(mut state, 100u64)
+        assert state.commands.find("help.toggle") is .Some(hc1) && !hc1.fallback && hc1.handler_export == "onExtHelp"
+        assert state.execute_command("help.toggle", CommandCtx {})
+        assert state.input_state.context_value("help.winner") == .Some("extension")
+
+        // Unified ScriptUnit capabilities inside --extensions: per-Element node_vm + @app/signals.
+        let .Some(prov_cid) = find_unit_content_id(state, .Extension, "provider") else {
+            std.test.fail_msg("missing provider unit")
+            return
+        }
+        let prov_vms: u64 = 0u64
+        for u in state.units {
+            if u.content_id == prov_cid { prov_vms = u.node_vms.len() }
+        }
+        assert prov_vms == 1u64
+        assert state.input_state.context_value("prov.sig") == .Some("delivered")
+
+        // Policy patches/hides survive upstream provider reload; saveHotState/loadHotState runs in extensions.
+        assert state.slots.entries.len() == 1u64
+        assert state.slots.entries[0].label == "Policy One" && state.slots.entries[0].order == 99i64
+        let ov_patched = false
+        for ov in state.overlays.entries {
+            if ov.id == "prov.ov" {
+                assert ov.anchor_x == 77.0 && ov.z_order == 88i64
+                ov_patched = true
+            }
+        }
+        assert ov_patched
+
+        // Reload provider -> hot state increments and policy's slot/overlay transforms stay applied.
+        std.sys.write_text("exts/provider/card.js", "const ui = require(\"@rune/ui\"); exports.render = function() { return ui.text(\"card-v2\"); };")?
+        assert extensions_load_or_reload(mut state, 200u64)
+        assert state.input_state.context_value("prov.saved") == .Some("1")
+        assert state.slots.entries.len() == 1u64 && state.slots.entries[0].label == "Policy One"
+        let ov_still_patched = false
+        for ov in state.overlays.entries {
+            if ov.id == "prov.ov" {
+                assert ov.anchor_x == 77.0 && ov.z_order == 88i64
+                ov_still_patched = true
+            }
+        }
+        assert ov_still_patched
+
+        // 3. @app/config.changed fires in both --extensions and scene.nodes.
+        std.sys.write_text("config.json", """
+{"tag":"v2","scene":{"nodes":[{"id":"help-button","script":"scripts/nodes/help-button","props":{"command":"help.toggle"}}]}}
+""")?
+        assert state.poll_watch_at(300u64)
+        assert state.input_state.context_value("prov.cfg") == .Some("v2")
+        assert state.input_state.context_value("policy.cfg") == .Some("v2")
+
+        // 4. Unmounting provider runs exit() once and automatically restores help-button's fallback stub.
+        unmount_unit(mut state, prov_cid)
+        std.test.assert_msg(state.logs.contains("provider:exit"), "logs=${std.text.join(state.logs, " | ")}")
+        assert state.commands.find("help.toggle") is .Some(hc2) && hc2.fallback && hc2.handler_export == "onHelpToggle"
     }
 }

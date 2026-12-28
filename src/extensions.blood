@@ -1,31 +1,13 @@
-/// Opt-in multi-extension loader (`--extensions DIR` / `HIPPOCOMPASS_EXTENSIONS`) with
-/// isolated per-extension PsychoScript VMs, `Content` nodes, reload generation transactions,
-/// and host-boundary command + `input.leader` delivery (Phase 2).
+/// Opt-in multi-extension loader (`--extensions DIR` / `HIPPOCOMPASS_EXTENSIONS`) and
+/// config-driven `scene.nodes` pipeline (`config.json`). Both are thin declarative source
+/// pipelines reconciling desired `UnitSpec`s against the unified `state.units` runtime.
 namespace hippocompass
 
 pub const EXTENSION_ENTRY_FILE: str = "init.js"
-pub const MAX_COMMAND_RUN_DEPTH: u64 = 8u64
 pub const SCENE_CONFIG_KEY: str = "scene"
 pub const SCENE_NODES_CONFIG_KEY: str = "nodes"
 pub const SCENE_NODE_KEY_PREFIX: str = "editor.scene."
 pub const MAX_LOGGED_INVALID_SCENE_NODES: u64 = 64u64
-
-/// One mounted PsychoScript extension or configured scene node VM backed by its own `Content` node under `RootScene`.
-pub struct ExtensionUnit {
-    pub id: str
-    pub dir: str
-    pub content_id: NodeId
-    pub generation: u64
-    pub fingerprint: str
-    pub props_json: str = "{}"
-    pub sources: Map<str, str>
-    pub runtime: Option<ps.Runtime> = .None
-    pub live: bool = false
-    pub error: Option<str> = .None
-    pub surfaces: Map<u64, UiSurfaceNode> = Map.new()
-    pub surface_versions: Map<u64, u64> = Map.new()
-    pub surfaces_revision: u64 = 0u64
-}
 
 /// Validated declarative `scene.nodes[]` entry from `config.json`.
 @derive(Eq, Show)
@@ -42,10 +24,9 @@ pub struct SceneNodeParseError {
     pub message: str
 }
 
-/// Configured `RootScene` nodes pipeline driven by `config.json`'s `scene.nodes` array.
+/// Thin declarative `RootScene` nodes pipeline driven by `config.json`'s `scene.nodes` array.
 pub struct SceneNodesPipeline {
     pub specs: Vec<SceneNodeConfig> = []
-    pub units: Vec<ExtensionUnit> = []
     pub last_fingerprint: str = ""
     priv logged_invalid: Set<str> = Set.new()
 }
@@ -174,11 +155,10 @@ pub fn SceneNodesPipeline.apply_config(mut p: SceneNodesPipeline, config: std.js
     changed
 }
 
-/// Collection of opt-in mounted extensions (`root_dir == .None` by default -> zero VMs/scans).
+/// Thin declarative source pipeline for opt-in `--extensions` (`root_dir == .None` -> zero VMs/scans).
 pub struct ExtensionsPipeline {
     pub root_dir: Option<str> = .None
     pub last_fingerprint: str = ""
-    pub units: Vec<ExtensionUnit> = []
 }
 
 pub fn ExtensionsPipeline.empty() -> ExtensionsPipeline { ExtensionsPipeline {} }
@@ -203,255 +183,18 @@ priv fn resolve_scene_script_dir(config_path: str, script: str) -> str {
     script.clone()
 }
 
-/// Boot or reload a single extension or configured scene node unit inside an isolated candidate transaction.
-/// On failure, the candidate bridge is discarded and any previous live unit stays intact.
-priv fn boot_or_reload_extension(
-    mut state: HostState,
-    move ext_id: str,
-    move node_key: str,
-    move unit_dir: str,
-    move sources: Map<str, str>,
-    move fingerprint: str,
-    move enter_args_json: str,
-    move props_json: str,
-    move existing: Option<ExtensionUnit>,
-) -> ExtensionUnit needs { std.sys.Clock } {
-    let entry_code = match find_entry_source(sources) {
-        .Some(c) => c
-        .None => {
-            let msg = "extension '$ext_id' missing $EXTENSION_ENTRY_FILE in $unit_dir"
-            state.logs.push("hippocompass: $msg")
-            return match move existing {
-                .Some(prev) => {
-                    prev.fingerprint = fingerprint
-                    prev.error = .Some(msg)
-                    prev
-                }
-                .None => ExtensionUnit {
-                    id: ext_id
-                    dir: unit_dir
-                    content_id: NodeId.new(0u64)
-                    generation: 1u64
-                    fingerprint
-                    props_json
-                    sources: move sources
-                    live: false
-                    error: .Some(msg)
-                }
-            }
-        }
-    }
-
-    let (content_id, cand_gen, has_prev_live): (NodeId, u64, bool) = match existing {
-        .Some(prev) if prev.content_id.raw != 0u64 && state.root_scene.contains(prev.content_id) => {
-            (prev.content_id, prev.generation + 1u64, prev.live)
-        }
-        _ => {
-            let cid = match (try state.root_scene.attach_node(state.root_scene.root, NodeSpec {
-                key: .Some(move node_key)
-                state: .Content { tool_dir: unit_dir.clone(), live: false, error: .None }
-            })) {
-                .Ok(id) => id
-                .Err(err) => {
-                    let msg = "failed to attach extension node '$ext_id': $err"
-                    state.logs.push("hippocompass: $msg")
-                    return ExtensionUnit {
-                        id: ext_id
-                        dir: unit_dir
-                        content_id: NodeId.new(0u64)
-                        generation: 1u64
-                        fingerprint
-                        props_json
-                        sources: move sources
-                        live: false
-                        error: .Some(msg)
-                    }
-                }
-            }
-            (cid, 1u64, false)
-        }
-    }
-
-    let cand_bridge = Shared.new_mutex(bridge_from_state(
-        state,
-        .Content { content_id, generation: cand_gen, is_candidate: true },
-        sources,
-    ))
-    let mut_rt = new_sandboxed_runtime()
-    let wrapped = script_bootstrap_source(entry_code, .Content)
-
-    let start_out = provide { HippoPsHost(cand_bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
-        ps.rt_session_start(mut mut_rt, wrapped)
-    }
-    if !start_out.ok {
-        let msg = bound_diag("extension '$ext_id' compile/load failed: ${start_out.error.message}")
-        state.logs.push("hippocompass: $msg")
-        Shared.release_mutex(move cand_bridge)
-        if !has_prev_live {
-            let _ = state.root_scene.update_content_status(content_id, false, .Some(msg.clone()))
-        }
-        return match move existing {
-            .Some(prev) => {
-                prev.fingerprint = fingerprint
-                if !prev.live { prev.error = .Some(msg) }
-                prev
-            }
-            .None => ExtensionUnit {
-                id: ext_id
-                dir: unit_dir
-                content_id
-                generation: cand_gen
-                fingerprint
-                props_json
-                sources: move sources
-                live: false
-                error: .Some(msg)
-            }
-        }
-    }
-
-    let (enter_err, cand_bridge2) = call_required_or_optional_lifecycle(mut mut_rt, "enter", enter_args_json, move cand_bridge)
-    if enter_err is .Some(err_msg) {
-        let msg = bound_diag("extension '$ext_id' enter() failed: $err_msg")
-        state.logs.push("hippocompass: $msg")
-        Shared.release_mutex(move cand_bridge2)
-        if !has_prev_live {
-            let _ = state.root_scene.update_content_status(content_id, false, .Some(msg.clone()))
-        }
-        return match move existing {
-            .Some(prev) => {
-                prev.fingerprint = fingerprint
-                if !prev.live { prev.error = .Some(msg) }
-                prev
-            }
-            .None => ExtensionUnit {
-                id: ext_id
-                dir: unit_dir
-                content_id
-                generation: cand_gen
-                fingerprint
-                props_json
-                sources: move sources
-                live: false
-                error: .Some(msg)
-            }
-        }
-    }
-
-    let (ready_err, cand_bridge3) = call_required_or_optional_lifecycle(mut mut_rt, "ready", "[]", move cand_bridge2)
-    if ready_err is .Some(err_msg) {
-        let msg = bound_diag("extension '$ext_id' ready() failed: $err_msg")
-        state.logs.push("hippocompass: $msg")
-        Shared.release_mutex(move cand_bridge3)
-        if !has_prev_live {
-            let _ = state.root_scene.update_content_status(content_id, false, .Some(msg.clone()))
-        }
-        return match move existing {
-            .Some(prev) => {
-                prev.fingerprint = fingerprint
-                if !prev.live { prev.error = .Some(msg) }
-                prev
-            }
-            .None => ExtensionUnit {
-                id: ext_id
-                dir: unit_dir
-                content_id
-                generation: cand_gen
-                fingerprint
-                props_json
-                sources: move sources
-                live: false
-                error: .Some(msg)
-            }
-        }
-    }
-
-    // COMMIT candidate state and purge previous generation artifacts owned by this extension.
-    let .Some(final_b) = unwrap_bridge(move cand_bridge3) else {
-        state.logs.push("hippocompass: extension '$ext_id' reload failed: bridge unwrap error")
-        return match move existing {
-            .Some(prev) => move prev
-            .None => ExtensionUnit {
-                id: ext_id
-                dir: unit_dir
-                content_id
-                generation: cand_gen
-                fingerprint
-                props_json
-                sources: move sources
-                live: false
-                error: .Some("bridge unwrap error")
-            }
-        }
-    }
-    let _ = final_b.scene.remove_owned_except(content_id, .Some(cand_gen))
-    final_b.scene.purge_events_except(content_id, .Some(cand_gen))
-    final_b.tools.remove_owned_except(content_id, .Some(cand_gen))
-    let _ = final_b.commands.remove_owned_except(content_id, .Some(cand_gen))
-    let _ = final_b.slots.remove_owned_except(content_id, .Some(cand_gen))
-    let _ = final_b.overlays.remove_owned_except(content_id, .Some(cand_gen))
-    let _ = final_b.input_state.remove_owned_except(content_id, .Some(cand_gen))
-    let _ = final_b.scene.update_content_status(content_id, true, .None)
-
-    let pending_cmds = std.mem.take(mut final_b.pending_command_runs)
-    state.camera = move final_b.camera
-    state.root_scene = move final_b.scene
-    state.tools = move final_b.tools
-    state.commands = move final_b.commands
-    state.slots = move final_b.slots
-    state.overlays = move final_b.overlays
-    state.input_state = move final_b.input_state
-    state.drawing = move final_b.drawing
-    for line in final_b.logs {
-        if state.logs.len() < MAX_BRIDGE_LOGS {
-            state.logs.push(line.clone())
-        }
-    }
-
-    let unit = ExtensionUnit {
-        id: ext_id
-        dir: unit_dir
-        content_id
-        generation: cand_gen
-        fingerprint
-        props_json
-        sources: move sources
-        runtime: .Some(move mut_rt)
-        live: true
-        error: .None
-    }
-    // Drain any queued command runs outside the VM call frame.
-    if !pending_cmds.is_empty() {
-        for pair in pending_cmds {
-            let _ = state.execute_command(pair.0, CommandCtx { id: pair.0.clone(), args: pair.1.clone() })
-        }
-    }
-    unit
-}
-
-priv fn cleanup_removed_extension(mut state: HostState, move ext: ExtensionUnit) {
-    if ext.content_id.raw == 0u64 { return }
-    let _ = state.root_scene.remove_owned_except(ext.content_id, .None)
-    state.root_scene.purge_events_except(ext.content_id, .None)
-    state.tools.remove_owned_except(ext.content_id, .None)
-    let _ = state.commands.remove_owned_except(ext.content_id, .None)
-    let _ = state.slots.remove_owned_except(ext.content_id, .None)
-    let _ = state.overlays.remove_owned_except(ext.content_id, .None)
-    let _ = state.input_state.remove_owned_except(ext.content_id, .None)
-    if state.root_scene.contains(ext.content_id) {
-        match (try state.root_scene.detach_node(ext.content_id)) {
-            .Ok(_) => {}
-            .Err(err) => { state.logs.push("hippocompass: detach extension node error: $err") }
-        }
-    }
-}
-
-/// Scan `state.extensions.root_dir` (when configured) and load/reload immediate subdirectories
-/// in deterministic sorted order. Returns true if any extension changed.
-pub fn extensions_load_or_reload(mut state: HostState, _now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+/// Scan `state.extensions.root_dir` (when configured) and reconcile immediate subdirectories
+/// in deterministic sorted order against `state.units`. Returns true if any extension changed.
+pub fn extensions_load_or_reload(mut state: HostState, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let .Some(root) = state.extensions.root_dir.clone() else { return false }
     let exists = std.sys.Fs.exists(root) catch { std.sys.IoError { .. } => false }
-    if !exists { return false }
+    if !exists {
+        if state.unit_count(.Extension) > 0u64 {
+            state.extensions.last_fingerprint = ""
+            return reconcile_origin_units(mut state, .Extension, [], now_ms)
+        }
+        return false
+    }
     let entries = std.sys.Fs.list(root) catch {
         std.sys.IoError { .. } => {
             state.logs.push("hippocompass: extensions root unreadable: $root")
@@ -467,7 +210,7 @@ pub fn extensions_load_or_reload(mut state: HostState, _now_ms: u64) -> bool nee
     subdirs.sort()
 
     let fp_buf = std.bytes.Bytes.new()
-    let scanned: Vec<(str, str, Map<str, str>, str)> = []
+    let desired: Vec<UnitSpec> = []
     for sub in subdirs {
         let unit_dir = std.path.join(root, sub)
         let (srcs, ufp) = scan_source_dir(unit_dir)
@@ -475,65 +218,45 @@ pub fn extensions_load_or_reload(mut state: HostState, _now_ms: u64) -> bool nee
         fp_buf.push_byte('=')
         fp_buf.push_str(ufp)
         fp_buf.push_str(";\n")
-        scanned.push((sub.clone(), unit_dir, move srcs, ufp))
+        desired.push(UnitSpec {
+            origin: .Extension
+            id: sub.clone()
+            node_key: extension_node_key(sub)
+            dir: unit_dir
+            props_json: "{}"
+            pass_props_to_enter: false
+            sources: move srcs
+            fingerprint: ufp
+        })
     }
     let combined_fp = match (try fp_buf.to_str()) {
         .Ok(s) => s
         .Err(_) => "invalid-utf8-fingerprint"
     }
-    if combined_fp == state.extensions.last_fingerprint && !state.extensions.units.is_empty() {
+    let ext_count = state.unit_count(.Extension)
+    if combined_fp == state.extensions.last_fingerprint && ext_count == desired.len() {
         return false
     }
-
-    let old_units = std.mem.take(mut state.extensions.units)
-    let next_units: Vec<ExtensionUnit> = []
-    for item in move scanned {
-        let (sub, unit_dir, srcs, ufp) = move item
-        let matched: Option<ExtensionUnit> = .None
-        let remaining: Vec<ExtensionUnit> = []
-        for ou in move old_units {
-            if matched is .None && ou.id == sub && ou.dir == unit_dir {
-                matched = .Some(move ou)
-            } else {
-                remaining.push(move ou)
-            }
-        }
-        old_units = move remaining
-        match move matched {
-            .Some(prev) if prev.fingerprint == ufp && prev.live => {
-                next_units.push(move prev)
-            }
-            prev_opt => {
-                let nkey = extension_node_key(sub)
-                let updated = boot_or_reload_extension(mut state, move sub, move nkey, move unit_dir, move srcs, move ufp, "[]", "{}", move prev_opt)
-                next_units.push(move updated)
-            }
-        }
-    }
-    // Unmount and clean up any removed extension directories.
-    for stale in move old_units {
-        cleanup_removed_extension(mut state, move stale)
-    }
-    state.extensions.units = move next_units
+    let changed = reconcile_origin_units(mut state, .Extension, move desired, now_ms)
     state.extensions.last_fingerprint = combined_fp
-    true
+    changed
 }
 
-/// Reconcile configured `scene.nodes` entries from `state.scene_nodes.specs` against mounted
-/// `Content` nodes under `RootScene`. Returns true when any node mounted, reloaded, or detached.
-pub fn scene_nodes_reconcile(mut state: HostState, _now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+/// Reconcile configured `scene.nodes` entries from `state.scene_nodes.specs` against
+/// `state.units`. Returns true when any node mounted, reloaded, or detached.
+pub fn scene_nodes_reconcile(mut state: HostState, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let enabled: Vec<SceneNodeConfig> = []
     for sp in state.scene_nodes.specs {
         if sp.enabled {
             enabled.push(sp.clone())
         }
     }
-    if enabled.is_empty() && state.scene_nodes.units.is_empty() {
+    if enabled.is_empty() && state.unit_count(.SceneNode) == 0u64 {
         return false
     }
 
     let fp_buf = std.bytes.Bytes.new()
-    let scanned: Vec<(str, str, str, Map<str, str>, str)> = []
+    let desired: Vec<UnitSpec> = []
     for sp in enabled {
         let unit_dir = resolve_scene_script_dir(state.paths.config, sp.script)
         let (srcs, ufp) = scan_source_dir(unit_dir)
@@ -545,372 +268,27 @@ pub fn scene_nodes_reconcile(mut state: HostState, _now_ms: u64) -> bool needs {
         fp_buf.push_byte('|')
         fp_buf.push_str(ufp)
         fp_buf.push_str(";\n")
-        scanned.push((sp.id.clone(), unit_dir, sp.props_json.clone(), move srcs, ufp))
+        desired.push(UnitSpec {
+            origin: .SceneNode
+            id: sp.id.clone()
+            node_key: scene_node_key(sp.id)
+            dir: unit_dir
+            props_json: sp.props_json.clone()
+            pass_props_to_enter: true
+            sources: move srcs
+            fingerprint: ufp
+        })
     }
     let combined_fp = match (try fp_buf.to_str()) {
         .Ok(s) => s
         .Err(_) => "invalid-utf8-fingerprint"
     }
-    if combined_fp == state.scene_nodes.last_fingerprint && state.scene_nodes.units.len() == scanned.len() {
+    if combined_fp == state.scene_nodes.last_fingerprint && state.unit_count(.SceneNode) == desired.len() {
         return false
     }
-
-    let old_units = std.mem.take(mut state.scene_nodes.units)
-    let next_units: Vec<ExtensionUnit> = []
-    for item in move scanned {
-        let (nid, unit_dir, props_json, srcs, ufp) = move item
-        let matched: Option<ExtensionUnit> = .None
-        let remaining: Vec<ExtensionUnit> = []
-        for ou in move old_units {
-            if matched is .None && ou.id == nid {
-                matched = .Some(move ou)
-            } else {
-                remaining.push(move ou)
-            }
-        }
-        old_units = move remaining
-        match move matched {
-            .Some(prev) if prev.dir == unit_dir && prev.fingerprint == ufp && prev.props_json == props_json && prev.live => {
-                next_units.push(move prev)
-            }
-            prev_opt => {
-                let nkey = scene_node_key(nid)
-                let enter_args = "[$props_json]"
-                let updated = boot_or_reload_extension(mut state, move nid, move nkey, move unit_dir, move srcs, move ufp, move enter_args, move props_json, move prev_opt)
-                next_units.push(move updated)
-            }
-        }
-    }
-    for stale in move old_units {
-        cleanup_removed_extension(mut state, move stale)
-    }
-    state.scene_nodes.units = move next_units
+    let changed = reconcile_origin_units(mut state, .SceneNode, move desired, now_ms)
     state.scene_nodes.last_fingerprint = combined_fp
-    true
-}
-
-/// Dispatch `handler_export` against the matching live unit in `units`.
-priv fn dispatch_in_units(
-    mut state: HostState,
-    move units: Vec<ExtensionUnit>,
-    owner: NodeId,
-    handler_export: str,
-    call_args: str,
-) -> (Vec<ExtensionUnit>, bool, bool, Vec<(str, str)>) {
-    let found = false
-    let ok = false
-    let pending: Vec<(str, str)> = []
-    let out_units: Vec<ExtensionUnit> = []
-    for u in move units {
-        if !found && u.content_id == owner && u.live {
-            found = true
-            let gen = u.generation
-            let srcs = std.mem.replace(mut u.sources, Map.new())
-            if std.mem.replace(mut u.runtime, .None) is .Some(rt) {
-                let b_init = bridge_take_from_state(
-                    mut state,
-                    .Content { content_id: owner, generation: gen, is_candidate: false },
-                )
-                b_init.sources = move srcs
-                let bridge = Shared.new_mutex(move b_init)
-                let (err_opt, b_back) = provide { std.sys.Clock.Fixed } {
-                    call_required_or_optional_lifecycle(mut rt, handler_export, call_args, move bridge)
-                }
-                if unwrap_bridge(move b_back) is .Some(b) {
-                    u.sources = std.mem.replace(mut b.sources, Map.new())
-                    pending = std.mem.take(mut b.pending_command_runs)
-                    bridge_return_to_state(mut state, move b)
-                }
-                u.runtime = .Some(move rt)
-                ok = err_opt is .None
-                if err_opt is .Some(err_msg) {
-                    state.logs.push("hippocompass: extension '${u.id}' command '$handler_export' failed: $err_msg")
-                }
-            }
-        }
-        out_units.push(move u)
-    }
-    (move out_units, found, ok, move pending)
-}
-
-/// Invoke a script-registered command export with a pre-formatted JSON argument array `call_args`.
-priv fn dispatch_script_raw_args(
-    mut state: HostState,
-    owner: NodeId,
-    handler_export: str,
-    call_args: str,
-    depth: u64,
-) -> bool {
-    if depth >= MAX_COMMAND_RUN_DEPTH {
-        state.logs.push("hippocompass: command re-entrancy depth limit ($MAX_COMMAND_RUN_DEPTH) exceeded")
-        return false
-    }
-    let rev_before = state.root_scene.revision
-
-    // Check primary mounted ContentUnit first.
-    if state.content is .Some(c) && c.content_id == owner && c.live {
-        let gen = c.generation
-        if content_take_rt(mut state) is .Some(rt) {
-            let bridge = Shared.new_mutex(bridge_take_from_state(
-                mut state,
-                .Content { content_id: owner, generation: gen, is_candidate: false },
-            ))
-            let (err_opt, b_back) = provide { std.sys.Clock.Fixed } {
-                call_required_or_optional_lifecycle(mut rt, handler_export, call_args, move bridge)
-            }
-            let pending: Vec<(str, str)> = []
-            if unwrap_bridge(move b_back) is .Some(b) {
-                pending = std.mem.take(mut b.pending_command_runs)
-                bridge_return_to_state(mut state, move b)
-            }
-            content_put_rt(mut state, move rt)
-            let ok = err_opt is .None
-            if err_opt is .Some(err_msg) {
-                state.logs.push("hippocompass: command export '$handler_export' failed: $err_msg")
-            }
-            for pair in pending {
-                let _ = state.execute_command_at_depth(pair.0, CommandCtx { id: pair.0.clone(), args: pair.1.clone() }, depth + 1u64)
-            }
-            if state.root_scene.revision != rev_before {
-                provide { std.sys.Clock.Fixed } {
-                    let _ = resolve_element_runtimes(mut state, 0u64)
-                    refresh_element_surfaces(mut state, 0u64)
-                }
-                state.sync_caches()
-            }
-            return ok
-        }
-    }
-
-    // Check mounted ExtensionUnits, then configured SceneNodesPipeline units.
-    let ext_units = std.mem.take(mut state.extensions.units)
-    let (ext_out, found, ok, pending) = dispatch_in_units(mut state, move ext_units, owner, handler_export, call_args)
-    state.extensions.units = move ext_out
-
-    if !found && !state.scene_nodes.units.is_empty() {
-        let sn_units = std.mem.take(mut state.scene_nodes.units)
-        let (sn_out, _sn_found, sn_ok, sn_pending) = dispatch_in_units(mut state, move sn_units, owner, handler_export, call_args)
-        state.scene_nodes.units = move sn_out
-        ok = sn_ok
-        pending = move sn_pending
-    }
-
-    for pair in pending {
-        let _ = state.execute_command_at_depth(pair.0, CommandCtx { id: pair.0.clone(), args: pair.1.clone() }, depth + 1u64)
-    }
-    if state.root_scene.revision != rev_before {
-        provide { std.sys.Clock.Fixed } {
-            let _ = resolve_element_runtimes(mut state, 0u64)
-            refresh_element_surfaces(mut state, 0u64)
-        }
-        state.sync_caches()
-    }
-    ok
-}
-
-/// Invoke a script-registered command export on its owning `Content` or `ExtensionUnit` VM.
-pub fn dispatch_script_command(
-    mut state: HostState,
-    owner: NodeId,
-    handler_export: str,
-    args_json: str,
-    depth: u64,
-) -> bool {
-    let call_args = if args_json.is_empty() { "[{}]" } else { "[$args_json]" }
-    dispatch_script_raw_args(mut state, owner, handler_export, call_args, depth)
-}
-
-/// Invoke an interactive `onPress` action inside a screen-space overlay owned by `owner`.
-pub fn invoke_overlay_action(mut state: HostState, owner: NodeId, action_id: u64) -> bool {
-    dispatch_script_raw_args(mut state, owner, "__hippo_invoke_action", "[0,$action_id]", 0u64)
-}
-
-/// Invoke an interactive overlay callback with a typed `Copy` scalar `ActionPayload`.
-pub fn invoke_overlay_action_with_payload(
-    mut state: HostState,
-    owner: NodeId,
-    action_id: u64,
-    payload: ActionPayload,
-) -> bool {
-    let args = match payload.to_json_arg() {
-        .Some(raw) => "[0,$action_id,$raw]"
-        .None => "[0,$action_id]"
-    }
-    dispatch_script_raw_args(mut state, owner, "__hippo_invoke_action", args, 0u64)
-}
-
-/// Invoke an interactive `onChange` / `onSubmit` action inside a screen-space overlay owned by `owner`.
-pub fn invoke_overlay_action_with_str(mut state: HostState, owner: NodeId, action_id: u64, value: str) -> bool {
-    let args = "[0,$action_id,${json_escape_str(value)}]"
-    dispatch_script_raw_args(mut state, owner, "__hippo_invoke_action", args, 0u64)
-}
-
-/// Invoke an interactive action on an extension-owned world-space `Element` with pre-encoded JSON.
-pub fn invoke_extension_element_action_raw(
-    mut state: HostState,
-    owner: NodeId,
-    node_id: NodeId,
-    action_id: u64,
-    payload_json: Option<str>,
-) -> bool {
-    let args = match payload_json {
-        .Some(raw) => "[${node_id.raw},$action_id,$raw]"
-        .None => "[${node_id.raw},$action_id]"
-    }
-    dispatch_script_raw_args(mut state, owner, "__hippo_invoke_action", args, 0u64)
-}
-
-/// Invoke an interactive action on an extension-owned world-space `Element`.
-pub fn invoke_extension_element_action(
-    mut state: HostState,
-    owner: NodeId,
-    node_id: NodeId,
-    action_id: u64,
-    payload_str: Option<str>,
-) -> bool {
-    let raw: Option<str> = match payload_str {
-        .Some(v) => .Some(json_escape_str(v))
-        .None => .None
-    }
-    invoke_extension_element_action_raw(mut state, owner, node_id, action_id, raw)
-}
-
-priv fn refresh_units_element_surfaces(
-    mut state: HostState,
-    move units: Vec<ExtensionUnit>,
-    cur_rev: u64,
-    view_info: str,
-) -> Vec<ExtensionUnit> needs { std.sys.Clock } {
-    let out_units: Vec<ExtensionUnit> = []
-    for u in move units {
-        if u.live && u.surfaces_revision != cur_rev {
-            let owner = u.content_id
-            let gen = u.generation
-            let metas = state.root_scene.collect_element_metas(owner)
-            let live_ids: Set<u64> = Set.new()
-            for meta in metas {
-                let id = meta.id
-                if meta.runtime.render_culled {
-                    let _ = u.surfaces.remove(id.raw)
-                    let _ = u.surface_versions.remove(id.raw)
-                    continue
-                }
-                live_ids.insert(id.raw)
-                let up_to_date = u.surfaces.contains(id.raw)
-                    && match u.surface_versions.get_view(id.raw) {
-                        .Some(ver) => ver.to_owned() == meta.render_version
-                        .None => false
-                    }
-                if up_to_date { continue }
-                let .Some(es) = state.root_scene.element_state_copy(id) else { continue }
-                let call_args = "[${json_escape_str(es.export_name)},$view_info,${es.props_json},${id.raw}]"
-                let srcs = std.mem.replace(mut u.sources, Map.new())
-                if std.mem.replace(mut u.runtime, .None) is .Some(rt) {
-                    let b_init = bridge_take_from_state(
-                        mut state,
-                        .Content { content_id: owner, generation: gen, is_candidate: false },
-                    )
-                    b_init.sources = move srcs
-                    let bridge = Shared.new_mutex(move b_init)
-                    let out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
-                        ps.rt_session_call(mut rt, "__hippo_render_export", call_args)
-                    }
-                    if unwrap_bridge(move bridge) is .Some(b) {
-                        u.sources = std.mem.replace(mut b.sources, Map.new())
-                        bridge_return_to_state(mut state, move b)
-                    }
-                    u.runtime = .Some(move rt)
-                    if out.ok {
-                        if parse_ui_surface_json(out.value_json) is .Some(surf) {
-                            let _ = u.surfaces.insert(id.raw, move surf)
-                            let _ = u.surface_versions.insert(id.raw, meta.render_version)
-                        }
-                    } else {
-                        state.logs.push("hippocompass: extension '${u.id}' element render error (${es.export_name}): ${bound_diag(out.error.message)}")
-                    }
-                }
-            }
-            let stale: Vec<u64> = []
-            for k in u.surfaces.keys() {
-                if !live_ids.contains(k) { stale.push(k) }
-            }
-            for sk in stale {
-                let _ = u.surfaces.remove(sk)
-                let _ = u.surface_versions.remove(sk)
-            }
-            u.surfaces_revision = cur_rev
-        }
-        out_units.push(move u)
-    }
-    out_units
-}
-
-/// Refresh cached `@rune/ui` surfaces for world-space `Element`s owned by mounted extensions and scene nodes.
-pub fn refresh_extension_element_surfaces(mut state: HostState) needs { std.sys.Clock } {
-    if state.extensions.units.is_empty() && state.scene_nodes.units.is_empty() { return }
-    let cur_rev = state.root_scene.revision
-    let vt = state.view_transform()
-    let view_info = "{\"width\":${vt.viewport_width},\"height\":${vt.viewport_height},\"zoom\":${vt.zoom}}"
-    if !state.extensions.units.is_empty() {
-        let units = std.mem.take(mut state.extensions.units)
-        state.extensions.units = refresh_units_element_surfaces(mut state, move units, cur_rev, view_info)
-    }
-    if !state.scene_nodes.units.is_empty() {
-        let sn_units = std.mem.take(mut state.scene_nodes.units)
-        state.scene_nodes.units = refresh_units_element_surfaces(mut state, move sn_units, cur_rev, view_info)
-    }
-}
-
-/// Deliver `input.leader` change snapshots to registered generation-tagged listeners at host boundaries.
-pub fn dispatch_leader_change_listeners(mut state: HostState) {
-    if state.input_state.leader_listeners.is_empty() { return }
-    let snapshot_json = state.active_leader.to_json()
-    let listeners: Vec<LeaderListener> = []
-    for l in state.input_state.leader_listeners {
-        listeners.push(l.clone())
-    }
-    for l in listeners {
-        let _ = dispatch_script_command(mut state, l.owner_content, l.handler_export, snapshot_json, 0u64)
-    }
-}
-
-priv fn units_fire_config_changed(mut state: HostState, move units: Vec<ExtensionUnit>) -> Vec<ExtensionUnit> needs { std.sys.Clock } {
-    let out_units: Vec<ExtensionUnit> = []
-    for u in move units {
-        if u.live {
-            let owner = u.content_id
-            let gen = u.generation
-            let srcs = std.mem.replace(mut u.sources, Map.new())
-            if std.mem.replace(mut u.runtime, .None) is .Some(rt) {
-                let b_init = bridge_take_from_state(
-                    mut state,
-                    .Content { content_id: owner, generation: gen, is_candidate: false },
-                )
-                b_init.sources = move srcs
-                let bridge = Shared.new_mutex(move b_init)
-                let (_, b_back) = call_required_or_optional_lifecycle(mut rt, "__hippo_fire_config_changed", "[${state.config.encoded}]", move bridge)
-                if unwrap_bridge(move b_back) is .Some(b) {
-                    u.sources = std.mem.replace(mut b.sources, Map.new())
-                    bridge_return_to_state(mut state, move b)
-                }
-                u.runtime = .Some(move rt)
-            }
-        }
-        out_units.push(move u)
-    }
-    out_units
-}
-
-/// Notify all live mounted extensions and configured scene nodes of a valid `config.json` change.
-pub fn extensions_fire_config_changed(mut state: HostState) needs { std.sys.Clock } {
-    if !state.extensions.units.is_empty() {
-        let units = std.mem.take(mut state.extensions.units)
-        state.extensions.units = units_fire_config_changed(mut state, move units)
-    }
-    if !state.scene_nodes.units.is_empty() {
-        let sn_units = std.mem.take(mut state.scene_nodes.units)
-        state.scene_nodes.units = units_fire_config_changed(mut state, move sn_units)
-    }
+    changed
 }
 
 test "multi-extension loader isolates VMs, exposes @app/commands/@app/slots/@app/input, and rolls back failed reloads" {
@@ -957,10 +335,11 @@ exports.onBeta = function() {
         paths.extensions = .Some("exts")
         let state = HostState.load(move paths, Viewport.new(960.0, 640.0))
 
-        // Both extensions loaded in sorted order (alpha, beta).
-        assert state.extensions.units.len() == 2u64
-        assert state.extensions.units[0].id == "alpha" && state.extensions.units[0].live
-        assert state.extensions.units[1].id == "beta" && state.extensions.units[1].live
+        // Both extensions loaded in sorted order (alpha, beta) into unified state.units.
+        assert state.unit_count(.Extension) == 2u64
+        assert state.units.len() == 2u64
+        assert state.units[0].id == "alpha" && state.units[0].live
+        assert state.units[1].id == "beta" && state.units[1].live
         assert state.commands.contains("alpha.ping")
         assert state.commands.contains("beta.run")
         assert state.slots.entries.len() == 2u64
@@ -979,7 +358,7 @@ exports.onBeta = function() {
         // Broken reload of alpha preserves alpha's last-good live state and never disturbs beta.
         std.sys.write_text("exts/alpha/init.js", "syntax error {{{")?
         let _ = extensions_load_or_reload(mut state, 50u64)
-        assert state.extensions.units[0].live
+        assert state.units[0].live
         assert state.commands.contains("alpha.ping")
         assert state.commands.contains("beta.run")
     }

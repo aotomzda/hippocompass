@@ -1571,25 +1571,7 @@ priv fn draw_element_node(
     s: HostState,
 ) {
     let theme: ui.tokens.Theme = if s.system_dark { .Dark } else { .Light }
-    if s.content is .Some(c) {
-        if c.surfaces.get_view(node_id.raw) is .Some(surf) {
-            v.stack(key, ui.Box.fill()) { mut v =>
-                draw_surface_node(mut v, node_id.raw, surf, lt, 0u64, s.focused_text_input.clone(), theme)
-            }
-            return
-        }
-    }
-    for u in s.extensions.units {
-        if u.live {
-            if u.surfaces.get_view(node_id.raw) is .Some(surf) {
-                v.stack(key, ui.Box.fill()) { mut v =>
-                    draw_surface_node(mut v, node_id.raw, surf, lt, 0u64, s.focused_text_input.clone(), theme)
-                }
-                return
-            }
-        }
-    }
-    for u in s.scene_nodes.units {
+    for u in s.units {
         if u.live {
             if u.surfaces.get_view(node_id.raw) is .Some(surf) {
                 v.stack(key, ui.Box.fill()) { mut v =>
@@ -1786,7 +1768,7 @@ priv fn draw_host_menu(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransform)
     }
 }
 
-priv fn draw_content_error_card(mut v: ui.View<HostMsg>, msg: str, dark: bool) {
+priv fn draw_content_error_card(mut v: ui.View<HostMsg>, card_key: str, msg: str, dark: bool) {
     let bg = if dark { ui.Color.srgb(52u8, 24u8, 26u8, 0.94) } else { ui.Color.srgb(254u8, 242u8, 242u8, 0.96) }
     let border = if dark { ui.Color.srgb(220u8, 80u8, 80u8, 1.0) } else { ui.Color.srgb(185u8, 28u8, 28u8, 1.0) }
     let card_st = v.style(ui.Style {
@@ -1799,7 +1781,7 @@ priv fn draw_content_error_card(mut v: ui.View<HostMsg>, msg: str, dark: bool) {
         blocks_input: true
     })
     let pos = ui.Insets { left: 24.0, top: 24.0, right: 24.0, bottom: 0.0, specified: true }
-    v.stack(CONTENT_ERROR_KEY, ui.Box { w: .Fill, h: .Fill, pad: pos }) { mut v =>
+    v.stack(card_key, ui.Box { w: .Fill, h: .Fill, pad: pos }) { mut v =>
         v.col("card", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
             v.label("Content error")
             v.label(msg)
@@ -1831,6 +1813,7 @@ pub fn host_draw(s: HostState, mut v: ui.View<HostMsg>) {
         } else {
             rnodes_fresh.view_of()
         }
+        let error_cards_drawn: u64 = 0u64
         for rn in rnodes {
             match rn.kind {
                 .Background { state } => {
@@ -1844,7 +1827,13 @@ pub fn host_draw(s: HostState, mut v: ui.View<HostMsg>) {
                 .Content { live, error } => {
                     if !live {
                         if error is .Some(msg) {
-                            draw_content_error_card(mut v, msg, s.system_dark)
+                            let ckey = if error_cards_drawn == 0u64 {
+                                CONTENT_ERROR_KEY.clone()
+                            } else {
+                                "${CONTENT_ERROR_KEY}.${rn.id.raw}"
+                            }
+                            error_cards_drawn += 1u64
+                            draw_content_error_card(mut v, ckey, msg, s.system_dark)
                         }
                     }
                 }
@@ -1988,23 +1977,7 @@ pub fn lookup_surface_input_by_key(
             }
         }
     } else {
-        if s.content is .Some(c) {
-            if c.surfaces.get_view(owner_or_node_id) is .Some(surf) {
-                if find_input_by_key_in_surface(surf, target_key, 0u64) is .Some(res) {
-                    return .Some(res)
-                }
-            }
-        }
-        for u in s.extensions.units {
-            if u.live {
-                if u.surfaces.get_view(owner_or_node_id) is .Some(surf) {
-                    if find_input_by_key_in_surface(surf, target_key, 0u64) is .Some(res) {
-                        return .Some(res)
-                    }
-                }
-            }
-        }
-        for u in s.scene_nodes.units {
+        for u in s.units {
             if u.live {
                 if u.surfaces.get_view(owner_or_node_id) is .Some(surf) {
                     if find_input_by_key_in_surface(surf, target_key, 0u64) is .Some(res) {
@@ -2053,23 +2026,7 @@ pub fn lookup_surface_input(
             }
         }
     } else {
-        if s.content is .Some(c) {
-            if c.surfaces.get_view(owner_or_node_id) is .Some(surf) {
-                if find_input_in_surface(surf, change_action_id, submit_action_id, 0u64) is .Some(res) {
-                    return .Some(res)
-                }
-            }
-        }
-        for u in s.extensions.units {
-            if u.live {
-                if u.surfaces.get_view(owner_or_node_id) is .Some(surf) {
-                    if find_input_in_surface(surf, change_action_id, submit_action_id, 0u64) is .Some(res) {
-                        return .Some(res)
-                    }
-                }
-            }
-        }
-        for u in s.scene_nodes.units {
+        for u in s.units {
             if u.live {
                 if u.surfaces.get_view(owner_or_node_id) is .Some(surf) {
                     if find_input_in_surface(surf, change_action_id, submit_action_id, 0u64) is .Some(res) {
@@ -2357,7 +2314,7 @@ test "headless ui.input focus syncs text context, suppresses canvas shortcuts, a
         std.test.fail_msg("failed to parse panel surface json")
         return
     }
-    state.overlays.entries.clear()
+    clear_overlay_registry(mut state.overlays)
     assert state.overlays.open(OverlayEntry {
         id: "ext.composer"
         owner_content: NodeId.new(99u64)
