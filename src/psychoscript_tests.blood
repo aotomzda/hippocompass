@@ -461,7 +461,7 @@ test "composer extension opens floating overlay, submits multiline text into edi
         let _ = state.handle_focused_text_key(.Enter, true, 14u64) // Ctrl+Enter submit
 
         // Submitting spawned a world-space canvas note Element and cleared the composer draft.
-        assert state.focused_text_input is .Some(fi_after) && fi_after.value == ""
+        assert state.focused_text_input_copy() is .Some(fi_after) && fi_after.value == ""
         let note_id_opt: Option<NodeId> = .None
         for rn in state.root_scene.render_nodes() {
             if rn.key == "composer.note.1" {
@@ -882,5 +882,126 @@ exports.enter = function() {
         unmount_unit(mut state, prov_cid)
         std.test.assert_msg(state.logs.contains("provider:exit"), "logs=${std.text.join(state.logs, " | ")}")
         assert state.commands.find("help.toggle") is .Some(hc2) && hc2.fallback && hc2.handler_export == "onHelpToggle"
+    }
+}
+
+test "godot-inspired ui primitives end-to-end: composer mouseFilter, help-button tokens, grid/split, and Tab/Enter focus" {
+    let composer_src = provide { std.sys.Host } {
+        std.sys.Fs.read_text("scripts/extensions/composer/init.js")?
+    }
+    let help_src = provide { std.sys.Host } {
+        std.sys.Fs.read_text("scripts/nodes/help-button/init.js")?
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("exts/composer")?
+        std.sys.write_text("exts/composer/init.js", composer_src)?
+        std.sys.Fs.make_dir_all("scripts/nodes/help-button")?
+        std.sys.write_text("scripts/nodes/help-button/init.js", help_src)?
+        std.sys.Fs.make_dir_all("exts/prim")?
+        std.sys.write_text("exts/prim/init.js", """
+const overlays = require("@app/overlays");
+const ui = require("@rune/ui");
+let splitRatio = 0.5;
+let clicks = 0;
+function open() {
+  overlays.open("ext.prim", {
+    anchorX: 0,
+    anchorY: 0,
+    modal: false,
+    blocksInput: false,
+    zOrder: 50,
+    surface: ui.col({ key: "p.root", w: 410, h: 200, minW: 200, maxW: 500, mouseFilter: "stop" }, [
+      ui.grid({ key: "p.grid", cols: ["1fr", "2fr"], w: 300 }, [
+        ui.input({ key: "p.in", value: "", placeholder: "x" }),
+        ui.kitButton({ key: "p.btn", label: "Count " + clicks, onPress: () => { clicks += 1; console.log("prim.click:" + clicks); open(); } })
+      ]),
+      ui.split({
+        key: "p.split",
+        orientation: "horizontal",
+        ratio: splitRatio,
+        minRatio: 0.25,
+        maxRatio: 0.75,
+        grabberSize: 10,
+        w: 410,
+        h: 80,
+        onChange: (r) => { splitRatio = r; console.log("prim.ratio:" + Math.round(r * 100)); open(); }
+      }, [
+        ui.box({ key: "p.l", w: "fill", h: "fill", fill: "$$surface.raised" }),
+        ui.box({ key: "p.r", w: "fill", h: "fill", fill: "$$surface.overlay" })
+      ])
+    ])
+  });
+}
+exports.enter = open;
+""")?
+        std.sys.write_text("config.json", """
+{"scene":{"nodes":[{"id":"help-button","script":"scripts/nodes/help-button","props":{"command":"help.toggle"}}]}}
+""")?
+
+        let paths = Paths.for_root(".")
+        paths.extensions = .Some("exts")
+        let state = HostState.load(move paths, Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+
+        // 1. Shipped composer overlay marks composer.panel "stop" and composer.hint "ignore".
+        let .Some(comp_surf) = find_test_overlay_surface(state, "ext.composer") else {
+            std.test.fail_msg("missing ext.composer overlay")
+            return
+        }
+        assert comp_surf.mouse_filter == .Auto
+        let comp_panel = comp_surf.children[0u64]
+        assert comp_panel.key == "composer.panel" && comp_panel.mouse_filter == .Stop
+        assert comp_panel.children[0u64].key == "composer.hint" && comp_panel.children[0u64].mouse_filter == .Ignore
+
+        // 2. Shipped help-button uses semantic tokens that resolve differently in dark vs light mode.
+        let .Some(help_surf) = find_test_overlay_surface(state, "scene.help-button") else {
+            std.test.fail_msg("missing scene.help-button overlay")
+            return
+        }
+        let help_btn = help_surf.children[0u64]
+        assert help_btn.key == "help.btn"
+        assert help_btn.fill == .Some(.Token { token: .SurfaceOverlay })
+        assert help_btn.hover_bg == .Some(.Token { token: .SurfaceSelected })
+        assert help_btn.pressed_bg == .Some(.Token { token: .SurfaceRaised })
+        assert help_btn.border == .Some(.Token { token: .Border })
+        assert help_btn.children[0u64].text_color == .Some(.Token { token: .Text })
+
+        // 3. @rune/ui grid/split/constraints round-trip.
+        let .Some(prim_surf) = find_test_overlay_surface(state, "ext.prim") else {
+            std.test.fail_msg("missing ext.prim overlay")
+            return
+        }
+        assert prim_surf.mouse_filter == .Stop && prim_surf.min_w == 200.0 && prim_surf.max_w == 500.0
+        assert prim_surf.children[0u64].kind == .Grid && prim_surf.children[0u64].grid_cols.len() == 2u64
+        let sp = prim_surf.children[1u64]
+        assert sp.kind == .Split && sp.num_value == 0.5 && sp.min_value == 0.25 && sp.max_value == 0.75 && sp.gap == 10.0
+
+        // 4. Direct focus + Tab -> p.btn, Enter activates JS onPress handler.
+        let prim_owner = 0u64
+        for ov in state.overlays.sorted_entries() {
+            if ov.id == "ext.prim" { prim_owner = ov.owner_content.raw }
+        }
+        state.focus_text_input(FocusedTextInput {
+            owner_or_node_id: prim_owner
+            is_overlay: true
+            input_key: "p.in"
+            value: ""
+            multiline: false
+            change_action_id: .None
+            submit_action_id: .None
+        })
+        assert state.input_state.context_value("text") == .Some("true")
+        assert state.handle_focused_key(.Tab, KeyMods {}, 10u64)
+        assert state.focused_widget is .Some(.Control { control: fc }) && fc.widget_key == "p.btn"
+        assert state.input_state.context_value("text") == .Some("false")
+        assert state.handle_focused_key(.Enter, KeyMods {}, 11u64)
+        std.test.assert_msg(state.logs.contains("prim.click:1"), "logs=${std.text.join(state.logs, " | ")}")
+
+        // 5. Split change callback receives clamped ActionPayload.Number.
+        let .Some(sp_aid) = sp.change_action_id else {
+            std.test.fail_msg("missing split changeActionId")
+            return
+        }
+        assert invoke_overlay_action_with_payload(mut state, NodeId.new(prim_owner), sp_aid, .Number { value: 0.75 })
+        std.test.assert_msg(state.logs.contains("prim.ratio:75"), "logs=${std.text.join(state.logs, " | ")}")
     }
 }

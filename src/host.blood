@@ -29,6 +29,23 @@ pub struct FocusedTextInput {
     pub submit_action_id: Option<u64>
 }
 
+/// Active focused non-text `@rune/ui` control tracked for Tab traversal and Enter/Space activation.
+@derive(Eq, Show)
+pub struct FocusedControl {
+    pub owner_or_node_id: u64
+    pub is_overlay: bool
+    pub widget_key: str
+    pub action_id: Option<u64>
+    pub toggle_bool: Option<bool> = .None
+}
+
+/// Unified host-tracked focus target across `@rune/ui` text inputs and interactive controls.
+@derive(Eq, Show)
+pub enum FocusedWidget {
+    TextInput { input: FocusedTextInput }
+    Control { control: FocusedControl }
+}
+
 /// Complete native host state for the 2D workspace.
 pub struct HostState {
     pub paths: Paths
@@ -60,7 +77,7 @@ pub struct HostState {
     pub logs: Vec<str> = []
     pub pointer: PointerGestureRecognizer = PointerGestureRecognizer.new()
     pub active_drag: Option<ActiveDrag> = .None
-    pub focused_text_input: Option<FocusedTextInput> = .None
+    pub focused_widget: Option<FocusedWidget> = .None
     pub frame_armed: bool = false
 }
 
@@ -720,10 +737,10 @@ priv fn HostState.dispatch_pointer_action(mut state: HostState, action: PointerA
 /// Automatically selects Layer-1 `Raw` or `Managed` lane on the fly from the active keymap/command context.
 /// Returns an optional hold-menu timer token when the caller should arm a `LONG_PRESS_DELAY_MS` timer.
 pub fn HostState.handle_pointer_down_at(mut state: HostState, button: BindingButton, screen_point: Vec2, now_ns: u64) -> Option<u64> {
-    // Passive outside primary press closes open menu and blurs focused text input without consuming the press.
+    // Passive outside primary press closes open menu and blurs focused widget without consuming the press.
     if button is .Primary {
-        if state.focused_text_input is .Some(_) {
-            state.focused_text_input = .None
+        if state.focused_widget is .Some(_) {
+            state.focused_widget = .None
         }
         if state.tools.menu is .Some(menu) {
             let lay = menu.screen_layout(state.view_transform())
@@ -940,7 +957,7 @@ priv fn HostState.sync_input_contexts(mut state: HostState) {
     let has_overlay = if state.tools.menu is .Some(_) || state.overlays.has_blocking_or_modal() { "true" } else { "false" }
     let has_selection = if state.tools.session.selected_node is .Some(_) { "true" } else { "false" }
     let has_ink_sel = if state.drawing.selected_stroke is .Some(_) { "true" } else { "false" }
-    let has_text = if state.focused_text_input is .Some(_) { "true" } else { "false" }
+    let has_text = if state.focused_widget is .Some(.TextInput { .. }) { "true" } else { "false" }
     state.set_runtime_context("overlay", has_overlay)
     state.set_runtime_context("selection", has_selection)
     state.set_runtime_context("inkSelection", has_ink_sel)
@@ -958,9 +975,9 @@ priv fn HostState.sync_leader_state(mut state: HostState) {
     }
 }
 
-/// Cancel active leader sequence, input capture, and focused text input on window/viewport blur.
+/// Cancel active leader sequence, input capture, and focused widget on window/viewport blur.
 pub fn HostState.handle_blur(mut state: HostState) {
-    state.focused_text_input = .None
+    state.focused_widget = .None
     state.sync_input_contexts()
     let _ = InputStateMachine.dispatch_entry(mut state.input_state, state.keymap.current, "blur", 0u64)
     state.sync_leader_state()
@@ -1100,11 +1117,113 @@ priv fn apply_text_edit_key(
     }
 }
 
+/// Return a copy of the currently focused text input, if the focused widget is a `TextInput`.
+pub fn HostState.focused_text_input_copy(state: HostState) -> Option<FocusedTextInput> {
+    match state.focused_widget {
+        .Some(.TextInput { input }) => .Some(input.clone())
+        _ => .None
+    }
+}
+
+priv fn focused_widget_identity(w: FocusedWidget) -> (u64, bool, str) {
+    match w {
+        .TextInput { input } => (input.owner_or_node_id, input.is_overlay, input.input_key.clone())
+        .Control { control } => (control.owner_or_node_id, control.is_overlay, control.widget_key.clone())
+    }
+}
+
 /// Focus a `@rune/ui` text input and sync the reserved `"text"` context.
 pub fn HostState.focus_text_input(mut state: HostState, move target: FocusedTextInput) {
     let caret = target.value.len()
-    state.focused_text_input = .Some(FocusedTextInput { caret, ..target })
+    state.focused_widget = .Some(.TextInput { input: FocusedTextInput { caret, ..target } })
     state.sync_input_contexts()
+}
+
+/// Focus a non-text `@rune/ui` control and sync contexts (`"text"` remains `"false"`).
+pub fn HostState.focus_control(mut state: HostState, move target: FocusedControl) {
+    state.focused_widget = .Some(.Control { control: move target })
+    state.sync_input_contexts()
+}
+
+/// Handle a key press for focused widget navigation (`Tab`/`Shift+Tab`), text editing, or
+/// control activation (`Enter`/`Space`/`Escape`). Returns true if the key was consumed.
+pub fn HostState.handle_focused_key(
+    mut state: HostState,
+    key: ui.KeyIn,
+    mods: KeyMods,
+    now_ms: u64,
+) -> bool needs { std.sys.Clock } {
+    if key is .Tab && !mods.ctrl {
+        let items = collect_focusable_widgets(state)
+        if items.is_empty() {
+            if state.focused_widget is .Some(_) {
+                state.focused_widget = .None
+                state.sync_input_contexts()
+            }
+            return false
+        }
+        let n = items.len()
+        let next_ix = match state.focused_widget {
+            .Some(cur) => {
+                let (c_owner, c_ov, c_key) = focused_widget_identity(cur)
+                let found: Option<u64> = for i in 0u64..n {
+                    let (owner, is_ov, wk) = focused_widget_identity(items[i])
+                    if owner == c_owner && is_ov == c_ov && wk == c_key {
+                        break .Some(i)
+                    }
+                } else {
+                    .None
+                }
+                match found {
+                    .Some(ix) => if mods.shift {
+                        if ix == 0u64 { n - 1u64 } else { ix - 1u64 }
+                    } else {
+                        (ix + 1u64) % n
+                    }
+                    .None => if mods.shift { n - 1u64 } else { 0u64 }
+                }
+            }
+            .None => if mods.shift { n - 1u64 } else { 0u64 }
+        }
+        state.focused_widget = .Some(items[next_ix].clone())
+        state.sync_input_contexts()
+        return true
+    }
+    match state.focused_widget.clone() {
+        .Some(.TextInput { .. }) => state.handle_focused_text_key(key, mods.ctrl, now_ms)
+        .Some(.Control { control }) => {
+            match key {
+                .Escape => {
+                    state.focused_widget = .None
+                    state.sync_input_contexts()
+                    true
+                }
+                .Enter | .Space => {
+                    if control.action_id is .Some(aid) {
+                        if aid > 0u64 {
+                            let payload: ActionPayload = match control.toggle_bool {
+                                .Some(b) => .Bool { value: b }
+                                .None => .None
+                            }
+                            if control.is_overlay {
+                                let _ = invoke_overlay_action_with_payload(mut state, NodeId.new(control.owner_or_node_id), aid, payload)
+                            } else {
+                                let _ = invoke_element_action_with_payload(mut state, NodeId.new(control.owner_or_node_id), aid, payload, now_ms)
+                            }
+                        }
+                    }
+                    state.focused_widget = match lookup_focused_control(state, control.owner_or_node_id, control.is_overlay, control.widget_key) {
+                        .Some(live) => .Some(.Control { control: live })
+                        .None => .None
+                    }
+                    state.sync_input_contexts()
+                    true
+                }
+                _ => false
+            }
+        }
+        .None => false
+    }
 }
 
 /// Handle a key press while a host-managed text input is focused.
@@ -1115,7 +1234,7 @@ pub fn HostState.handle_focused_text_key(
     ctrl: bool,
     now_ms: u64,
 ) -> bool needs { std.sys.Clock } {
-    let .Some(fi) = state.focused_text_input.clone() else { return false }
+    let .Some(fi) = state.focused_text_input_copy() else { return false }
     let owner = fi.owner_or_node_id
     let is_ov = fi.is_overlay
     let ikey = fi.input_key.clone()
@@ -1124,11 +1243,11 @@ pub fn HostState.handle_focused_text_key(
     let sid = fi.submit_action_id
     let (next_val, next_caret, changed, submitted, blurred) = apply_text_edit_key(fi.value, fi.caret, key, ctrl, multi)
     if blurred {
-        state.focused_text_input = .None
+        state.focused_widget = .None
         state.sync_input_contexts()
         return true
     }
-    state.focused_text_input = .Some(FocusedTextInput {
+    state.focused_widget = .Some(.TextInput { input: FocusedTextInput {
         owner_or_node_id: owner
         is_overlay: is_ov
         input_key: ikey.clone()
@@ -1137,7 +1256,7 @@ pub fn HostState.handle_focused_text_key(
         multiline: multi
         change_action_id: cid
         submit_action_id: sid
-    })
+    } })
     if changed {
         if cid is .Some(c_id) {
             if is_ov {
@@ -1149,7 +1268,7 @@ pub fn HostState.handle_focused_text_key(
         if lookup_surface_input_by_key(state, owner, is_ov, ikey) is .Some((_, _, new_cid, new_sid)) {
             cid = new_cid
             sid = new_sid
-            state.focused_text_input = .Some(FocusedTextInput {
+            state.focused_widget = .Some(.TextInput { input: FocusedTextInput {
                 owner_or_node_id: owner
                 is_overlay: is_ov
                 input_key: ikey.clone()
@@ -1158,7 +1277,7 @@ pub fn HostState.handle_focused_text_key(
                 multiline: multi
                 change_action_id: cid
                 submit_action_id: sid
-            })
+            } })
         }
     }
     if submitted {
@@ -1172,7 +1291,7 @@ pub fn HostState.handle_focused_text_key(
         match lookup_surface_input_by_key(state, owner, is_ov, ikey) {
             .Some((live_key, live_val, new_cid, new_sid)) => {
                 let new_caret = if live_val != next_val { live_val.len() } else { next_caret }
-                state.focused_text_input = .Some(FocusedTextInput {
+                state.focused_widget = .Some(.TextInput { input: FocusedTextInput {
                     owner_or_node_id: owner
                     is_overlay: is_ov
                     input_key: live_key
@@ -1181,10 +1300,10 @@ pub fn HostState.handle_focused_text_key(
                     multiline: multi
                     change_action_id: new_cid
                     submit_action_id: new_sid
-                })
+                } })
             }
             .None => {
-                state.focused_text_input = .None
+                state.focused_widget = .None
                 state.sync_input_contexts()
             }
         }

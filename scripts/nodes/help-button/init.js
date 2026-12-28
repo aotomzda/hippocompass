@@ -58,10 +58,10 @@ function buildSurface(cfg) {
           w: sz,
           h: sz,
           radius: sz / 2,
-          fill: "#22252c",
-          hoverBg: "#2e333e",
-          pressedBg: "#3a404e",
-          border: "#4b5563",
+          fill: "$surface.overlay",
+          hoverBg: "$surface.selected",
+          pressedBg: "$surface.raised",
+          border: "$border",
           borderWidth: 1,
           role: "button",
           label: cfg.label,
@@ -72,7 +72,7 @@ function buildSurface(cfg) {
         [
           ui.text(cfg.label, {
             key: "help.glyph",
-            color: "#ebeef4",
+            color: "$text",
             size: glyphSize,
           }),
         ]

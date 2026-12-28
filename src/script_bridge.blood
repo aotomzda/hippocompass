@@ -1933,6 +1933,8 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     col(props, children) { return { __kind: "col", props: props || {}, children: Array.isArray(children) ? children : [] }; },
     stack(props, children) { return { __kind: "stack", props: props || {}, children: Array.isArray(children) ? children : [] }; },
     scroll(props, children) { return { __kind: "scroll", props: props || {}, children: Array.isArray(children) ? children : [] }; },
+    grid(props, children) { return { __kind: "grid", props: props || {}, children: Array.isArray(children) ? children : [] }; },
+    split(props, children) { return { __kind: "split", props: props || {}, children: Array.isArray(children) ? children : [] }; },
     text(value, props) { return { __kind: "text", text: String(value), props: props || {} }; },
     input(props) { return { __kind: "input", props: props || {} }; },
     canvas(props, prims) { return { __kind: "canvas", props: props || {}, prims: Array.isArray(prims) ? prims : [] }; },
@@ -2001,6 +2003,25 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     }
     if ((typeof p.w === "number" && isFinite(p.w)) || p.w === "fill" || p.w === "hug") out.w = p.w;
     if ((typeof p.h === "number" && isFinite(p.h)) || p.h === "fill" || p.h === "hug") out.h = p.h;
+    if (typeof p.minW === "number" && isFinite(p.minW)) out.minW = p.minW;
+    if (typeof p.maxW === "number" && isFinite(p.maxW)) out.maxW = p.maxW;
+    if (typeof p.minH === "number" && isFinite(p.minH)) out.minH = p.minH;
+    if (typeof p.mouseFilter === "string") out.mouseFilter = p.mouseFilter;
+    if (typeof p.focusMode === "string") out.focusMode = p.focusMode;
+    if (k === "grid" && Array.isArray(p.cols)) {
+      const cols = [];
+      for (let i = 0; i < p.cols.length; i += 1) {
+        const c = p.cols[i];
+        if ((typeof c === "number" && isFinite(c)) || typeof c === "string") cols.push(c);
+      }
+      out.cols = cols;
+    }
+    if (k === "split") {
+      if (typeof p.ratio === "number" && isFinite(p.ratio)) out.ratio = p.ratio;
+      if (typeof p.minRatio === "number" && isFinite(p.minRatio)) out.minRatio = p.minRatio;
+      if (typeof p.maxRatio === "number" && isFinite(p.maxRatio)) out.maxRatio = p.maxRatio;
+      if (typeof p.grabberSize === "number" && isFinite(p.grabberSize)) out.grabberSize = p.grabberSize;
+    }
     if (typeof p.gap === "number" && isFinite(p.gap)) out.gap = p.gap;
     if (typeof p.pad === "number" && isFinite(p.pad)) out.pad = p.pad;
     if (typeof p.padX === "number" && isFinite(p.padX)) out.padX = p.padX;

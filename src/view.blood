@@ -846,6 +846,93 @@ priv fn decode_first_utf8_codepoint(text: str) -> Option<u32> {
     .None
 }
 
+priv fn resolve_color_token(token: UiColorToken, theme: ui.tokens.Theme) -> ui.Color {
+    let base: ui.Theme = match theme {
+        .Dark => ui.Theme.dark()
+        .Light => ui.Theme.light()
+    }
+    match token {
+        .Bg => base.bg
+        .Surface => base.surface
+        .SurfaceSunken => ui.Color.from_rgb(theme.tone(.Sunken).rgb, 1.0)
+        .SurfaceBase => ui.Color.from_rgb(theme.tone(.Base).rgb, 1.0)
+        .SurfaceRaised => ui.Color.from_rgb(theme.tone(.Raised).rgb, 1.0)
+        .SurfaceOverlay => ui.Color.from_rgb(theme.tone(.Overlay).rgb, 1.0)
+        .SurfaceSelected => ui.Color.from_rgb(theme.tone(.Selected).rgb, 1.0)
+        .SurfaceHover => ui.Color.from_rgb(theme.tone(.Selected).rgb, 1.0)
+        .SurfacePressed => ui.Color.from_rgb(theme.tone(.Raised).rgb, 1.0)
+        .Border => base.border
+        .Text => base.text
+        .Muted => base.muted
+        .Subtle => base.subtle
+        .Accent => ui.Color.from_rgb(theme.ink(.Accent).rgb, 1.0)
+        .Link => ui.Color.from_rgb(theme.ink(.Link).rgb, 1.0)
+        .Ok => ui.Color.from_rgb(theme.ink(.Ok).rgb, 1.0)
+        .Warn => ui.Color.from_rgb(theme.ink(.Warn).rgb, 1.0)
+        .Danger => ui.Color.from_rgb(theme.ink(.Danger).rgb, 1.0)
+    }
+}
+
+priv fn resolve_color_spec(spec: Option<UiColorSpec>, theme: ui.tokens.Theme) -> Option<ui.Color> {
+    match spec {
+        .Some(.Literal { color }) => .Some(color)
+        .Some(.Token { token }) => .Some(resolve_color_token(token, theme))
+        .None => .None
+    }
+}
+
+priv fn apply_surface_mouse_filter(mut v: ui.View<HostMsg>, mf: UiMouseFilter) {
+    match mf {
+        .Stop => {
+            v.on_input { move ev =>
+                match ev.kind {
+                    .Down { .. } | .Move { .. } | .Up { .. } | .Wheel { .. } => .Take
+                    _ => .Pass
+                }
+            }
+        }
+        .Ignore => {
+            v.decorative()
+        }
+        .Auto | .Pass => {}
+    }
+}
+
+priv fn apply_box_constraints(b: ui.Box, surf: UiSurfaceNode, scale: f32) -> ui.Box {
+    ui.Box {
+        min_w: if surf.min_w > 0.0 { surf.min_w * scale } else { b.min_w }
+        max_w: if surf.max_w > 0.0 { surf.max_w * scale } else { b.max_w }
+        min_h: if surf.min_h > 0.0 { surf.min_h * scale } else { b.min_h }
+        max_h: if surf.max_h > 0.0 { surf.max_h * scale } else { b.max_h }
+        ..b
+    }
+}
+
+priv fn is_control_focused(
+    focused: Option<FocusedWidget>,
+    owner_or_node_id: u64,
+    is_overlay: bool,
+    widget_key: str,
+) -> bool {
+    match focused {
+        .Some(.Control { control }) => control.owner_or_node_id == owner_or_node_id
+            && control.is_overlay == is_overlay
+            && control.widget_key == widget_key
+        _ => false
+    }
+}
+
+priv fn clamp_split_ratio(v: f32, lo: f32, hi: f32) -> f32 {
+    if !is_finite_f32(v) { return lo }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn split_bounds(min_raw: f32, max_raw: f32) -> (f32, f32) {
+    let lo = clamp_split_ratio(if is_finite_f32(min_raw) { min_raw } else { 0.1 }, 0.05, 0.95)
+    let hi = clamp_split_ratio(if is_finite_f32(max_raw) { max_raw } else { 0.9 }, 0.05, 0.95)
+    if hi < lo { (lo, lo) } else { (lo, hi) }
+}
+
 priv fn draw_script_input(
     mut v: ui.View<HostMsg>,
     key: str,
@@ -853,7 +940,8 @@ priv fn draw_script_input(
     is_overlay: bool,
     surf: UiSurfaceNode,
     lt: LayerTransform,
-    focused: Option<FocusedTextInput>,
+    focused: Option<FocusedWidget>,
+    theme: ui.tokens.Theme,
 ) {
     let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { lt.offset }
     let raw_w = if surf.w > 0.0 { surf.w } else { 240.0 }
@@ -863,23 +951,23 @@ priv fn draw_script_input(
     let cid = surf.change_action_id ?? 0u64
     let sid = surf.submit_action_id ?? 0u64
     let is_focused = match focused {
-        .Some(fi) => fi.owner_or_node_id == owner_or_node_id
-            && fi.is_overlay == is_overlay
-            && fi.input_key == key
-        .None => false
+        .Some(.TextInput { input }) => input.owner_or_node_id == owner_or_node_id
+            && input.is_overlay == is_overlay
+            && input.input_key == key
+        _ => false
     }
     let display_val = match focused {
-        .Some(fi) if is_focused => format_text_with_caret(fi.value, fi.caret)
+        .Some(.TextInput { input }) if is_focused => format_text_with_caret(input.value, input.caret)
         _ => if !surf.value.is_empty() { surf.value.clone() } else { surf.placeholder.clone() }
     }
     let is_placeholder = !is_focused && surf.value.is_empty()
-    let bg = surf.fill ?? ui.Color.srgb(24u8, 28u8, 36u8, 0.96)
+    let bg = resolve_color_spec(surf.fill, theme) ?? ui.Color.srgb(24u8, 28u8, 36u8, 0.96)
     let border_col = if is_focused {
-        ui.Color.srgb(96u8, 165u8, 250u8, 1.0)
+        resolve_color_token(.Accent, theme)
     } else {
-        surf.border ?? ui.Color.srgb(71u8, 85u8, 105u8, 1.0)
+        resolve_color_spec(surf.border, theme) ?? ui.Color.srgb(71u8, 85u8, 105u8, 1.0)
     }
-    let border_w = if surf.border_w > 0.0 { surf.border_w } else if is_focused { 2.0 } else { 1.0 }
+    let border_w = if is_focused { 2.0 } else if surf.border_w > 0.0 { surf.border_w } else { 1.0 }
     let radius = if surf.radius > 0.0 { surf.radius } else { 6.0 }
     let box_st = v.style(ui.Style {
         bg: .Some(bg)
@@ -890,7 +978,7 @@ priv fn draw_script_input(
     let text_col = if is_placeholder {
         ui.Color.srgb(148u8, 163u8, 184u8, 1.0)
     } else {
-        surf.text_color ?? ui.Color.srgb(241u8, 245u8, 249u8, 1.0)
+        resolve_color_spec(surf.text_color, theme) ?? ui.Color.srgb(241u8, 245u8, 249u8, 1.0)
     }
     let text_st = v.style(ui.Style { color: .Some(text_col) })
     let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
@@ -1031,11 +1119,20 @@ priv fn resolve_surface_insets(surf: UiSurfaceNode, scale: f32) -> ui.Insets {
     }
 }
 
-priv fn make_surface_container_style(mut v: ui.View<HostMsg>, surf: UiSurfaceNode, scale: f32) -> ui.StyleId {
-    let has_any = surf.fill is .Some(_)
-        || surf.border is .Some(_)
-        || surf.hover_bg is .Some(_)
-        || surf.pressed_bg is .Some(_)
+priv fn make_surface_container_style(
+    mut v: ui.View<HostMsg>,
+    surf: UiSurfaceNode,
+    scale: f32,
+    theme: ui.tokens.Theme,
+) -> ui.StyleId {
+    let fill = resolve_color_spec(surf.fill, theme)
+    let hover_bg = resolve_color_spec(surf.hover_bg, theme)
+    let pressed_bg = resolve_color_spec(surf.pressed_bg, theme)
+    let border = resolve_color_spec(surf.border, theme)
+    let has_any = fill is .Some(_)
+        || border is .Some(_)
+        || hover_bg is .Some(_)
+        || pressed_bg is .Some(_)
         || surf.radius > 0.0
         || surf.border_w > 0.0
         || surf.opacity < 1.0
@@ -1044,10 +1141,10 @@ priv fn make_surface_container_style(mut v: ui.View<HostMsg>, surf: UiSurfaceNod
         return ui.StyleId.none()
     }
     v.style(ui.Style {
-        bg: surf.fill
-        hover_bg: surf.hover_bg
-        pressed_bg: surf.pressed_bg
-        border: surf.border
+        bg: fill
+        hover_bg
+        pressed_bg
+        border
         border_w: surf.border_w * scale
         radius: surf.radius * scale
         opacity: surf.opacity
@@ -1117,12 +1214,32 @@ priv fn draw_surface_children_flow(
     is_overlay: bool,
     children: Vec<UiSurfaceNode>,
     scale: f32,
-    focused: Option<FocusedTextInput>,
+    focused: Option<FocusedWidget>,
     theme: ui.tokens.Theme,
 ) {
     let child_lt = LayerTransform { offset: Vec2.zero(), scale }
     for i in 0..children.len() {
         draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, children[i], child_lt, i, focused, theme, true)
+    }
+}
+
+priv fn draw_focus_ring_if(
+    mut v: ui.View<HostMsg>,
+    key: str,
+    is_focused: bool,
+    scale: f32,
+    theme: ui.tokens.Theme,
+    body: |mut ui.View<HostMsg>| -> (),
+) {
+    if is_focused {
+        let ring_st = v.style(ui.Style {
+            border: .Some(resolve_color_token(.Accent, theme))
+            border_w: 2.0 * scale
+            radius: 6.0 * scale
+        })
+        v.stack("${key}.focus", ui.Box { w: .Hug, h: .Hug, style: ring_st }, body)
+    } else {
+        body(mut v)
     }
 }
 
@@ -1133,7 +1250,7 @@ priv fn draw_surface_widget_body(
     is_overlay: bool,
     surf: UiSurfaceNode,
     lt: LayerTransform,
-    focused: Option<FocusedTextInput>,
+    focused: Option<FocusedWidget>,
     theme: ui.tokens.Theme,
     in_flow: bool,
 ) {
@@ -1143,24 +1260,26 @@ priv fn draw_surface_widget_body(
             draw_script_canvas(mut v, key, surf, lt)
         }
         .Input => {
-            draw_script_input(mut v, key, owner_or_node_id, is_overlay, surf, lt, focused)
+            draw_script_input(mut v, key, owner_or_node_id, is_overlay, surf, lt, focused, cur_theme)
         }
         .Text => {
-            let col = surf.text_color ?? ui.Color.srgb(240u8, 244u8, 248u8, 1.0)
+            let col = resolve_color_spec(surf.text_color, cur_theme) ?? ui.Color.srgb(240u8, 244u8, 248u8, 1.0)
             let st = v.style(ui.Style { color: .Some(col), opacity: surf.opacity })
             if in_flow && !surf.has_pin {
                 v.text(key, surf.text, st)
+                apply_surface_mouse_filter(mut v, surf.mouse_filter)
             } else {
                 let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { lt.offset }
                 let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
                 v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
                     v.label_styled(surf.text, st)
                 }
+                apply_surface_mouse_filter(mut v, surf.mouse_filter)
             }
         }
         .Row => {
-            let st = make_surface_container_style(mut v, surf, lt.scale)
-            let b = ui.Box {
+            let st = make_surface_container_style(mut v, surf, lt.scale, cur_theme)
+            let b = apply_box_constraints(ui.Box {
                 w: resolve_surface_sizing(surf.w_mode, surf.w, lt.scale, .Hug)
                 h: resolve_surface_sizing(surf.h_mode, surf.h, lt.scale, .Hug)
                 gap: surf.gap * lt.scale
@@ -1168,14 +1287,15 @@ priv fn draw_surface_widget_body(
                 align: resolve_surface_align(surf.align)
                 justify: resolve_surface_justify(surf.justify)
                 style: st
-            }
+            }, surf, lt.scale)
             v.row(key, b) { mut v =>
                 draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme)
             }
+            apply_surface_mouse_filter(mut v, surf.mouse_filter)
         }
         .Col => {
-            let st = make_surface_container_style(mut v, surf, lt.scale)
-            let b = ui.Box {
+            let st = make_surface_container_style(mut v, surf, lt.scale, cur_theme)
+            let b = apply_box_constraints(ui.Box {
                 w: resolve_surface_sizing(surf.w_mode, surf.w, lt.scale, .Hug)
                 h: resolve_surface_sizing(surf.h_mode, surf.h, lt.scale, .Hug)
                 gap: surf.gap * lt.scale
@@ -1183,28 +1303,30 @@ priv fn draw_surface_widget_body(
                 align: resolve_surface_align(surf.align)
                 justify: resolve_surface_justify(surf.justify)
                 style: st
-            }
+            }, surf, lt.scale)
             v.col(key, b) { mut v =>
                 draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme)
             }
+            apply_surface_mouse_filter(mut v, surf.mouse_filter)
         }
         .Stack => {
-            let st = make_surface_container_style(mut v, surf, lt.scale)
-            let b = ui.Box {
+            let st = make_surface_container_style(mut v, surf, lt.scale, cur_theme)
+            let b = apply_box_constraints(ui.Box {
                 w: resolve_surface_sizing(surf.w_mode, surf.w, lt.scale, .Hug)
                 h: resolve_surface_sizing(surf.h_mode, surf.h, lt.scale, .Hug)
                 pad: resolve_surface_insets(surf, lt.scale)
                 align: resolve_surface_align(surf.align)
                 justify: resolve_surface_justify(surf.justify)
                 style: st
-            }
+            }, surf, lt.scale)
             v.stack(key, b) { mut v =>
                 draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme)
             }
+            apply_surface_mouse_filter(mut v, surf.mouse_filter)
         }
         .Scroll => {
-            let st = make_surface_container_style(mut v, surf, lt.scale)
-            let b = ui.Box {
+            let st = make_surface_container_style(mut v, surf, lt.scale, cur_theme)
+            let b = apply_box_constraints(ui.Box {
                 w: resolve_surface_sizing(surf.w_mode, surf.w, lt.scale, .Fill)
                 h: resolve_surface_sizing(surf.h_mode, surf.h, lt.scale, .Fill)
                 gap: surf.gap * lt.scale
@@ -1212,9 +1334,121 @@ priv fn draw_surface_widget_body(
                 align: resolve_surface_align(surf.align)
                 justify: resolve_surface_justify(surf.justify)
                 style: st
-            }
+            }, surf, lt.scale)
             v.scroll(key, b) { mut v =>
                 draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme)
+            }
+        }
+        .Grid => {
+            let st = make_surface_container_style(mut v, surf, lt.scale, cur_theme)
+            let b = apply_box_constraints(ui.Box {
+                w: resolve_surface_sizing(surf.w_mode, surf.w, lt.scale, .Fill)
+                h: resolve_surface_sizing(surf.h_mode, surf.h, lt.scale, .Hug)
+                gap: surf.gap * lt.scale
+                pad: resolve_surface_insets(surf, lt.scale)
+                align: resolve_surface_align(surf.align)
+                justify: resolve_surface_justify(surf.justify)
+                style: st
+            }, surf, lt.scale)
+            let tracks: Vec<ui.GridTrack> = []
+            if surf.grid_cols.is_empty() {
+                tracks.push(.Fr { n: 1.0 })
+            } else {
+                for tr in surf.grid_cols {
+                    match tr {
+                        .Fixed { pt } => tracks.push(.Fixed { pt: pt * lt.scale })
+                        .Fr { n } => tracks.push(.Fr { n })
+                        .Auto => tracks.push(.Auto)
+                    }
+                }
+            }
+            let track_slice: [ui.GridTrack] = tracks
+            v.grid(key, b, track_slice) { mut v =>
+                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme)
+            }
+            apply_surface_mouse_filter(mut v, surf.mouse_filter)
+        }
+        .Split => {
+            let st = make_surface_container_style(mut v, surf, lt.scale, cur_theme)
+            let b = apply_box_constraints(ui.Box {
+                w: resolve_surface_sizing(surf.w_mode, surf.w, lt.scale, .Fill)
+                h: resolve_surface_sizing(surf.h_mode, surf.h, lt.scale, .Fill)
+                pad: resolve_surface_insets(surf, lt.scale)
+                style: st
+            }, surf, lt.scale)
+            let is_vert = surf.variant == "vertical"
+            let (lo, hi) = split_bounds(surf.min_value, surf.max_value)
+            let ratio = clamp_split_ratio(surf.num_value, lo, hi)
+            let grabber = (if surf.gap > 0.0 { surf.gap } else { 6.0 }) * lt.scale
+            let grabber_st = v.style(ui.Style {
+                bg: .Some(resolve_color_token(.Border, cur_theme))
+                hover_bg: .Some(resolve_color_token(.Accent, cur_theme))
+            })
+            let change_aid = surf.change_action_id
+            let total_dim = if is_vert {
+                if surf.h > 0.0 { surf.h * lt.scale } else { 400.0 * lt.scale }
+            } else {
+                if surf.w > 0.0 { surf.w * lt.scale } else { 400.0 * lt.scale }
+            }
+            let span = if total_dim > grabber { total_dim - grabber } else { 1.0 }
+            let child_lt = LayerTransform { offset: Vec2.zero(), scale: lt.scale }
+            let n_kids = surf.children.len()
+            if is_vert {
+                let pane0_h: ui.Sizing = if surf.h > 0.0 {
+                    let avail = surf.h * lt.scale - grabber
+                    .Fixed { pt: if avail > 0.0 { avail * ratio } else { 0.0 } }
+                } else {
+                    .Fill
+                }
+                v.col(key, b) { mut v =>
+                    v.stack("pane0", ui.Box { w: .Fill, h: pane0_h }) { mut v =>
+                        if n_kids > 0u64 {
+                            draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[0u64], child_lt, 0u64, focused.clone(), cur_theme, true)
+                        }
+                    }
+                    v.stack("grabber", ui.Box { w: .Fill, h: .Fixed { pt: grabber }, style: grabber_st }) { mut v =>
+                        v.on_drag(|ev: ui.DragEvent| -> Option<HostMsg> {
+                            if ev.kind is .Cancel { return .None }
+                            if change_aid is .None { return .None }
+                            let next = clamp_split_ratio(ratio + (ev.y - ev.start_y) / span, lo, hi)
+                            if next == ratio { .None } else {
+                                .Some(make_surface_action_msg(owner_or_node_id, is_overlay, change_aid, .Number { value: next }))
+                            }
+                        })
+                    }
+                    v.stack("pane1", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        if n_kids > 1u64 {
+                            draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[1u64], child_lt, 1u64, focused.clone(), cur_theme, true)
+                        }
+                    }
+                }
+                apply_surface_mouse_filter(mut v, surf.mouse_filter)
+            } else {
+                let tracks: Vec<ui.GridTrack> = [.Fr { n: ratio }, .Fixed { pt: grabber }, .Fr { n: 1.0 - ratio }]
+                let track_slice: [ui.GridTrack] = tracks
+                v.grid(key, b, track_slice) { mut v =>
+                    v.stack("pane0", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        if n_kids > 0u64 {
+                            draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[0u64], child_lt, 0u64, focused.clone(), cur_theme, true)
+                        }
+                    }
+                    v.stack("grabber", ui.Box { w: .Fixed { pt: grabber }, h: .Fill, style: grabber_st }) { mut v =>
+                        v.on_drag(|ev: ui.DragEvent| -> Option<HostMsg> {
+                            if ev.kind is .Cancel { return .None }
+                            if change_aid is .None { return .None }
+                            let next = clamp_split_ratio(ratio + (ev.x - ev.start_x) / span, lo, hi)
+                            if next == ratio { .None } else {
+                                .Some(make_surface_action_msg(owner_or_node_id, is_overlay, change_aid, .Number { value: next }))
+                            }
+                        })
+                    }
+                    v.stack("pane1", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        if n_kids > 1u64 {
+                            draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[1u64], child_lt, 1u64, focused.clone(), cur_theme, true)
+                        }
+                    }
+                }
+                apply_surface_mouse_filter(mut v, surf.mouse_filter)
             }
         }
         .KitButton => {
@@ -1227,15 +1461,21 @@ priv fn draw_surface_widget_body(
             }
             let lbl = if !surf.label.is_empty() { surf.label } else { surf.text }
             let msg = make_surface_action_msg(owner_or_node_id, is_overlay, surf.action_id, .None)
-            ui.kit.button(mut v, key, lbl, spec, cur_theme, msg)
+            let is_foc = is_control_focused(focused, owner_or_node_id, is_overlay, key)
+            draw_focus_ring_if(mut v, key, is_foc, lt.scale, cur_theme) { mut v =>
+                ui.kit.button(mut v, key, lbl, spec, cur_theme, msg)
+            }
         }
         .Switch => {
             let aid = first_action_id(surf.change_action_id, first_action_id(surf.close_action_id, surf.action_id))
             let msg = make_surface_action_msg(owner_or_node_id, is_overlay, aid, .Bool { value: !surf.checked })
-            if surf.size_preset == "compact" {
-                ui.kit.switch_compact(mut v, key, surf.label, surf.checked, msg, cur_theme)
-            } else {
-                ui.kit.switch(mut v, key, surf.label, surf.checked, msg, cur_theme)
+            let is_foc = is_control_focused(focused, owner_or_node_id, is_overlay, key)
+            draw_focus_ring_if(mut v, key, is_foc, lt.scale, cur_theme) { mut v =>
+                if surf.size_preset == "compact" {
+                    ui.kit.switch_compact(mut v, key, surf.label, surf.checked, msg, cur_theme)
+                } else {
+                    ui.kit.switch(mut v, key, surf.label, surf.checked, msg, cur_theme)
+                }
             }
         }
         .Checkbox => {
@@ -1248,7 +1488,10 @@ priv fn draw_surface_widget_body(
                 .Unchecked
             }
             let msg = make_surface_action_msg(owner_or_node_id, is_overlay, aid, .Bool { value: !surf.checked })
-            ui.kit.checkbox(mut v, key, surf.label, st, msg, cur_theme)
+            let is_foc = is_control_focused(focused, owner_or_node_id, is_overlay, key)
+            draw_focus_ring_if(mut v, key, is_foc, lt.scale, cur_theme) { mut v =>
+                ui.kit.checkbox(mut v, key, surf.label, st, msg, cur_theme)
+            }
         }
         .RadioGroup => {
             let aid = first_action_id(surf.change_action_id, surf.action_id)
@@ -1305,7 +1548,7 @@ priv fn draw_surface_widget_body(
             ui.kit.meter(mut v, key, surf.num_value, surf.warn_at, surf.danger_at, surf.w, cur_theme)
         }
         .Spinner => {
-            let col = surf.text_color ?? ui.Color.srgb(96u8, 165u8, 250u8, 1.0)
+            let col = resolve_color_spec(surf.text_color, cur_theme) ?? ui.Color.srgb(96u8, 165u8, 250u8, 1.0)
             ui.kit.spinner(mut v, key, surf.text_size, col)
         }
         .Badge => {
@@ -1387,14 +1630,14 @@ priv fn draw_surface_widget_body(
                 let w = surf.w * lt.scale
                 let h = surf.h * lt.scale
                 let text_lbl: Option<str> = .None
-                let text_col: Option<ui.Color> = surf.text_color
+                let text_col: Option<ui.Color> = resolve_color_spec(surf.text_color, cur_theme)
                 let text_sz: f32 = if surf.text_size > 0.0 { surf.text_size } else { 14.0 }
                 let has_explicit_sz = surf.text_size > 0.0 && surf.text_size != 14.0
                 for ch in surf.children {
                     if ch.kind is .Text && !ch.text.is_empty() {
                         text_lbl = .Some(ch.text.clone())
                         if text_col is .None {
-                            text_col = ch.text_color
+                            text_col = resolve_color_spec(ch.text_color, cur_theme)
                         }
                         if !has_explicit_sz && ch.text_size > 0.0 {
                             text_sz = ch.text_size
@@ -1402,22 +1645,30 @@ priv fn draw_surface_widget_body(
                         break
                     }
                 }
+                let is_foc = surf.role_button && is_control_focused(focused, owner_or_node_id, is_overlay, key)
+                let border_col: Option<ui.Color> = if is_foc {
+                    .Some(resolve_color_token(.Accent, cur_theme))
+                } else {
+                    resolve_color_spec(surf.border, cur_theme)
+                }
+                let border_w = if is_foc { 2.0 * lt.scale } else { surf.border_w * lt.scale }
                 let st = v.style(ui.Style {
                     font: if surf.role_button {
                         ui.Font.aligned(text_sz * lt.scale, ui.FACE_MEDIUM, .Center)
                     } else {
                         ui.Font.body()
                     }
-                    bg: surf.fill
-                    hover_bg: surf.hover_bg
-                    pressed_bg: surf.pressed_bg
+                    bg: resolve_color_spec(surf.fill, cur_theme)
+                    hover_bg: resolve_color_spec(surf.hover_bg, cur_theme)
+                    pressed_bg: resolve_color_spec(surf.pressed_bg, cur_theme)
                     color: if surf.role_button { text_col } else { .None }
-                    border: surf.border
-                    border_w: surf.border_w * lt.scale
+                    border: border_col
+                    border_w
                     radius: surf.radius * lt.scale
                     opacity: surf.opacity
                     clip_children: surf.clip_children
                 })
+                let box_b = apply_box_constraints(ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }, surf, lt.scale)
                 if in_flow && !surf.has_pin {
                     if surf.role_button {
                         if surf.action_id is .Some(aid) {
@@ -1430,18 +1681,22 @@ priv fn draw_surface_widget_body(
                                 st,
                                 msg,
                             )
+                            apply_surface_mouse_filter(mut v, surf.mouse_filter)
                         } else {
-                            v.rect(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
+                            v.rect(key, box_b)
+                            apply_surface_mouse_filter(mut v, surf.mouse_filter)
                         }
                     } else if surf.children.is_empty() {
-                        v.rect(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
+                        v.rect(key, box_b)
+                        apply_surface_mouse_filter(mut v, surf.mouse_filter)
                     } else {
-                        v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }) { mut v =>
+                        v.stack(key, box_b) { mut v =>
                             let child_lt = LayerTransform { offset: Vec2.zero(), scale: lt.scale }
                             for i in 0..surf.children.len() {
                                 draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[i], child_lt, i, focused.clone(), cur_theme, false)
                             }
                         }
+                        apply_surface_mouse_filter(mut v, surf.mouse_filter)
                     }
                 } else {
                     let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { lt.offset }
@@ -1458,11 +1713,16 @@ priv fn draw_surface_widget_body(
                                     st,
                                     msg,
                                 )
+                                apply_surface_mouse_filter(mut v, surf.mouse_filter)
                             } else {
-                                v.rect("box", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
+                                v.rect("box", box_b)
+                                apply_surface_mouse_filter(mut v, surf.mouse_filter)
                             }
                         } else {
-                            v.rect("box", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
+                            // Keep surf.children as direct children of `key` while letting dead background
+                            // inside Fixed(w) x Fixed(h) enforce `mouseFilter` (e.g. "stop" / "ignore").
+                            v.stack("box", box_b) { mut _v => }
+                            apply_surface_mouse_filter(mut v, surf.mouse_filter)
                             if !surf.children.is_empty() {
                                 let child_lt = LayerTransform { offset: Vec2.zero(), scale: lt.scale }
                                 for i in 0..surf.children.len() {
@@ -1473,11 +1733,12 @@ priv fn draw_surface_widget_body(
                     }
                 }
             } else {
-                v.stack(key, ui.Box.fill()) { mut v =>
+                v.stack(key, apply_box_constraints(ui.Box.fill(), surf, lt.scale)) { mut v =>
                     for i in 0..surf.children.len() {
                         draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[i], lt, i, focused.clone(), cur_theme, false)
                     }
                 }
+                apply_surface_mouse_filter(mut v, surf.mouse_filter)
             }
         }
     }
@@ -1490,7 +1751,7 @@ priv fn draw_surface_node_flow(
     surf: UiSurfaceNode,
     lt: LayerTransform,
     idx: u64,
-    focused: Option<FocusedTextInput>,
+    focused: Option<FocusedWidget>,
     theme: ui.tokens.Theme,
     in_flow: bool,
 ) {
@@ -1518,7 +1779,7 @@ priv fn draw_surface_node_impl(
     surf: UiSurfaceNode,
     lt: LayerTransform,
     idx: u64,
-    focused: Option<FocusedTextInput>,
+    focused: Option<FocusedWidget>,
     theme: ui.tokens.Theme,
 ) {
     draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf, lt, idx, focused, theme, false)
@@ -1530,7 +1791,7 @@ priv fn draw_surface_node(
     surf: UiSurfaceNode,
     lt: LayerTransform,
     idx: u64,
-    focused: Option<FocusedTextInput>,
+    focused: Option<FocusedWidget>,
     theme: ui.tokens.Theme,
 ) {
     draw_surface_node_impl(mut v, node_id, false, surf, lt, idx, focused, theme)
@@ -1545,7 +1806,7 @@ priv fn draw_overlays(mut v: ui.View<HostMsg>, s: HostState) {
             if ov.surface is .Some(surf) {
                 let ov_lt = LayerTransform { offset: Vec2.new(ov.anchor_x, ov.anchor_y), scale: 1.0 }
                 v.stack(ov.id, ui.Box.fill()) { mut v =>
-                    draw_surface_node_impl(mut v, ov.owner_content.raw, true, surf, ov_lt, 0u64, s.focused_text_input.clone(), theme)
+                    draw_surface_node_impl(mut v, ov.owner_content.raw, true, surf, ov_lt, 0u64, s.focused_widget.clone(), theme)
                 }
                 if ov.blocks_input {
                     v.on_input { move ev =>
@@ -1575,7 +1836,7 @@ priv fn draw_element_node(
         if u.live {
             if u.surfaces.get_view(node_id.raw) is .Some(surf) {
                 v.stack(key, ui.Box.fill()) { mut v =>
-                    draw_surface_node(mut v, node_id.raw, surf, lt, 0u64, s.focused_text_input.clone(), theme)
+                    draw_surface_node(mut v, node_id.raw, surf, lt, 0u64, s.focused_widget.clone(), theme)
                 }
                 return
             }
@@ -2039,6 +2300,127 @@ pub fn lookup_surface_input(
     .None
 }
 
+priv fn focus_control_action_and_toggle(surf: UiSurfaceNode) -> (Option<u64>, Option<bool>) {
+    match surf.kind {
+        .KitButton | .Box => (surf.action_id, .None)
+        .Switch => (first_action_id(surf.change_action_id, first_action_id(surf.close_action_id, surf.action_id)), .Some(!surf.checked))
+        .Checkbox => (first_action_id(surf.change_action_id, surf.action_id), .Some(!surf.checked))
+        .Accordion => (first_action_id(surf.close_action_id, first_action_id(surf.change_action_id, surf.action_id)), .Some(!surf.open))
+        .Select => (first_action_id(surf.close_action_id, surf.action_id), .Some(!surf.open))
+        _ => (surf.action_id, .None)
+    }
+}
+
+priv fn collect_focusable_in_surface(
+    surf: UiSurfaceNode,
+    owner_or_node_id: u64,
+    is_overlay: bool,
+    idx: u64,
+    mut out: Vec<FocusedWidget>,
+) {
+    let key = if !surf.key.is_empty() { surf.key.clone() } else { "s$idx" }
+    if surf.effective_focus_mode() is .All {
+        if surf.kind is .Input {
+            out.push(.TextInput { input: FocusedTextInput {
+                owner_or_node_id
+                is_overlay
+                input_key: key.clone()
+                value: surf.value.clone()
+                multiline: surf.multiline
+                change_action_id: surf.change_action_id
+                submit_action_id: surf.submit_action_id
+            } })
+        } else {
+            let (action_id, toggle_bool) = focus_control_action_and_toggle(surf)
+            out.push(.Control { control: FocusedControl {
+                owner_or_node_id
+                is_overlay
+                widget_key: key.clone()
+                action_id
+                toggle_bool
+            } })
+        }
+    }
+    for i in 0..surf.children.len() {
+        collect_focusable_in_surface(surf.children[i], owner_or_node_id, is_overlay, i, mut out)
+    }
+}
+
+/// Collect focusable widgets (`focusMode: "all"` after `auto` resolution) across overlays and live elements.
+pub fn collect_focusable_widgets(s: HostState) -> Vec<FocusedWidget> {
+    let out: Vec<FocusedWidget> = []
+    for ov in s.overlays.sorted_entries() {
+        if ov.surface is .Some(surf) {
+            collect_focusable_in_surface(surf, ov.owner_content.raw, true, 0u64, mut out)
+        }
+    }
+    for u in s.units {
+        if u.live {
+            for (nid, surf) in u.surfaces.entries() {
+                collect_focusable_in_surface(surf, nid, false, 0u64, mut out)
+            }
+        }
+    }
+    out
+}
+
+priv fn find_control_by_key_in_surface(
+    surf: UiSurfaceNode,
+    owner_or_node_id: u64,
+    is_overlay: bool,
+    target_key: str,
+    idx: u64,
+) -> Option<FocusedControl> {
+    let key = if !surf.key.is_empty() { surf.key.clone() } else { "s$idx" }
+    if !(surf.kind is .Input) && key == target_key && surf.effective_focus_mode() is .All {
+        let (action_id, toggle_bool) = focus_control_action_and_toggle(surf)
+        return .Some(FocusedControl {
+            owner_or_node_id
+            is_overlay
+            widget_key: key
+            action_id
+            toggle_bool
+        })
+    }
+    for i in 0..surf.children.len() {
+        if find_control_by_key_in_surface(surf.children[i], owner_or_node_id, is_overlay, target_key, i) is .Some(res) {
+            return .Some(res)
+        }
+    }
+    .None
+}
+
+/// Look up a live focusable non-text control by `(owner_or_node_id, is_overlay, target_key)`.
+pub fn lookup_focused_control(
+    s: HostState,
+    owner_or_node_id: u64,
+    is_overlay: bool,
+    target_key: str,
+) -> Option<FocusedControl> {
+    if is_overlay {
+        for ov in s.overlays.entries {
+            if ov.owner_content.raw == owner_or_node_id {
+                if ov.surface is .Some(surf) {
+                    if find_control_by_key_in_surface(surf, owner_or_node_id, true, target_key, 0u64) is .Some(res) {
+                        return .Some(res)
+                    }
+                }
+            }
+        }
+    } else {
+        for u in s.units {
+            if u.live {
+                if u.surfaces.get_view(owner_or_node_id) is .Some(surf) {
+                    if find_control_by_key_in_surface(surf, owner_or_node_id, false, target_key, 0u64) is .Some(res) {
+                        return .Some(res)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
 /// Core pure message handler (works both in headless `ui.Scene` tests and desktop `ui.app.run`).
 pub fn host_on(mut s: HostState, move msg: HostMsg, mut cmds: ui.Cmds<HostMsg>) {
     match msg {
@@ -2067,12 +2449,10 @@ pub fn host_on(mut s: HostState, move msg: HostMsg, mut cmds: ui.Cmds<HostMsg>) 
         }
         .KeyDown { key, ctrl, shift, alt, time_ms, vw, vh } => {
             if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
-            if s.focused_text_input is .Some(_) {
-                provide { std.sys.Clock.Fixed } {
-                    let _ = s.handle_focused_text_key(key, ctrl, time_ms)
-                }
-                return
+            let consumed = provide { std.sys.Clock.Fixed } {
+                s.handle_focused_key(key, KeyMods { ctrl, shift, alt }, time_ms)
             }
+            if consumed { return }
             if key_in_name(key) is .Some(name) {
                 let trigger = format_key_trigger(name, KeyMods { ctrl, shift, alt })
                 let _ = s.dispatch_keymap(trigger, time_ms)
@@ -2293,19 +2673,19 @@ test "headless ui.input focus syncs text context, suppresses canvas shortcuts, a
     // Clicking inside the overlay input focuses it and sets text == "true".
     sc.input_with(mut state, .Down { x: 140.0, y: 125.0 }, host_draw, host_on_scene)
     sc.input_with(mut state, .Up { x: 140.0, y: 125.0 }, host_draw, host_on_scene)
-    assert state.focused_text_input is .Some(fi) && fi.value == "ab" && fi.input_key == "note.in"
+    assert state.focused_text_input_copy() is .Some(fi) && fi.value == "ab" && fi.input_key == "note.in"
     assert state.input_state.context_value("text") == .Some("true")
 
     // Typing 'c' appends to focused input; Ctrl+Z does NOT undo canvas ink while focused.
     let cmds = ui.Cmds<HostMsg>.new()
     host_on(mut state, .KeyDown { key: .Char { ch: 99u32 }, ctrl: false, shift: false, alt: false, time_ms: 10u64, vw: 960.0, vh: 640.0 }, mut cmds)
     host_on(mut state, .KeyDown { key: .Char { ch: 122u32 }, ctrl: true, shift: false, alt: false, time_ms: 20u64, vw: 960.0, vh: 640.0 }, mut cmds)
-    assert state.focused_text_input is .Some(fi2) && fi2.value == "abc"
+    assert state.focused_text_input_copy() is .Some(fi2) && fi2.value == "abc"
     assert state.drawing.strokes.len() == 1u64
 
     // Escape blurs and restores text == "false".
     host_on(mut state, .KeyDown { key: .Escape, ctrl: false, shift: false, alt: false, time_ms: 30u64, vw: 960.0, vh: 640.0 }, mut cmds)
-    assert state.focused_text_input is .None
+    assert state.focused_widget is .None
     assert state.input_state.context_value("text") == .Some("false")
 
     // Verify full desktop HostEvent path (EV_DOWN -> EV_TEXT -> EV_KEY) on a multi-child overlay panel.
@@ -2341,24 +2721,24 @@ test "headless ui.input focus syncs text context, suppresses canvas shortcuts, a
     let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_DOWN, 0u32, 300.0, 500.0), mut sc2, mut state, host_draw, host_on_scene)
     let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_UP, 0u32, 300.0, 500.0), mut sc2, mut state, host_draw, host_on_scene)
     std.test.assert_msg(
-        state.focused_text_input is .Some(fi_p) && fi_p.input_key == "composer.input",
-        "focused=${state.focused_text_input} h_ov=$h_ov h_rt=$h_rt h_pn=$h_pn h_in=$h_in h_fd=$h_fd focus_eq_fd=${sc2.eph.focus == field_id} focus_eq_ov=${sc2.eph.focus == ov_id}",
+        state.focused_text_input_copy() is .Some(fi_p) && fi_p.input_key == "composer.input",
+        "focused=${state.focused_widget} h_ov=$h_ov h_rt=$h_rt h_pn=$h_pn h_in=$h_in h_fd=$h_fd focus_eq_fd=${sc2.eph.focus == field_id} focus_eq_ov=${sc2.eph.focus == ov_id}",
     )
     let _ = ui.engine.dispatch_host_event_with(ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0, b: 72, t_ns: 1000u64 }, mut sc2, mut state, host_draw, host_on_scene)
     let _ = ui.engine.dispatch_host_event_with(ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0, b: 105, t_ns: 2000u64 }, mut sc2, mut state, host_draw, host_on_scene)
     let _ = ui.engine.dispatch_host_event_with(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: 13, b: 0, t_ns: 3000u64 }, mut sc2, mut state, host_draw, host_on_scene)
     let _ = ui.engine.dispatch_host_event_with(ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0, b: 33, t_ns: 4000u64 }, mut sc2, mut state, host_draw, host_on_scene)
-    assert state.focused_text_input is .Some(fi_typed) && fi_typed.value == "Hi\n!"
+    assert state.focused_text_input_copy() is .Some(fi_typed) && fi_typed.value == "Hi\n!"
     // Linux Ctrl maps to MOD_PRIMARY (bit 0 -> ev.mods.cmd): Ctrl+Enter submits (does NOT insert a newline).
     let _ = ui.engine.dispatch_host_event_with(ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 13, b: 0, t_ns: 5000u64 }, mut sc2, mut state, host_draw, host_on_scene)
-    assert state.focused_text_input is .Some(fi_sub) && fi_sub.value == ""
+    assert state.focused_text_input_copy() is .Some(fi_sub) && fi_sub.value == ""
 
     // Middle-drag pan on the canvas works while the non-modal floating composer overlay is open (and blurs the input).
     let cam_before = state.camera.camera.center
     let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_DOWN, 2u32, 80.0, 80.0), mut sc2, mut state, host_draw, host_on_scene)
     let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_MOVE, 0u32, 140.0, 120.0), mut sc2, mut state, host_draw, host_on_scene)
     let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_UP, 2u32, 140.0, 120.0), mut sc2, mut state, host_draw, host_on_scene)
-    assert state.focused_text_input is .None
+    assert state.focused_widget is .None
     assert state.camera.camera.center != cam_before
 }
 
@@ -2542,4 +2922,366 @@ test "headless ui flow-anchored bottom-right round button geometry, click, and c
         r2.w == 40.0 && r2.h == 40.0 && r2.x == 1220.0 && r2.y == 660.0,
         "expected (1220,660,40,40) at 1280x720, got (${r2.x},${r2.y},${r2.w},${r2.h})",
     )
+}
+
+test "headless mouseFilter stop absorbs dead-background events while ignore passes through" {
+    let state = HostState.new_in_memory(Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+    let surf_json = """
+{
+  "kind": "box",
+  "key": "root",
+  "children": [
+    {
+      "kind": "box",
+      "key": "panel",
+      "pinLeft": 100,
+      "pinTop": 100,
+      "w": 300,
+      "h": 200,
+      "fill": "$$surface.overlay",
+      "mouseFilter": "stop",
+      "children": [
+        {
+          "kind": "input",
+          "key": "panel.input",
+          "pinLeft": 16,
+          "pinTop": 16,
+          "w": 200,
+          "h": 36,
+          "value": "hi",
+          "changeActionId": 1,
+          "submitActionId": 2
+        },
+        {
+          "kind": "text",
+          "key": "panel.hint",
+          "pinLeft": 16,
+          "pinTop": 70,
+          "text": "hint",
+          "color": "$$muted",
+          "mouseFilter": "ignore"
+        }
+      ]
+    },
+    {
+      "kind": "box",
+      "key": "ghost",
+      "pinLeft": 500,
+      "pinTop": 100,
+      "w": 160,
+      "h": 120,
+      "fill": "$$surface.raised",
+      "mouseFilter": "ignore"
+    }
+  ]
+}
+"""
+    let .Some(surf) = parse_ui_surface_json(surf_json) else {
+        std.test.fail_msg("failed to parse mouseFilter surface json")
+        return
+    }
+    assert state.overlays.open(OverlayEntry {
+        id: "test.mf"
+        owner_content: NodeId.new(55u64)
+        anchor_x: 0.0
+        anchor_y: 0.0
+        modal: false
+        blocks_input: false
+        z_order: 10i64
+        surface: .Some(move surf)
+    })
+
+    let sc = ui.Scene.open<HostMsg>(256, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+    let sh = ui.FakeShell {}
+    sc.prefer(.Instant)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+
+    // Dead-background drag inside mouseFilter: "stop" panel must NOT draw ink or pan camera.
+    let cam_before = state.camera.camera.center
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_DOWN, 0u32, 300.0, 220.0), mut sc, mut state, host_draw, host_on_scene)
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_MOVE, 0u32, 360.0, 260.0), mut sc, mut state, host_draw, host_on_scene)
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_UP, 0u32, 360.0, 260.0), mut sc, mut state, host_draw, host_on_scene)
+    assert state.drawing.is_empty()
+    assert state.camera.camera.center == cam_before
+
+    // Child input inside the panel still receives clicks and focuses.
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_DOWN, 0u32, 150.0, 130.0), mut sc, mut state, host_draw, host_on_scene)
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_UP, 0u32, 150.0, 130.0), mut sc, mut state, host_draw, host_on_scene)
+    assert state.focused_text_input_copy() is .Some(fi) && fi.input_key == "panel.input"
+
+    // Drag across mouseFilter: "ignore" box passes through to viewport and draws a stroke.
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_DOWN, 0u32, 520.0, 120.0), mut sc, mut state, host_draw, host_on_scene)
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_MOVE, 0u32, 600.0, 180.0), mut sc, mut state, host_draw, host_on_scene)
+    let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_UP, 0u32, 600.0, 180.0), mut sc, mut state, host_draw, host_on_scene)
+    assert state.focused_widget is .None
+    assert state.drawing.strokes.len() == 1u64
+}
+
+test "semantic color tokens resolve distinctly for dark, light, and subtree theme override" {
+    let dark_ov = resolve_color_token(.SurfaceOverlay, .Dark)
+    let light_ov = resolve_color_token(.SurfaceOverlay, .Light)
+    assert dark_ov != light_ov
+    assert resolve_color_token(.Text, .Dark) != resolve_color_token(.Text, .Light)
+    assert resolve_color_token(.Border, .Dark) != resolve_color_token(.Border, .Light)
+    assert resolve_color_token(.Accent, .Dark) != resolve_color_token(.Accent, .Light)
+    assert resolve_color_token(.Danger, .Dark) != resolve_color_token(.Danger, .Light)
+
+    // Subtree theme: "light" resolves to light tokens even when system_dark == true.
+    let surf_json = """
+{
+  "kind": "col",
+  "key": "t.root",
+  "w": 240,
+  "fill": "$$surface.overlay",
+  "children": [
+    {
+      "kind": "box",
+      "key": "t.light_sub",
+      "w": 100,
+      "h": 40,
+      "fill": "$$surface.overlay",
+      "theme": "light"
+    }
+  ]
+}
+"""
+    let .Some(surf) = parse_ui_surface_json(surf_json) else {
+        std.test.fail_msg("failed to parse theme token surface")
+        return
+    }
+    let state = HostState.new_in_memory(Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+    state.system_dark = true
+    assert state.overlays.open(OverlayEntry {
+        id: "test.theme"
+        owner_content: NodeId.new(61u64)
+        anchor_x: 0.0
+        anchor_y: 0.0
+        modal: false
+        blocks_input: false
+        z_order: 10i64
+        surface: .Some(move surf)
+    })
+    let sc = ui.Scene.open<HostMsg>(256, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+    let sh = ui.FakeShell {}
+    sc.prefer(.Instant)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let base_id = ui.Id.root().child(VIEWPORT_KEY).child(OVERLAYS_KEY).child("test.theme").child("t.root")
+    let .Some(root_ix) = sc.slab.shown.find(base_id) else {
+        std.test.fail_msg("t.root not found")
+        return
+    }
+    let .Some(sub_ix) = sc.slab.shown.find(base_id.child("t.light_sub")) else {
+        std.test.fail_msg("t.light_sub not found")
+        return
+    }
+    let root_bg = sc.slab.shown.style[root_ix].bg
+    let sub_bg = sc.slab.shown.style[sub_ix].bg
+    assert root_bg == .Some(dark_ov)
+    assert sub_bg == .Some(light_ov)
+    assert root_bg != sub_bg
+}
+
+test "headless ui.grid proportional tracks, minW/maxW constraints, and ui.split grabber drag" {
+    let state = HostState.new_in_memory(Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+    let grid_json = """
+{
+  "kind": "col",
+  "key": "layout.root",
+  "w": 600,
+  "children": [
+    {
+      "kind": "grid",
+      "key": "g",
+      "w": 400,
+      "cols": ["1fr", "2fr", 100],
+      "children": [
+        { "kind": "box", "key": "c0", "w": "fill", "h": 40, "fill": "#112233" },
+        { "kind": "box", "key": "c1", "w": "fill", "h": 40, "fill": "#223344" },
+        { "kind": "box", "key": "c2", "w": "fill", "h": 40, "fill": "#334455" }
+      ]
+    },
+    {
+      "kind": "box",
+      "key": "clamped",
+      "w": "fill",
+      "minW": 180,
+      "maxW": 260,
+      "minH": 50,
+      "maxH": 90,
+      "children": []
+    },
+    {
+      "kind": "split",
+      "key": "sp",
+      "w": 410,
+      "h": 100,
+      "orientation": "horizontal",
+      "ratio": 0.5,
+      "minRatio": 0.2,
+      "maxRatio": 0.8,
+      "grabberSize": 10,
+      "changeActionId": 9,
+      "children": [
+        { "kind": "box", "key": "left", "w": "fill", "h": "fill", "fill": "#101820" },
+        { "kind": "box", "key": "right", "w": "fill", "h": "fill", "fill": "#202830" }
+      ]
+    }
+  ]
+}
+"""
+    let .Some(surf) = parse_ui_surface_json(grid_json) else {
+        std.test.fail_msg("failed to parse grid/split surface json")
+        return
+    }
+    assert state.overlays.open(OverlayEntry {
+        id: "test.layout"
+        owner_content: NodeId.new(62u64)
+        anchor_x: 0.0
+        anchor_y: 0.0
+        modal: false
+        blocks_input: false
+        z_order: 10i64
+        surface: .Some(move surf)
+    })
+
+    let sc = ui.Scene.open<HostMsg>(256, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+    let sh = ui.FakeShell {}
+    sc.prefer(.Instant)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+
+    let root_id = ui.Id.root().child(VIEWPORT_KEY).child(OVERLAYS_KEY).child("test.layout").child("layout.root")
+    let g_id = root_id.child("g")
+    let .Some(c0_ix) = sc.slab.shown.find(g_id.child("c0")) else {
+        std.test.fail_msg("missing grid cell c0")
+        return
+    }
+    let .Some(c1_ix) = sc.slab.shown.find(g_id.child("c1")) else {
+        std.test.fail_msg("missing grid cell c1")
+        return
+    }
+    let .Some(c2_ix) = sc.slab.shown.find(g_id.child("c2")) else {
+        std.test.fail_msg("missing grid cell c2")
+        return
+    }
+    let r0 = sc.slab.shown.presented[c0_ix]
+    let r1 = sc.slab.shown.presented[c1_ix]
+    let r2 = sc.slab.shown.presented[c2_ix]
+    // 400pt - 100pt fixed = 300pt split 1fr : 2fr -> 100pt : 200pt : 100pt
+    std.test.assert_msg(
+        r0.w > 99.0 && r0.w < 101.0 && r1.w > 199.0 && r1.w < 201.0 && r2.w > 99.0 && r2.w < 101.0,
+        "unexpected grid widths: c0=${r0.w} c1=${r1.w} c2=${r2.w}",
+    )
+
+    // Clamped box obeys maxW=260 and minH=50.
+    let .Some(cl_ix) = sc.slab.shown.find(root_id.child("clamped")) else {
+        std.test.fail_msg("missing clamped box")
+        return
+    }
+    let rcl = sc.slab.shown.presented[cl_ix]
+    std.test.assert_msg(
+        rcl.w <= 261.0 && rcl.w >= 179.0 && rcl.h >= 49.0 && rcl.h <= 91.0,
+        "unexpected clamped box size: ${rcl.w}x${rcl.h}",
+    )
+
+    // Drag the split grabber to +200pt (far past maxRatio 0.8) and check it emits a clamped ActionPayload.Number(0.8).
+    let sp_id = root_id.child("sp")
+    let .Some(gr_ix) = sc.slab.shown.find(sp_id.child("grabber")) else {
+        std.test.fail_msg("missing split grabber")
+        return
+    }
+    let gr = sc.slab.shown.presented[gr_ix]
+    let gx = gr.x + gr.w * 0.5
+    let gy = gr.y + gr.h * 0.5
+    sc.input_with(mut state, .Down { x: gx, y: gy }, host_draw, split_drag_record_on_scene)
+    sc.input_with(mut state, .Move { x: gx + 200.0, y: gy }, host_draw, split_drag_record_on_scene)
+    sc.input_with(mut state, .Up { x: gx + 200.0, y: gy }, host_draw, split_drag_record_on_scene)
+    let last_ratio = if state.logs.is_empty() { "" } else { state.logs[state.logs.len() - 1u64].clone() }
+    std.test.assert_msg(
+        last_ratio == "split_ratio:0.8",
+        "expected clamped split ratio 0.8, got '$last_ratio' (logs=${std.text.join(state.logs, " | ")})",
+    )
+}
+
+priv fn split_drag_record_on_scene(mut s: HostState, move msg: HostMsg, move cmds: ui.Cmds<HostMsg>) -> ui.Cmds<HostMsg> {
+    if msg is .OverlayAction { payload: .Number { value }, .. } {
+        s.logs.push("split_ratio:$value")
+    }
+    host_on_scene(mut s, move msg, move cmds)
+}
+
+test "headless Tab and Shift+Tab cycle focusable widgets with text context scoped to TextInput" {
+    let state = HostState.new_in_memory(Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+    let surf_json = """
+{
+  "kind": "col",
+  "key": "foc.root",
+  "w": 300,
+  "gap": 8,
+  "children": [
+    { "kind": "input", "key": "f.in", "w": 200, "h": 32, "value": "x", "changeActionId": 1 },
+    { "kind": "box", "key": "f.btn", "w": 120, "h": 30, "fill": "#223344", "role": "button", "label": "Go", "actionId": 2 },
+    { "kind": "kitButton", "key": "f.kit", "label": "Ok", "actionId": 3 },
+    { "kind": "kitButton", "key": "f.dis", "label": "No", "disabled": true, "actionId": 4 }
+  ]
+}
+"""
+    let .Some(surf) = parse_ui_surface_json(surf_json) else {
+        std.test.fail_msg("failed to parse focus surface json")
+        return
+    }
+    assert state.overlays.open(OverlayEntry {
+        id: "test.focus"
+        owner_content: NodeId.new(63u64)
+        anchor_x: 20.0
+        anchor_y: 20.0
+        modal: false
+        blocks_input: false
+        z_order: 10i64
+        surface: .Some(move surf)
+    })
+
+    let cmds = ui.Cmds<HostMsg>.new()
+    // Tab -> f.in (text context true)
+    host_on(mut state, .KeyDown { key: .Tab, ctrl: false, shift: false, alt: false, time_ms: 1u64, vw: 960.0, vh: 640.0 }, mut cmds)
+    assert state.focused_text_input_copy() is .Some(fi) && fi.input_key == "f.in"
+    assert state.input_state.context_value("text") == .Some("true")
+
+    // Tab -> f.btn (Control; text context false)
+    host_on(mut state, .KeyDown { key: .Tab, ctrl: false, shift: false, alt: false, time_ms: 2u64, vw: 960.0, vh: 640.0 }, mut cmds)
+    assert state.focused_widget is .Some(.Control { control: c1 }) && c1.widget_key == "f.btn"
+    assert state.input_state.context_value("text") == .Some("false")
+
+    // Tab -> f.kit (skips disabled f.dis)
+    host_on(mut state, .KeyDown { key: .Tab, ctrl: false, shift: false, alt: false, time_ms: 3u64, vw: 960.0, vh: 640.0 }, mut cmds)
+    assert state.focused_widget is .Some(.Control { control: c2 }) && c2.widget_key == "f.kit"
+    assert state.input_state.context_value("text") == .Some("false")
+
+    // Tab wraps back to f.in
+    host_on(mut state, .KeyDown { key: .Tab, ctrl: false, shift: false, alt: false, time_ms: 4u64, vw: 960.0, vh: 640.0 }, mut cmds)
+    assert state.focused_text_input_copy() is .Some(fi2) && fi2.input_key == "f.in"
+    assert state.input_state.context_value("text") == .Some("true")
+
+    // Shift+Tab wraps backward to f.kit
+    host_on(mut state, .KeyDown { key: .Tab, ctrl: false, shift: true, alt: false, time_ms: 5u64, vw: 960.0, vh: 640.0 }, mut cmds)
+    assert state.focused_widget is .Some(.Control { control: c3 }) && c3.widget_key == "f.kit"
+    assert state.input_state.context_value("text") == .Some("false")
+
+    // Focused ring renders around f.kit without crashing.
+    let sc = ui.Scene.open<HostMsg>(256, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+    let sh = ui.FakeShell {}
+    sc.prefer(.Instant)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let foc_id = ui.Id.root()
+        .child(VIEWPORT_KEY)
+        .child(OVERLAYS_KEY)
+        .child("test.focus")
+        .child("foc.root")
+        .child("body")
+        .child("f.kit.focus")
+    assert sc.slab.shown.find(foc_id) is .Some(_)
+
+    // Escape clears focus.
+    host_on(mut state, .KeyDown { key: .Escape, ctrl: false, shift: false, alt: false, time_ms: 6u64, vw: 960.0, vh: 640.0 }, mut cmds)
+    assert state.focused_widget is .None
+    assert state.input_state.context_value("text") == .Some("false")
 }

@@ -83,12 +83,14 @@ function buildComposerSurface() {
         fill: "#181c24",
         border: "#3b4252",
         borderWidth: 1,
+        mouseFilter: "stop",
       },
       [
         ui.text("Composer (Enter: newline, Ctrl+Enter: post)", {
           key: "composer.hint",
           pin: { left: 12, top: 10 },
           color: "#94a3b8",
+          mouseFilter: "ignore",
         }),
         ui.input({
           key: "composer.input",

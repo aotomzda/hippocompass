@@ -37,6 +37,8 @@ pub enum UiSurfaceKind {
     Col
     Stack
     Scroll
+    Grid
+    Split
     KitButton
     Switch
     Checkbox
@@ -56,6 +58,62 @@ pub enum UiSurfaceKind {
     Dialog
     Drawer
     Popover
+}
+
+/// Per-node pointer event consumption mode modeled on Godot's `Control.mouse_filter`.
+@derive(Copy, Eq, Show)
+pub enum UiMouseFilter {
+    Auto
+    Stop
+    Pass
+    Ignore
+}
+
+/// Per-node keyboard focus eligibility modeled on Godot's `Control.focus_mode`.
+@derive(Copy, Eq, Show)
+pub enum UiFocusMode {
+    Auto
+    All
+    Click
+    None
+}
+
+/// Semantic color token resolved at draw time from the active theme (`ui.Theme` / `ui.tokens.Theme`).
+@derive(Copy, Eq, Show)
+pub enum UiColorToken {
+    Bg
+    Surface
+    SurfaceSunken
+    SurfaceBase
+    SurfaceRaised
+    SurfaceOverlay
+    SurfaceSelected
+    SurfaceHover
+    SurfacePressed
+    Border
+    Text
+    Muted
+    Subtle
+    Accent
+    Link
+    Ok
+    Warn
+    Danger
+}
+
+/// Color property on a `@rune/ui` surface node: either a literal color or a theme token.
+@derive(Copy, Eq)
+pub enum UiColorSpec {
+    Literal { color: ui.Color }
+    Token { token: UiColorToken }
+}
+
+/// One column track specification for a `ui.grid` surface node.
+@derive(Copy, Eq, Show)
+pub enum UiGridTrack {
+    Fixed { pt: f32 }
+    Fr { n: f32 }
+    Auto
 }
 
 /// Sizing mode parsed from `"fill"`, `"hug"`, numeric pt, or omitted (`Auto`).
@@ -118,8 +176,8 @@ pub struct UiSurfaceNode {
     pub w: f32 = 0.0
     pub h: f32 = 0.0
     pub radius: f32 = 0.0
-    pub fill: Option<ui.Color> = .None
-    pub border: Option<ui.Color> = .None
+    pub fill: Option<UiColorSpec> = .None
+    pub border: Option<UiColorSpec> = .None
     pub border_w: f32 = 0.0
     pub role_button: bool = false
     pub label: str = ""
@@ -130,17 +188,23 @@ pub struct UiSurfaceNode {
     pub change_action_id: Option<u64> = .None
     pub submit_action_id: Option<u64> = .None
     pub text_size: f32 = 14.0
-    pub text_color: Option<ui.Color> = .None
+    pub text_color: Option<UiColorSpec> = .None
     pub w_mode: UiSizeMode = .Auto
     pub h_mode: UiSizeMode = .Auto
+    pub min_w: f32 = 0.0
+    pub max_w: f32 = 0.0
+    pub min_h: f32 = 0.0
     pub gap: f32 = 0.0
     pub pad: f32 = 0.0
     pub pad_x: f32 = -1.0
     pub pad_y: f32 = -1.0
     pub align: UiAlignMode = .Start
     pub justify: UiJustifyMode = .Start
-    pub hover_bg: Option<ui.Color> = .None
-    pub pressed_bg: Option<ui.Color> = .None
+    pub hover_bg: Option<UiColorSpec> = .None
+    pub pressed_bg: Option<UiColorSpec> = .None
+    pub mouse_filter: UiMouseFilter = .Auto
+    pub focus_mode: UiFocusMode = .Auto
+    pub grid_cols: Vec<UiGridTrack> = []
     pub opacity: f32 = 1.0
     pub clip_children: bool = false
     pub theme: UiSurfaceTheme = .Inherit
@@ -169,11 +233,149 @@ pub struct UiSurfaceNode {
     pub children: Vec<UiSurfaceNode> = []
 }
 
+pub fn UiSurfaceNode.effective_focus_mode(surf: UiSurfaceNode) -> UiFocusMode {
+    if surf.disabled { return .None }
+    match surf.focus_mode {
+        .Auto => match surf.kind {
+            .Input | .KitButton | .Switch | .Checkbox | .Tabs | .Segments | .Slider | .Select | .Accordion => .All
+            .Box => if surf.role_button { .All } else { .None }
+            _ => .None
+        }
+        explicit => explicit
+    }
+}
+
 priv fn parse_surface_color(v: std.json.Value, key: str) -> Option<ui.Color> {
     match json_str(v, key) {
         .Some(s) => parse_hex_color(s)
         .None => .None
     }
+}
+
+priv fn parse_color_token(s: str) -> Option<UiColorToken> {
+    if s == "$$bg" { .Some(.Bg) }
+    else if s == "$$surface" { .Some(.Surface) }
+    else if s == "$$surface.sunken" { .Some(.SurfaceSunken) }
+    else if s == "$$surface.base" { .Some(.SurfaceBase) }
+    else if s == "$$surface.raised" { .Some(.SurfaceRaised) }
+    else if s == "$$surface.overlay" { .Some(.SurfaceOverlay) }
+    else if s == "$$surface.selected" { .Some(.SurfaceSelected) }
+    else if s == "$$surface.hover" { .Some(.SurfaceHover) }
+    else if s == "$$surface.pressed" { .Some(.SurfacePressed) }
+    else if s == "$$border" { .Some(.Border) }
+    else if s == "$$text" { .Some(.Text) }
+    else if s == "$$muted" { .Some(.Muted) }
+    else if s == "$$subtle" { .Some(.Subtle) }
+    else if s == "$$accent" { .Some(.Accent) }
+    else if s == "$$link" { .Some(.Link) }
+    else if s == "$$ok" { .Some(.Ok) }
+    else if s == "$$warn" { .Some(.Warn) }
+    else if s == "$$danger" { .Some(.Danger) }
+    else { .None }
+}
+
+priv fn parse_surface_color_spec(v: std.json.Value, key: str) -> Option<UiColorSpec> {
+    let .Some(s) = json_str(v, key) else { return .None }
+    let bytes = std.bytes.of_str(s)
+    if bytes.len() > 0u64 && bytes[0u64] == 36u8 {
+        return match parse_color_token(s) {
+            .Some(token) => .Some(.Token { token })
+            .None => .None
+        }
+    }
+    match parse_hex_color(s) {
+        .Some(color) => .Some(.Literal { color })
+        .None => .None
+    }
+}
+
+priv fn parse_mouse_filter(v: std.json.Value) -> UiMouseFilter {
+    match json_str(v, "mouseFilter") {
+        .Some(s) => {
+            if s == "stop" { .Stop }
+            else if s == "pass" { .Pass }
+            else if s == "ignore" { .Ignore }
+            else { .Auto }
+        }
+        .None => .Auto
+    }
+}
+
+priv fn parse_focus_mode(v: std.json.Value) -> UiFocusMode {
+    match json_str(v, "focusMode") {
+        .Some(s) => {
+            if s == "all" { .All }
+            else if s == "click" { .Click }
+            else if s == "none" { .None }
+            else { .Auto }
+        }
+        .None => .Auto
+    }
+}
+
+priv fn parse_positive_f32_slice(bytes: [u8], end: u64) -> Option<f32> {
+    if end == 0u64 { return .None }
+    let i = 0u64
+    let seen_digit = false
+    let seen_dot = false
+    let int_part: f64 = 0.0
+    let frac_part: f64 = 0.0
+    let frac_scale: f64 = 0.1
+    while i < end {
+        let b = bytes[i]
+        if b >= 48u8 && b <= 57u8 {
+            seen_digit = true
+            let d = (b - 48u8).to_f64()
+            if seen_dot {
+                frac_part += d * frac_scale
+                frac_scale *= 0.1
+            } else {
+                int_part = int_part * 10.0 + d
+            }
+        } else if b == 46u8 && !seen_dot {
+            seen_dot = true
+        } else {
+            return .None
+        }
+        i += 1u64
+    }
+    if !seen_digit { return .None }
+    let out = (int_part + frac_part).to_f32()
+    if is_finite_f32(out) && out > 0.0 { .Some(out) } else { .None }
+}
+
+priv fn parse_grid_track(item: std.json.Value) -> UiGridTrack {
+    if item.as_f64() is .Some(nf) {
+        let pt = nf.to_f32()
+        return if is_finite_f32(pt) && pt > 0.0 { .Fixed { pt } } else { .Fr { n: 1.0 } }
+    }
+    if item.as_str() is .Some(s) {
+        if s == "auto" { return .Auto }
+        let bytes = std.bytes.of_str(s)
+        let n = bytes.len()
+        if n > 2u64 && bytes[n - 2u64] == 102u8 && bytes[n - 1u64] == 114u8 {
+            return match parse_positive_f32_slice(bytes, n - 2u64) {
+                .Some(fr) => .Fr { n: fr }
+                .None => .Fr { n: 1.0 }
+            }
+        }
+        if n > 2u64 && bytes[n - 2u64] == 112u8 && bytes[n - 1u64] == 120u8 {
+            return match parse_positive_f32_slice(bytes, n - 2u64) {
+                .Some(pt) => .Fixed { pt }
+                .None => .Fr { n: 1.0 }
+            }
+        }
+        return match parse_positive_f32_slice(bytes, n) {
+            .Some(pt) => .Fixed { pt }
+            .None => .Fr { n: 1.0 }
+        }
+    }
+    .Fr { n: 1.0 }
+}
+
+priv fn sanitize_nonneg_f32(v: std.json.Value, key: str) -> f32 {
+    let raw = json_num(v, key) ?? 0.0
+    if is_finite_f32(raw) && raw > 0.0 { raw } else { 0.0 }
 }
 
 priv fn parse_canvas_prim(v: std.json.Value) -> Option<UiCanvasPrim> {
@@ -247,6 +449,8 @@ priv fn parse_surface_kind(s: str) -> UiSurfaceKind {
     else if s == "col" { .Col }
     else if s == "stack" { .Stack }
     else if s == "scroll" { .Scroll }
+    else if s == "grid" { .Grid }
+    else if s == "split" { .Split }
     else if s == "kitButton" { .KitButton }
     else if s == "switch" { .Switch }
     else if s == "checkbox" { .Checkbox }
@@ -348,6 +552,20 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceN
             }
         }
     }
+    let grid_cols: Vec<UiGridTrack> = []
+    if kind is .Grid {
+        if v.get_view("cols") is .Some(gv) {
+            if gv.is_array() {
+                let gn = gv.len()
+                if gn > MAX_SURFACE_CHILDREN { gn = MAX_SURFACE_CHILDREN }
+                for gi in 0..gn {
+                    if gv.at_view(gi) is .Some(item) {
+                        grid_cols.push(parse_grid_track(item))
+                    }
+                }
+            }
+        }
+    }
     let options: Vec<str> = []
     if v.get_view("options") is .Some(ov) {
         if ov.is_array() {
@@ -382,6 +600,15 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceN
     } else {
         1.0
     }
+    let is_split = kind is .Split
+    let split_ratio_raw = json_num(v, "ratio") ?? 0.5
+    let split_ratio = if is_finite_f32(split_ratio_raw) { split_ratio_raw } else { 0.5 }
+    let split_min_raw = json_num(v, "minRatio") ?? 0.1
+    let split_min = if is_finite_f32(split_min_raw) { split_min_raw } else { 0.1 }
+    let split_max_raw = json_num(v, "maxRatio") ?? 0.9
+    let split_max = if is_finite_f32(split_max_raw) { split_max_raw } else { 0.9 }
+    let split_grabber_raw = json_num(v, "grabberSize") ?? 6.0
+    let split_grabber = if is_finite_f32(split_grabber_raw) && split_grabber_raw > 0.0 { split_grabber_raw } else { 6.0 }
     .Some(UiSurfaceNode {
         kind
         key: json_str(v, "key") ?? ""
@@ -392,8 +619,8 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceN
         w: w_val
         h: h_val
         radius: json_num(v, "radius") ?? 0.0
-        fill: parse_surface_color(v, "fill")
-        border: parse_surface_color(v, "border")
+        fill: parse_surface_color_spec(v, "fill")
+        border: parse_surface_color_spec(v, "border")
         border_w: json_num(v, "borderWidth") ?? 0.0
         role_button
         label: json_str(v, "label") ?? ""
@@ -404,17 +631,23 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceN
         change_action_id: json_u64(v, "changeActionId")
         submit_action_id: json_u64(v, "submitActionId")
         text_size: json_num(v, "size") ?? 14.0
-        text_color: parse_surface_color(v, "color")
+        text_color: parse_surface_color_spec(v, "color")
         w_mode
         h_mode
-        gap: json_num(v, "gap") ?? 0.0
+        min_w: sanitize_nonneg_f32(v, "minW")
+        max_w: sanitize_nonneg_f32(v, "maxW")
+        min_h: sanitize_nonneg_f32(v, "minH")
+        gap: if is_split { split_grabber } else { json_num(v, "gap") ?? 0.0 }
         pad: json_num(v, "pad") ?? 0.0
         pad_x: json_num(v, "padX") ?? -1.0
         pad_y: json_num(v, "padY") ?? -1.0
         align: parse_align_mode(v)
         justify: parse_justify_mode(v)
-        hover_bg: parse_surface_color(v, "hoverBg")
-        pressed_bg: parse_surface_color(v, "pressedBg")
+        hover_bg: parse_surface_color_spec(v, "hoverBg")
+        pressed_bg: parse_surface_color_spec(v, "pressedBg")
+        mouse_filter: parse_mouse_filter(v)
+        focus_mode: parse_focus_mode(v)
+        grid_cols: move grid_cols
         opacity
         clip_children: json_bool(v, "clipChildren") ?? false
         theme: parse_surface_theme(v)
@@ -430,13 +663,13 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceN
         dismiss_on_scrim: json_bool(v, "dismissOnScrim") ?? true
         dismiss_on_escape: json_bool(v, "dismissOnEscape") ?? true
         selected_index: json_u64(v, "selected")
-        num_value: json_num(v, "numValue") ?? 0.0
-        min_value: json_num(v, "min") ?? 0.0
-        max_value: json_num(v, "max") ?? 1.0
+        num_value: if is_split { split_ratio } else { json_num(v, "numValue") ?? 0.0 }
+        min_value: if is_split { split_min } else { json_num(v, "min") ?? 0.0 }
+        max_value: if is_split { split_max } else { json_num(v, "max") ?? 1.0 }
         step_value: json_num(v, "step") ?? 0.0
         warn_at: json_num(v, "warnAt") ?? 0.7
         danger_at: json_num(v, "dangerAt") ?? 0.9
-        max_h: json_num(v, "maxH") ?? 0.0
+        max_h: sanitize_nonneg_f32(v, "maxH")
         close_action_id: json_u64(v, "closeActionId")
         options: move options
         prims: move prims
@@ -1432,4 +1665,61 @@ pub fn invoke_element_action_with_payload(
     now_ms: u64,
 ) -> bool needs { std.sys.Clock } {
     invoke_element_action_raw_json(mut state, node_id, action_id, payload.to_json_arg(), now_ms)
+}
+
+test "parse_ui_surface_json parses mouseFilter, focusMode, tokens, constraints, grid tracks, and split defaults" {
+    let json = """
+{
+  "kind": "col",
+  "key": "r",
+  "mouseFilter": "stop",
+  "focusMode": "click",
+  "fill": "$$surface.overlay",
+  "border": "$$bad.token",
+  "hoverBg": "#112233",
+  "minW": 100,
+  "maxW": -5,
+  "minH": 40,
+  "maxH": 200,
+  "children": [
+    { "kind": "grid", "key": "g", "cols": ["1fr", "2.5fr", "120px", 80, "auto", "bogus"] },
+    { "kind": "split", "key": "sp1", "variant": "vertical" },
+    { "kind": "split", "key": "sp2", "ratio": 0.3, "minRatio": 0.15, "maxRatio": 0.85, "grabberSize": 8 },
+    { "kind": "box", "key": "btn", "role": "button" },
+    { "kind": "kitButton", "key": "dis", "disabled": true },
+    { "kind": "text", "key": "lbl", "text": "hi", "mouseFilter": "ignore" }
+  ]
+}
+"""
+    let .Some(root) = parse_ui_surface_json(json) else {
+        std.test.fail_msg("failed to parse surface json")
+        return
+    }
+    assert root.mouse_filter == .Stop
+    assert root.focus_mode == .Click
+    assert root.fill == .Some(.Token { token: .SurfaceOverlay })
+    assert root.border is .None
+    assert root.hover_bg is .Some(.Literal { .. })
+    assert root.min_w == 100.0 && root.max_w == 0.0 && root.min_h == 40.0 && root.max_h == 200.0
+
+    let g = root.children[0u64]
+    assert g.kind == .Grid && g.grid_cols.len() == 6u64
+    assert g.grid_cols[0u64] == .Fr { n: 1.0 }
+    assert g.grid_cols[1u64] == .Fr { n: 2.5 }
+    assert g.grid_cols[2u64] == .Fixed { pt: 120.0 }
+    assert g.grid_cols[3u64] == .Fixed { pt: 80.0 }
+    assert g.grid_cols[4u64] == .Auto
+    assert g.grid_cols[5u64] == .Fr { n: 1.0 }
+
+    let sp1 = root.children[1u64]
+    assert sp1.kind == .Split && sp1.variant == "vertical"
+    assert sp1.num_value == 0.5 && sp1.min_value == 0.1 && sp1.max_value == 0.9 && sp1.gap == 6.0
+
+    let sp2 = root.children[2u64]
+    assert sp2.kind == .Split && sp2.num_value == 0.3 && sp2.min_value == 0.15 && sp2.max_value == 0.85 && sp2.gap == 8.0
+
+    assert root.children[3u64].effective_focus_mode() == .All
+    assert root.children[4u64].effective_focus_mode() == .None
+    assert root.children[5u64].mouse_filter == .Ignore
+    assert root.children[5u64].effective_focus_mode() == .None
 }

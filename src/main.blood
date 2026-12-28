@@ -39,7 +39,10 @@ pub fn main() -> u8 {
                 let is_tick = msg is .PollTick
                 let is_frame = msg is .FrameTick
                 let is_el_action = msg is .ElementAction { .. }
-                let is_text_key = (msg is .KeyDown { .. }) && (s.focused_text_input is .Some(_))
+                let is_focus_key = match msg {
+                    .KeyDown { key, ctrl, .. } => (s.focused_widget is .Some(_)) || (key is .Tab && !ctrl && s.overlays.has_active())
+                    _ => false
+                }
                 let is_ptr = msg is .PointerDown { .. } || msg is .PointerMove { .. } || msg is .PointerUp { .. } || msg is .PointerCancel || msg is .HoldTimer { .. }
                 let now_ns = if s.draw_diag.enabled { std.sys.Clock.now() } else { 0u64 }
                 let now_ms = if s.draw_diag.enabled { now_ns / 1_000_000u64 } else { host_clock_ms() }
@@ -65,11 +68,13 @@ pub fn main() -> u8 {
                         }
                         _ => {}
                     }
-                } else if is_text_key {
+                } else if is_focus_key {
                     match msg {
-                        .KeyDown { key, ctrl, vw, vh, .. } => {
+                        .KeyDown { key, ctrl, shift, alt, time_ms, vw, vh } => {
                             if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
-                            let _ = s.handle_focused_text_key(key, ctrl, now_ms)
+                            if !s.handle_focused_key(key, KeyMods { ctrl, shift, alt }, now_ms) {
+                                host_on(mut s, .KeyDown { key, ctrl, shift, alt, time_ms, vw, vh }, mut cmds)
+                            }
                         }
                         _ => {}
                     }
