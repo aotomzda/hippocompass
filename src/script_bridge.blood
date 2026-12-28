@@ -565,7 +565,56 @@ priv fn parse_pause_patch(v: std.json.Value, base: ElementPause) -> Option<Eleme
         }
         .None => base.manual
     }
-    .Some(ElementPause { mode, timeout_ms, manual })
+    let keep_alive = match v.get_view("keepAlive") {
+        .Some(kv) => {
+            let .Some(kb) = kv.as_bool() else { return .None }
+            kb
+        }
+        .None => base.keep_alive
+    }
+    let hibernate_ms = match v.get_view("hibernateMs") {
+        .Some(hv) => {
+            let .Some(hf) = hv.as_f64() else { return .None }
+            if !is_finite_f32(hf.to_f32()) || hf < 0.0 { return .None }
+            hf
+        }
+        .None => base.hibernate_ms
+    }
+    .Some(ElementPause { mode, timeout_ms, manual, keep_alive, hibernate_ms })
+}
+
+priv fn apply_top_level_lifecycle_opts(v: std.json.Value, base: ElementPause) -> (ElementPause, bool) {
+    let next = base
+    let any = false
+    if json_bool(v, "keepAlive") is .Some(kb) {
+        next.keep_alive = kb
+        any = true
+    }
+    if v.get_view("hibernateMs") is .Some(hv) {
+        if hv.as_f64() is .Some(hf) {
+            if is_finite_f32(hf.to_f32()) && hf >= 0.0 {
+                next.hibernate_ms = hf
+                any = true
+            }
+        }
+    }
+    if json_bool(v, "hidden") is .Some(hid) {
+        if hid {
+            if !(next.manual is .Full) { next.manual = .Render }
+        } else if next.manual is .Render {
+            next.manual = .None
+        }
+        any = true
+    }
+    if json_bool(v, "suspended") is .Some(sus) {
+        if sus {
+            next.manual = .Full
+        } else if next.manual is .Full {
+            next.manual = .None
+        }
+        any = true
+    }
+    (next, any)
 }
 
 priv fn parse_groups_strict(v: std.json.Value) -> Option<Vec<str>> {
@@ -826,7 +875,7 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
             }
             .None => .None
         }
-        let pause: ElementPause = match payload.get_view("pause") {
+        let pause_base: ElementPause = match payload.get_view("pause") {
             .Some(pv) => {
                 if pv.is_null() {
                     ElementPause {}
@@ -837,6 +886,7 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
             }
             .None => ElementPause {}
         }
+        let (pause, _) = apply_top_level_lifecycle_opts(payload, pause_base)
         let groups: Vec<str> = match payload.get_view("groups") {
             .Some(gv) => {
                 if gv.is_null() {
@@ -966,13 +1016,21 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
             }
             .None => .None
         }
-        let pause: Option<ElementPause> = match patch_v.get_view("pause") {
+        let pause_from_obj: Option<ElementPause> = match patch_v.get_view("pause") {
             .Some(pv) => {
                 recognized = true
                 let .Some(next_p) = parse_pause_patch(pv, cur_state.pause) else { return .Value { value: ps.str("false") } }
                 .Some(next_p)
             }
             .None => .None
+        }
+        let pause_seed = pause_from_obj ?? cur_state.pause
+        let (pause_merged, top_lc) = apply_top_level_lifecycle_opts(patch_v, pause_seed)
+        if top_lc { recognized = true }
+        let pause: Option<ElementPause> = if pause_from_obj is .Some(_) || top_lc {
+            .Some(pause_merged)
+        } else {
+            .None
         }
         let groups: Option<Vec<str>> = match patch_v.get_view("groups") {
             .Some(gv) => {
@@ -2045,6 +2103,10 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
         if (options.fill !== undefined) p.fill = options.fill;
         if (options.bounds !== undefined) p.bounds = options.bounds;
         if (options.pause !== undefined) p.pause = options.pause;
+        if (options.keepAlive !== undefined) p.keepAlive = options.keepAlive;
+        if (options.hibernateMs !== undefined) p.hibernateMs = options.hibernateMs;
+        if (options.hidden !== undefined) p.hidden = options.hidden;
+        if (options.suspended !== undefined) p.suspended = options.suspended;
         if (options.groups !== undefined) p.groups = options.groups;
         if (options.script !== undefined) p.script = options.script;
       }

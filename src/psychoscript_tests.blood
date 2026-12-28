@@ -1339,3 +1339,152 @@ exports.pwmCheck = function () {
         std.test.assert_msg(state.logs.contains("s2:world:false"), "logs=${std.text.join(state.logs, " | ")}")
     }
 }
+
+test "living workspace Phase A: lazy boot, default off-screen/sub-pixel pause, keepAlive, and VM hibernation round-trip" {
+    let init_src = """
+const commands = require("@app/commands");
+const nodes = require("@app/nodes");
+const signals = require("@app/signals");
+const ui = require("@hippo/ui");
+
+let lazyId = null;
+let bgId = null;
+
+exports.enter = function () {
+  const rootId = nodes.root().id;
+  lazyId = nodes.attachElement(rootId, "renderLazy", {}, {
+    key: "lw.lazy",
+    script: "worker.js",
+    bounds: { x: 5000, y: 5000, width: 100, height: 100 },
+    hibernateMs: 200
+  });
+  signals.declareSignal(lazyId, "ping");
+  signals.connect(lazyId, "ping", lazyId, "onPing");
+
+  bgId = nodes.attachElement(rootId, "renderBg", {}, {
+    key: "lw.bg",
+    script: "bg.js",
+    bounds: { x: 8000, y: 8000, width: 100, height: 100 },
+    keepAlive: true
+  });
+
+  commands.register("lw.suspendLazy", "suspendLazy");
+  commands.register("lw.pingLazy", "pingLazy");
+};
+
+exports.suspendLazy = function () {
+  nodes.setElement(lazyId, { suspended: true });
+};
+
+exports.pingLazy = function () {
+  signals.emit(lazyId, "ping", { n: 42 });
+};
+
+exports.renderLazy = function () { return ui.text("lazy"); };
+exports.renderBg = function () { return ui.text("bg"); };
+"""
+    let worker_src = """
+let count = 0;
+let timer = null;
+
+exports.saveHotState = function () {
+  return { count };
+};
+
+exports.loadHotState = function (saved) {
+  if (saved && typeof saved.count === "number") count = saved.count;
+};
+
+exports.enter = function () {
+  console.log("w.enter:" + count);
+  timer = setInterval(() => {
+    count += 1;
+    console.log("w.tick:" + count);
+  }, 100);
+};
+
+exports.onPing = function (payload) {
+  console.log("w.ping:" + count + ":" + (payload ? payload.n : 0));
+};
+
+exports.exit = function () {
+  console.log("w.exit:" + count);
+  if (timer) { clearInterval(timer); timer = null; }
+};
+"""
+    let bg_src = """
+let beats = 0;
+let timer = null;
+
+exports.enter = function () {
+  console.log("bg.enter");
+  timer = setInterval(() => {
+    beats += 1;
+    console.log("bg.beat:" + beats);
+  }, 100);
+};
+
+exports.exit = function () {
+  if (timer) { clearInterval(timer); timer = null; }
+};
+"""
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("lw")?
+        std.sys.write_text("lw/init.js", init_src)?
+        std.sys.write_text("lw/worker.js", worker_src)?
+        std.sys.write_text("lw/bg.js", bg_src)?
+        std.sys.write_text("config.json", "{}")?
+
+        let state = HostState.load(
+            Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("lw") },
+            Viewport.new(960.0, 640.0),
+        )
+        let cid = primary_tool_content_id(state) ?? NodeId.new(0u64)
+        assert cid.raw != 0u64
+
+        // 1 & 2: Off-screen lazy node does NOT boot; off-screen keepAlive node DOES boot eagerly.
+        std.test.assert_msg(state.units[0].node_vms.len() == 1u64, "expected 1 eager keepAlive VM, got ${state.units[0].node_vms.len()}; logs=${std.text.join(state.logs, " | ")}")
+        std.test.assert_msg(state.logs.contains("bg.enter"), "bg did not boot eagerly")
+        std.test.assert_msg(!state.logs.contains("w.enter:0"), "lazy node booted eagerly off-screen")
+
+        let lazy_snap0 = state.root_scene.list_scene_snapshot_json(.None, .Some(cid), .None)
+        assert lazy_snap0.contains("\"hibernated\":true")
+        assert lazy_snap0.contains("\"keepAlive\":true")
+
+        // Background keepAlive node ticks while off-screen.
+        let _ = state.poll_frame(150u64)
+        std.test.assert_msg(state.logs.contains("bg.beat:1"), "keepAlive node did not tick off-screen: ${std.text.join(state.logs, " | ")}")
+
+        // 3: Panning camera to lazy node boots it lazily and runs its timer to count=3.
+        assert state.camera.focus_point(Vec2.new(5050.0, 5050.0), .Some(1.0))
+        let _ = state.poll_frame(200u64)
+        assert state.units[0].node_vms.len() == 2u64
+        std.test.assert_msg(state.logs.contains("w.enter:0"), "lazy node did not boot on approach: ${std.text.join(state.logs, " | ")}")
+        let _ = state.poll_frame(350u64)
+        let _ = state.poll_frame(450u64)
+        let _ = state.poll_frame(550u64)
+        std.test.assert_msg(state.logs.contains("w.tick:3"), "expected w.tick:3, logs=${std.text.join(state.logs, " | ")}")
+
+        // 4: Sub-pixel zoom-out (100x100 @ 0.05 = 5px Proxy) pauses immediately and auto-hibernates after 200ms.
+        assert state.camera.focus_point(Vec2.new(5050.0, 5050.0), .Some(0.05))
+        let _ = state.poll_frame(600u64)
+        assert state.units[0].node_vms.len() == 2u64
+        let _ = state.poll_frame(850u64)
+        std.test.assert_msg(state.units[0].node_vms.len() == 1u64, "expected lazy VM hibernated (1 VM left), got ${state.units[0].node_vms.len()}")
+        std.test.assert_msg(state.logs.contains("w.exit:3"), "expected w.exit:3 on hibernate: ${std.text.join(state.logs, " | ")}")
+
+        // 5: Zooming back in rehydrates transparently via loadHotState with saved count=3 intact.
+        assert state.camera.focus_point(Vec2.new(5050.0, 5050.0), .Some(1.0))
+        let _ = state.poll_frame(900u64)
+        assert state.units[0].node_vms.len() == 2u64
+        std.test.assert_msg(state.logs.contains("w.enter:3"), "expected w.enter:3 after rehydrate: ${std.text.join(state.logs, " | ")}")
+
+        // 6: Manual suspend hibernates immediately; signal wake rehydrates and delivers payload.
+        assert state.execute_command("lw.suspendLazy", CommandCtx {})
+        let _ = state.poll_frame(950u64)
+        std.test.assert_msg(state.units[0].node_vms.len() == 1u64, "expected manual suspend to hibernate immediately")
+        assert state.execute_command("lw.pingLazy", CommandCtx {})
+        let _ = state.poll_frame(1000u64)
+        std.test.assert_msg(state.logs.contains("w.ping:3:42"), "expected signal wake delivery w.ping:3:42: ${std.text.join(state.logs, " | ")}")
+    }
+}

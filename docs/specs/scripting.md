@@ -58,9 +58,9 @@ Retired in microkernel Phase 4 (`src/input_hooks.blood` and `--hooks`/`HIPPOCOMP
 
 - Plain snapshots: `root()`, `get(id)`, `list()`.
 - Controllers (content/extension VMs only): `attachController(parentId, label?)` under `Background`/`Grid`, `removeController(id)`, `command(id, command, payload)`.
-- Elements: `attachElement(parentId, export, props?, options?)`, `setElement(id, payload)`, `removeElement(id)` where `options`/`payload` accept `bounds`, `pause` (`{ mode: "off"|"render"|"full", timeoutMs, manual: "none"|"render"|"full" }`), `groups`, and attach-only `script` (path-confined snapshot module).
+- Elements: `attachElement(parentId, export, props?, options?)`, `setElement(id, payload)`, `removeElement(id)` where `options`/`payload` accept `bounds`, `pause` (`{ mode: "off"|"render"|"full" [default "full"], timeoutMs, manual: "none"|"render"|"full", keepAlive, hibernateMs [default 30000] }`), top-level `keepAlive`/`hibernateMs`/`hidden`/`suspended` shorthands, `groups`, and attach-only `script` (path-confined snapshot module).
 - Pause/wake & groups: `pauseElement`, `resumeElement`, `wakeElement`, `pauseGroup`, `resumeGroup`, `wakeGroup`, `nodesInGroup`. Groups are owner-scoped tags only (never VM or inheritance boundaries).
-- Scripted-Element node VMs (`src/node_runtime.blood`) run isolated per-node VMs with continuous per-node virtual clocks (`now - origin - accumulated_paused`), freezing timers under `full` pause and waking uniformly on pending work/signals.
+- Scripted-Element node VMs (`src/node_runtime.blood`) run isolated per-node VMs with continuous per-node virtual clocks (`now - origin - accumulated_paused`), lazy boot for off-screen/sub-pixel nodes (unless `keepAlive: true`), default `full` pause off-screen or below `.Full` `ElementScreenLod` (`< 36 px`), optional `saveHotState`/`loadHotState` hibernation (`runtime.hibernated`) unloading idle/suspended VM heaps after `hibernateMs` (immediately on `suspended: true`), and uniform wake/rehydration on approach or pending work/signals.
 
 ### `@app/signals`
 

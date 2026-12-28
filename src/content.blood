@@ -118,12 +118,15 @@ pub struct ScriptUnit {
     pub surface_renders: u64 = 0u64
     pub last_resolved_rev: Option<u64> = .None
     pub last_resolved_vis: Option<Rect> = .None
+    pub last_resolved_zoom: Option<f32> = .None
     pub has_node_event_listeners: bool = false
     pub has_viewport_listeners: bool = false
     pub origin_ms: u64 = 0u64
     pub next_deadline_ms: Option<u64> = .None
     pub offscreen_since: Map<u64, u64> = Map.new()
     pub bg_wakes: Map<u64, u64> = Map.new()
+    pub hibernated_states: Map<u64, str> = Map.new()
+    pub failed_node_vms: Set<u64> = Set.new()
     pub tool_diag_seen: Set<str> = Set.new()
     pub reload_count: u64 = 0u64
 }
@@ -342,6 +345,50 @@ pub fn unit_insert_bg_wake(mut state: HostState, content_id: NodeId, id_raw: u64
     for u in move list {
         if !found && u.content_id == content_id {
             u.bg_wakes.insert(id_raw, now_ms)
+            found = true
+        }
+        out.push(move u)
+    }
+    state.units = move out
+}
+
+pub fn unit_take_hibernated_state(mut state: HostState, content_id: NodeId, id_raw: u64) -> Option<str> {
+    let taken: Option<str> = .None
+    let found = false
+    let list = std.mem.take(mut state.units)
+    let out: Vec<ScriptUnit> = []
+    for u in move list {
+        if !found && u.content_id == content_id {
+            taken = u.hibernated_states.remove(id_raw)
+            found = true
+        }
+        out.push(move u)
+    }
+    state.units = move out
+    taken
+}
+
+pub fn unit_put_hibernated_state(mut state: HostState, content_id: NodeId, id_raw: u64, saved_json: str) {
+    let found = false
+    let list = std.mem.take(mut state.units)
+    let out: Vec<ScriptUnit> = []
+    for u in move list {
+        if !found && u.content_id == content_id {
+            u.hibernated_states.insert(id_raw, saved_json.clone())
+            found = true
+        }
+        out.push(move u)
+    }
+    state.units = move out
+}
+
+pub fn unit_mark_failed_node_vm(mut state: HostState, content_id: NodeId, id_raw: u64) {
+    let found = false
+    let list = std.mem.take(mut state.units)
+    let out: Vec<ScriptUnit> = []
+    for u in move list {
+        if !found && u.content_id == content_id {
+            u.failed_node_vms.insert(id_raw)
             found = true
         }
         out.push(move u)

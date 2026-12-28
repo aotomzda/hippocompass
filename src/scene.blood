@@ -108,12 +108,16 @@ pub fn ManualPause.as_str(m: ManualPause) -> str {
     }
 }
 
+pub const DEFAULT_HIBERNATE_MS: f64 = 30_000.0
+
 /// Pure-data pause configuration stored on an `Element` node.
 @derive(Copy, Eq, Show)
 pub struct ElementPause {
-    pub mode: PauseMode = .Off
+    pub mode: PauseMode = .Full
     pub timeout_ms: f64 = 0.0
     pub manual: ManualPause = .None
+    pub keep_alive: bool = false
+    pub hibernate_ms: f64 = DEFAULT_HIBERNATE_MS
 }
 
 /// Read-only host-derived runtime status for an `Element` node.
@@ -122,6 +126,7 @@ pub struct ElementRuntime {
     pub visible: bool = true
     pub render_culled: bool = false
     pub logic_paused: bool = false
+    pub hibernated: bool = false
     pub background_wake: bool = false
     pub effective_mode: PauseMode = .Off
 }
@@ -349,7 +354,7 @@ pub fn classify_element_screen_lod(
     }
 }
 
-priv fn rect_union(a: Rect, b: Rect) -> Rect {
+pub fn rect_union(a: Rect, b: Rect) -> Rect {
     let min_x = if a.x < b.x { a.x } else { b.x }
     let min_y = if a.y < b.y { a.y } else { b.y }
     let a_max_x = a.x + a.width
@@ -1732,10 +1737,11 @@ pub fn RootScene.node_snapshot_json_filtered(
             buf.push_str(",\"props\":")
             buf.push_str(state.props_json)
             buf.push_str(",\"pause\":{\"mode\":")
+            let ka_s = if state.pause.keep_alive { "true" } else { "false" }
             buf.push_str(json_escape_str(state.pause.mode.as_str()))
             buf.push_str(",\"timeoutMs\":${state.pause.timeout_ms},\"manual\":")
             buf.push_str(json_escape_str(state.pause.manual.as_str()))
-            buf.push_str("},\"groups\":[")
+            buf.push_str(",\"keepAlive\":$ka_s,\"hibernateMs\":${state.pause.hibernate_ms}},\"groups\":[")
             for i in 0..state.groups.len() {
                 if i > 0u64 { buf.push_byte(',') }
                 buf.push_str(json_escape_str(state.groups[i]))
@@ -1748,8 +1754,9 @@ pub fn RootScene.node_snapshot_json_filtered(
             let vis_s = if state.runtime.visible { "true" } else { "false" }
             let cull_s = if state.runtime.render_culled { "true" } else { "false" }
             let lp_s = if state.runtime.logic_paused { "true" } else { "false" }
+            let hib_s = if state.runtime.hibernated { "true" } else { "false" }
             let bw_s = if state.runtime.background_wake { "true" } else { "false" }
-            buf.push_str(",\"runtime\":{\"visible\":$vis_s,\"renderCulled\":$cull_s,\"logicPaused\":$lp_s,\"backgroundWake\":$bw_s,\"effectiveMode\":")
+            buf.push_str(",\"runtime\":{\"visible\":$vis_s,\"renderCulled\":$cull_s,\"logicPaused\":$lp_s,\"hibernated\":$hib_s,\"backgroundWake\":$bw_s,\"effectiveMode\":")
             buf.push_str(json_escape_str(state.runtime.effective_mode.as_str()))
             buf.push_str("}}")
         }
