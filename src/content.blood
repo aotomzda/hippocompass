@@ -1568,6 +1568,9 @@ pub fn dispatch_script_raw_args(
     let origin_ms = unit_origin_ms(state, owner)
     let elapsed = if state.last_now_ms > origin_ms { state.last_now_ms - origin_ms } else { 0u64 }
     let rev_before = state.root_scene.revision
+    let ink_rev_before = state.drawing.revision
+    let cam_before = state.camera.camera
+    let hist_rev_before = state.history.tree.revision
     let ok = false
     let pending: Vec<(str, str)> = []
     if unit_take_rt(mut state, owner) is .Some(rt) {
@@ -1625,14 +1628,23 @@ pub fn dispatch_script_raw_args(
     for pair in pending {
         let _ = state.execute_command_at_depth(pair.0, CommandCtx { id: pair.0.clone(), args: pair.1.clone() }, depth + 1u64)
     }
-    if state.root_scene.revision != rev_before {
+    let scene_changed = state.root_scene.revision != rev_before
+    let ink_changed = state.drawing.revision != ink_rev_before
+    let cam_changed = state.camera.camera != cam_before
+    let hist_changed = state.history.tree.revision != hist_rev_before
+    if scene_changed {
         provide { std.sys.Clock.Fixed } {
             drain_unit_signals(mut state, 0u64)
             drain_node_events(mut state, 0u64)
             let _ = resolve_element_runtimes(mut state, 0u64)
             refresh_element_surfaces(mut state, 0u64)
         }
+    }
+    if scene_changed || ink_changed || cam_changed || hist_changed {
         state.sync_caches()
+    }
+    if ink_changed {
+        state.sync_input_contexts()
     }
     drain_history_effects(mut state)
     ok

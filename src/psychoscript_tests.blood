@@ -2030,7 +2030,7 @@ exports.onMainAction = function () {
                 std.test.fail_msg("menu.frame missing after click")
                 return
             }
-            assert open_frame.w == 280.0 && open_frame.radius == 20.0
+            assert open_frame.w == 280.0 && open_frame.h_mode == .Hug && open_frame.max_h > 0.0 && open_frame.radius == 20.0
             let .Some(open_title) = find_surface_node_by_key(psurf, "menu.title") else {
                 std.test.fail_msg("menu.title missing when open")
                 return
@@ -2090,7 +2090,8 @@ exports.onMainAction = function () {
         assert invoke_overlay_action_with_payload(mut state, menu_owner, sz_aid, .Index { value: 2u64 })
         assert state.drawing.default_width == 8.0
 
-        // 5. While expanded (non-modal), dragging on canvas outside the panel draws ink normally.
+        // 5. While expanded (non-modal), dragging on canvas outside the panel draws ink normally
+        // and history.onChange automatically enables Undo without re-toggling the menu.
         let sc_open = ui.Scene.open<HostMsg>(256, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
         sc_open.prefer(.Instant)
         let _ = sc_open.step_with(state, mut sh, ui.OutlineText {}, host_draw)
@@ -2099,9 +2100,14 @@ exports.onMainAction = function () {
         let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_UP, 0u32, 580.0, 300.0), mut sc_open, mut state, host_draw, host_on_scene)
         assert state.drawing.strokes.len() == 1u64
 
-        // Re-toggle so disabled state of exportSvg/clear refreshes with strokeCount == 1.
-        assert state.execute_command("menu.toggle", CommandCtx {})
-        assert state.execute_command("menu.toggle", CommandCtx {})
+        let .Some(live_surf) = find_test_overlay_surface(state, "scene.menu-button") else {
+            std.test.fail_msg("scene.menu-button missing after live stroke")
+            return
+        }
+        assert find_surface_node_by_key(live_surf, "menu.undo") is .Some(ub) && !ub.disabled
+        assert find_surface_node_by_key(live_surf, "menu.ink.exportSvg") is .Some(eb) && !eb.disabled
+        assert find_surface_node_by_key(live_surf, "menu.ink.clear") is .Some(cb) && !cb.disabled
+
         let .Some(exp_aid) = find_panel_action_id(state, "scene.menu-button", "menu.ink.exportSvg", false) else {
             std.test.fail_msg("menu.ink.exportSvg action missing")
             return
@@ -2123,6 +2129,7 @@ exports.onMainAction = function () {
         }
         assert invoke_overlay_action_with_payload(mut state, menu_owner, clr_aid, .None)
         assert state.drawing.strokes.len() == 0u64
+        assert state.ink_prim_cache.base_completed_rev == state.drawing.completed_revision
 
         let .Some(undo_aid) = find_panel_action_id(state, "scene.menu-button", "menu.undo", false) else {
             std.test.fail_msg("menu.undo action missing")
@@ -2130,8 +2137,26 @@ exports.onMainAction = function () {
         }
         assert invoke_overlay_action_with_payload(mut state, menu_owner, undo_aid, .None)
         assert state.drawing.strokes.len() == 1u64
+        assert state.ink_prim_cache.base_completed_rev == state.drawing.completed_revision
 
-        // 6. Save Workspace sets pending_workspace_save.
+        let .Some(redo_aid) = find_panel_action_id(state, "scene.menu-button", "menu.redo", false) else {
+            std.test.fail_msg("menu.redo action missing")
+            return
+        }
+        assert invoke_overlay_action_with_payload(mut state, menu_owner, redo_aid, .None)
+        assert state.drawing.strokes.len() == 0u64
+        assert state.ink_prim_cache.base_completed_rev == state.drawing.completed_revision
+
+        // Undo once more so the stroke is back for the remainder of the test.
+        let .Some(undo_aid2) = find_panel_action_id(state, "scene.menu-button", "menu.undo", false) else {
+            std.test.fail_msg("menu.undo action missing before save")
+            return
+        }
+        assert invoke_overlay_action_with_payload(mut state, menu_owner, undo_aid2, .None)
+        assert state.drawing.strokes.len() == 1u64
+        assert state.ink_prim_cache.base_completed_rev == state.drawing.completed_revision
+
+        // 6. Save Workspace sets pending_workspace_save and shows status banner inside flexing panel.
         state.pending_workspace_save = false
         let .Some(save_aid) = find_panel_action_id(state, "scene.menu-button", "menu.save", false) else {
             std.test.fail_msg("menu.save action missing")
@@ -2139,6 +2164,11 @@ exports.onMainAction = function () {
         }
         assert invoke_overlay_action_with_payload(mut state, menu_owner, save_aid, .None)
         assert state.pending_workspace_save
+        let .Some(after_save) = find_test_overlay_surface(state, "scene.menu-button") else {
+            std.test.fail_msg("scene.menu-button missing after save")
+            return
+        }
+        assert find_surface_node_by_key(after_save, "menu.status") is .Some(_)
 
         // 7. Contributed menu.main slot button collapses panel and runs extension command.
         let .Some(slot_aid) = find_panel_action_id(state, "scene.menu-button", "menu.slot.ext.mainAction", false) else {

@@ -20,7 +20,7 @@ const DEFAULT_PROPS = {
   command: "menu.toggle",
   slot: "menu.main",
   panelWidth: 280,
-  panelHeight: 500,
+  maxHeight: 560,
 };
 
 const WIDTH_PRESETS = [2, 4, 8];
@@ -50,11 +50,12 @@ function normalizeProps(raw) {
     typeof rawW === "number" && isFinite(rawW) && rawW >= 200
       ? rawW
       : DEFAULT_PROPS.panelWidth;
-  const panelHeight =
-    typeof src.panelHeight === "number" && isFinite(src.panelHeight) && src.panelHeight >= 240
-      ? src.panelHeight
-      : DEFAULT_PROPS.panelHeight;
-  return { anchor, margin, size, title, command, slot, panelWidth, panelHeight };
+  const rawMaxH = typeof src.maxHeight === "number" ? src.maxHeight : src.panelHeight;
+  const maxHeight =
+    typeof rawMaxH === "number" && isFinite(rawMaxH) && rawMaxH >= 240
+      ? rawMaxH
+      : DEFAULT_PROPS.maxHeight;
+  return { anchor, margin, size, title, command, slot, panelWidth, maxHeight };
 }
 
 function closestWidthIndex(width) {
@@ -370,7 +371,7 @@ function buildMenuBody(cfg, cam) {
 function renderOverlay() {
   const cam = camera.get() || {};
   const vh = typeof cam.viewportHeight === "number" && isFinite(cam.viewportHeight) ? cam.viewportHeight : 640;
-  const resolvedH = Math.max(240, Math.min(activeCfg.panelHeight, Math.round(vh - activeCfg.margin * 2)));
+  const maxH = Math.max(240, Math.min(activeCfg.maxHeight, Math.round(vh - activeCfg.margin * 2)));
   const surface = ui.morphPanel(
     {
       key: "menu",
@@ -379,7 +380,7 @@ function renderOverlay() {
       margin: activeCfg.margin,
       size: activeCfg.size,
       panelWidth: activeCfg.panelWidth,
-      panelHeight: resolvedH,
+      maxHeight: maxH,
       title: activeCfg.title,
       onToggle: () => {
         cmds.run(activeCfg.command);
@@ -408,7 +409,15 @@ exports.enter = function (props) {
   isOpen = false;
   statusMsg = "";
   cmds.register(activeCfg.command, "onMenuToggle", { fallback: true });
+  history.onChange("onHistoryChange");
+  camera.viewportChanged.Connect(() => {
+    if (isOpen) renderOverlay();
+  });
   renderOverlay();
+};
+
+exports.onHistoryChange = function () {
+  if (isOpen) renderOverlay();
 };
 
 exports.onMenuToggle = function () {

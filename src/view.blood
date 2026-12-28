@@ -1725,6 +1725,22 @@ priv fn draw_surface_widget_body(
         }
         .Col => {
             let st = make_surface_container_style(mut v, surf, lt.scale, cur_theme)
+            let mh_target: f32 = if surf.spring_size {
+                if (surf.h_mode is .Hug) && surf.max_h > 0.0 {
+                    surf.max_h * lt.scale
+                } else if surf.h > 0.0 {
+                    surf.h * lt.scale
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            }
+            let sprung_mh: f32 = if mh_target > 0.0 {
+                v.spring("${key}.mh", mh_target, motion.REFLOW)
+            } else {
+                0.0
+            }
             let b = apply_box_constraints(ui.Box {
                 w: resolve_surface_sizing(surf.w_mode, surf.w, lt.scale, .Hug)
                 h: resolve_surface_sizing(surf.h_mode, surf.h, lt.scale, .Hug)
@@ -1734,6 +1750,9 @@ priv fn draw_surface_widget_body(
                 justify: resolve_surface_justify(surf.justify)
                 style: st
             }, surf, lt.scale)
+            if surf.spring_size && (surf.h_mode is .Hug) && surf.max_h > 0.0 && sprung_mh > 0.0 {
+                b.max_h = sprung_mh
+            }
             v.col(key, b) { mut v =>
                 draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
             }
@@ -4278,8 +4297,14 @@ test "headless ui top-left round hamburger menu button geometry, decorative icon
     )
 }
 
-priv fn make_morph_test_surface_json(open: bool) -> str {
+priv fn make_morph_test_surface_json_items(open: bool, items: u64) -> str {
     if open {
+        let kids = std.bytes.Bytes.new()
+        for i in 0u64..items {
+            if i > 0u64 { kids.push_byte(',') }
+            kids.push_str("{\"kind\":\"text\",\"key\":\"row.$i\",\"text\":\"Row $i\",\"color\":\"$$text\"}")
+        }
+        let kids_s = kids.to_str() catch { std.Malformed { .. } => return "{bad json" }
         """
 {
   "kind": "col",
@@ -4294,7 +4319,8 @@ priv fn make_morph_test_surface_json(open: bool) -> str {
       "kind": "col",
       "key": "menu.frame",
       "w": 280,
-      "h": 420,
+      "h": "hug",
+      "maxH": 420,
       "radius": 20,
       "fill": "$$surface.overlay",
       "border": "$$border",
@@ -4353,6 +4379,18 @@ priv fn make_morph_test_surface_json(open: bool) -> str {
               "mouseFilter": "ignore"
             }
           ]
+        },
+        {
+          "kind": "scroll",
+          "key": "menu.scroll",
+          "w": 280,
+          "h": "hug",
+          "maxH": 380,
+          "padX": 14,
+          "padY": 10,
+          "gap": 10,
+          "fadeEnter": true,
+          "children": [$kids_s]
         }
       ]
     }
@@ -4442,6 +4480,10 @@ priv fn make_morph_test_surface_json(open: bool) -> str {
     }
 }
 
+priv fn make_morph_test_surface_json(open: bool) -> str {
+    make_morph_test_surface_json_items(open, 1u64)
+}
+
 test "headless morphPanel springs frame size/radius and bar rotations under MotionPref.Full while staying non-modal" {
     let state = HostState.new_in_memory(Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
     let .Some(closed_surf) = parse_ui_surface_json(make_morph_test_surface_json(false)) else {
@@ -4498,7 +4540,7 @@ test "headless morphPanel springs frame size/radius and bar rotations under Moti
     let fr = sc.slab.shown.presented[frame_ix]
     let f_rad = sc.slab.shown.style[frame_ix].radius
     std.test.assert_msg(fr.w > 40.0 && fr.w < 280.0, "expected springing frame width in (40,280), got ${fr.w}")
-    std.test.assert_msg(fr.h > 40.0 && fr.h < 420.0, "expected springing frame height in (40,420), got ${fr.h}")
+    std.test.assert_msg(fr.h > 40.0 && fr.h < 200.0, "expected springing hug frame height in (40,200), got ${fr.h}")
     std.test.assert_msg(f_rad == 20.0, "expected frame radius matching button (20.0), got ${f_rad}")
 
     let title_id = frame_id.child("menu.header").child("menu.title")
@@ -4534,7 +4576,8 @@ test "headless morphPanel springs frame size/radius and bar rotations under Moti
         return
     }
     let sfr = sc.slab.shown.presented[s_frame_ix]
-    std.test.assert_msg(sfr.w == 280.0 && sfr.h == 420.0, "expected settled (280,420), got (${sfr.w},${sfr.h})")
+    std.test.assert_msg(sfr.w == 280.0 && sfr.h > 40.0 && sfr.h < 200.0, "expected settled short hug height < 200, got (${sfr.w},${sfr.h})")
+    let h_short = sfr.h
     assert sc.slab.shown.style[s_frame_ix].radius == 20.0
     assert !sc.slab.v.springs.moving
     let .Some(end_t_ix) = sc.slab.shown.find(title_id) else {
@@ -4543,6 +4586,57 @@ test "headless morphPanel springs frame size/radius and bar rotations under Moti
     }
     std.test.assert_msg(sc.slab.shown.alpha[end_t_ix] == 1.0, "expected settled menu.title alpha 1.0, got ${sc.slab.shown.alpha[end_t_ix]}")
     std.test.assert_msg(sc.slab.shown.presented[end_t_ix].h == mid_t_h, "expected menu.title single-line height unchanged during morph")
+
+    // Growing content increases panel height naturally; overflowing content clamps at maxH (420).
+    let .Some(grow_surf) = parse_ui_surface_json(make_morph_test_surface_json_items(true, 6u64)) else {
+        std.test.fail_msg("failed to parse 6-item morph surface")
+        return
+    }
+    assert state.overlays.open(OverlayEntry {
+        id: "scene.menu-button"
+        owner_content: NodeId.new(91u64)
+        generation: 1u64
+        anchor_x: 0.0
+        anchor_y: 0.0
+        modal: false
+        blocks_input: false
+        z_order: 40i64
+        surface: .Some(move grow_surf)
+    })
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let .Some(g_frame_ix) = sc.slab.shown.find(frame_id) else {
+        std.test.fail_msg("grown menu.frame missing")
+        return
+    }
+    let h_grown = sc.slab.shown.presented[g_frame_ix].h
+    std.test.assert_msg(h_grown > h_short && h_grown <= 420.0, "expected grown height > ${h_short} and <= 420, got ${h_grown}")
+
+    let .Some(tall_surf) = parse_ui_surface_json(make_morph_test_surface_json_items(true, 30u64)) else {
+        std.test.fail_msg("failed to parse 30-item morph surface")
+        return
+    }
+    assert state.overlays.open(OverlayEntry {
+        id: "scene.menu-button"
+        owner_content: NodeId.new(91u64)
+        generation: 1u64
+        anchor_x: 0.0
+        anchor_y: 0.0
+        modal: false
+        blocks_input: false
+        z_order: 40i64
+        surface: .Some(move tall_surf)
+    })
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let .Some(tall_ix) = sc.slab.shown.find(frame_id) else {
+        std.test.fail_msg("tall menu.frame missing")
+        return
+    }
+    let h_tall = sc.slab.shown.presented[tall_ix].h
+    std.test.assert_msg(h_tall <= 420.0 && h_tall > h_grown, "expected clamped tall height in (${h_grown},420], got ${h_tall}")
+
+    // Verify non-modal interaction while expanded: dead space blocks, outside canvas draws.
     let cam_before = state.camera.camera.center
     let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_DOWN, 0u32, 160.0, 220.0), mut sc, mut state, host_draw, host_on_scene)
     let _ = ui.engine.dispatch_host_event_with(make_ptr_host_event(ui.engine.EV_MOVE, 0u32, 220.0, 260.0), mut sc, mut state, host_draw, host_on_scene)

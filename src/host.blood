@@ -1144,7 +1144,7 @@ test "host state click selection, draw precedence, middle pan, and hold menu" {
 }
 
 /// Sync built-in dynamic contexts (`overlay`, `selection`, `inkSelection`, `text`) from live host state into `input_state`.
-priv fn HostState.sync_input_contexts(mut state: HostState) {
+pub fn HostState.sync_input_contexts(mut state: HostState) {
     let has_overlay = if state.tools.menu is .Some(_) || state.overlays.has_blocking_or_modal() { "true" } else { "false" }
     let has_selection = if state.tools.session.selected_node is .Some(_) { "true" } else { "false" }
     let has_ink_sel = if state.drawing.selected_stroke is .Some(_) { "true" } else { "false" }
