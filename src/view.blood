@@ -2374,19 +2374,42 @@ pub fn host_draw(s: HostState, mut v: ui.View<HostMsg>) {
                     draw_grid_node(mut v, rn.key, state, s, vt, size)
                     ridx += 1u64
                 }
-                .Content { live, error } => {
-                    if !live {
-                        if error is .Some(msg) {
-                            let ckey = if error_cards_drawn == 0u64 {
-                                CONTENT_ERROR_KEY.clone()
-                            } else {
-                                "${CONTENT_ERROR_KEY}.${rn.id.raw}"
+                .Content { live, error, bounds, subtree_end, lifecycle } => {
+                    if (lifecycle is .Hidden) || (lifecycle is .Suspended) {
+                        if !live {
+                            if error is .Some(msg) {
+                                let ckey = if error_cards_drawn == 0u64 {
+                                    CONTENT_ERROR_KEY.clone()
+                                } else {
+                                    "${CONTENT_ERROR_KEY}.${rn.id.raw}"
+                                }
+                                error_cards_drawn += 1u64
+                                draw_content_error_card(mut v, ckey, msg, s.system_dark)
                             }
-                            error_cards_drawn += 1u64
-                            draw_content_error_card(mut v, ckey, msg, s.system_dark)
+                        }
+                        ridx = subtree_end
+                    } else {
+                        let culled_region = match bounds {
+                            .Some(cb) => !cb.intersects(vis) || (classify_element_screen_lod(.Some(cb), vis, vt.zoom, .None) is .Culled)
+                            .None => false
+                        }
+                        if culled_region {
+                            ridx = subtree_end
+                        } else {
+                            if !live {
+                                if error is .Some(msg) {
+                                    let ckey = if error_cards_drawn == 0u64 {
+                                        CONTENT_ERROR_KEY.clone()
+                                    } else {
+                                        "${CONTENT_ERROR_KEY}.${rn.id.raw}"
+                                    }
+                                    error_cards_drawn += 1u64
+                                    draw_content_error_card(mut v, ckey, msg, s.system_dark)
+                                }
+                            }
+                            ridx += 1u64
                         }
                     }
-                    ridx += 1u64
                 }
                 .Element { label, fill, bounds, subtree_bounds, subtree_end } => {
                     let prev_lod: Option<ElementScreenLod> = match s.element_lod_cache.get_view(rn.id.raw) {

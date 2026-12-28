@@ -1488,3 +1488,140 @@ exports.exit = function () {
         std.test.assert_msg(state.logs.contains("w.ping:3:42"), "expected signal wake delivery w.ping:3:42: ${std.text.join(state.logs, " | ")}")
     }
 }
+
+test "living workspace Phase B1: bounded scene region hibernation, keepAlive, and spatial index hit testing" {
+    let region_src = """
+const commands = require("@app/commands");
+let count = 0;
+
+exports.saveHotState = function () {
+  return { count };
+};
+
+exports.loadHotState = function (saved) {
+  if (saved && typeof saved.count === "number") count = saved.count;
+};
+
+exports.enter = function () {
+  console.log("reg.enter:" + count);
+  commands.register("reg.bump", "onBump");
+};
+
+exports.onBump = function () {
+  count += 1;
+  console.log("reg.count:" + count);
+};
+
+exports.exit = function () {
+  console.log("reg.exit:" + count);
+};
+"""
+    let keep_src = """
+let beats = 0;
+let timer = null;
+
+exports.enter = function () {
+  console.log("ka.enter");
+  timer = setInterval(() => {
+    beats += 1;
+    console.log("ka.beat:" + beats);
+  }, 100);
+};
+
+exports.exit = function () {
+  if (timer) { clearInterval(timer); timer = null; }
+};
+"""
+    let cfg_json = """
+{
+  "scene": {
+    "nodes": [
+      {
+        "id": "far-region",
+        "script": "scenes/far",
+        "bounds": { "x": 8000, "y": 8000, "width": 400, "height": 400 },
+        "hibernateMs": 200
+      },
+      {
+        "id": "bg-region",
+        "script": "scenes/bg",
+        "bounds": { "x": -8000, "y": -8000, "width": 200, "height": 200 },
+        "keepAlive": true
+      }
+    ]
+  }
+}
+"""
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("scenes/far")?
+        std.sys.Fs.make_dir_all("scenes/bg")?
+        std.sys.write_text("scenes/far/init.js", region_src)?
+        std.sys.write_text("scenes/bg/init.js", keep_src)?
+        std.sys.write_text("config.json", cfg_json)?
+
+        let state = HostState.load(Paths.for_root("."), Viewport.new(960.0, 640.0))
+        assert state.units.len() == 2u64
+        // far-region starts lazily hibernated (Suspended), bg-region starts live (KeepAlive).
+        assert !state.units[0].live && state.units[0].rt is .None
+        assert state.units[0].lifecycle == .Suspended
+        assert state.units[1].live && state.units[1].lifecycle == .KeepAlive
+        std.test.assert_msg(!state.logs.contains("reg.enter:0"), "off-screen region booted eagerly")
+        std.test.assert_msg(state.logs.contains("ka.enter"), "keepAlive region did not boot eagerly")
+
+        // Snapshot reports explicit lifecycleState.
+        let far_snap = state.root_scene.node_snapshot_json(state.units[0].content_id) ?? ""
+        assert far_snap.contains("\"lifecycleState\":\"suspended\"")
+        let bg_snap = state.root_scene.node_snapshot_json(state.units[1].content_id) ?? ""
+        assert bg_snap.contains("\"lifecycleState\":\"keep_alive\"")
+
+        // bg-region ticks while off-screen.
+        let _ = state.poll_frame(150u64)
+        std.test.assert_msg(state.logs.contains("ka.beat:1"), "keepAlive region did not tick: ${std.text.join(state.logs, " | ")}")
+
+        // Pan camera to far-region -> boots lazily, switches to Active, runs command.
+        assert state.camera.focus_point(Vec2.new(8200.0, 8200.0), .Some(1.0))
+        let _ = state.poll_frame(200u64)
+        std.test.assert_msg(state.units[0].live && state.units[0].lifecycle == .Active, "far-region did not activate; logs=${std.text.join(state.logs, " | ")}")
+        std.test.assert_msg(state.logs.contains("reg.enter:0"), "expected reg.enter:0")
+        assert state.execute_command("reg.bump", CommandCtx {})
+        assert state.execute_command("reg.bump", CommandCtx {})
+        std.test.assert_msg(state.logs.contains("reg.count:2"), "expected reg.count:2")
+
+        // Pan away -> pauses, then hibernates entire unit after 200ms with saveHotState + exit().
+        assert state.camera.focus_point(Vec2.new(0.0, 0.0), .Some(1.0))
+        let _ = state.poll_frame(300u64)
+        assert state.units[0].live && state.units[0].lifecycle == .Suspended
+        let _ = state.poll_frame(550u64)
+        std.test.assert_msg(!state.units[0].live && state.units[0].rt is .None, "expected far-region hibernated")
+        std.test.assert_msg(state.logs.contains("reg.exit:2"), "expected reg.exit:2: ${std.text.join(state.logs, " | ")}")
+
+        // Pan back -> rehydrates transparently with saved count=2 intact.
+        assert state.camera.focus_point(Vec2.new(8200.0, 8200.0), .Some(1.0))
+        let _ = state.poll_frame(600u64)
+        std.test.assert_msg(state.units[0].live && state.units[0].lifecycle == .Active, "far-region did not rehydrate")
+        std.test.assert_msg(state.logs.contains("reg.enter:2"), "expected reg.enter:2 after rehydrate: ${std.text.join(state.logs, " | ")}")
+
+        // Spatial index: attach 200 off-screen elements + 2 overlapping on-screen elements.
+        let root_id = state.root_scene.root
+        for i in 0u64..200u64 {
+            let x = 20000.0 + (i.to_f32() * 150.0)
+            let _ = state.root_scene.attach_node(root_id, NodeSpec {
+                bounds: .Some(Rect.new(x, 0.0, 80.0, 80.0))
+                state: .Element { state: ElementState { label: "off" } }
+            })?
+        }
+        let back = state.root_scene.attach_node(root_id, NodeSpec {
+            bounds: .Some(Rect.new(0.0, 0.0, 100.0, 100.0))
+            state: .Element { state: ElementState { label: "back" } }
+        })?
+        let front = state.root_scene.attach_node(back, NodeSpec {
+            bounds: .Some(Rect.new(20.0, 20.0, 40.0, 40.0))
+            state: .Element { state: ElementState { label: "front" } }
+        })?
+        assert hit_test_element(state.root_scene, Vec2.new(30.0, 30.0)) == .Some(front)
+        assert hit_test_element(state.root_scene, Vec2.new(80.0, 80.0)) == .Some(back)
+        let vis_hits = state.root_scene.query_visible_elements(Rect.new(-10.0, -10.0, 120.0, 120.0), 0.0)
+        assert vis_hits.len() == 2u64
+        let _ = resolve_element_runtimes(mut state, 650u64)
+    }
+}

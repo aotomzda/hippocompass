@@ -27,6 +27,11 @@ pub struct UnitSpec {
     pub pass_props_to_enter: bool = false
     pub sources: Map<str, str>
     pub fingerprint: str
+    pub bounds: Option<Rect> = .None
+    pub keep_alive: bool = false
+    pub hidden: bool = false
+    pub suspended: bool = false
+    pub hibernate_ms: f64 = DEFAULT_HIBERNATE_MS
 }
 
 /// Recursively scan `dir` for `.js`, `.ts`, `.jsx`, `.tsx` (excluding `.d.ts`), and `.json`
@@ -129,6 +134,17 @@ pub struct ScriptUnit {
     pub failed_node_vms: Set<u64> = Set.new()
     pub tool_diag_seen: Set<str> = Set.new()
     pub reload_count: u64 = 0u64
+    pub pass_props_to_enter: bool = false
+    pub bounds: Option<Rect> = .None
+    pub keep_alive: bool = false
+    pub hidden: bool = false
+    pub suspended: bool = false
+    pub hibernate_ms: f64 = DEFAULT_HIBERNATE_MS
+    pub lifecycle: LifecycleState = .Active
+    pub hibernated_unit_state: Option<str> = .None
+    pub unit_paused_since_ms: Option<u64> = .None
+    pub active_elements: Set<u64> = Set.new()
+    pub persisted_key_hot_states: Map<str, str> = Map.new()
 }
 
 pub fn new_sandboxed_runtime() -> ps.Runtime needs { std.sys.Clock } {
@@ -472,6 +488,11 @@ pub fn mount_or_reload_unit(
     let fingerprint = spec.fingerprint.clone()
     let sources = spec.sources.clone()
     let pass_props = spec.pass_props_to_enter
+    let spec_bounds = spec.bounds
+    let spec_keep_alive = spec.keep_alive
+    let spec_hidden = spec.hidden
+    let spec_suspended = spec.suspended
+    let spec_hibernate_ms = spec.hibernate_ms
 
     let existing_meta = unit_meta_by_origin_id(state, origin, unit_id)
     let (content_id, prev_gen, had_live): (NodeId, u64, bool) = match existing_meta {
@@ -484,7 +505,8 @@ pub fn mount_or_reload_unit(
             } else {
                 let ncid = state.root_scene.attach_node(state.root_scene.root, NodeSpec {
                     key: .Some(node_key.clone())
-                    state: .Content { tool_dir: dir.clone(), live: false, error: .None }
+                    bounds: spec_bounds
+                    state: .Content { tool_dir: dir.clone(), live: false, error: .None, lifecycle: .Active }
                 }) catch {
                     err => {
                         state.logs.push("hippocompass: failed to attach content node '$unit_id': $err")
@@ -497,7 +519,8 @@ pub fn mount_or_reload_unit(
         .None => {
             let ncid = state.root_scene.attach_node(state.root_scene.root, NodeSpec {
                 key: .Some(node_key.clone())
-                state: .Content { tool_dir: dir.clone(), live: false, error: .None }
+                bounds: spec_bounds
+                state: .Content { tool_dir: dir.clone(), live: false, error: .None, lifecycle: .Active }
             }) catch {
                 err => {
                     state.logs.push("hippocompass: failed to attach content node '$unit_id': $err")
@@ -507,6 +530,59 @@ pub fn mount_or_reload_unit(
             (ncid, 0u64, false)
         }
     }
+    match (try state.root_scene.set_bounds(content_id, spec_bounds)) {
+        .Ok(_) => {}
+        .Err(err) => { state.logs.push("hippocompass: failed to set content bounds '$unit_id': $err") }
+    }
+
+    let prev_hib_unit_state: Option<str> = .None
+    let prev_key_hot_states: Map<str, str> = Map.new()
+    for u in state.units {
+        if u.content_id == content_id {
+            prev_hib_unit_state = u.hibernated_unit_state.clone()
+            u.persisted_key_hot_states.for_each { k, v => prev_key_hot_states.insert(k.clone(), v.clone()) }
+            break
+        }
+    }
+
+    let vt_mount = state.view_transform()
+    let vis_mount = vt_mount.visible_world_rect(0.0)
+    let region_on_screen = match spec_bounds {
+        .Some(rb) => rb.intersects(vis_mount) && !(classify_element_screen_lod(.Some(rb), vis_mount, vt_mount.zoom, .None) is .Culled)
+        .None => true
+    }
+    let eager_unit = !spec_suspended && (spec_keep_alive || region_on_screen)
+    if !eager_unit {
+        let hib_unit = ScriptUnit {
+            origin
+            id: unit_id
+            node_key
+            dir
+            content_id
+            generation: prev_gen
+            props_json
+            rt: .None
+            live: false
+            last_error: .None
+            last_fingerprint: fingerprint
+            last_bad_fingerprint: .None
+            sources: sources.clone()
+            pass_props_to_enter: pass_props
+            bounds: spec_bounds
+            keep_alive: spec_keep_alive
+            hidden: spec_hidden
+            suspended: spec_suspended
+            hibernate_ms: spec_hibernate_ms
+            lifecycle: .Suspended
+            hibernated_unit_state: move prev_hib_unit_state
+            persisted_key_hot_states: move prev_key_hot_states
+        }
+        unit_upsert(mut state, move hib_unit)
+        let _ = state.root_scene.update_content_status(content_id, false, .None)
+        let _ = state.root_scene.update_content_lifecycle(content_id, .Suspended)
+        state.sync_caches()
+        return true
+    }
 
     let .Some(entry_code) = find_entry_source(sources) else {
         let err_msg = "missing init.js (or init.ts) in $dir"
@@ -515,7 +591,7 @@ pub fn mount_or_reload_unit(
         return !had_live
     }
 
-    // Step 1: capture optional hot state from previous live VM before constructing candidate.
+    // Step 1: capture optional hot state from previous live VM (or hibernated snapshot) before constructing candidate.
     let hot_state_json: Option<str> = .None
     if is_reload && had_live {
         if unit_take_rt(mut state, content_id) is .Some(old_rt) {
@@ -530,6 +606,8 @@ pub fn mount_or_reload_unit(
             }
             unit_put_rt(mut state, content_id, move old_rt)
         }
+    } else if prev_hib_unit_state is .Some(hs) {
+        hot_state_json = .Some(hs)
     }
 
     // Step 2: build isolated candidate VM, bridge (cloned for rollback safety), and node_vms map.
@@ -677,6 +755,13 @@ pub fn mount_or_reload_unit(
     let _ = std.mem.replace(mut final_b.sources, Map.new())
     bridge_return_to_state(mut state, move final_b)
 
+    let init_lc: LifecycleState = if spec_hidden {
+        .Hidden
+    } else if !region_on_screen && spec_keep_alive {
+        .KeepAlive
+    } else {
+        .Active
+    }
     let committed_unit = ScriptUnit {
         origin
         id: unit_id
@@ -698,9 +783,18 @@ pub fn mount_or_reload_unit(
         origin_ms: now_ms
         next_deadline_ms: unit_due
         reload_count: if is_reload { prev_reload_count + 1u64 } else { prev_reload_count }
+        pass_props_to_enter: pass_props
+        bounds: spec_bounds
+        keep_alive: spec_keep_alive
+        hidden: spec_hidden
+        suspended: spec_suspended
+        hibernate_ms: spec_hibernate_ms
+        lifecycle: init_lc
+        persisted_key_hot_states: move prev_key_hot_states
     }
 
     unit_upsert(mut state, move committed_unit)
+    let _ = state.root_scene.update_content_lifecycle(content_id, init_lc)
 
     // Drain any queued command runs outside the VM call frame.
     if !pending_cmds.is_empty() {
@@ -783,6 +877,134 @@ pub fn unmount_unit(mut state: HostState, content_id: NodeId) needs { std.sys.Cl
     state.sync_caches()
 }
 
+/// Hibernate an entire `ScriptUnit`: snapshot child node VM hot states (by node key),
+/// snapshot optional unit-level `saveHotState`, invoke `exit()`, unload VMs and transient
+/// registries, and keep the `Content` node + bounds + sources + snapshots intact for rehydration.
+pub fn hibernate_script_unit(mut state: HostState, content_id: NodeId) needs { std.sys.Clock } {
+    let meta_opt = unit_meta(state, content_id)
+    let .Some((gen, live)) = meta_opt else { return }
+    if !live { return }
+
+    let node_ids: Vec<u64> = []
+    for u in state.units {
+        if u.content_id == content_id {
+            u.node_vms.for_each { k, _v => node_ids.push(k) }
+            break
+        }
+    }
+    for nid_raw in node_ids {
+        let key_opt: Option<str> = state.root_scene.node_key(NodeId.new(nid_raw))
+        hibernate_node_vm(mut state, content_id, NodeId.new(nid_raw))
+        if key_opt is .Some(nkey) {
+            let saved_opt: Option<str> = .None
+            for u in state.units {
+                if u.content_id == content_id {
+                    saved_opt = match u.hibernated_states.get_view(nid_raw) {
+                        .Some(sv) => .Some(sv.to_owned())
+                        .None => .None
+                    }
+                    break
+                }
+            }
+            if saved_opt is .Some(sv) {
+                let list_k = std.mem.take(mut state.units)
+                let out_k: Vec<ScriptUnit> = []
+                for u in move list_k {
+                    if u.content_id == content_id {
+                        u.persisted_key_hot_states.insert(nkey.clone(), sv.clone())
+                    }
+                    out_k.push(move u)
+                }
+                state.units = move out_k
+            }
+        }
+    }
+
+    let saved_unit_state: Option<str> = .None
+    if unit_take_rt(mut state, content_id) is .Some(rt) {
+        let bridge = Shared.new_mutex(bridge_take_from_state(
+            mut state,
+            .Content { content_id, generation: gen, is_candidate: false },
+        ))
+        let (saved_opt, b_hs) = call_optional_export(mut rt, "saveHotState", "[]", move bridge)
+        let b_next = move b_hs
+        if saved_opt is .Some(val) {
+            if val != "null" && val != "undefined" && val.len() <= MAX_HIBERNATED_STATE_BYTES {
+                saved_unit_state = .Some(val)
+            }
+        }
+        let (_, b_exit) = call_required_or_optional_lifecycle(mut rt, "exit", "[]", move b_next)
+        if unwrap_bridge(move b_exit) is .Some(b) {
+            bridge_return_to_state(mut state, move b)
+        }
+    }
+
+    let _ = state.root_scene.remove_owned_except(content_id, .None)
+    state.root_scene.purge_events_except(content_id, .None)
+    state.tools.remove_owned_except(content_id, .None)
+    let _ = state.commands.remove_owned_except(content_id, .None)
+    let _ = state.slots.remove_owned_except(content_id, .None)
+    let _ = state.overlays.remove_owned_except(content_id, .None)
+    let _ = state.input_state.remove_owned_except(content_id, .None)
+    state.history.remove_owned_except(content_id, .None)
+
+    let list = std.mem.take(mut state.units)
+    let out: Vec<ScriptUnit> = []
+    for u in move list {
+        if u.content_id == content_id {
+            u.rt = .None
+            u.live = false
+            u.lifecycle = .Suspended
+            u.unit_paused_since_ms = .None
+            u.next_deadline_ms = .None
+            u.has_node_event_listeners = false
+            u.has_viewport_listeners = false
+            u.surfaces.clear()
+            u.surface_versions.clear()
+            u.node_vms.clear()
+            u.offscreen_since.clear()
+            u.bg_wakes.clear()
+            u.hibernated_states.clear()
+            u.failed_node_vms.clear()
+            u.active_elements.clear()
+            u.signals = SignalGraph.new()
+            u.hibernated_unit_state = saved_unit_state.clone()
+        }
+        out.push(move u)
+    }
+    state.units = move out
+    let _ = state.root_scene.update_content_status(content_id, false, .None)
+    let _ = state.root_scene.update_content_lifecycle(content_id, .Suspended)
+    state.sync_caches()
+}
+
+/// Rehydrate a hibernated `ScriptUnit` from its retained spec and `hibernated_unit_state`.
+pub fn rehydrate_script_unit(mut state: HostState, content_id: NodeId, now_ms: u64) -> bool needs { std.sys.Clock } {
+    let spec_opt: Option<UnitSpec> = .None
+    for u in state.units {
+        if u.content_id == content_id && !u.live && u.rt is .None && u.last_error is .None && !u.suspended {
+            spec_opt = .Some(UnitSpec {
+                origin: u.origin
+                id: u.id.clone()
+                node_key: u.node_key.clone()
+                dir: u.dir.clone()
+                props_json: u.props_json.clone()
+                pass_props_to_enter: u.pass_props_to_enter
+                sources: u.sources.clone()
+                fingerprint: u.last_fingerprint.clone()
+                bounds: u.bounds
+                keep_alive: u.keep_alive
+                hidden: u.hidden
+                suspended: u.suspended
+                hibernate_ms: u.hibernate_ms
+            })
+            break
+        }
+    }
+    let .Some(spec) = spec_opt else { return false }
+    mount_or_reload_unit(mut state, move spec, false, now_ms)
+}
+
 /// Unmount the primary `--tool` unit if present.
 priv fn unmount_content(mut state: HostState) needs { std.sys.Clock } {
     if primary_tool_content_id(state) is .Some(cid) {
@@ -808,7 +1030,17 @@ pub fn reconcile_origin_units(
         for u in state.units {
             if u.origin == origin && u.id == sp.id {
                 existed = true
-                if u.live && u.dir == sp.dir && u.last_fingerprint == sp.fingerprint && u.props_json == sp.props_json {
+                let is_live_or_hib = u.live || (u.rt is .None && u.last_error is .None)
+                if is_live_or_hib
+                    && u.dir == sp.dir
+                    && u.last_fingerprint == sp.fingerprint
+                    && u.props_json == sp.props_json
+                    && u.bounds == sp.bounds
+                    && u.keep_alive == sp.keep_alive
+                    && u.hidden == sp.hidden
+                    && u.suspended == sp.suspended
+                    && u.hibernate_ms == sp.hibernate_ms
+                {
                     matched_unchanged = true
                 }
                 break

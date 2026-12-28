@@ -587,9 +587,24 @@ pub struct DrawingDocument {
     pub selected_stroke: Option<u64> = .None
     pub strokes: Vec<Stroke> = []
     pub active: Option<Stroke> = .None
+    pub spatial: SpatialIndex = SpatialIndex.new()
 }
 
 pub fn DrawingDocument.new() -> DrawingDocument { DrawingDocument {} }
+
+priv fn sync_stroke_spatial(mut doc: DrawingDocument, stroke: Stroke) {
+    match stroke_padded_bounds(stroke) {
+        .Some(b) => doc.spatial.upsert(stroke.id, b)
+        .None => { let _ = doc.spatial.remove(stroke.id) }
+    }
+}
+
+pub fn DrawingDocument.rebuild_spatial(mut doc: DrawingDocument) {
+    doc.spatial.clear()
+    for i in 0u64..doc.strokes.len() {
+        sync_stroke_spatial(mut doc, doc.strokes[i])
+    }
+}
 
 pub fn DrawingDocument.clone_document(src: DrawingDocument) -> DrawingDocument {
     let strokes: Vec<Stroke> = []
@@ -609,6 +624,7 @@ pub fn DrawingDocument.clone_document(src: DrawingDocument) -> DrawingDocument {
         selected_stroke: src.selected_stroke
         strokes: move strokes
         active: move active
+        spatial: src.spatial.clone_index()
     }
 }
 
@@ -652,6 +668,7 @@ pub fn DrawingDocument.translate_stroke_raw(mut doc: DrawingDocument, id: u64, d
                     doc.strokes[i].points[j] = Vec2.new(nx, ny)
                 }
             }
+            sync_stroke_spatial(mut doc, doc.strokes[i])
             break true
         }
     } else { false }
@@ -678,6 +695,7 @@ priv fn DrawingDocument.apply_stroke_style_raw(mut doc: DrawingDocument, id: u64
     for i in 0u64..doc.strokes.len() {
         if doc.strokes[i].id == id {
             doc.strokes[i].style = style
+            sync_stroke_spatial(mut doc, doc.strokes[i])
             doc.revision += 1u64
             doc.completed_revision += 1u64
             doc.mutated_revision += 1u64
@@ -721,6 +739,7 @@ priv fn DrawingDocument.insert_stroke_at(mut doc: DrawingDocument, index: u64, m
     for s in move std.mem.take(mut doc.strokes) {
         if i == clamped {
             if std.mem.take(mut pending) is .Some(st) {
+                sync_stroke_spatial(mut doc, st)
                 next.push(move st)
             }
         }
@@ -728,6 +747,7 @@ priv fn DrawingDocument.insert_stroke_at(mut doc: DrawingDocument, index: u64, m
         i += 1u64
     }
     if std.mem.take(mut pending) is .Some(st) {
+        sync_stroke_spatial(mut doc, st)
         next.push(move st)
     }
     doc.strokes = move next
@@ -750,6 +770,7 @@ priv fn DrawingDocument.remove_stroke_raw(mut doc: DrawingDocument, id: u64) -> 
     }
     doc.strokes = move kept
     if removed is .Some(_) {
+        let _ = doc.spatial.remove(id)
         if doc.selected_stroke == .Some(id) {
             doc.selected_stroke = .None
         }
@@ -853,6 +874,7 @@ pub fn DrawingDocument.apply_ink_op_backward(mut doc: DrawingDocument, move op: 
         }
         .ClearStrokes { strokes } => {
             doc.strokes = move strokes
+            doc.rebuild_spatial()
             doc.revision += 1u64
             doc.completed_revision += 1u64
             doc.mutated_revision += 1u64
@@ -865,6 +887,7 @@ pub fn DrawingDocument.apply_ink_op_forward(mut doc: DrawingDocument, move op: I
     match move op {
         .CommitStroke { stroke } => {
             let sid = stroke.id
+            sync_stroke_spatial(mut doc, stroke)
             doc.strokes.push(move stroke)
             if sid >= doc.next_id { doc.next_id = sid + 1u64 }
             doc.revision += 1u64
@@ -882,6 +905,7 @@ pub fn DrawingDocument.apply_ink_op_forward(mut doc: DrawingDocument, move op: I
         }
         .ClearStrokes { .. } => {
             doc.strokes.clear()
+            doc.spatial.clear()
             doc.selected_stroke = .None
             doc.revision += 1u64
             doc.completed_revision += 1u64
@@ -903,6 +927,7 @@ pub fn DrawingDocument.reapply_ink_op(mut doc: DrawingDocument, move op: InkOp) 
             }
             if exists { return .None }
             let snap = clone_stroke(stroke)
+            sync_stroke_spatial(mut doc, stroke)
             doc.strokes.push(move stroke)
             if sid >= doc.next_id { doc.next_id = sid + 1u64 }
             doc.revision += 1u64
@@ -932,6 +957,7 @@ pub fn DrawingDocument.reapply_ink_op(mut doc: DrawingDocument, move op: InkOp) 
         .ClearStrokes { .. } => {
             if doc.strokes.is_empty() { return .None }
             let prev = std.mem.take(mut doc.strokes)
+            doc.spatial.clear()
             doc.active = .None
             doc.selected_stroke = .None
             doc.revision += 1u64
@@ -948,6 +974,7 @@ pub fn DrawingDocument.clear_op(mut doc: DrawingDocument) -> (u64, Option<InkOp>
     let had_active = doc.active is .Some(_)
     if n == 0u64 && !had_active { return (0u64, .None) }
     let prev = std.mem.take(mut doc.strokes)
+    doc.spatial.clear()
     doc.active = .None
     doc.selected_stroke = .None
     doc.revision += 1u64
@@ -965,25 +992,26 @@ pub fn DrawingDocument.clear(mut doc: DrawingDocument) -> u64 {
     n
 }
 
-/// Hit-test completed strokes in reverse draw order (topmost first) within `radius` world units.
+/// Hit-test completed strokes in reverse draw order (topmost first) within `radius` world units
+/// using the hierarchical spatial index.
 pub fn DrawingDocument.hit_test(doc: DrawingDocument, world_x: f32, world_y: f32, radius: f32) -> Option<u64> {
     if !is_finite_f32(world_x) || !is_finite_f32(world_y) { return .None }
     let r = if is_finite_f32(radius) && radius >= 0.0 { radius } else { 6.0 }
+    let query_rect = Rect.new(world_x - r, world_y - r, r * 2.0, r * 2.0)
+    let cand_ids = doc.spatial.query_rect(query_rect, 0.0)
+    if cand_ids.is_empty() { return .None }
+    let cand_set: Set<u64> = Set.new()
+    for cid in cand_ids { cand_set.insert(cid) }
     let query = Vec2.new(world_x, world_y)
     let px = world_x.to_f64()
     let py = world_y.to_f64()
-    let n = doc.strokes.len()
-    let i = n
+    let i = doc.strokes.len()
     while i > 0u64 {
         i -= 1u64
         let s = doc.strokes[i]
+        if !cand_set.contains(s.id) { continue }
         let tol = r.to_f64() + s.style.width.to_f64() * 0.5
         let tol_sq = tol * tol
-        if stroke_padded_bounds(s) is .Some(b) {
-            if world_x < b.x - r || world_x > b.x + b.width + r || world_y < b.y - r || world_y > b.y + b.height + r {
-                continue
-            }
-        }
         let pn = s.points.len()
         if pn == 1u64 {
             let ex = px - s.points[0].x.to_f64()
@@ -1074,6 +1102,7 @@ pub fn DrawingDocument.finish_op(mut doc: DrawingDocument) -> Option<(u64, InkOp
     let .Some(stroke) = std.mem.take(mut doc.active) else { return .None }
     let id = stroke.id
     let snap = clone_stroke(stroke)
+    sync_stroke_spatial(mut doc, stroke)
     doc.strokes.push(move stroke)
     doc.revision += 1u64
     doc.completed_revision += 1u64

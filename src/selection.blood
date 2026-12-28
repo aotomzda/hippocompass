@@ -33,14 +33,18 @@ pub fn selection_outline_bounds(scene: RootScene, selected: Option<NodeId>) -> O
     selectable_element_bounds(scene, id)
 }
 
-/// Hit-test `scene` at `world_point` in paint/pre-order; last matching topmost `Element` wins.
+/// Hit-test `scene` at `world_point` using the spatial index; last matching topmost `Element` wins.
 pub fn hit_test_element(scene: RootScene, world_point: Vec2) -> Option<NodeId> {
+    let candidates = scene.spatial.query_point(world_point)
     let hit: Option<NodeId> = .None
-    for probe in scene.selection_probes() {
+    for cid in candidates {
+        let .Some(probe) = scene.selection_probe(NodeId.new(cid)) else { continue }
         if !probe.visible || probe.render_culled { continue }
         let .Some(bounds) = probe.bounds else { continue }
-        if bounds_contain_point(bounds, world_point) {
-            hit = .Some(probe.id)
+        if !bounds_contain_point(bounds, world_point) { continue }
+        hit = match hit {
+            .Some(prev) => if scene.is_after_in_preorder(probe.id, prev) { .Some(probe.id) } else { .Some(prev) }
+            .None => .Some(probe.id)
         }
     }
     hit

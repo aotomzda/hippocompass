@@ -1329,7 +1329,9 @@ pub fn resolve_element_runtimes(mut state: HostState, now_ms: u64) -> bool needs
     if state.units.is_empty() { return false }
     let unit_cids: Vec<NodeId> = []
     for u in state.units {
-        if u.live { unit_cids.push(u.content_id) }
+        if u.live || (u.rt is .None && u.last_error is .None) {
+            unit_cids.push(u.content_id)
+        }
     }
     let any_changed = false
     for cid in unit_cids {
@@ -1354,15 +1356,181 @@ priv fn unit_set_resolved_cache(mut state: HostState, content_id: NodeId, rev: u
     state.units = move out
 }
 
+priv fn unit_set_lifecycle(mut state: HostState, content_id: NodeId, lc: LifecycleState, paused_since: Option<u64>) -> bool {
+    let list = std.mem.take(mut state.units)
+    let out: Vec<ScriptUnit> = []
+    for u in move list {
+        if u.content_id == content_id {
+            u.lifecycle = lc
+            u.unit_paused_since_ms = paused_since
+        }
+        out.push(move u)
+    }
+    state.units = move out
+    state.root_scene.update_content_lifecycle(content_id, lc)
+}
+
+priv fn collect_filtered_element_metas(
+    scene: RootScene,
+    owner_content: NodeId,
+    vis_world: Rect,
+    zoom: f32,
+    active_ids: Set<u64>,
+) -> Vec<ElementMeta> {
+    let min_world = if zoom > 0.0 { ELEMENT_LOD_CULL_PX / zoom } else { 0.0 }
+    let vis_nodes = scene.query_visible_elements(vis_world, min_world)
+    let needed: Set<u64> = Set.new()
+    for vn in vis_nodes {
+        if scene.node_owner(vn) == .Some(owner_content) {
+            let cur: Option<NodeId> = .Some(vn)
+            while cur is .Some(id) {
+                if id == owner_content { break }
+                if !needed.insert(id.raw) { break }
+                cur = scene.node_parent(id)
+            }
+        }
+    }
+    active_ids.for_each { aid =>
+        let aid_n = NodeId.new(aid)
+        if scene.contains(aid_n) && scene.node_owner(aid_n) == .Some(owner_content) {
+            let cur: Option<NodeId> = .Some(aid_n)
+            while cur is .Some(id) {
+                if id == owner_content { break }
+                if !needed.insert(id.raw) { break }
+                cur = scene.node_parent(id)
+            }
+        }
+    }
+    scene.unbounded_elements.for_each { uid =>
+        let uid_n = NodeId.new(uid)
+        if scene.contains(uid_n) && scene.node_owner(uid_n) == .Some(owner_content) {
+            let cur: Option<NodeId> = .Some(uid_n)
+            while cur is .Some(id) {
+                if id == owner_content { break }
+                if !needed.insert(id.raw) { break }
+                cur = scene.node_parent(id)
+            }
+        }
+    }
+    if needed.is_empty() { return [] }
+    let full = scene.collect_element_metas(owner_content)
+    let out: Vec<ElementMeta> = []
+    let idx_map: Map<u64, u64> = Map.new()
+    for i in 0u64..full.len() {
+        let m = full[i]
+        if !needed.contains(m.id.raw) { continue }
+        let remapped_parent: Option<u64> = match m.parent_idx {
+            .Some(pi) => match idx_map.get_view(full[pi].id.raw) {
+                .Some(nv) => .Some(nv.to_owned())
+                .None => .None
+            }
+            .None => .None
+        }
+        let next_i = out.len()
+        idx_map.insert(m.id.raw, next_i)
+        out.push(ElementMeta {
+            id: m.id
+            parent_idx: remapped_parent
+            bounds: m.bounds
+            pause: m.pause
+            runtime: m.runtime
+            render_version: m.render_version
+            has_script: m.has_script
+        })
+    }
+    out
+}
+
 priv fn resolve_unit_element_runtimes(mut state: HostState, content_id: NodeId, now_ms: u64) -> bool needs { std.sys.Clock } {
     let vt = state.view_transform()
     let vis_world = vt.visible_world_rect(0.0)
     let zoom = vt.zoom
     let cur_rev = state.root_scene.revision
-    let skip = false
+
+    // Region-level activation/hibernation check (one check per bounded Content unit).
+    let u_meta_opt: Option<(bool, bool, Option<Rect>, bool, bool, bool, f64, Option<u64>, LifecycleState)> = .None
     for c in state.units {
         if c.content_id == content_id {
-            let has_paused_live_vm = false
+            u_meta_opt = .Some((
+                c.live,
+                c.last_error is .Some(_),
+                c.bounds,
+                c.keep_alive,
+                c.hidden,
+                c.suspended,
+                c.hibernate_ms,
+                c.unit_paused_since_ms,
+                c.lifecycle,
+            ))
+            break
+        }
+    }
+    let .Some((u_live, u_has_err, u_bounds, u_keep_alive, u_hidden, u_suspended, u_hib_ms, u_paused_since, u_lc)) = u_meta_opt else {
+        return false
+    }
+    if u_has_err { return false }
+    if u_suspended {
+        if u_live {
+            hibernate_script_unit(mut state, content_id)
+            return true
+        }
+        return false
+    }
+    if u_bounds is .Some(rb) {
+        let region_vis = rb.intersects(vis_world) && !(classify_element_screen_lod(.Some(rb), vis_world, zoom, .None) is .Culled)
+        if !region_vis && !u_keep_alive {
+            if !u_live { return false }
+            let ps = u_paused_since ?? now_ms
+            let elapsed = if now_ms > ps { now_ms - ps } else { 0u64 }
+            if u_hib_ms > 0.0 && elapsed >= u_hib_ms.to_u64() {
+                hibernate_script_unit(mut state, content_id)
+                return true
+            }
+            let lc_changed = unit_set_lifecycle(mut state, content_id, .Suspended, .Some(ps))
+            let list_p = std.mem.take(mut state.units)
+            let out_p: Vec<ScriptUnit> = []
+            for c in move list_p {
+                if c.content_id == content_id {
+                    let vm_keys: Vec<u64> = []
+                    c.node_vms.for_each { k, _v => vm_keys.push(k) }
+                    for vk in vm_keys {
+                        if c.node_vms.remove(vk) is .Some(v) {
+                            let u_vm = v
+                            if u_vm.pause_started_ms is .None { u_vm.pause_started_ms = .Some(now_ms) }
+                            c.node_vms.insert(vk, move u_vm)
+                        }
+                    }
+                }
+                out_p.push(move c)
+            }
+            state.units = move out_p
+            return lc_changed
+        } else if !region_vis && u_keep_alive {
+            if !u_live {
+                return rehydrate_script_unit(mut state, content_id, now_ms)
+            }
+            if u_lc != .KeepAlive || u_paused_since is .Some(_) {
+                let _ = unit_set_lifecycle(mut state, content_id, .KeepAlive, .None)
+            }
+        } else {
+            if !u_live {
+                return rehydrate_script_unit(mut state, content_id, now_ms)
+            }
+            let target_lc: LifecycleState = if u_hidden { .Hidden } else { .Active }
+            if u_lc != target_lc || u_paused_since is .Some(_) {
+                let _ = unit_set_lifecycle(mut state, content_id, target_lc, .None)
+            }
+        }
+    } else if !u_live {
+        return rehydrate_script_unit(mut state, content_id, now_ms)
+    }
+
+    let skip = false
+    let use_spatial_fast = false
+    let prev_active: Set<u64> = Set.new()
+    for c in state.units {
+        if c.content_id == content_id {
+            let has_paused_live_vm = c.unit_paused_since_ms is .Some(_)
             c.node_vms.for_each { _k, u =>
                 if u.live && u.supports_hot_state && u.pause_started_ms is .Some(_) {
                     has_paused_live_vm = true
@@ -1376,12 +1544,19 @@ priv fn resolve_unit_element_runtimes(mut state: HostState, content_id: NodeId, 
                 && !has_paused_live_vm
             {
                 skip = true
+            } else if c.last_resolved_rev == .Some(cur_rev) && state.root_scene.spatial.len() > 64u64 {
+                use_spatial_fast = true
+                prev_active = c.active_elements.clone()
             }
             break
         }
     }
     if skip { return false }
-    let metas = state.root_scene.collect_element_metas(content_id)
+    let metas = if use_spatial_fast {
+        collect_filtered_element_metas(state.root_scene, content_id, vis_world, zoom, prev_active)
+    } else {
+        state.root_scene.collect_element_metas(content_id)
+    }
     let n = metas.len()
     if n == 0u64 {
         unit_set_resolved_cache(mut state, content_id, cur_rev, vis_world, zoom)
@@ -1627,6 +1802,29 @@ priv fn resolve_unit_element_runtimes(mut state: HostState, content_id: NodeId, 
             changed = true
         }
     }
+
+    let next_active: Set<u64> = Set.new()
+    for idx in 0..n {
+        let id_raw = metas[idx].id.raw
+        if !eff_lp_vec[idx] || eff_bw_vec[idx] || metas[idx].pause.keep_alive || !(metas[idx].pause.mode is .Full) {
+            next_active.insert(id_raw)
+        }
+    }
+    let pending_active: Option<Set<u64>> = .Some(move next_active)
+    let list_ae = std.mem.take(mut state.units)
+    let out_ae: Vec<ScriptUnit> = []
+    for c in move list_ae {
+        if c.content_id == content_id {
+            if std.mem.take(mut pending_active) is .Some(na) {
+                let active_acc = na
+                c.node_vms.for_each { k, _v => { let _ = active_acc.insert(k) } }
+                c.offscreen_since.for_each { k, _v => { let _ = active_acc.insert(k) } }
+                c.active_elements = move active_acc
+            }
+        }
+        out_ae.push(move c)
+    }
+    state.units = move out_ae
 
     unit_set_resolved_cache(mut state, content_id, state.root_scene.revision, vis_world, zoom)
     changed
