@@ -26,7 +26,7 @@ Implementation details of the two-layer pointer gesture recognizer, unified keym
 ## Layer 2: `HostState` dispatch (`src/host.blood`)
 
 - `dispatch_pointer_action` consumes only resolved `PointerAction`s. `HostState.active_drag: Option<ActiveDrag>` (`Draw`, `MoveStroke { id, total_dx, total_dy }`, `Erase`, `Pan`) exists strictly between `DragBegin` and `DragEnd`.
-- On `DragBegin` for `CMD_INK_DRAW`, `begin_active_drag` drains `pointer.take_pending_samples()` and replays them into `DrawingDocument.extend` so managed shared buttons preserve the initial curve of small fast strokes.
+- On `DragBegin` for `CMD_INK_DRAW`, `begin_active_drag` drains `pointer.take_pending_samples()` and replays them into `DrawingDocument.extend_d` (via `vt.viewport_to_world_d`) so managed shared buttons preserve the initial curve of small fast strokes.
 - When `"pointer.move"` invokes a script command, `execute_command_at_depth` passes plain JSON `{"x":..,"y":..,"dx":..,"dy":..,"worldX":..,"worldY":..}` (bounded by `MAX_COMMAND_RUN_DEPTH = 8`).
 
 ## Keymap & `InputStateMachine` (`src/bindings.blood`, `src/input.blood`)

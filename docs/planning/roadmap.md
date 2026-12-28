@@ -4,7 +4,7 @@ Current status and explicitly deferred/next ideas on the `blood` branch (native 
 
 ## Current status (`blood` branch)
 
-- **Native Blood host + embedded PsychoScript:** `src/*.blood`, `package.blood`, `workspace.blood`, and `vendor/psychoscript/` (`caps: []`, zero FFI) on Blood `pkg/ui`, `pkg/ui/app`, and `ui.tokens`. Implements `Viewport`/`CameraController`/`ViewTransform`, atomic `state/workspace-view.json` and schema-v1 `state/workspace.json` persistence, 9-level power-of-4 `SpatialIndex`, native default wheel policy + magnify, tolerant `config.json` + unified `input.keymap` (with legacy `input.bindings` translation), Layer-1 `PointerGestureRecognizer` (`Raw`/`Managed` lanes, `LONG_PRESS_CLICK_SLOP`, sub-slop replay, immediate `pointer.move`) + `InputStateMachine` (leaders/contexts), `CommandRegistry`, `SlotRegistry`, `OverlayRegistry`, always-present 7-kind `RootScene` with explicit `LifecycleState`, spatial-index-backed click selection, adaptive `Grid` (`GridPrimCache` + `View.begin_memo`), persistent `DrawingDocument` (select/move/restyle/delete/erase/undo/redo, `ActiveStrokeFilter`, prefix-stable streaming 4-LOD simplification, `1024×1024` world-space `InkPrimCache` tiling + `sync_active_only` fast path), opt-in `HIPPOCOMPASS_DRAW_LOG`, `--tool` content + `--extensions` multi-extension + `scene.nodes` VMs (`@rune/ui` + `@app/{camera,config,nodes,signals,tools,commands,slots,overlays,ink,history,selection,clipboard,input}`), per-Element node VMs with virtual-clock pause/wake and `saveHotState`/`loadHotState` hibernation, reload generation transactions, and `ui.app.Runner` startup tick arming.
+- **Native Blood host + embedded PsychoScript:** `src/*.blood`, `package.blood`, `workspace.blood`, and `vendor/psychoscript/` (`caps: []`, zero FFI) on Blood `pkg/ui`, `pkg/ui/app`, `ui.tokens`, and `pkg/svg`. Implements `Viewport`/`CameraController`/`ViewTransform`, atomic `state/workspace-view.json` and schema-v1 `state/workspace.json` persistence, 9-level power-of-4 `SpatialIndex`, native default wheel policy + magnify, tolerant `config.json` + unified `input.keymap` (with legacy `input.bindings` translation), Layer-1 `PointerGestureRecognizer` (`Raw`/`Managed` lanes, `LONG_PRESS_CLICK_SLOP`, sub-slop replay, immediate `pointer.move`) + `InputStateMachine` (leaders/contexts), `CommandRegistry`, `SlotRegistry`, `OverlayRegistry`, always-present 7-kind `RootScene` with explicit `LifecycleState`, spatial-index-backed click selection, adaptive `Grid` (`GridPrimCache` + `View.begin_memo`), persistent `DrawingDocument` (`f64` world/stroke precision, `PenWidthMode`, select/move/restyle/delete/erase/undo/redo, `ActiveStrokeFilter`, C1-smooth prefix-stable streaming 4-LOD simplification, per-LOD tile-local `InkPrimCache` tiling `256`/`1024`/`4096`/`131072` + `sync_active_only` fast path), opt-in `HIPPOCOMPASS_DRAW_LOG`, `--tool` content + `--extensions` multi-extension + `scene.nodes` VMs (`@rune/ui` + `@app/{camera,config,nodes,signals,tools,commands,slots,overlays,ink,history,selection,clipboard,input}`), per-Element node VMs with virtual-clock pause/wake and `saveHotState`/`loadHotState` hibernation, reload generation transactions, and `ui.app.Runner` startup tick arming.
 
 ## Deferred / next ideas
 
@@ -33,10 +33,10 @@ Unchecked items are explicitly deferred or next-idea candidates, not commitments
 ### Nodes, input, and tools
 
 - [ ] Multi-version migrations and undo-tree history serialization beyond `state/workspace.json` schema v1.
-- [ ] Variable-width / pressure / velocity-sensitive freehand ink rendering, laser pointer, collaboration, and PNG/SVG/PDF export.
+- [ ] Variable-width / pressure / velocity-sensitive freehand ink rendering, laser pointer, collaboration, and PNG/PDF export.
 - [ ] Node catalog or additional node kinds beyond the generic `Element`.
 - [ ] 3D editor, 3D nodes/transforms, or 3D navigation/tools (2D only).
-- [ ] General node serialization and scene-level undo/history beyond session ink.
+- [ ] General arbitrary subtree and script-runtime serialization beyond schema-v1 `state/workspace.json` (ink, host-owned `Element` nodes, and `ScriptUnit` hot states are persisted; `SceneOp` undo/redo is in `UndoTree`).
 - [ ] Live coding-agent wiring or no-reload live execution of agent-authored PsychoScript UI.
 - [ ] Selection/focus auto-pruning on general host node detach beyond content generation cleanup.
 - [ ] Time-windowed scripted tool diagnostics.
@@ -49,7 +49,7 @@ Unchecked items are explicitly deferred or next-idea candidates, not commitments
 
 - [ ] Coding-agent capability.
 - [ ] File capabilities.
-- [ ] Spatial culling/virtualization beyond per-Element bounds visibility, render culling, and `1024×1024` ink tiling.
+- [ ] Spatial culling/virtualization beyond per-Element bounds visibility, render culling, and per-LOD ink tiling.
 
 ### Polish
 

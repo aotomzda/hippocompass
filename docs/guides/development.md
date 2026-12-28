@@ -31,6 +31,7 @@ Explicit CLI flags (`--tool DIR`, `--tool=DIR`, `--extensions DIR`, `--extension
 
 - `HIPPOCOMPASS_CONFIG`: path to `config.json` (default: `./config.json`).
 - `HIPPOCOMPASS_STATE`: path to persisted view state JSON (default: `./state/workspace-view.json`, gitignored, atomic writes, `center` + `zoom` only).
+- `HIPPOCOMPASS_WORKSPACE`: path to durable schema-v1 workspace store JSON (default: `./state/workspace.json`, gitignored, atomic writes; ink strokes + pen defaults, host-owned `Element` nodes, and `ScriptUnit` bounds/lifecycle/hot-state snapshots; Day-0 blank invariant).
 - `HIPPOCOMPASS_TOOL` / `--tool DIR`: optional mounted PsychoScript content directory (default: none).
 - `HIPPOCOMPASS_EXTENSIONS` / `--extensions DIR`: optional multi-extension directory loading immediate subdirectories in sorted order (default: none).
 - `HIPPOCOMPASS_DRAW_LOG`: opt-in drawing monitor sink (see below).
@@ -67,7 +68,7 @@ It runs unmodified `scripts/proof/{init,card}.js` (2 isolated node VMs, 16 Eleme
 
 ### Full GUI stress test (`HIPPOCOMPASS_SEED_STROKES`)
 
-`HIPPOCOMPASS_SEED_STROKES` seeds deterministic 64-pt freehand strokes at startup (off by default so the empty workspace invariant is preserved; session-only in memory, never persisted, capped at `10,000`). When active, startup overrides the camera to `(0, 0) @ 1.0` without reading or modifying `state/workspace-view.json`:
+`HIPPOCOMPASS_SEED_STROKES` seeds deterministic 64-pt freehand strokes at startup (off by default so the empty workspace invariant is preserved; session-only in memory, never persisted, capped at `10,000`). When active, startup overrides the camera to `(0, 0) @ 1.0` without reading or modifying `state/workspace-view.json` or `state/workspace.json`:
 
 - unset, empty, `0`, or invalid: disabled;
 - `<N>` or `<N>:dense`: `N` strokes packed inside the initial `1280×800` viewport;

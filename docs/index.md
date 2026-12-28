@@ -11,8 +11,8 @@ Documentation map for Hippocompass (native Blood host with embedded pure-Blood P
 ## Internals (living implementation details)
 
 - [Input pipeline](internals/input-pipeline.md): Layer-1 `PointerGestureRecognizer` (`Raw`/`Managed` lanes, sub-slop replay, immediate `pointer.move`), `InputStateMachine`, `KeymapState`, and Layer-2 `HostState` `ActiveDrag` dispatch.
-- [Ink pipeline](internals/ink-pipeline.md): `DrawingDocument` raw samples/history, Stage-1 streamline filter, Stage-2 midpoint Bézier, prefix-stable streaming LOD (`Detail`/`Fine`/`Medium`/`Coarse`), `InkWorldCache`, and `1024×1024` `InkTile` layout.
-- [Rendering and caching](internals/render-caching.md): `host_draw` order, `Style.scale` O(1) world-ink transform, `InkPrimCache` (`sync_with_diag` + `sync_active_only`), `GridPrimCache` (`View.begin_memo`), `RenderPlanCache`, and `ui.app.Runner` timer arming.
+- [Ink pipeline](internals/ink-pipeline.md): `f64` world/stroke precision, `DrawingDocument` raw samples/`PenWidthMode`, 3-stage C1-smooth prefix-stable streaming LOD (`Detail`/`Fine`/`Medium`/`Coarse`), `InkPrimCache` per-LOD tile-local `InkTile` layout (`256`/`1024`/`4096`/`131072`), `SpatialIndex` hit-testing, `UndoTree` `InkOp`s, `state/workspace.json` persistence, and `to_svg` export.
+- [Rendering and caching](internals/render-caching.md): `host_draw` order, `Style.scale` O(1) per-tile camera-relative `world_ink_transform_at`, `InkPrimCache` (`sync_with_diag` + `sync_active_only`), `GridPrimCache` (`View.begin_memo`), `RenderPlanCache`, and `ui.app.Runner` timer arming.
 - [Script runtime](internals/script-runtime.md): `vendor/psychoscript/` bridge (`HippoPsHost`, zero-clone take/return), `@rune/ui` surface/canvas translation, per-Element node VMs with virtual-clock pause/wake, and reload generation transactions.
 
 ## Guides

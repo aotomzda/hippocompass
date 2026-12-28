@@ -1,6 +1,6 @@
 # Hippocompass
 
-Hippocompass is a thin, generic native [Blood](https://github.com/anomalyco/blood) host (`src/*.blood`) for an extensible 2D world-space workspace built on Blood's `pkg/ui` and `pkg/ui/app`, embedding pure-Blood [PsychoScript](https://github.com/anomalyco/psychoscript) (`vendor/psychoscript/`, MIT, `caps: []`, zero FFI) as the live scripting tier. The host acts as a microkernel: it owns the viewport/camera, `RootScene` node tree, layered raw/managed pointer and keymap pipeline, session-only world-space ink (streaming LOD + `1024×1024` tiling), reload generation transactions, and host-managed per-Element node VMs—leaving tools, overlays, and workspace behavior extensible in PsychoScript without recompiling the host.
+Hippocompass is a thin, generic native [Blood](https://github.com/anomalyco/blood) host (`src/*.blood`) for an extensible 2D world-space workspace built on Blood's `pkg/ui` and `pkg/ui/app`, embedding pure-Blood [PsychoScript](https://github.com/anomalyco/psychoscript) (`vendor/psychoscript/`, MIT, `caps: []`, zero FFI) as the live scripting tier. The host acts as a microkernel: it owns the viewport/camera, `RootScene` node tree, layered raw/managed pointer and keymap pipeline, world-space ink (`f64` precision, C1 streaming LOD + per-LOD tile-local tiling), reload generation transactions, and host-managed per-Element node VMs—leaving tools, overlays, and workspace behavior extensible in PsychoScript without recompiling the host.
 
 ## Requirements
 
@@ -17,13 +17,13 @@ blood run --release
 # Mount the proof content unit (scripts/proof/{init,card}.js)
 blood run --release -- --tool scripts/proof
 
-# Mount opt-in reference extensions (hold-menu, ink-editor, leader-hud)
+# Mount opt-in reference extensions (composer, hold-menu, ink-editor, leader-hud, undo-tree)
 blood run --release -- --extensions scripts/extensions
 ```
 
 ### Hot reload & live config
 
-Mounted content (`--tool`), extensions (`--extensions`), and `config.json` (override with `HIPPOCOMPASS_CONFIG`) are scanned on a 200 ms watch cadence with transactional reload/rollback. Camera view state persists atomically to `state/workspace-view.json` (`center` + `zoom` only; override with `HIPPOCOMPASS_STATE`); ink strokes and caches are session-only in memory.
+Mounted content (`--tool`), extensions (`--extensions`), and `config.json` (override with `HIPPOCOMPASS_CONFIG`) are scanned on a 200 ms watch cadence with transactional reload/rollback. Camera view state persists atomically to `state/workspace-view.json` (`center` + `zoom` only; override with `HIPPOCOMPASS_STATE`), and schema-v1 workspace state persists atomically to `state/workspace.json` (ink strokes + pen defaults, host-owned `Element` nodes, and `ScriptUnit` hot states; override with `HIPPOCOMPASS_WORKSPACE`; Day-0 blank invariant). Viewport size, selection, overlays, and render caches remain session-only in memory.
 
 ## Build, check, lint, and test
 

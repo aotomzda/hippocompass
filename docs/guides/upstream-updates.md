@@ -4,7 +4,7 @@ Guide for checking, upgrading, and verifying the two fast-moving upstream depend
 
 ## Current upstream pins
 
-- **Blood (`anomalyco/blood`):** compiler `v0.0.25` (`blood 0.0.25`, store vintage `#e480e909`, tag commit `427981f4d5a53da52eaa1f70b75170bd23c2de46`). All Blood packages (`ui`, `ui.app`, and `ui.tokens` in [`package.blood`](../../package.blood), `regex` in [`vendor/psychoscript/package.blood`](../../vendor/psychoscript/package.blood), and their transitive `ui.*`/`abi`/`color`/`gpu`/`motion` siblings in [`package.lock`](../../package.lock)) resolve cleanly via `source: .Blood` (`refs/tags/v0.0.25`).
+- **Blood (`anomalyco/blood`):** compiler `v0.0.25` (`blood 0.0.25`, store vintage `#e480e909`, tag commit `427981f4d5a53da52eaa1f70b75170bd23c2de46`). All Blood packages (`ui`, `ui.app`, `ui.tokens`, and `svg` in [`package.blood`](../../package.blood), `regex` in [`vendor/psychoscript/package.blood`](../../vendor/psychoscript/package.blood), and their transitive `ui.*`/`abi`/`color`/`gpu`/`motion`/`xml` siblings in [`package.lock`](../../package.lock)) resolve cleanly via `source: .Blood` (`refs/tags/v0.0.25`).
 - **PsychoScript (`anomalyco/psychoscript`):** `vendor/psychoscript/` is vendored from `blood/psychoscript` plus `LICENSE` at tag `v0.22.0` (commit `aebf7d674d4c1467d543d125d1b00e3827797ac8`; zero diff under `blood/psychoscript/` and `LICENSE` vs. `0b43902d`, MIT, `caps: []`, zero FFI) and wired into the root [`workspace.blood`](../../workspace.blood) (`members: [".", "vendor/psychoscript"]`).
 
 ## Checking for updates
@@ -43,7 +43,7 @@ curl -s "https://api.github.com/repos/anomalyco/psychoscript/compare/$PIN...$TAR
 
 ## Upgrading Blood (compiler and `.Blood` packages)
 
-All `.Blood` dependencies (`ui`, `ui.app`, `ui.tokens`, and `regex`) resolve together in [`package.lock`](../../package.lock) against the installed Blood release tag.
+All `.Blood` dependencies (`ui`, `ui.app`, `ui.tokens`, `svg`, and `regex`, plus transitive `xml`) resolve together in [`package.lock`](../../package.lock) against the installed Blood release tag.
 
 1. Upgrade the `blood` toolchain and verify the active version, default toolchain, and `store vintage` hash (needed for the pin line above):
 

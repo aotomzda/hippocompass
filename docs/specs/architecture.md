@@ -13,7 +13,7 @@ Hippocompass is a thin, generic microkernel host for a 2D world-space workspace.
 - **`ToolLayer` (`src/tools.blood`):** host-owned controller above the scene (not a scene node) owning built-in native tools (`navigation`, `middle-pan`, `hold-menu`), scripted tools, `EditorSession` (`active_tool`, `selected_node`, `focused_node`, `capture`), `CommandRegistry`, `SlotRegistry`, and the world-anchored hold-left placeholder menu (`editor.menu`).
 - **Input pipeline (`src/input.blood`, `src/bindings.blood`):** Layer-1 `PointerGestureRecognizer` owns raw screen-space pointer disambiguation (`Raw` vs. `Managed` lanes, `LONG_PRESS_CLICK_SLOP = 6.0` logical px, immediate `pointer.move`); `InputStateMachine` owns leader sequences, context guards, and capture; `KeymapState` parses `input.keymap` and translates legacy `input.bindings`.
 - **`HostState` (`src/host.blood`):** Layer-2 coordinator wiring `Viewport`, `CameraController`, `RootScene`, `ToolLayer`, `DrawingDocument`, `HistorySession` (`UndoTree<HistoryBatch>`), `OverlayRegistry`, `ConfigStore`, render caches, unified `units: Vec<ScriptUnit>` (shared across `--tool`, `--extensions`, and `scene.nodes`), thin `ExtensionsPipeline`, and config-driven `SceneNodesPipeline`. Dispatches pointer behavior strictly on resolved `PointerAction`s.
-- **Session-only ink (`src/drawing.blood`):** `DrawingDocument` stores raw world-space stroke samples, style, and selected stroke; reversible `InkOp` deltas feed the unified system-wide undo tree (`src/history.blood`). Derived geometry uses `ActiveStrokeFilter`, `InkPrimCache.base_entries`, and prefix-stable streaming LOD simplification (`Detail`/`Fine`/`Medium`/`Coarse`).
+- **Ink (`src/drawing.blood`):** `DrawingDocument` stores raw world-space stroke samples (`points` + `f64` `points_f64`), style, `PenWidthMode` (`World` vs. capture-time `Screen`), and selected stroke; persisted in schema-v1 `state/workspace.json` (`PersistedInk`). Reversible `InkOp` deltas feed the unified system-wide undo tree (`src/history.blood`). Hit-testing uses `DrawingDocument.spatial` (`SpatialIndex`), export uses `DrawingDocument.to_svg`, and derived geometry uses `ActiveStrokeFilter`, `InkPrimCache.base_entries`, and prefix-stable C1-smooth streaming LOD simplification (`Detail`/`Fine`/`Medium`/`Coarse`).
 - **Unified undo tree (`src/history.blood`):** generic domain-agnostic `UndoTree<T>` (bounded at `MAX_HISTORY_NODES = 1024`, non-destructive branching, `active_child`, `source_id` provenance, `merge_key` coalescing, `LCA` `goto`, `drop`, `cherryPick`, `rebase`) driving `HistoryBatch` / `HistoryOp` (`Ink`, `Scene`, `Plugin`) with one symmetric 3-function contract (`forward`, `backward`, `reapply`).
 - **View & entry point (`src/view.blood`, `src/main.blood`):** `main.blood` drives `ui.app.Runner` with declarative `PollTick` (200 ms watch cadence) and `FrameTick` (node-VM timer wake). `host_draw` renders `RootScene` in tree order followed by non-interactive overlays and topmost UI.
 
@@ -23,7 +23,7 @@ Hippocompass is a thin, generic microkernel host for a 2D world-space workspace.
 | --- | --- |
 | `main.blood` | Desktop `ui.app.Runner` loop, `PollTick`/`FrameTick` arming, `HIPPOCOMPASS_SEED_STROKES`, `draw_diag` timing |
 | `host.blood` | `HostState`, Layer-2 `dispatch_pointer_action`, command execution, `sync_caches` / `sync_active_ink_if_unmonitored`, watch/frame polling |
-| `view.blood` | `host_draw`, `host_on`, `InkPrimCache` (4-LOD `1024×1024` tiles + `sync_active_only`), `GridPrimCache` (`View.begin_memo`), `RenderPlanCache`, `draw_script_svg` (cropped + lifted `<text>`) |
+| `view.blood` | `host_draw`, `host_on`, `InkPrimCache` (4-LOD per-LOD tile-local `InkTile`s `256`/`1024`/`4096`/`131072` + `world_ink_transform_at` + `sync_active_only`), `GridPrimCache` (`View.begin_memo`), `RenderPlanCache`, `draw_script_svg` (cropped + lifted `<text>`) |
 | `svg_cache.blood` | Pure-Blood `pkg/svg` zoom-bucketed LRU `SvgTextureCache` (mip fallback, deep-zoom `SvgCropRect`, `<text>` lift, pure-`host_draw` upload/release queues, headless mock sink) |
 | `viewport.blood` | `Rect`, `Viewport`, `LayerTransform`, canonical `ViewTransform` |
 | `camera.blood` | `Camera`, `CameraController`, `ViewState` JSON v1 atomic persistence |
@@ -34,7 +34,7 @@ Hippocompass is a thin, generic microkernel host for a 2D world-space workspace.
 | `selection.blood` | Spatial-index-backed bounds-based `Element` click hit-testing and selection outline eligibility |
 | `grid.blood` | Adaptive world-aligned `GridGeometry` and `GridCache` |
 | `history.blood` | Generic `UndoTree<T>` engine, `HistoryOp` (`Ink`/`Scene`/`Plugin`), `HistoryBatch`, `HistorySession` (transactions, coalescing, `drop`/`cherryPick`/`rebase`, listeners) |
-| `drawing.blood` | `DrawingDocument`, Stage-1 streamline filter, Stage-2 midpoint Bézier, prefix-stable `simplify_centerline_streaming`, `InkLod`, `ActiveStrokeFilter`, reversible `InkOp`, `to_svg` export |
+| `drawing.blood` | `DrawingDocument`, `f64` `points_f64`, `PenWidthMode`, Stage-1 streamline filter, Stage-2 midpoint Bézier, prefix-stable `simplify_centerline_streaming_d` + C1 `smooth_polyline_centerline`, `InkLod`, `ActiveStrokeFilter`, reversible `InkOp`, `to_svg` export |
 | `overlays.blood` | Generation-tagged screen-space `OverlayRegistry` (`editor.overlays`, `Open`/`Patch` transforms + `reload()`) |
 | `content.blood` / `extensions.blood` | Unified `ScriptUnit` runtime (`UnitOrigin`: `Tool`, `Extension`, `SceneNode`) with reload generation transactions, plus thin `--extensions` (`ExtensionsPipeline`) and `scene.nodes` (`SceneNodesPipeline`) source reconcilers |
 | `node_runtime.blood` / `script_bridge.blood` | Per-scripted-Element node VMs, virtual-clock pause/wake, `@app/*` and `@rune/ui` host bridge |
@@ -64,7 +64,7 @@ Raw pointer input is strictly isolated from world/tool execution:
 
 ### State, viewport, and canonical transform
 
-- `Camera` stores `{ center: Vec2, zoom: f32 }` with `zoom` clamped to `[0.001, 1000.0]`.
+- `Camera` stores `{ center: Vec2, center_f64: Option<Vec2d>, zoom: f32 }` with `zoom` clamped to `[0.001, 1000.0]`. `ViewTransform` also carries `center_f64: Option<Vec2d>` for full double-precision pan/zoom/projection far from world origin.
 - `ViewTransform` (`src/viewport.blood`) is the single authoritative mapping (computed in `f64` camera-relative coordinates before casting to `f32`):
   - `world_to_viewport(w) = (w - center) * zoom + viewport_size * 0.5`
   - `viewport_to_world(s) = (s - viewport_size * 0.5) / zoom + center`
@@ -88,14 +88,14 @@ Raw pointer input is strictly isolated from world/tool execution:
 `host_draw` (`src/view.blood`) renders in deterministic order inside `editor.viewport`:
 
 1. `RootScene.render_nodes()` in pre-order (`Background`, `Grid`, `Content` error cards, and `Element`s gated by `ElementScreenLod` projected screen size with hysteresis: `Culled < 2 px`, `Proxy < 16 px`, `Summary < 36 px`, `Full >= 36 px` using enclosing `subtree_bounds` / `subtree_end`).
-2. `editor.ink` (omitted when empty): `editor.ink.completed` (`1024×1024` world-space `InkTile`s culled against `visible_world_rect(0.0)`, each wrapped in `View.begin_memo`) followed by `editor.ink.active` (wrapped in `View.begin_memo` keyed by `active_prims_rev`), both transformed in O(1) across pan/zoom/resize via `Style.scale`.
+2. `editor.ink` (omitted when empty): `editor.ink.completed` (per-LOD tile-local `InkTile`s — `256`/`1024`/`4096`/`131072` — culled in `f64` against `visible_world_bounds_f64(0.0)`, each wrapped in `View.begin_memo` with per-tile `world_ink_transform_at`) followed by `editor.ink.active` (wrapped in `View.begin_memo` keyed by `active_prims_rev`), both transformed in O(1) across pan/zoom/resize via `Style.scale`.
 3. `editor.selection` (non-interactive outline for selected `Element` or selected ink stroke).
 4. `editor.overlays` (screen-space script overlays from `OverlayRegistry`, sorted by `z_order`).
 5. `editor.menu` (topmost host placeholder menu when open).
 
 Key performance invariants:
 
-- **Ink smoothing & prefix-stable streaming LOD (`src/drawing.blood`):** Stage-1 exponential streamline filter (`STREAMLINE_ALPHA = 0.45`, exact endpoints, width-relative micro-move drop, sharp-corner preservation) → Stage-2 midpoint quadratic Bézier → flattening + deterministic left-to-right `simplify_centerline_streaming` per `InkLod` (`Detail >= 1.5`, `Fine >= 0.75`, `Medium >= 0.25`, `Coarse < 0.25`). Both active and completed ink use the same streaming LOD pipeline so already-drawn segments never wobble during drawing and match bit-for-bit on button release.
+- **Ink smoothing & prefix-stable C1 streaming LOD (`src/drawing.blood`):** `f64` Stage-1 exponential streamline filter (`STREAMLINE_ALPHA = 0.45`, exact endpoints, capture-pixel-normalized micro-move cap, sharp-corner preservation, quantization-step midpoint pre-averaging) → Stage-2 midpoint quadratic Bézier → flattening + deterministic left-to-right `simplify_centerline_streaming_d` (`MAX_STREAM_SIMPLIFY_SPAN = 32`) + C1 `smooth_polyline_centerline` per `InkLod` (`Detail >= 1.5`, `Fine >= 0.75`, `Medium >= 0.25`, `Coarse < 0.25`). Both active and completed ink use the same streaming LOD pipeline so already-drawn segments never wobble during drawing and match bit-for-bit on button release.
 - **Active-ink fast path (`src/host.blood`, `src/view.blood`):** during `ActiveDrag.Draw`, `sync_active_ink_if_unmonitored` calls `InkPrimCache.sync_active_only` (skipping `render_plan_cache`, `grid_cache`, `grid_prim_cache`, `base_entries`, and completed LOD checks), and `draw_grid_node` memoizes grid canvas emission via `View.begin_memo("grid", grid_prim_cache.rev)`.
 - **Diagnostics:** opt-in `HIPPOCOMPASS_DRAW_LOG` (`src/draw_diag.blood`) is zero-work when disabled; see [docs/development.md](../guides/development.md#drawing-performance-diagnostics-opt-in).
 

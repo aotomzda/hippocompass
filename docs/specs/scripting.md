@@ -17,7 +17,7 @@ Wheel policy is native Blood in `src/input.blood`:
 
 - `WHEEL_ZOOM_POINTS_PER_UNIT = 200.0`, `WHEEL_ZOOM_FACTOR_MIN = 0.05`, `WHEEL_ZOOM_FACTOR_MAX = 20.0`.
 - `wheel_zoom_factor(dy)`: `exp(dy / 200)` clamped to `[0.05, 20.0]`; zero or non-finite deltas yield `1.0`. Opposite equal deltas are exact reciprocals.
-- `apply_wheel_default`: ignores `cancelled` or zero deltas; pans via `camera.pan_by_screen_delta` for touch/precise scroll, Shift/Alt, or horizontal-dominant deltas (`|dx| > |dy|`); otherwise zooms at the cursor via `camera.zoom_at_screen` (zoom clamped to `[0.1, 8.0]`).
+- `apply_wheel_default`: ignores `cancelled` or zero deltas; pans via `camera.pan_by_screen_delta` for touch/precise scroll, Shift/Alt, or horizontal-dominant deltas (`|dx| > |dy|`); otherwise zooms at the cursor via `camera.zoom_at_screen` (zoom clamped to `[0.001, 1000.0]`).
 
 ## Direct input hooks
 
@@ -77,7 +77,7 @@ Retired in microkernel Phase 4 (`src/input_hooks.blood` and `--hooks`/`HIPPOCOMP
 
 ### `@app/ink`, `@app/selection`, and `@app/input`
 
-- **`@app/ink`:** inspects and edits session-only `DrawingDocument` strokes (hit-test, select, translate, restyle, remove, undo/redo, clear, pen style) without exposing raw internal handles.
+- **`@app/ink`:** inspects and edits `DrawingDocument` strokes (hit-test, select, translate, restyle, remove, undo/redo, clear, pen style, SVG export) without exposing raw internal handles.
 - **`@app/selection`:** reads/updates `EditorSession` node selection and focus within owner/visibility bounds.
 - **`@app/input`:** manages script-owned dynamic context keys (cannot overwrite reserved host keys `canvas`, `overlay`, `selection`, `inkSelection`, `text`, `global` or foreign-owned keys) and exposes read-only leader state (`leader()`, `onLeaderChange`). Raw global input taps remain retired; raw pointer movement is user-keymap-gated via `"pointer.move"` + `@app/commands`.
 
