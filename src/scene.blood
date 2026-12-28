@@ -263,7 +263,102 @@ pub enum RenderNodeKind {
     Background { state: BackgroundState }
     Grid { state: GridState }
     Content { live: bool, error: Option<str> }
-    Element { label: str, fill: Option<ui.Color>, bounds: Option<Rect> }
+    Element {
+        label: str
+        fill: Option<ui.Color>
+        bounds: Option<Rect>
+        subtree_bounds: Option<Rect>
+        subtree_end: u64
+    }
+}
+
+pub const ELEMENT_LOD_CULL_PX: f32 = 2.0
+pub const ELEMENT_LOD_PROXY_PX: f32 = 16.0
+pub const ELEMENT_LOD_SUMMARY_PX: f32 = 36.0
+pub const ELEMENT_LOD_HYSTERESIS_PX: f32 = 4.0
+
+/// Projected on-screen render depth bucket for an `Element` subtree.
+@derive(Copy, Eq, Show)
+pub enum ElementScreenLod {
+    Culled
+    Proxy
+    Summary
+    Full
+}
+
+/// Classify an `Element` subtree against `vis_world` and projected screen extent `max(w, h) * zoom`.
+/// Unbounded subtrees (`.None`) always return `.Full`. When `prev` is provided, hysteresis bands
+/// prevent rapid oscillation across thresholds.
+pub fn classify_element_screen_lod(
+    bounds: Option<Rect>,
+    vis_world: Rect,
+    zoom: f32,
+    prev: Option<ElementScreenLod>,
+) -> ElementScreenLod {
+    let .Some(b) = bounds else { return .Full }
+    if !b.is_valid() || !b.intersects(vis_world) { return .Culled }
+    let extent = if b.width > b.height { b.width } else { b.height }
+    let px = extent.to_f64() * sanitize_zoom(zoom).to_f64()
+    let cull_t = ELEMENT_LOD_CULL_PX.to_f64()
+    let proxy_t = ELEMENT_LOD_PROXY_PX.to_f64()
+    let summary_t = ELEMENT_LOD_SUMMARY_PX.to_f64()
+    let summary_h = ELEMENT_LOD_HYSTERESIS_PX.to_f64()
+    let proxy_h: f64 = 2.0
+    let cull_h: f64 = 0.5
+    match prev {
+        .None => {
+            if px < cull_t { .Culled }
+            else if px < proxy_t { .Proxy }
+            else if px < summary_t { .Summary }
+            else { .Full }
+        }
+        .Some(p) => {
+            let full_enter = summary_t + summary_h
+            let full_exit = summary_t - summary_h
+            let sum_enter = proxy_t + proxy_h
+            let sum_exit = proxy_t - proxy_h
+            let proxy_enter = cull_t + cull_h
+            let proxy_exit = cull_t - cull_h
+            match p {
+                .Full => {
+                    if px < proxy_exit { .Culled }
+                    else if px < sum_exit { .Proxy }
+                    else if px < full_exit { .Summary }
+                    else { .Full }
+                }
+                .Summary => {
+                    if px >= full_enter { .Full }
+                    else if px < proxy_exit { .Culled }
+                    else if px < sum_exit { .Proxy }
+                    else { .Summary }
+                }
+                .Proxy => {
+                    if px >= full_enter { .Full }
+                    else if px >= sum_enter { .Summary }
+                    else if px < proxy_exit { .Culled }
+                    else { .Proxy }
+                }
+                .Culled => {
+                    if px >= full_enter { .Full }
+                    else if px >= sum_enter { .Summary }
+                    else if px >= proxy_enter { .Proxy }
+                    else { .Culled }
+                }
+            }
+        }
+    }
+}
+
+priv fn rect_union(a: Rect, b: Rect) -> Rect {
+    let min_x = if a.x < b.x { a.x } else { b.x }
+    let min_y = if a.y < b.y { a.y } else { b.y }
+    let a_max_x = a.x + a.width
+    let b_max_x = b.x + b.width
+    let a_max_y = a.y + a.height
+    let b_max_y = b.y + b.height
+    let max_x = if a_max_x > b_max_x { a_max_x } else { b_max_x }
+    let max_y = if a_max_y > b_max_y { a_max_y } else { b_max_y }
+    Rect.new(min_x, min_y, max_x - min_x, max_y - min_y)
 }
 
 @derive(Eq)
@@ -1694,12 +1789,19 @@ pub fn RootScene.list_scene_snapshot_json(
 /// Pre-order traversal of renderable nodes (skipping hidden Grid and render-culled Element subtrees).
 pub fn RootScene.render_nodes(scene: RootScene) -> Vec<RenderNode> {
     let out: Vec<RenderNode> = []
-    scene.collect_render_nodes(scene.root, mut out)
+    let (_, _) = scene.collect_render_nodes(scene.root, mut out)
     out
 }
 
-priv fn RootScene.collect_render_nodes(scene: RootScene, id: NodeId, mut out: Vec<RenderNode>) {
-    let .Some(node) = scene.nodes.get_view(id.raw) else { return }
+priv fn RootScene.collect_render_nodes(scene: RootScene, id: NodeId, mut out: Vec<RenderNode>) -> (bool, Option<Rect>) {
+    let .Some(node) = scene.nodes.get_view(id.raw) else { return (true, .None) }
+    let elem_idx: Option<u64> = .None
+    let elem_key: str = ""
+    let elem_label: str = ""
+    let elem_fill: Option<ui.Color> = .None
+    let elem_bounds: Option<Rect> = .None
+    let all_bounded = true
+    let union_bounds: Option<Rect> = .None
     let recurse = match node.state {
         .RootScene => true
         .Camera => true
@@ -1722,6 +1824,19 @@ priv fn RootScene.collect_render_nodes(scene: RootScene, id: NodeId, mut out: Ve
             if state.runtime.render_culled {
                 false
             } else {
+                elem_idx = .Some(out.len())
+                elem_key = node.key.clone()
+                elem_label = state.label.clone()
+                elem_fill = state.fill
+                elem_bounds = node.bounds
+                match node.bounds {
+                    .Some(b) if b.is_valid() => {
+                        union_bounds = .Some(b)
+                    }
+                    _ => {
+                        all_bounded = false
+                    }
+                }
                 out.push(RenderNode {
                     id
                     key: node.key.clone()
@@ -1729,6 +1844,8 @@ priv fn RootScene.collect_render_nodes(scene: RootScene, id: NodeId, mut out: Ve
                         label: state.label.clone()
                         fill: state.fill
                         bounds: node.bounds
+                        subtree_bounds: .None
+                        subtree_end: out.len() + 1u64
                     }
                 })
                 true
@@ -1738,9 +1855,36 @@ priv fn RootScene.collect_render_nodes(scene: RootScene, id: NodeId, mut out: Ve
     if recurse {
         let kids = node.children.clone()
         for cid in kids {
-            scene.collect_render_nodes(cid, mut out)
+            let (child_ok, child_b) = scene.collect_render_nodes(cid, mut out)
+            if !child_ok {
+                all_bounded = false
+                union_bounds = .None
+            } else if all_bounded {
+                if child_b is .Some(cb) {
+                    union_bounds = match union_bounds {
+                        .Some(ub) => .Some(rect_union(ub, cb))
+                        .None => .Some(cb)
+                    }
+                }
+            }
         }
     }
+    if elem_idx is .Some(ei) {
+        let final_bounds: Option<Rect> = if all_bounded { union_bounds } else { .None }
+        out[ei] = RenderNode {
+            id
+            key: move elem_key
+            kind: .Element {
+                label: move elem_label
+                fill: elem_fill
+                bounds: elem_bounds
+                subtree_bounds: final_bounds
+                subtree_end: out.len()
+            }
+        }
+        return (all_bounded, final_bounds)
+    }
+    (all_bounded, union_bounds)
 }
 
 /// Single-id direct selection probe for an `Element` node.
@@ -1821,4 +1965,41 @@ test "root scene default tree, lifecycle, reorder, and controller commands" {
     scene.detach_node(ctrl)?
     assert !scene.contains(ctrl)
     assert scene.trace.len() == 1u64
+}
+
+test "render_nodes computes enclosing subtree_bounds, subtree_end, and screen-size LOD hysteresis" {
+    let scene = RootScene.new(FIRST_WORLD_ID)
+    let parent = scene.attach_node(scene.root, NodeSpec {
+        key: .Some("el.parent")
+        bounds: .Some(Rect.new(0.0, 0.0, 100.0, 100.0))
+        state: .Element { state: ElementState { label: "Parent" } }
+    })?
+    let _child = scene.attach_node(parent, NodeSpec {
+        key: .Some("el.child")
+        bounds: .Some(Rect.new(80.0, 80.0, 60.0, 40.0))
+        state: .Element { state: ElementState { label: "Child" } }
+    })?
+    let rnodes = scene.render_nodes()
+    // [Background, Grid, parent, child]
+    assert rnodes.len() == 4u64
+    match rnodes[2].kind {
+        .Element { subtree_bounds, subtree_end, .. } => {
+            assert subtree_bounds == .Some(Rect.new(0.0, 0.0, 140.0, 120.0))
+            assert subtree_end == 4u64
+        }
+        _ => { assert false }
+    }
+    let vis = Rect.new(-1000.0, -1000.0, 2000.0, 2000.0)
+    let b: Option<Rect> = .Some(Rect.new(0.0, 0.0, 100.0, 100.0))
+    assert classify_element_screen_lod(.None, vis, 0.001, .None) == .Full
+    assert classify_element_screen_lod(b, Rect.new(500.0, 500.0, 100.0, 100.0), 1.0, .None) == .Culled
+    assert classify_element_screen_lod(b, vis, 0.01, .None) == .Culled    // 1 px
+    assert classify_element_screen_lod(b, vis, 0.10, .None) == .Proxy     // 10 px
+    assert classify_element_screen_lod(b, vis, 0.25, .None) == .Summary   // 25 px
+    assert classify_element_screen_lod(b, vis, 0.50, .None) == .Full      // 50 px
+    // Hysteresis around 36 px boundary (32..40 stays sticky).
+    assert classify_element_screen_lod(b, vis, 0.34, .Some(.Full)) == .Full
+    assert classify_element_screen_lod(b, vis, 0.38, .Some(.Summary)) == .Summary
+    assert classify_element_screen_lod(b, vis, 0.31, .Some(.Full)) == .Summary
+    assert classify_element_screen_lod(b, vis, 0.41, .Some(.Summary)) == .Full
 }

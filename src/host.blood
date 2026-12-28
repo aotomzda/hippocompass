@@ -68,6 +68,7 @@ pub struct HostState {
     pub grid_prim_cache: GridPrimCache = GridPrimCache.new()
     pub ink_prim_cache: InkPrimCache = InkPrimCache.new()
     pub render_plan_cache: RenderPlanCache = RenderPlanCache.new()
+    pub element_lod_cache: Map<u64, ElementScreenLod> = Map.new()
     pub tool_dir: Option<str> = .None
     pub units: Vec<ScriptUnit> = []
     pub extensions: ExtensionsPipeline = ExtensionsPipeline.empty()
@@ -188,6 +189,24 @@ pub fn HostState.init_draw_diag(mut state: HostState) needs { std.sys.Fs, std.sy
 
 priv fn HostState.sync_scene_and_grid_caches(mut state: HostState, vt: ViewTransform) {
     state.render_plan_cache.sync(state.root_scene)
+    let vis = vt.visible_world_rect(0.0)
+    let next_lods: Map<u64, ElementScreenLod> = Map.new()
+    for rn in state.render_plan_cache.nodes {
+        if rn.kind is .Element { subtree_bounds, .. } {
+            let prev_lod: Option<ElementScreenLod> = match state.element_lod_cache.get_view(rn.id.raw) {
+                .Some(p) => match p {
+                    .Culled => .Some(.Culled)
+                    .Proxy => .Some(.Proxy)
+                    .Summary => .Some(.Summary)
+                    .Full => .Some(.Full)
+                }
+                .None => .None
+            }
+            let lod = classify_element_screen_lod(subtree_bounds, vis, vt.zoom, prev_lod)
+            next_lods.insert(rn.id.raw, lod)
+        }
+    }
+    state.element_lod_cache = move next_lods
     state.grid_cache.sync(vt)
     let (minor, major) = grid_resolved_colors(state)
     if state.grid_cache.geometry_view() is .Some(g) {
@@ -445,7 +464,7 @@ priv fn HostState.begin_active_drag(
 
     // Bound mouse drag drawing takes precedence over native pan, move, and erase.
     if drag_cmd == .Some(CMD_INK_DRAW) {
-        let style = state.drawing.effective_style(state.system_dark)
+        let style = state.drawing.effective_style_at_zoom(state.system_dark, vt.zoom)
         if state.drawing.begin_at_zoom(start_world, style, vt.zoom) {
             state.active_drag = .Some(.Draw)
             state.input_state.begin_gesture(drag_trigger, CMD_INK_DRAW, now_ns / 1_000_000u64)
@@ -1466,7 +1485,8 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
     } else if id == CMD_INK_DRAW {
         let wp = Vec2.new(ctx.world_x, ctx.world_y)
         if ctx.phase == "begin" {
-            if state.drawing.begin_at_zoom(wp, state.drawing.effective_style(state.system_dark), state.camera.camera.zoom) {
+            let st = state.drawing.effective_style_at_zoom(state.system_dark, state.camera.camera.zoom)
+            if state.drawing.begin_at_zoom(wp, st, state.camera.camera.zoom) {
                 state.sync_caches()
             }
         } else if ctx.phase == "update" {
@@ -1584,6 +1604,19 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
             }
             state.sync_caches()
             drain_history_effects(mut state)
+        }
+        return true
+    } else if id == CMD_INK_TOGGLE_WIDTH_MODE {
+        let explicit: Option<PenWidthMode> = match (try std.json.Value.parse(ctx.args)) {
+            .Ok(av) => match json_str(av, "mode") {
+                .Some(ms) => PenWidthMode.parse(ms)
+                .None => .None
+            }
+            .Err(_) => .None
+        }
+        match explicit {
+            .Some(m) => state.drawing.set_width_mode(m)
+            .None => { let _ = state.drawing.toggle_width_mode() }
         }
         return true
     }
@@ -2027,7 +2060,7 @@ test "host built-in command execution and dispatch" {
 
 test "drag detection respects screen-space slop when zoomed all the way out" {
     let state = HostState.new_in_memory(Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
-    state.camera.camera = Camera { center: Vec2.new(0.0, 0.0), zoom: MIN_ZOOM }
+    state.camera.camera = Camera { center: Vec2.new(0.0, 0.0), zoom: 0.1 }
     state.sync_caches()
     let el = state.root_scene.attach_node(state.root_scene.root, NodeSpec {
         key: .Some("el.big")
@@ -2067,6 +2100,16 @@ test "drag detection respects screen-space slop when zoomed all the way out" {
     assert state.handle_pointer_up(.Primary, Vec2.new(120.0, 100.0), false)
     assert state.drawing.strokes.len() == 1u64
     assert state.drawing.strokes[0].points.len() == 3u64
+
+    // Also verify extreme MIN_ZOOM (0.001): middle-pan moves by (-3.0 / MIN_ZOOM, -2.0 / MIN_ZOOM).
+    let ext = HostState.new_in_memory(Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+    ext.camera.camera = Camera { center: Vec2.new(0.0, 0.0), zoom: MIN_ZOOM }
+    ext.sync_caches()
+    let _ = ext.handle_pointer_down(.Middle, Vec2.new(200.0, 200.0))
+    assert ext.handle_pointer_move(Vec2.new(203.0, 202.0))
+    let _ = ext.handle_pointer_up(.Middle, Vec2.new(203.0, 202.0), false)
+    assert abs_f32(ext.camera.camera.center.x - (-3.0 / MIN_ZOOM)) < 0.01
+    assert abs_f32(ext.camera.camera.center.y - (-2.0 / MIN_ZOOM)) < 0.01
 }
 
 test "automatic on-the-fly raw vs managed switching for multi-tool board and unpressed pointer.move" {
@@ -2202,4 +2245,25 @@ test "system undo tree: 1-2-3 drop(2) yields 1-3 prime while preserving original
     let rb = state.history_rebase(n2, n1, 160u64)
     assert rb.ok && rb.applied >= 1u64
     assert state.drawing.strokes.len() >= 2u64
+}
+
+test "ink.toggleWidthMode switches between world and screen-relative stroke widths at 100x zoom" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    state.camera.camera = Camera { center: Vec2.zero(), zoom: 100.0 }
+    assert state.drawing.width_mode == .World
+
+    assert state.execute_command("ink.draw", CommandCtx { world_x: 0.0, world_y: 0.0, phase: "begin" })
+    assert state.execute_command("ink.draw", CommandCtx { world_x: 1.0, world_y: 0.0, phase: "update" })
+    assert state.execute_command("ink.draw", CommandCtx { phase: "end" })
+    assert state.drawing.strokes[0].style.width == DEFAULT_STROKE_WIDTH
+
+    assert state.execute_command("ink.toggleWidthMode", CommandCtx {})
+    assert state.drawing.width_mode == .Screen
+    assert state.execute_command("ink.draw", CommandCtx { world_x: 0.0, world_y: 1.0, phase: "begin" })
+    assert state.execute_command("ink.draw", CommandCtx { world_x: 1.0, world_y: 1.0, phase: "update" })
+    assert state.execute_command("ink.draw", CommandCtx { phase: "end" })
+    assert abs_f32(state.drawing.strokes[1].style.width - (DEFAULT_STROKE_WIDTH / 100.0)) < 1.0e-5
+
+    assert state.execute_command("ink.toggleWidthMode", CommandCtx { args: "{\"mode\":\"world\"}" })
+    assert state.drawing.width_mode == .World
 }

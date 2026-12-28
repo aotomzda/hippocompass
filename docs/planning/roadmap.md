@@ -25,7 +25,7 @@ Unchecked items are explicitly deferred or next-idea candidates, not commitments
 
 - [ ] Multi-document / multi-workspace state.
 - [ ] Living persistent workspace with default off-screen deactivation and lazy-boot/hibernating node VMs (see [proposed living-workspace note](../../.agents/notes/proposed/architecture/2026-12-28-living-workspace-persistence-and-hibernation.md)).
-- [ ] Nearly unlimited zoom in/out with screen-size tree depth culling, multi-scale ink pyramid, camera rebasing, and togglable pen-width screen-relativity (see [proposed unlimited-zoom note](../../.agents/notes/proposed/architecture/2026-12-28-unlimited-zoom-and-screen-size-lod.md)).
+- [ ] Unlimited zoom Stages 2–3: multi-scale ink pyramid and nested coordinate frames with camera rebasing (Stage 1 `[0.001, 1000.0]` zoom, `f64` camera-relative projection, `ElementScreenLod` with hysteresis, and togglable `PenWidthMode` landed; see [proposed unlimited-zoom note](../../.agents/notes/proposed/architecture/2026-12-28-unlimited-zoom-and-screen-size-lod.md) and [implemented Stage 1 note](../../.agents/notes/implemented/architecture/2026-12-28-unlimited-zoom-stage1-and-pen-width-mode.md)).
 - [ ] Further grid/background options beyond current color/visibility overrides.
 - [ ] Richer opt-in extension UI (floating toolbars, style palettes, shape/sticky-note tools) built on `@app/overlays` + `@app/ink` + `lane: "raw"`.
 

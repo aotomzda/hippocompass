@@ -76,17 +76,29 @@ pub fn Viewport.set_size(mut vp: Viewport, width: f32, height: f32) -> bool {
     true
 }
 
-/// Affine placement of world content in viewport coordinates: `world * scale + offset`.
+/// Affine placement of world content in viewport coordinates: `world * scale + offset`,
+/// or camera-relative `(world - camera_center) * scale + viewport_half` computed in `f64`.
 @derive(Copy, Eq, Show)
 pub struct LayerTransform {
     pub scale: f32
     pub offset: Vec2
+    pub camera_center: Vec2 = Vec2.zero()
+    pub viewport_half: Vec2 = Vec2.zero()
+    pub camera_relative: bool = false
 }
 
 pub fn LayerTransform.apply(lt: LayerTransform, world: Vec2) -> Vec2 {
-    Vec2 {
-        x: world.x * lt.scale + lt.offset.x
-        y: world.y * lt.scale + lt.offset.y
+    let s = lt.scale.to_f64()
+    if lt.camera_relative {
+        Vec2 {
+            x: ((world.x.to_f64() - lt.camera_center.x.to_f64()) * s + lt.viewport_half.x.to_f64()).to_f32()
+            y: ((world.y.to_f64() - lt.camera_center.y.to_f64()) * s + lt.viewport_half.y.to_f64()).to_f32()
+        }
+    } else {
+        Vec2 {
+            x: (world.x.to_f64() * s + lt.offset.x.to_f64()).to_f32()
+            y: (world.y.to_f64() * s + lt.offset.y.to_f64()).to_f32()
+        }
     }
 }
 
@@ -174,13 +186,50 @@ pub fn ViewTransform.visible_world_rect(vt: ViewTransform, padding: f32) -> Rect
     }
 }
 
-/// Affine placement matching `world_to_viewport`.
+/// Project a world-space rect into viewport coordinates using `f64` camera-relative math.
+pub fn ViewTransform.world_rect_to_viewport(vt: ViewTransform, r: Rect) -> Rect {
+    let zoom = vt.zoom.to_f64()
+    let (sx, sy) = world_to_viewport_f64(vt, r.x.to_f64(), r.y.to_f64())
+    Rect {
+        x: sx.to_f32()
+        y: sy.to_f32()
+        width: (r.width.to_f64() * zoom).to_f32()
+        height: (r.height.to_f64() * zoom).to_f32()
+    }
+}
+
+/// Affine placement matching `world_to_viewport` with `f64` camera-relative precision.
 pub fn ViewTransform.layer_transform(vt: ViewTransform) -> LayerTransform {
     let zoom = vt.zoom.to_f64()
-    let ox = vt.viewport_width.to_f64() * 0.5 - vt.center.x.to_f64() * zoom
-    let oy = vt.viewport_height.to_f64() * 0.5 - vt.center.y.to_f64() * zoom
+    let half_w = vt.viewport_width.to_f64() * 0.5
+    let half_h = vt.viewport_height.to_f64() * 0.5
+    let ox = half_w - vt.center.x.to_f64() * zoom
+    let oy = half_h - vt.center.y.to_f64() * zoom
     LayerTransform {
         scale: vt.zoom
         offset: Vec2 { x: ox.to_f32(), y: oy.to_f32() }
+        camera_center: vt.center
+        viewport_half: Vec2 { x: half_w.to_f32(), y: half_h.to_f32() }
+        camera_relative: true
     }
+}
+
+test "camera-relative LayerTransform matches world_to_viewport at large offset and 500x zoom" {
+    let vp = Viewport.new(960.0, 640.0)
+    let center = Vec2.new(100_000.0, -100_000.0)
+    let vt = ViewTransform.new(vp, center, 500.0)
+    let lt = vt.layer_transform()
+    let world = Vec2.new(100_000.5, -100_000.25)
+    let s1 = vt.world_to_viewport(world)
+    let s2 = lt.apply(world)
+    assert abs_f32(s1.x - s2.x) < 0.01
+    assert abs_f32(s1.y - s2.y) < 0.01
+    assert abs_f32(s2.x - (480.0 + 250.0)) < 0.01
+    assert abs_f32(s2.y - (320.0 - 125.0)) < 0.01
+
+    let r = vt.world_rect_to_viewport(Rect.new(100_000.0, -100_000.0, 1.0, 0.5))
+    assert abs_f32(r.x - 480.0) < 0.01
+    assert abs_f32(r.y - 320.0) < 0.01
+    assert abs_f32(r.width - 500.0) < 0.01
+    assert abs_f32(r.height - 250.0) < 0.01
 }

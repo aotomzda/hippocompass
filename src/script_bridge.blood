@@ -1458,6 +1458,18 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
             .None => .None
         }
         b.drawing.set_style(width_opt, color_opt, clear_color)
+        match json_str(payload, "widthMode") {
+            .Some(ms) => {
+                if PenWidthMode.parse(ms) is .Some(m) {
+                    b.drawing.set_width_mode(m)
+                }
+            }
+            .None => {
+                if json_bool(payload, "screenRelative") is .Some(sr) {
+                    b.drawing.set_width_mode(if sr { .Screen } else { .World })
+                }
+            }
+        }
         return .Value { value: ps.str("true") }
     }
     if op == "ink.count" {

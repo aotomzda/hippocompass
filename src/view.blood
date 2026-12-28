@@ -2050,6 +2050,55 @@ priv fn draw_overlays(mut v: ui.View<HostMsg>, s: HostState) {
     }
 }
 
+priv fn draw_element_proxy(
+    mut v: ui.View<HostMsg>,
+    key: str,
+    fill: Option<ui.Color>,
+    bounds: Option<Rect>,
+    vt: ViewTransform,
+) {
+    let .Some(b) = bounds else { return }
+    if !b.is_valid() || b.width <= 0.0 || b.height <= 0.0 { return }
+    let r = vt.world_rect_to_viewport(b)
+    let w = if r.width < 1.0 { 1.0 } else { r.width }
+    let h = if r.height < 1.0 { 1.0 } else { r.height }
+    let bg = fill ?? ui.Color.srgb(96u8, 108u8, 128u8, 0.55)
+    let st = v.style(ui.Style { bg: .Some(bg), radius: 2.0 })
+    let pad = ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0, specified: true }
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+        v.rect("proxy", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
+    }
+}
+
+priv fn draw_element_summary(
+    mut v: ui.View<HostMsg>,
+    key: str,
+    label: str,
+    fill: Option<ui.Color>,
+    bounds: Option<Rect>,
+    vt: ViewTransform,
+    dark: bool,
+) {
+    let .Some(b) = bounds else { return }
+    if !b.is_valid() || b.width <= 0.0 || b.height <= 0.0 { return }
+    let r = vt.world_rect_to_viewport(b)
+    let w = if r.width < 2.0 { 2.0 } else { r.width }
+    let h = if r.height < 2.0 { 2.0 } else { r.height }
+    let bg = fill ?? ui.Color.srgb(60u8, 66u8, 78u8, 0.45)
+    let border = if dark { ui.Color.srgb(120u8, 130u8, 148u8, 0.7) } else { ui.Color.srgb(140u8, 150u8, 168u8, 0.8) }
+    let st = v.style(ui.Style { bg: .Some(bg), border: .Some(border), border_w: 1.0, radius: 3.0 })
+    let pad = ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0, specified: true }
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+        if !label.is_empty() && w >= 24.0 && h >= 16.0 {
+            v.stack("summary", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }) { mut v =>
+                v.label(label)
+            }
+        } else {
+            v.rect("summary", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
+        }
+    }
+}
+
 priv fn draw_element_node(
     mut v: ui.View<HostMsg>,
     node_id: NodeId,
@@ -2057,6 +2106,7 @@ priv fn draw_element_node(
     fill: Option<ui.Color>,
     bounds: Option<Rect>,
     lt: LayerTransform,
+    vt: ViewTransform,
     s: HostState,
 ) {
     let theme: ui.tokens.Theme = if s.system_dark { .Dark } else { .Light }
@@ -2072,14 +2122,12 @@ priv fn draw_element_node(
     }
     let .Some(b) = bounds else { return }
     if !b.is_valid() || b.width <= 0.0 || b.height <= 0.0 { return }
-    let tl = lt.apply(Vec2.new(b.x, b.y))
-    let w = b.width * lt.scale
-    let h = b.height * lt.scale
+    let r = vt.world_rect_to_viewport(b)
     let bg = fill ?? ui.Color.srgb(60u8, 66u8, 78u8, 0.35)
     let st = v.style(ui.Style { bg: .Some(bg), radius: 4.0 })
-    let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
+    let pad = ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0, specified: true }
     v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
-        v.rect("box", ui.Box { w: .Fixed(w), h: .Fixed(h), style: st })
+        v.rect("box", ui.Box { w: .Fixed(r.width), h: .Fixed(r.height), style: st })
     }
 }
 
@@ -2092,17 +2140,17 @@ priv struct WorldInkTransform {
 }
 
 priv fn world_ink_transform(vt: ViewTransform) -> WorldInkTransform {
-    let tx = vt.viewport_width * 0.5 - vt.center.x * vt.zoom
-    let ty = vt.viewport_height * 0.5 - vt.center.y * vt.zoom
-    let pos_x = if tx >= 0.0 { tx } else { 0.0 }
-    let neg_x = if tx < 0.0 { 0.0 - tx } else { 0.0 }
-    let pos_y = if ty >= 0.0 { ty } else { 0.0 }
-    let neg_y = if ty < 0.0 { 0.0 - ty } else { 0.0 }
+    let tx_f64 = vt.viewport_width.to_f64() * 0.5 - vt.center.x.to_f64() * vt.zoom.to_f64()
+    let ty_f64 = vt.viewport_height.to_f64() * 0.5 - vt.center.y.to_f64() * vt.zoom.to_f64()
+    let pos_x = (if tx_f64 >= 0.0 { tx_f64 } else { 0.0 }).to_f32()
+    let neg_x = (if tx_f64 < 0.0 { 0.0 - tx_f64 } else { 0.0 }).to_f32()
+    let pos_y = (if ty_f64 >= 0.0 { ty_f64 } else { 0.0 }).to_f32()
+    let neg_y = (if ty_f64 < 0.0 { 0.0 - ty_f64 } else { 0.0 }).to_f32()
     WorldInkTransform {
         pad: ui.Insets { left: pos_x, top: pos_y, right: 0.0, bottom: 0.0, specified: true }
         neg_x
         neg_y
-        zoom_scale: vt.zoom * 0.5
+        zoom_scale: (vt.zoom.to_f64() * 0.5).to_f32()
     }
 }
 
@@ -2187,15 +2235,13 @@ priv fn draw_selection_outline(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTr
     let .Some(world_b) = world_opt else {
         return
     }
-    let tl = vt.world_to_viewport(Vec2.new(world_b.x, world_b.y))
-    let w = world_b.width * vt.zoom
-    let h = world_b.height * vt.zoom
+    let sr = vt.world_rect_to_viewport(world_b)
     let accent = theme_selection(s.system_dark)
     let st = ui.canvas.StrokeStyle { width: 2.0, ink: accent, caps: ui.CAP_ROUND }
-    let x0 = tl.x
-    let y0 = tl.y
-    let x1 = tl.x + w
-    let y1 = tl.y + h
+    let x0 = sr.x
+    let y0 = sr.y
+    let x1 = sr.x + sr.width
+    let y1 = sr.y + sr.height
     v.canvas_static(SELECTION_KEY, size) { mut c =>
         c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), st)
         c.line(ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), st)
@@ -2312,16 +2358,21 @@ pub fn host_draw(s: HostState, mut v: ui.View<HostMsg>) {
         } else {
             rnodes_fresh.view_of()
         }
+        let vis = vt.visible_world_rect(0.0)
         let error_cards_drawn: u64 = 0u64
-        for rn in rnodes {
+        let ridx: u64 = 0u64
+        while ridx < rnodes.len() {
+            let rn = rnodes[ridx]
             match rn.kind {
                 .Background { state } => {
                     let bg_col = state.color ?? theme_bg(s.system_dark)
                     let bg_st = v.style(ui.Style { bg: .Some(bg_col) })
                     v.rect(rn.key, ui.Box { w: .Fill, h: .Fill, style: bg_st })
+                    ridx += 1u64
                 }
                 .Grid { state } => {
                     draw_grid_node(mut v, rn.key, state, s, vt, size)
+                    ridx += 1u64
                 }
                 .Content { live, error } => {
                     if !live {
@@ -2335,9 +2386,38 @@ pub fn host_draw(s: HostState, mut v: ui.View<HostMsg>) {
                             draw_content_error_card(mut v, ckey, msg, s.system_dark)
                         }
                     }
+                    ridx += 1u64
                 }
-                .Element { fill, bounds, .. } => {
-                    draw_element_node(mut v, rn.id, rn.key, fill, bounds, lt, s)
+                .Element { label, fill, bounds, subtree_bounds, subtree_end } => {
+                    let prev_lod: Option<ElementScreenLod> = match s.element_lod_cache.get_view(rn.id.raw) {
+                        .Some(p) => match p {
+                            .Culled => .Some(.Culled)
+                            .Proxy => .Some(.Proxy)
+                            .Summary => .Some(.Summary)
+                            .Full => .Some(.Full)
+                        }
+                        .None => .None
+                    }
+                    let lod = classify_element_screen_lod(subtree_bounds, vis, vt.zoom, prev_lod)
+                    match lod {
+                        .Culled => {
+                            ridx = subtree_end
+                        }
+                        .Proxy => {
+                            let draw_bounds: Option<Rect> = if bounds is .Some(_) { bounds } else { subtree_bounds }
+                            draw_element_proxy(mut v, rn.key, fill, draw_bounds, vt)
+                            ridx = subtree_end
+                        }
+                        .Summary => {
+                            let draw_bounds: Option<Rect> = if bounds is .Some(_) { bounds } else { subtree_bounds }
+                            draw_element_summary(mut v, rn.key, label, fill, draw_bounds, vt, s.system_dark)
+                            ridx = subtree_end
+                        }
+                        .Full => {
+                            draw_element_node(mut v, rn.id, rn.key, fill, bounds, lt, vt, s)
+                            ridx += 1u64
+                        }
+                    }
                 }
             }
         }
@@ -3638,4 +3718,75 @@ test "headless ui text font, flow input/canvas, empty interactive canvas, and st
         },
     )
     assert state.logs.contains("canvas.ptr:ok")
+}
+
+test "screen-size tree LOD prunes nested element subtrees by projected pixel size" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    let p_id = state.root_scene.attach_node(state.root_scene.root, NodeSpec {
+        key: .Some("el.parent")
+        bounds: .Some(Rect.new(0.0, 0.0, 200.0, 200.0))
+        state: .Element { state: ElementState { label: "Parent" } }
+    })?
+    let c_id = state.root_scene.attach_node(p_id, NodeSpec {
+        key: .Some("el.child")
+        bounds: .Some(Rect.new(10.0, 10.0, 60.0, 60.0))
+        state: .Element { state: ElementState { label: "Child" } }
+    })?
+    let _g_id = state.root_scene.attach_node(c_id, NodeSpec {
+        key: .Some("el.grandchild")
+        bounds: .Some(Rect.new(20.0, 20.0, 10.0, 10.0))
+        state: .Element { state: ElementState { label: "Grandchild" } }
+    })?
+
+    let sc = ui.Scene.open<HostMsg>(256, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+    sc.prefer(.Instant)
+    let vp_id = ui.Id.root().child(VIEWPORT_KEY)
+
+    // zoom 1.0: parent=200px (Full), child=60px (Full), grandchild=10px (Proxy).
+    state.camera.camera = Camera { center: Vec2.new(100.0, 100.0), zoom: 1.0 }
+    state.sync_caches()
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    assert sc.slab.shown.find(vp_id.child("el.parent")) is .Some(_)
+    assert sc.slab.shown.find(vp_id.child("el.child")) is .Some(_)
+    assert sc.slab.shown.find(vp_id.child("el.grandchild")) is .Some(_)
+
+    // zoom 0.2: parent=40px (Full), child=12px (Proxy -> grandchild pruned).
+    state.element_lod_cache.clear()
+    state.camera.camera = Camera { center: Vec2.new(100.0, 100.0), zoom: 0.2 }
+    state.sync_caches()
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    assert sc.slab.shown.find(vp_id.child("el.parent")) is .Some(_)
+    assert sc.slab.shown.find(vp_id.child("el.child")) is .Some(_)
+    assert sc.slab.shown.find(vp_id.child("el.grandchild")) is .None
+
+    // zoom 0.1: parent=20px (Summary -> child and grandchild pruned).
+    state.element_lod_cache.clear()
+    state.camera.camera = Camera { center: Vec2.new(100.0, 100.0), zoom: 0.1 }
+    state.sync_caches()
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    assert sc.slab.shown.find(vp_id.child("el.parent")) is .Some(_)
+    assert sc.slab.shown.find(vp_id.child("el.child")) is .None
+    assert sc.slab.shown.find(vp_id.child("el.grandchild")) is .None
+
+    // zoom 0.005: parent=1px (Culled -> all pruned).
+    state.element_lod_cache.clear()
+    state.camera.camera = Camera { center: Vec2.new(100.0, 100.0), zoom: 0.005 }
+    state.sync_caches()
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    assert sc.slab.shown.find(vp_id.child("el.parent")) is .None
+    assert sc.slab.shown.find(vp_id.child("el.child")) is .None
+    assert sc.slab.shown.find(vp_id.child("el.grandchild")) is .None
+
+    // Off-screen at zoom 1.0: all pruned.
+    state.element_lod_cache.clear()
+    state.camera.camera = Camera { center: Vec2.new(5000.0, 5000.0), zoom: 1.0 }
+    state.sync_caches()
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    assert sc.slab.shown.find(vp_id.child("el.parent")) is .None
 }

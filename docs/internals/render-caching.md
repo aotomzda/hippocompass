@@ -10,7 +10,7 @@ Implementation details of `host_draw`, O(1) world-space transforms, primitive ca
    - `.Background`: solid fill rect (`theme_bg` or controller color).
    - `.Grid`: adaptive grid lines (`draw_grid_node`).
    - `.Content`: screen-space error card (`editor.content.error`) when `!live` and `error` is present.
-   - `.Element`: world-space wrapper (`draw_element_node`) rendering either a scripted `@rune/ui` surface or a plain fill box.
+   - `.Element`: gated by `ElementScreenLod` (`classify_element_screen_lod` using `HostState.element_lod_cache` hysteresis against enclosing `subtree_bounds` and `subtree_end`): `.Culled` (`< 2 px` or off-screen) skips the subtree, `.Proxy` (`< 16 px`) draws a micro-rect, `.Summary` (`< 36 px`) draws a bordered card with optional label, and `.Full` renders either a scripted `@rune/ui` surface or a plain fill box and recurses.
 2. **`editor.ink`** (`draw_ink_overlay`, omitted when `!s.drawing.has_ink()`):
    - `editor.ink.completed` (`emit_world_ink_tiles`): visible `1024×1024` tiles for `active_lod`.
    - `editor.ink.active` (`emit_world_ink_layer`): in-progress stroke primitives when non-empty.
@@ -22,7 +22,7 @@ Implementation details of `host_draw`, O(1) world-space transforms, primitive ca
 
 `world_ink_transform(vt)` computes a shared `WorldInkTransform` used by both `emit_world_ink_layer` and `emit_world_ink_tiles` to avoid re-projecting world coordinates on pan, zoom, or viewport resize:
 
-- Computes screen offset `tx = vw * 0.5 - cx * zoom`, `ty = vh * 0.5 - cy * zoom`.
+- Computes screen offset `tx = vw * 0.5 - cx * zoom`, `ty = vh * 0.5 - cy * zoom` in `f64` before casting split non-negative offsets to `f32`.
 - Splits into non-negative `pad` (`pos_x`, `pos_y`) and negative offset (`neg_x`, `neg_y`) realized via `scale: 2.0, anchor: (1.0, 1.0)` on an inner `shift` stack, followed by `scale: zoom * 0.5, anchor: (0.0, 0.0)` on a `zoom` stack (both `transition: .Snap`).
 - Inside `zoom`, each visible completed tile is memoized with `v.begin_memo("t_${lod}_${tx}_${ty}", tile.rev)` and the active layer with `v.begin_memo("world", s.ink_prim_cache.active_prims_rev)`. Primitives are emitted in `<= 256`-primitive `canvas_static` chunks (`emit_chunked_canvas`).
 

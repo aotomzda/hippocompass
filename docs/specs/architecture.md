@@ -7,7 +7,7 @@ Current architecture of the native Blood host (`src/*.blood`) on the `blood` bra
 Hippocompass is a thin, generic microkernel host for a 2D world-space workspace. Users customize or replace workspace behavior in PsychoScript without recompiling the host; no proof- or app-specific logic lives in `src/*.blood`.
 
 - **`Viewport` (`src/viewport.blood`):** owns runtime surface size in logical points only (never persisted) and the canonical `ViewTransform` (`world <-> viewport`, exact inverse, `LayerTransform`, `visible_world_rect`).
-- **`CameraController` (`src/camera.blood`):** owns world-space `Camera` pose (`center`, `zoom` clamped to `0.1..=8.0`), editor policy commands, incremental pan drag state, and atomic persistence (`state/workspace-view.json`).
+- **`CameraController` (`src/camera.blood`):** owns world-space `Camera` pose (`center`, `zoom` clamped to `0.001..=1000.0`), editor policy commands, incremental pan drag state, and atomic persistence (`state/workspace-view.json`).
 - **`World` (`src/world.blood`) and `RootScene` (`src/scene.blood`):** `World` is an id-only runtime record; `RootScene` owns the always-present 7-kind node tree (`RootScene`, `Camera`, `Background`, `Grid`, `Content`, `Controller`, `Element`) and pre-order `render_nodes()`.
 - **`ToolLayer` (`src/tools.blood`):** host-owned controller above the scene (not a scene node) owning built-in native tools (`navigation`, `middle-pan`, `hold-menu`), scripted tools, `EditorSession` (`active_tool`, `selected_node`, `focused_node`, `capture`), `CommandRegistry`, `SlotRegistry`, and the world-anchored hold-left placeholder menu (`editor.menu`).
 - **Input pipeline (`src/input.blood`, `src/bindings.blood`):** Layer-1 `PointerGestureRecognizer` owns raw screen-space pointer disambiguation (`Raw` vs. `Managed` lanes, `LONG_PRESS_CLICK_SLOP = 6.0` logical px, immediate `pointer.move`); `InputStateMachine` owns leader sequences, context guards, and capture; `KeymapState` parses `input.keymap` and translates legacy `input.bindings`.
@@ -62,11 +62,11 @@ Raw pointer input is strictly isolated from world/tool execution:
 
 ### State, viewport, and canonical transform
 
-- `Camera` stores `{ center: Vec2, zoom: f32 }` with `zoom` clamped to `[0.1, 8.0]`.
-- `ViewTransform` (`src/viewport.blood`) is the single authoritative mapping:
+- `Camera` stores `{ center: Vec2, zoom: f32 }` with `zoom` clamped to `[0.001, 1000.0]`.
+- `ViewTransform` (`src/viewport.blood`) is the single authoritative mapping (computed in `f64` camera-relative coordinates before casting to `f32`):
   - `world_to_viewport(w) = (w - center) * zoom + viewport_size * 0.5`
   - `viewport_to_world(s) = (s - viewport_size * 0.5) / zoom + center`
-  - `layer_transform()` produces `{ scale: zoom, offset: viewport_size * 0.5 - center * zoom }`.
+  - `layer_transform()` produces camera-relative `{ scale: zoom, offset, camera_center, viewport_half, camera_relative: true }`.
 
 ### Editor policy commands and input conventions
 
@@ -83,7 +83,7 @@ Raw pointer input is strictly isolated from world/tool execution:
 
 `host_draw` (`src/view.blood`) renders in deterministic order inside `editor.viewport`:
 
-1. `RootScene.render_nodes()` in pre-order (`Background`, `Grid`, `Content` error cards, non-culled `Element`s).
+1. `RootScene.render_nodes()` in pre-order (`Background`, `Grid`, `Content` error cards, and `Element`s gated by `ElementScreenLod` projected screen size with hysteresis: `Culled < 2 px`, `Proxy < 16 px`, `Summary < 36 px`, `Full >= 36 px` using enclosing `subtree_bounds` / `subtree_end`).
 2. `editor.ink` (omitted when empty): `editor.ink.completed` (`1024×1024` world-space `InkTile`s culled against `visible_world_rect(0.0)`, each wrapped in `View.begin_memo`) followed by `editor.ink.active` (wrapped in `View.begin_memo` keyed by `active_prims_rev`), both transformed in O(1) across pan/zoom/resize via `Style.scale`.
 3. `editor.selection` (non-interactive outline for selected `Element` or selected ink stroke).
 4. `editor.overlays` (screen-space script overlays from `OverlayRegistry`, sorted by `z_order`).

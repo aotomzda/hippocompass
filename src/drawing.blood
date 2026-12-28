@@ -22,6 +22,30 @@ priv const MICRO_MOVE_MIN_PX: f32 = 0.5
 priv const MICRO_MOVE_BASE_WIDTH_PX: f32 = 4.5
 pub const INK_BOUNDS_EXTRA_MARGIN: f32 = 1.25
 
+/// Pen-width sizing mode for newly captured strokes.
+@derive(Copy, Eq, Show)
+pub enum PenWidthMode {
+    World
+    Screen
+}
+
+pub fn PenWidthMode.as_str(m: PenWidthMode) -> str {
+    match m {
+        .World => "world"
+        .Screen => "screen"
+    }
+}
+
+pub fn PenWidthMode.parse(raw: str) -> Option<PenWidthMode> {
+    if raw == "world" {
+        .Some(.World)
+    } else if raw == "screen" {
+        .Some(.Screen)
+    } else {
+        .None
+    }
+}
+
 /// Stored stroke width variability (constant-width rendered in this increment).
 @derive(Copy, Eq, Show)
 pub enum StrokeVariability {
@@ -152,11 +176,10 @@ priv fn filter_step_point(
             point_lerp(prev, target, STREAMLINE_ALPHA)
         }
     } else {
-        let min_lag = if is_finite_f32(width) && width.to_f64() > CORNER_MIN_LAG_PX {
-            width.to_f64()
-        } else {
-            CORNER_MIN_LAG_PX
-        }
+        let px_world = 1.0 / cz.to_f64()
+        let w_lag = if is_finite_f32(width) { width.to_f64() } else { 0.0 }
+        let zoom_lag = CORNER_MIN_LAG_PX * px_world
+        let min_lag = if w_lag > zoom_lag { w_lag } else { zoom_lag }
         if lu >= min_lag && lv >= threshold && (ux * vx + uy * vy) < CORNER_DEFLECT_COS * lu * lv {
             cur
         } else {
@@ -560,6 +583,7 @@ pub struct DrawingDocument {
     pub mutated_revision: u64 = 0u64
     pub default_width: f32 = DEFAULT_STROKE_WIDTH
     pub default_color: Option<ui.Color> = .None
+    pub width_mode: PenWidthMode = .World
     pub selected_stroke: Option<u64> = .None
     pub strokes: Vec<Stroke> = []
     pub active: Option<Stroke> = .None
@@ -581,6 +605,7 @@ pub fn DrawingDocument.clone_document(src: DrawingDocument) -> DrawingDocument {
         mutated_revision: src.mutated_revision
         default_width: src.default_width
         default_color: src.default_color
+        width_mode: src.width_mode
         selected_stroke: src.selected_stroke
         strokes: move strokes
         active: move active
@@ -761,11 +786,43 @@ pub fn DrawingDocument.set_style(mut doc: DrawingDocument, width: Option<f32>, c
     }
 }
 
+/// Active pen style for new `ink.draw` strokes at `zoom`.
+/// In `PenWidthMode.Screen`, converts configured pen width into world units (`width / zoom`)
+/// without clamping back to `[MIN_PEN_WIDTH, MAX_PEN_WIDTH]`.
+pub fn DrawingDocument.effective_style_at_zoom(doc: DrawingDocument, system_dark: bool, zoom: f32) -> StrokeStyle {
+    let base = doc.effective_style(system_dark)
+    match doc.width_mode {
+        .World => base
+        .Screen => {
+            let cz = normalize_capture_zoom(zoom).to_f64()
+            let w = (base.width.to_f64() / cz).to_f32()
+            let safe_w = if is_finite_f32(w) && w > 0.0 { w } else { base.width }
+            StrokeStyle { width: safe_w, ..base }
+        }
+    }
+}
+
+/// Set active pen-width mode (`World` fixed world units vs. `Screen` capture-time screen-relative).
+pub fn DrawingDocument.set_width_mode(mut doc: DrawingDocument, mode: PenWidthMode) {
+    doc.width_mode = mode
+}
+
+/// Toggle active pen-width mode between `World` and `Screen`, returning the new mode.
+pub fn DrawingDocument.toggle_width_mode(mut doc: DrawingDocument) -> PenWidthMode {
+    let next = match doc.width_mode {
+        .World => PenWidthMode.Screen
+        .Screen => PenWidthMode.World
+    }
+    doc.width_mode = next
+    next
+}
+
 /// Plain JSON representation of active default pen style (`@app/ink.getStyle`).
 pub fn DrawingDocument.style_json(doc: DrawingDocument, system_dark: bool) -> str {
     let st = doc.effective_style(system_dark)
     let custom_s = if doc.default_color is .Some(_) { "true" } else { "false" }
-    "{\"width\":${st.width},\"color\":{\"r\":${st.color.r},\"g\":${st.color.g},\"b\":${st.color.b},\"a\":${st.color.a}},\"customColor\":$custom_s}"
+    let screen_rel = if doc.width_mode is .Screen { "true" } else { "false" }
+    "{\"width\":${st.width},\"color\":{\"r\":${st.color.r},\"g\":${st.color.g},\"b\":${st.color.b},\"a\":${st.color.a}},\"customColor\":$custom_s,\"widthMode\":\"${doc.width_mode.as_str()}\",\"screenRelative\":$screen_rel}"
 }
 
 /// Remove a completed stroke by ID and return its reversible `InkOp`.
@@ -1389,4 +1446,26 @@ test "stroke capture_zoom normalizes invalid inputs and survives undo/redo" {
     let _ = op_rm
     let _ = op_re
     assert doc.strokes[2].id == id1 && doc.strokes[2].capture_zoom == 0.1
+}
+
+test "pen width mode toggles between fixed world width and capture-time screen-relative width" {
+    let doc = DrawingDocument.new()
+    assert doc.width_mode == .World
+    assert doc.style_json(true).contains("\"widthMode\":\"world\"")
+    assert doc.style_json(true).contains("\"screenRelative\":false")
+    assert doc.effective_style_at_zoom(true, 100.0).width == DEFAULT_STROKE_WIDTH
+    assert doc.effective_style_at_zoom(true, 0.01).width == DEFAULT_STROKE_WIDTH
+
+    assert doc.toggle_width_mode() == .Screen
+    assert doc.style_json(true).contains("\"widthMode\":\"screen\"")
+    assert doc.style_json(true).contains("\"screenRelative\":true")
+    let w_hi = doc.effective_style_at_zoom(true, 100.0).width
+    let w_lo = doc.effective_style_at_zoom(true, 0.01).width
+    assert abs_f32(w_hi - (DEFAULT_STROKE_WIDTH / 100.0)) < 1.0e-5
+    assert abs_f32(w_lo - (DEFAULT_STROKE_WIDTH / 0.01)) < 0.01
+    assert abs_f32(doc.effective_style_at_zoom(true, 1.0).width - DEFAULT_STROKE_WIDTH) < 1.0e-5
+
+    let cloned = doc.clone_document()
+    assert cloned.width_mode == .Screen
+    assert doc.toggle_width_mode() == .World
 }

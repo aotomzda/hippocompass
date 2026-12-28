@@ -70,13 +70,15 @@ priv fn collect_grid_axis(
     let count = raw_count.to_u64()
     for i in 0..count {
         let k = first + i.to_f64()
-        let world_f32 = (k * step).to_f32()
+        let world_f64 = k * step
+        let world_f32 = world_f64.to_f32()
         if !is_finite_f32(world_f32) { continue }
-        let screen = if vertical {
-            vt.world_to_viewport(Vec2.new(world_f32, 0.0)).x
+        let screen_f64 = if vertical {
+            (world_f64 - vt.center.x.to_f64()) * vt.zoom.to_f64() + vt.viewport_width.to_f64() * 0.5
         } else {
-            vt.world_to_viewport(Vec2.new(0.0, world_f32)).y
+            (world_f64 - vt.center.y.to_f64()) * vt.zoom.to_f64() + vt.viewport_height.to_f64() * 0.5
         }
+        let screen = screen_f64.to_f32()
         if !is_finite_f32(screen) { continue }
         let major = std.f64.rem_euclid(k, MAJOR_LINE_EVERY.to_f64()) == 0.0
         out.push(GridLine { world: world_f32, screen, major })
@@ -188,4 +190,12 @@ test "grid adaptive step, axes, and cache reuse" {
     // Changing zoom invalidates cache
     cache.sync(ViewTransform.new(vp, Vec2.zero(), 2.0))
     assert cache.rebuilds == 2u64
+
+    // Wide zoom extremes maintain bounded screen spacing and line counts.
+    for z in [MIN_ZOOM, MAX_ZOOM] {
+        let g_ext = grid_geometry(ViewTransform.new(vp, Vec2.new(1000.0, -500.0), z))
+        assert g_ext.screen_spacing >= MIN_SCREEN_SPACING && g_ext.screen_spacing <= MAX_SCREEN_SPACING
+        assert g_ext.vertical.len() > 0u64 && g_ext.vertical.len() <= MAX_LINES_PER_AXIS
+        assert g_ext.horizontal.len() > 0u64 && g_ext.horizontal.len() <= MAX_LINES_PER_AXIS
+    }
 }

@@ -46,7 +46,7 @@ Retired in microkernel Phase 4 (`src/input_hooks.blood` and `--hooks`/`HIPPOCOMP
 | `@app/commands` | Yes | No | `register(id, handlerExportName, { lane?, fallback?, priority? })`, `unregister(id)`, `run(id, args?)`, `list()` |
 | `@app/slots` | Yes | No | `contribute(entry)`, `patch(slot, id, patch, { priority? })`, `hide(slot, id, { priority? })`, `remove(slot, id)`, `list(slot, { filterWhen? })` |
 | `@app/overlays` | Yes | No | `open(id, opts)`, `update(id, opts)`, `patch(id, patch, { priority? })`, `close(id)`, `list()` — screen-space `editor.overlays` |
-| `@app/ink` | Yes | No | `getStyle`/`setStyle`, `count`, `list`, `hitTest`, `selected`/`select`, `translateStroke`, `restyleStroke`, `removeStroke`, `undo`/`redo`/`canUndo`/`canRedo` (delegating to `@app/history`), `clear` |
+| `@app/ink` | Yes | No | `getStyle`/`setStyle` (including `widthMode`: `"world" \| "screen"` and `screenRelative`), `count`, `list`, `hitTest`, `selected`/`select`, `translateStroke`, `restyleStroke`, `removeStroke`, `undo`/`redo`/`canUndo`/`canRedo` (delegating to `@app/history`), `clear` (plus host command `ink.toggleWidthMode`) |
 | `@app/history` | Yes | No | Unified undo tree: `undo`, `redo`, `goto`, `drop`, `cherryPick`, `rebase`, `switchBranch`, `canUndo`, `canRedo`, `begin`/`commit`/`abort`, `record`, `tree`, `onChange`, `clear` |
 | `@app/selection` | Yes | No | `get()`, `select(id\|null)`, `focus(id\|null)`, `selectAt(wx, wy)`, `clear()` (owner/visibility-scoped) |
 | `@app/clipboard` | Yes | No | Write-only `writeText(text)` (capped at `65_536` UTF-8 bytes; no clipboard read) |

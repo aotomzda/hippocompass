@@ -1,12 +1,12 @@
 /// Native, host-owned camera service/controller for the infinite 2D canvas.
 ///
-/// `Camera` is low-level pose only: world center and zoom (clamped to `0.1..=8.0`).
+/// `Camera` is low-level pose only: world center and zoom (clamped to `0.001..=1000.0`).
 /// `CameraController` implements editor policy commands (pan, zoom-at-cursor, fit, focus, reset),
 /// incremental middle-button drag panning, and atomic JSON persistence (`ViewState` / `ViewStore`).
 namespace hippocompass
 
-pub const MIN_ZOOM: f32 = 0.1
-pub const MAX_ZOOM: f32 = 8.0
+pub const MIN_ZOOM: f32 = 0.001
+pub const MAX_ZOOM: f32 = 1000.0
 pub const DEFAULT_ZOOM: f32 = 1.0
 pub const DEFAULT_CENTER: Vec2 = Vec2 { x: 0.0, y: 0.0 }
 pub const VIEW_STATE_SCHEMA_VERSION: u64 = 1u64
@@ -238,9 +238,9 @@ pub fn CameraController.flush(mut ctrl: CameraController, force: bool, mut logs:
 pub fn CameraController.pan_by_screen_delta(mut ctrl: CameraController, viewport: Viewport, dx: f32, dy: f32) -> bool {
     if !is_finite_f32(dx) || !is_finite_f32(dy) { return false }
     let vt = ctrl.view_transform(viewport)
-    let wd = vt.viewport_delta_to_world_delta(Vec2 { x: dx, y: dy })
-    let next_x = ctrl.camera.center.x - wd.x
-    let next_y = ctrl.camera.center.y - wd.y
+    let zoom = vt.zoom.to_f64()
+    let next_x = (ctrl.camera.center.x.to_f64() - dx.to_f64() / zoom).to_f32()
+    let next_y = (ctrl.camera.center.y.to_f64() - dy.to_f64() / zoom).to_f32()
     if !is_finite_f32(next_x) || !is_finite_f32(next_y) { return false }
     if next_x == ctrl.camera.center.x && next_y == ctrl.camera.center.y { return false }
     ctrl.camera.center = Vec2 { x: next_x, y: next_y }
@@ -333,9 +333,9 @@ pub fn CameraController.drag_to(mut ctrl: CameraController, viewport: Viewport, 
     ctrl.last_drag_delta = Vec2 { x: dx, y: dy }
     if step_x == 0.0 && step_y == 0.0 { return false }
     let vt = ctrl.view_transform(viewport)
-    let wd = vt.viewport_delta_to_world_delta(Vec2 { x: step_x, y: step_y })
-    let next_x = ctrl.camera.center.x - wd.x
-    let next_y = ctrl.camera.center.y - wd.y
+    let zoom = vt.zoom.to_f64()
+    let next_x = (ctrl.camera.center.x.to_f64() - step_x.to_f64() / zoom).to_f32()
+    let next_y = (ctrl.camera.center.y.to_f64() - step_y.to_f64() / zoom).to_f32()
     if !is_finite_f32(next_x) || !is_finite_f32(next_y) { return false }
     if next_x == ctrl.camera.center.x && next_y == ctrl.camera.center.y { return false }
     ctrl.camera.center = Vec2 { x: next_x, y: next_y }
@@ -416,6 +416,39 @@ test "view state json encode decode and memfs persistence" {
         let reloaded = CameraController.from_store(.Some(move store), mut logs)
         assert reloaded.camera.center == Vec2.new(12.5, -7.25)
         assert reloaded.camera.zoom == 3.0
+        assert logs.is_empty()
+    }
+}
+
+test "wide zoom range clamps to 0.001..1000.0, preserves anchor at 500x, and persists" {
+    let vp = Viewport.new(960.0, 640.0)
+    assert sanitize_zoom(0.00001) == MIN_ZOOM
+    assert sanitize_zoom(50000.0) == MAX_ZOOM
+
+    let ctrl = CameraController.new(Camera { center: Vec2.new(25.0, -10.0), zoom: 250.0 }, .None)
+    let anchor = Vec2.new(310.0, 215.0)
+    let before = ctrl.view_transform(vp).viewport_to_world(anchor)
+    assert ctrl.zoom_at_screen(vp, anchor, 2.0)
+    assert ctrl.camera.zoom == 500.0
+    let after = ctrl.view_transform(vp).viewport_to_world(anchor)
+    assert abs_f32(after.x - before.x) < 0.001
+    assert abs_f32(after.y - before.y) < 0.001
+
+    provide { std.sys.MemFs } {
+        let logs: Vec<str> = []
+        let store_min = ViewStore.new("state/min.json")
+        let c_min = CameraController.new(Camera { center: Vec2.new(1000.0, -500.0), zoom: MIN_ZOOM }, .Some(store_min.clone()))
+        c_min.dirty = true
+        c_min.flush(false, mut logs)
+        let r_min = CameraController.from_store(.Some(move store_min), mut logs)
+        assert r_min.camera.zoom == MIN_ZOOM
+
+        let store_hi = ViewStore.new("state/hi.json")
+        let c_hi = CameraController.new(Camera { center: Vec2.new(-42.0, 17.5), zoom: 500.0 }, .Some(store_hi.clone()))
+        c_hi.dirty = true
+        c_hi.flush(false, mut logs)
+        let r_hi = CameraController.from_store(.Some(move store_hi), mut logs)
+        assert r_hi.camera.zoom == 500.0
         assert logs.is_empty()
     }
 }

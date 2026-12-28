@@ -1307,3 +1307,35 @@ exports.render = function () { return null; };
         std.test.assert_msg(state.logs.contains("bp.nodeClip:blocked"), "logs=${std.text.join(state.logs, " | ")}")
     }
 }
+
+test "psychoscript @app/ink getStyle and setStyle toggle widthMode and screenRelative" {
+    let init_src = """
+const commands = require("@app/commands");
+const ink = require("@app/ink");
+
+exports.enter = function () {
+  commands.register("pwm.check", "pwmCheck");
+};
+
+exports.pwmCheck = function () {
+  const s0 = ink.getStyle();
+  console.log("s0:" + s0.widthMode + ":" + s0.screenRelative);
+  ink.setStyle({ widthMode: "screen" });
+  const s1 = ink.getStyle();
+  console.log("s1:" + s1.widthMode + ":" + s1.screenRelative);
+  ink.setStyle({ screenRelative: false });
+  const s2 = ink.getStyle();
+  console.log("s2:" + s2.widthMode + ":" + s2.screenRelative);
+};
+"""
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("pwm")?
+        std.sys.write_text("pwm/init.js", init_src)?
+        std.sys.write_text("config.json", "{}")?
+        let state = HostState.load(Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("pwm") }, Viewport.new(960.0, 640.0))
+        assert state.execute_command("pwm.check", CommandCtx {})
+        std.test.assert_msg(state.logs.contains("s0:world:false"), "logs=${std.text.join(state.logs, " | ")}")
+        std.test.assert_msg(state.logs.contains("s1:screen:true"), "logs=${std.text.join(state.logs, " | ")}")
+        std.test.assert_msg(state.logs.contains("s2:world:false"), "logs=${std.text.join(state.logs, " | ")}")
+    }
+}
