@@ -37,7 +37,7 @@ Implementation details of `host_draw`, O(1) world-space transforms, primitive ca
 | `GridPrimCache` | `src/view.blood` | `(TransformKey, minor, major)` (`cx`, `cy`, `zoom` hashed as `u64` bits) → monotonic `rev` | Yes (`v.begin_memo("grid", rev)`) |
 | `InkPrimCache` (`base_entries`) | `src/view.blood` | `completed_revision`, `mutated_revision` (single-smooth per stroke) | Yes |
 | `InkPrimCache` (`octaves`) | `src/view.blood` | `completed_revision`, `mutated_revision`, `InkRelLod` (lazy `Mid`/`Low`) | Yes |
-| `InkPrimCache` (`superzoom_prims`) | `src/view.blood` | `(TransformKey, base_mutated_rev)`, `superzoom_seen_strokes` | Yes |
+| `InkPrimCache` (`superzoom_prims`) | `src/view.blood` | `(TransformKey, base_mutated_rev)`, `superzoom_seen_strokes`, `superzoom_empty_*` | Yes (`occ_mask` + `SegChunk` + cover occlusion) |
 | `InkPrimCache` (active) | `src/view.blood` | `drawing.revision` (native octave `Full` LOD) → `active_prims_rev` | Rebuilt via `sync_active_only` |
 
 - On `ActiveDrag.Draw` (`begin_active_drag` / `update_active_drag`), `HostState.sync_active_ink_if_unmonitored` calls only `ink_prim_cache.sync_active_only(state.drawing)`.
