@@ -1,10 +1,13 @@
-// Configurable RootScene node: viewport-anchored round help button.
+// Configurable RootScene node: viewport-anchored round help button + concise Quick Help card.
 // Configured via `scene.nodes` in `config.json`.
+const camera = require("@app/camera");
 const cmds = require("@app/commands");
 const overlays = require("@app/overlays");
 const ui = require("@rune/ui");
 
 const OVERLAY_ID = "scene.help-button";
+const PANEL_W = 296;
+const PANEL_H = 396;
 
 const DEFAULT_PROPS = {
   overlayId: OVERLAY_ID,
@@ -14,6 +17,43 @@ const DEFAULT_PROPS = {
   label: "?",
   command: "help.toggle",
 };
+
+const SECTIONS = [
+  {
+    title: "CANVAS",
+    rows: [
+      { key: "Wheel", desc: "Zoom at cursor" },
+      { key: "Middle Drag", desc: "Pan canvas" },
+      { key: "Hold Left", desc: "Quick menu" },
+      { key: "Ctrl+Z / Shift+Z", desc: "Undo / Redo" },
+      { key: "Delete", desc: "Remove selected" },
+    ],
+  },
+  {
+    title: "DRAWING",
+    rows: [
+      { key: "Sel", desc: "Move or marquee" },
+      { key: "Pen / Erase", desc: "Freehand ink" },
+      { key: "Shapes", desc: "Rect, Panel, Arrow…" },
+      { key: "Region", desc: "Select area for AI" },
+    ],
+  },
+  {
+    title: "AGENT STUDIO",
+    rows: [
+      { key: "Build", desc: "Sketch → live app" },
+      { key: "Beam / Iceman", desc: "Free Go models" },
+      { key: "Sketches", desc: "Restore wireframes" },
+    ],
+  },
+];
+
+let cfg = Object.assign({}, DEFAULT_PROPS);
+let panelOpen = false;
+
+function panelOverlayId() {
+  return cfg.overlayId + ".panel";
+}
 
 function resolveAnchor(anchor) {
   switch (anchor) {
@@ -40,7 +80,18 @@ function normalizeProps(raw) {
   return { overlayId, anchor, margin, size, label, command };
 }
 
-function buildSurface(cfg) {
+function viewportSize() {
+  const cam = camera.get();
+  if (cam && typeof cam.viewportWidth === "number" && cam.viewportWidth > 0) {
+    return {
+      w: cam.viewportWidth,
+      h: typeof cam.viewportHeight === "number" && cam.viewportHeight > 0 ? cam.viewportHeight : 640,
+    };
+  }
+  return { w: 960, h: 640 };
+}
+
+function buildButtonSurface() {
   const pos = resolveAnchor(cfg.anchor);
   const sz = cfg.size;
   const glyphSize = Math.max(14, Math.round(sz * 0.45));
@@ -60,10 +111,10 @@ function buildSurface(cfg) {
           w: sz,
           h: sz,
           radius: sz / 2,
-          fill: "$surface.overlay",
-          hoverBg: "$surface.selected",
+          fill: panelOpen ? "#1e3a8a" : "$surface.overlay",
+          hoverBg: panelOpen ? "#1d4ed8" : "$surface.selected",
           pressedBg: "$surface.raised",
-          border: "$border",
+          border: panelOpen ? "#60a5fa" : "$border",
           borderWidth: 1,
           role: "button",
           label: cfg.label,
@@ -74,7 +125,7 @@ function buildSurface(cfg) {
         [
           ui.text(cfg.label, {
             key: "help.glyph",
-            color: "$text",
+            color: panelOpen ? "#dbeafe" : "$text",
             size: glyphSize,
           }),
         ]
@@ -83,20 +134,134 @@ function buildSurface(cfg) {
   );
 }
 
-exports.enter = function (props) {
-  const cfg = normalizeProps(props);
-  // Registers a default fallback stub superseded by any extension/node owning this command.
-  cmds.register(cfg.command, "onHelpToggle", { fallback: true });
+function buildPanelSurface() {
+  const vp = viewportSize();
+  const isLeft = cfg.anchor === "top-left" || cfg.anchor === "bottom-left";
+  const isTop = cfg.anchor === "top-left" || cfg.anchor === "top-right";
+  const rawLeft = isLeft ? cfg.margin : vp.w - PANEL_W - cfg.margin;
+  const rawTop = isTop ? cfg.margin + cfg.size + 10 : vp.h - PANEL_H - cfg.margin - cfg.size - 10;
+  const left = Math.max(12, Math.min(vp.w - PANEL_W - 12, Math.round(rawLeft)));
+  const top = Math.max(12, Math.min(vp.h - PANEL_H - 12, Math.round(rawTop)));
+
+  const children = [
+    ui.row({ key: "help.hdr", w: "fill", align: "center", justify: "space-between" }, [
+      ui.text("Quick Help", { color: "$text", size: 13, face: "semibold" }),
+      ui.box({ w: 150, h: 1 }, []),
+      ui.box(
+        {
+          key: "help.close",
+          role: "button",
+          label: "×",
+          w: 26,
+          h: 24,
+          radius: 6,
+          fill: "transparent",
+          hoverBg: "$surface.hover",
+          pressedBg: "$surface.selected",
+          onPress: () => {
+            panelOpen = false;
+            syncOverlays();
+          },
+        },
+        [ui.text("×", { color: "$muted", size: 12, face: "medium" })]
+      ),
+    ]),
+  ];
+
+  for (let s = 0; s < SECTIONS.length; s += 1) {
+    const sec = SECTIONS[s];
+    children.push(ui.box({ key: "help.div." + s, w: "fill", h: 1, fill: "$border" }, []));
+    const secRows = [ui.text(sec.title, { color: "$muted", size: 9, face: "semibold" })];
+    for (let r = 0; r < sec.rows.length; r += 1) {
+      const item = sec.rows[r];
+      secRows.push(
+        ui.row({ key: "help.r." + s + "." + r, w: "fill", gap: 8, align: "center", justify: "space-between" }, [
+          ui.row(
+            {
+              padX: 6,
+              padY: 2,
+              radius: 5,
+              fill: "$surface.raised",
+              border: "$border",
+              borderWidth: 1,
+              align: "center",
+            },
+            [ui.text(item.key, { color: "#93c5fd", size: 10, face: "mono" })]
+          ),
+          ui.text(item.desc, { color: "$text", size: 10 }),
+        ])
+      );
+    }
+    children.push(ui.col({ key: "help.sec." + s, w: "fill", gap: 4 }, secRows));
+  }
+
+  return ui.col(
+    {
+      key: "help.panel",
+      pin: { left, top },
+      w: PANEL_W,
+      h: "hug",
+      pad: 14,
+      gap: 8,
+      radius: 12,
+      fill: "$surface.overlay",
+      border: "$border",
+      borderWidth: 1,
+      mouseFilter: "stop",
+      shadow: { blur: 16, dy: 5, alpha: 0.36 },
+    },
+    children
+  );
+}
+
+function syncOverlays() {
   overlays.open(cfg.overlayId, {
     anchorX: 0,
     anchorY: 0,
     modal: false,
     blocksInput: false,
     zOrder: 40,
-    surface: buildSurface(cfg),
+    surface: buildButtonSurface(),
   });
+  if (panelOpen) {
+    overlays.open(panelOverlayId(), {
+      anchorX: 0,
+      anchorY: 0,
+      modal: false,
+      blocksInput: false,
+      zOrder: 45,
+      surface: buildPanelSurface(),
+    });
+  } else {
+    overlays.close(panelOverlayId());
+  }
+}
+
+exports.enter = function (props) {
+  cfg = normalizeProps(props);
+  cmds.register(cfg.command, "onHelpToggle", { fallback: true });
+  camera.viewportChanged.Connect(() => {
+    if (panelOpen) syncOverlays();
+  });
+  syncOverlays();
+};
+
+exports.exit = function () {
+  overlays.close(panelOverlayId());
+};
+
+exports.saveHotState = function () {
+  return { open: panelOpen };
+};
+
+exports.loadHotState = function (saved) {
+  if (saved && typeof saved.open === "boolean") {
+    panelOpen = saved.open;
+    syncOverlays();
+  }
 };
 
 exports.onHelpToggle = function () {
-  console.log("help.toggle triggered");
+  panelOpen = !panelOpen;
+  syncOverlays();
 };
