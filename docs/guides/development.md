@@ -36,6 +36,7 @@ Explicit CLI flags (`--tool DIR`, `--tool=DIR`, `--extensions DIR`, `--extension
 - `HIPPOCOMPASS_EXTENSIONS` / `--extensions DIR`: optional multi-extension directory loading immediate subdirectories in sorted order (default: none).
 - `HIPPOCOMPASS_DRAW_LOG`: opt-in drawing monitor sink (see below).
 - `HIPPOCOMPASS_PERF_PROBE`: opt-in headless CPU scaling benchmark (see below).
+- `HIPPOCOMPASS_INK_CIRCLE_SWEEP`: opt-in scroll-wheel zoom-sweep circle roundness and performance ink test (see below).
 - `HIPPOCOMPASS_SEED_STROKES`: opt-in startup stroke seeding for GUI stress testing (see below).
 
 ## Drawing performance diagnostics (opt-in)
@@ -65,6 +66,20 @@ BLOOD_NO_VERDICT_CACHE=1 HIPPOCOMPASS_PERF_PROBE=1 \
 ```
 
 It runs unmodified `scripts/proof/{init,card}.js` (2 isolated node VMs, 16 Elements) inside a headless `1280×800` `ui.Scene` with `ui.Window.headless(.Dark)` and prints `PERF_PROBE` (`1`–`2,001` dense 64-pt strokes), `LOD_SWEEP` (`zoom = 1.0`, `0.5`, `0.2`), and `TILED_4X4` (`2,001` strokes across 16 `1024×1024` tiles). `host_us` measures host logic plus `sync_caches()`, while `ui_us` measures `pkg/ui`'s CPU retained-tree and `fb.strokes` projection pass (excluding GPU rasterization and compositor latency).
+
+### Scroll-wheel zoom-sweep circle ink test (opt-in)
+
+`src/ink_zoom_sweep_tests.blood` includes an opt-in circle roundness and performance test (`ink zoom-sweep circle roundness and performance`) that returns immediately during default `blood test` runs unless `HIPPOCOMPASS_INK_CIRCLE_SWEEP` is set to a non-empty value other than `0`:
+
+- `1` or `all`: runs all 7 scenarios in both `PenWidthMode.Screen` (`4.0 px`) and `PenWidthMode.World` (`2.0 wu`) on accumulated canvases across all 117 discrete `dy = ±24.0` wheel-click zoom levels (`0.001..1000.0`).
+- `<scenario>`: runs one scenario (`concentric-out-in`, `concentric-in-out`, `tangent`, `moving-areas`, `mid-stroke-move`, `capture-variants`, or `reinspection`).
+
+```bash
+BLOOD_NO_VERDICT_CACHE=1 HIPPOCOMPASS_INK_CIRCLE_SWEEP=1 \
+  blood test 'hippocompass.' -k 'ink zoom-sweep circle' --release --engine native --show-output --timeout 600
+```
+
+It prints `INK_CIRCLE_SWEEP` rows plus per-scenario and global `INK_CIRCLE_SUMMARY` lines covering `f64` centerline and GPU `fb.strokes` roundness, tangent contact error, tile counts, and `p50/p95/max` microsecond timings (`draw_us`, `commit_us`, `ui_us` CPU projection excluding GPU rasterization, and `wheel_us`).
 
 ### Full GUI stress test (`HIPPOCOMPASS_SEED_STROKES`)
 

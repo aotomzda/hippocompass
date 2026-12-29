@@ -1,0 +1,1311 @@
+/// Opt-in thorough scroll-wheel zoom-sweep circle roundness and performance ink test.
+///
+/// Excluded from default `blood test 'hippocompass.' --engine native` runs unless
+/// `HIPPOCOMPASS_INK_CIRCLE_SWEEP` is set (`1` or `all` for all 7 scenarios in both
+/// `PenWidthMode.Screen` and `PenWidthMode.World`, or a single scenario name:
+/// `concentric-out-in`, `concentric-in-out`, `tangent`, `moving-areas`,
+/// `mid-stroke-move`, `capture-variants`, `reinspection`).
+namespace hippocompass
+
+priv const SWEEP_VW: f32 = 1280.0
+priv const SWEEP_VH: f32 = 800.0
+priv const SWEEP_CX: f32 = 640.0
+priv const SWEEP_CY: f32 = 400.0
+priv const SWEEP_RADIUS_PX: f64 = 120.0
+priv const SWEEP_WHEEL_DY: f32 = 24.0
+priv const SWEEP_TAU: f64 = 6.283185307179586
+priv const SWEEP_RAD_TO_DEG: f64 = 57.29577951308232
+priv const SWEEP_DENSE_STEPS: u64 = 128u64
+priv const SWEEP_SPARSE_STEPS: u64 = 32u64
+priv const SWEEP_EVAL_SUBDIV: u64 = 16u64
+priv const SWEEP_UI_FRAMES: u64 = 3u64
+priv const SWEEP_MAX_NEW_TILES: u64 = 64u64
+priv const SWEEP_SCREEN_PEN_W: f32 = 4.0
+
+priv fn sweep_now_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+priv fn sweep_eprintln(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn sweep_sort_u64(mut vals: Vec<u64>) {
+    let n = vals.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key = vals[i]
+        let j = i
+        while j > 0u64 && vals[j - 1u64] > key {
+            vals[j] = vals[j - 1u64]
+            j -= 1u64
+        }
+        vals[j] = key
+        i += 1u64
+    }
+}
+
+priv fn sweep_percentile_u64(sorted: [u64], pct: u64) -> u64 {
+    if sorted.is_empty() { return 0u64 }
+    let idx = ((sorted.len() - 1u64) * pct) / 100u64
+    sorted[idx]
+}
+
+priv fn sweep_fmt_f64_3(v: f64) -> str {
+    let sign = if v < 0.0 { "-" } else { "" }
+    let av = std.f64.abs(v)
+    let scaled = std.f64.floor(av * 1000.0 + 0.5).to_u64()
+    let whole = scaled / 1000u64
+    let frac = scaled % 1000u64
+    let pad = if frac < 10u64 {
+        "00"
+    } else if frac < 100u64 {
+        "0"
+    } else {
+        ""
+    }
+    "${sign}${whole}.${pad}${frac}"
+}
+
+priv fn sweep_fmt_f64_4(v: f64) -> str {
+    let sign = if v < 0.0 { "-" } else { "" }
+    let av = std.f64.abs(v)
+    let scaled = std.f64.floor(av * 10000.0 + 0.5).to_u64()
+    let whole = scaled / 10000u64
+    let frac = scaled % 10000u64
+    let pad = if frac < 10u64 {
+        "000"
+    } else if frac < 100u64 {
+        "00"
+    } else if frac < 1000u64 {
+        "0"
+    } else {
+        ""
+    }
+    "${sign}${whole}.${pad}${frac}"
+}
+
+priv fn sweep_new_state(mode: PenWidthMode) -> HostState {
+    let state = HostState.new_in_memory(Viewport.new(SWEEP_VW, SWEEP_VH))
+    state.drawing.set_width_mode(mode)
+    let width = if mode == .Screen { SWEEP_SCREEN_PEN_W } else { DEFAULT_STROKE_WIDTH }
+    state.drawing.set_style(.Some(width), .None, false)
+    state
+}
+
+priv fn sweep_new_scene() -> (ui.Scene<HostMsg>, ui.Window) {
+    let sc = ui.Scene.open<HostMsg>(512, SWEEP_VW, SWEEP_VH)
+    sc.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    (move sc, move sh)
+}
+
+priv fn sweep_step_frame(state: HostState, mut sc: ui.Scene<HostMsg>, mut sh: ui.Window) {
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+}
+
+priv fn sweep_wheel_click(mut state: HostState, anchor: Vec2, zoom_in: bool) -> (bool, u64) needs { std.sys.Clock } {
+    let dy = if zoom_in { SWEEP_WHEEL_DY } else { -SWEEP_WHEEL_DY }
+    let t0 = sweep_now_ns()
+    let changed = state.handle_wheel(WheelInput { x: anchor.x, y: anchor.y, dy })
+    let t1 = sweep_now_ns()
+    (changed, t1 - t0)
+}
+
+priv fn sweep_wheel_to_extreme(mut state: HostState, anchor: Vec2, zoom_in: bool) -> u64 needs { std.test.Asserts } {
+    let dy = if zoom_in { SWEEP_WHEEL_DY } else { -SWEEP_WHEEL_DY }
+    let clicks: u64 = 0u64
+    while state.handle_wheel(WheelInput { x: anchor.x, y: anchor.y, dy }) {
+        clicks += 1u64
+        std.test.assert_msg(clicks <= 200u64, "wheel sweep exceeded 200 clicks without clamping")
+    }
+    let expected = if zoom_in { MAX_ZOOM } else { MIN_ZOOM }
+    std.test.assert_msg(
+        state.camera.camera.zoom == expected,
+        "expected extreme zoom $expected, got ${state.camera.camera.zoom}",
+    )
+    clicks
+}
+
+priv fn sweep_pan_middle(mut state: HostState, start: Vec2, dx: f32, dy: f32) {
+    let end = Vec2.new(start.x + dx, start.y + dy)
+    let _ = state.handle_pointer_down(.Middle, start)
+    let _ = state.handle_pointer_move(end)
+    let _ = state.handle_pointer_up(.Middle, end, false)
+    state.sync_caches()
+}
+
+priv fn sweep_pan_to_world(mut state: HostState, target: Vec2d) {
+    state.camera.camera.set_center_d(target)
+    state.camera.dirty = true
+    state.sync_caches()
+}
+
+priv fn sweep_world_to_viewport_d(vt: ViewTransform, world: Vec2d) -> Vec2 {
+    let c = vt.center_d()
+    let z = vt.zoom.to_f64()
+    Vec2 {
+        x: ((world.x - c.x) * z + vt.viewport_width.to_f64() * 0.5).to_f32()
+        y: ((world.y - c.y) * z + vt.viewport_height.to_f64() * 0.5).to_f32()
+    }
+}
+
+@derive(Copy)
+priv struct SweepTileSnap {
+    tx: i64
+    ty: i64
+    prims_len: u64
+}
+
+priv fn sweep_layer_prim_count(layer: view InkLodLayer) -> u64 {
+    let total: u64 = 0u64
+    for tile in layer.tiles {
+        total += tile.prims.len()
+    }
+    total
+}
+
+priv fn sweep_snapshot_tiles(layer: view InkLodLayer) -> Vec<SweepTileSnap> {
+    let out: Vec<SweepTileSnap> = Vec.with_capacity(layer.tiles.len())
+    for tile in layer.tiles {
+        out.push(SweepTileSnap { tx: tile.tx, ty: tile.ty, prims_len: tile.prims.len() })
+    }
+    out
+}
+
+priv fn sweep_tile_old_len(snaps: [SweepTileSnap], tx: i64, ty: i64) -> u64 {
+    for sn in snaps {
+        if sn.tx == tx && sn.ty == ty {
+            return sn.prims_len
+        }
+    }
+    0u64
+}
+
+priv struct SweepRoundness {
+    max_rad_err_px: f64 = 0.0
+    rms_rad_err_px: f64 = 0.0
+    r_min_px: f64 = 0.0
+    r_max_px: f64 = 0.0
+    band_px: f64 = 0.0
+    ratio: f64 = 0.0
+    max_turn_deg: f64 = 0.0
+    quad_count: u64 = 0u64
+    line_count: u64 = 0u64
+    closure_gap_px: f64 = 0.0
+    quadrant_mask: u32 = 0u32
+    sample_count: u64 = 0u64
+    tangent_err_px: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct SweepAccum {
+    r_min: f64 = 0.0
+    r_max: f64 = 0.0
+    max_err: f64 = 0.0
+    sum_sq_err: f64 = 0.0
+    samples: u64 = 0u64
+    min_tangent_d: f64 = -1.0
+    quadrant_mask: u32 = 0u32
+}
+
+priv fn SweepAccum.push(mut a: SweepAccum, dx: f64, dy: f64, r_screen: f64, tangent_off: Option<Vec2d>) {
+    let r = std.f64.hypot(dx, dy)
+    let err = std.f64.abs(r - r_screen)
+    if a.samples == 0u64 {
+        a.r_min = r
+        a.r_max = r
+        a.max_err = err
+    } else {
+        if r < a.r_min { a.r_min = r }
+        if r > a.r_max { a.r_max = r }
+        if err > a.max_err { a.max_err = err }
+    }
+    a.sum_sq_err += err * err
+    a.samples += 1u64
+    if dx >= 0.0 && dy >= 0.0 { a.quadrant_mask = a.quadrant_mask | 1u32 }
+    if dx < 0.0 && dy >= 0.0 { a.quadrant_mask = a.quadrant_mask | 2u32 }
+    if dx < 0.0 && dy < 0.0 { a.quadrant_mask = a.quadrant_mask | 4u32 }
+    if dx >= 0.0 && dy < 0.0 { a.quadrant_mask = a.quadrant_mask | 8u32 }
+    if tangent_off is .Some(tw) {
+        let td = std.f64.hypot(dx - tw.x, dy - tw.y)
+        if a.min_tangent_d < 0.0 || td < a.min_tangent_d { a.min_tangent_d = td }
+    }
+}
+
+priv fn SweepAccum.finish(a: SweepAccum, quad_count: u64, line_count: u64, max_turn_deg: f64, closure_gap_px: f64) -> SweepRoundness {
+    let rms = if a.samples > 0u64 { std.f64.sqrt(a.sum_sq_err / a.samples.to_f64()) } else { 0.0 }
+    let band = if a.samples > 0u64 { a.r_max - a.r_min } else { 0.0 }
+    let ratio = if a.samples > 0u64 && a.r_max > 0.0 { a.r_min / a.r_max } else { 0.0 }
+    let tan_err = if a.min_tangent_d >= 0.0 { a.min_tangent_d } else { 0.0 }
+    SweepRoundness {
+        max_rad_err_px: a.max_err
+        rms_rad_err_px: rms
+        r_min_px: a.r_min
+        r_max_px: a.r_max
+        band_px: band
+        ratio
+        max_turn_deg
+        quad_count
+        line_count
+        closure_gap_px
+        quadrant_mask: a.quadrant_mask
+        sample_count: a.samples
+        tangent_err_px: tan_err
+    }
+}
+
+priv fn sweep_eval_centerline(
+    cl: SmoothedCenterline,
+    center_w: Vec2d,
+    r_screen: f64,
+    scale_z: f64,
+    tangent_w: Option<Vec2d>,
+    skip_angle_rad: f64,
+    label: str,
+) -> SweepRoundness needs { std.test.Asserts } {
+    let tan_off: Option<Vec2d> = match tangent_w {
+        .Some(tw) => .Some(Vec2d.new((tw.x - center_w.x) * scale_z, (tw.y - center_w.y) * scale_z))
+        .None => .None
+    }
+    let acc = SweepAccum {}
+    let band_acc = SweepAccum {}
+    let n_segs = cl.segments.len()
+    let quad_count: u64 = 0u64
+    let line_count: u64 = 0u64
+    let prev_dx: f64 = 0.0
+    let prev_dy: f64 = 0.0
+    let has_prev = false
+    let max_turn_deg: f64 = 0.0
+    let cur = cl.start
+
+    let start_dx = (cur.x - center_w.x) * scale_z
+    let start_dy = (cur.y - center_w.y) * scale_z
+    acc.push(start_dx, start_dy, r_screen, tan_off)
+    if skip_angle_rad <= 0.0 || std.f64.abs(std.f64.atan2(start_dy, start_dx)) >= skip_angle_rad {
+        band_acc.push(start_dx, start_dy, r_screen, tan_off)
+    }
+
+    for idx in 0u64..n_segs {
+        let seg = cl.segments[idx]
+        let (sx, sy, ex, ey) = match seg {
+            .Line { to } => {
+                line_count += 1u64
+                for k in 1u64..=SWEEP_EVAL_SUBDIV {
+                    let t = k.to_f64() / SWEEP_EVAL_SUBDIV.to_f64()
+                    let wx = cur.x + (to.x - cur.x) * t
+                    let wy = cur.y + (to.y - cur.y) * t
+                    let dx = (wx - center_w.x) * scale_z
+                    let dy = (wy - center_w.y) * scale_z
+                    acc.push(dx, dy, r_screen, tan_off)
+                    if skip_angle_rad <= 0.0 || std.f64.abs(std.f64.atan2(dy, dx)) >= skip_angle_rad {
+                        band_acc.push(dx, dy, r_screen, tan_off)
+                    }
+                }
+                let vx = to.x - cur.x
+                let vy = to.y - cur.y
+                cur = to
+                (vx, vy, vx, vy)
+            }
+            .Quad { control, to } => {
+                quad_count += 1u64
+                let ux = control.x - cur.x
+                let uy = control.y - cur.y
+                let vx = to.x - control.x
+                let vy = to.y - control.y
+                let lu = std.f64.hypot(ux, uy)
+                let lv = std.f64.hypot(vx, vy)
+                if lu > 1.0e-6 && lv > 1.0e-6 {
+                    std.test.assert_msg(
+                        (ux * vx + uy * vy) >= 0.49 * lu * lv,
+                        "$label: sharp quad at (${control.x},${control.y})",
+                    )
+                }
+                for k in 1u64..=SWEEP_EVAL_SUBDIV {
+                    let t = k.to_f64() / SWEEP_EVAL_SUBDIV.to_f64()
+                    let u = 1.0 - t
+                    let wx = u * u * cur.x + 2.0 * u * t * control.x + t * t * to.x
+                    let wy = u * u * cur.y + 2.0 * u * t * control.y + t * t * to.y
+                    let dx = (wx - center_w.x) * scale_z
+                    let dy = (wy - center_w.y) * scale_z
+                    acc.push(dx, dy, r_screen, tan_off)
+                    if skip_angle_rad <= 0.0 || std.f64.abs(std.f64.atan2(dy, dx)) >= skip_angle_rad {
+                        band_acc.push(dx, dy, r_screen, tan_off)
+                    }
+                }
+                cur = to
+                (ux, uy, vx, vy)
+            }
+        }
+        let s_len = std.f64.hypot(sx, sy)
+        if has_prev && s_len > 1.0e-5 / scale_z {
+            let a = std.f64.atan2(prev_dy, prev_dx)
+            let b = std.f64.atan2(sy, sx)
+            let diff = std.f64.abs(std.f64.atan2(std.f64.sin(b - a), std.f64.cos(b - a))) * SWEEP_RAD_TO_DEG
+            if diff > max_turn_deg { max_turn_deg = diff }
+        }
+        let e_len = std.f64.hypot(ex, ey)
+        if e_len > 1.0e-5 / scale_z {
+            prev_dx = ex
+            prev_dy = ey
+            has_prev = true
+        }
+    }
+
+    let closure_gap_px = std.f64.hypot(cur.x - cl.start.x, cur.y - cl.start.y) * scale_z
+    let full_res = acc.finish(quad_count, line_count, max_turn_deg, closure_gap_px)
+    if skip_angle_rad > 0.0 && band_acc.samples > 0u64 {
+        let band_res = band_acc.finish(quad_count, line_count, max_turn_deg, closure_gap_px)
+        SweepRoundness {
+            max_rad_err_px: full_res.max_rad_err_px
+            rms_rad_err_px: full_res.rms_rad_err_px
+            r_min_px: band_res.r_min_px
+            r_max_px: band_res.r_max_px
+            band_px: band_res.band_px
+            ratio: band_res.ratio
+            max_turn_deg: full_res.max_turn_deg
+            quad_count: full_res.quad_count
+            line_count: full_res.line_count
+            closure_gap_px: full_res.closure_gap_px
+            quadrant_mask: full_res.quadrant_mask
+            sample_count: full_res.sample_count
+            tangent_err_px: full_res.tangent_err_px
+        }
+    } else {
+        full_res
+    }
+}
+
+priv fn sweep_eval_fb_strokes(
+    strokes: [ui.engine.StrokeInst],
+    from: u64,
+    to: u64,
+    center_s: Vec2d,
+    r_screen: f64,
+    tangent_s: Option<Vec2d>,
+) -> SweepRoundness {
+    let tan_off: Option<Vec2d> = match tangent_s {
+        .Some(ts) => .Some(Vec2d.new(ts.x - center_s.x, ts.y - center_s.y))
+        .None => .None
+    }
+    let acc = SweepAccum {}
+    let quad_count: u64 = 0u64
+    let line_count: u64 = 0u64
+    let idx = from
+    while idx < to {
+        let st = strokes[idx]
+        let c = std.simd.f32x4.to_array(st.ctrl)
+        let e = std.simd.f32x4.to_array(st.end_w)
+        let m = std.simd.u32x4.to_array(st.meta)
+        let p0x = c[0u64].to_f64()
+        let p0y = c[1u64].to_f64()
+        let cx = c[2u64].to_f64()
+        let cy = c[3u64].to_f64()
+        let p2x = e[0u64].to_f64()
+        let p2y = e[1u64].to_f64()
+        let kind = m[3u64]
+        if kind == ui.engine.STROKE_BEZIER {
+            quad_count += 1u64
+            for k in 0u64..=SWEEP_EVAL_SUBDIV {
+                let t = k.to_f64() / SWEEP_EVAL_SUBDIV.to_f64()
+                let u = 1.0 - t
+                let sx = u * u * p0x + 2.0 * u * t * cx + t * t * p2x
+                let sy = u * u * p0y + 2.0 * u * t * cy + t * t * p2y
+                acc.push(sx - center_s.x, sy - center_s.y, r_screen, tan_off)
+            }
+        } else {
+            line_count += 1u64
+            for k in 0u64..=SWEEP_EVAL_SUBDIV {
+                let t = k.to_f64() / SWEEP_EVAL_SUBDIV.to_f64()
+                let sx = p0x + (p2x - p0x) * t
+                let sy = p0y + (p2y - p0y) * t
+                acc.push(sx - center_s.x, sy - center_s.y, r_screen, tan_off)
+            }
+        }
+        idx += 1u64
+    }
+    acc.finish(quad_count, line_count, 0.0, 0.0)
+}
+
+priv fn sweep_eval_new_tile_prims(
+    layer: view InkLodLayer,
+    snaps: [SweepTileSnap],
+    vt: ViewTransform,
+    center_w: Vec2d,
+    r_screen: f64,
+    tangent_w: Option<Vec2d>,
+) -> (u64, SweepRoundness) {
+    let scale_z = vt.zoom.to_f64()
+    let tan_off: Option<Vec2d> = match tangent_w {
+        .Some(tw) => .Some(Vec2d.new((tw.x - center_w.x) * scale_z, (tw.y - center_w.y) * scale_z))
+        .None => .None
+    }
+    let acc = SweepAccum {}
+    let appended: u64 = 0u64
+    let quad_count: u64 = 0u64
+    let line_count: u64 = 0u64
+    for tile in layer.tiles {
+        let old_len = sweep_tile_old_len(snaps, tile.tx, tile.ty)
+        let cur_len = tile.prims.len()
+        if cur_len <= old_len { continue }
+        let idx = old_len
+        while idx < cur_len {
+            let p = tile.prims[idx]
+            match p {
+                .Line { a, b, .. } => {
+                    line_count += 1u64
+                    let ax = tile.origin_x + a.x.to_f64()
+                    let ay = tile.origin_y + a.y.to_f64()
+                    let bx = tile.origin_x + b.x.to_f64()
+                    let by = tile.origin_y + b.y.to_f64()
+                    for k in 0u64..=SWEEP_EVAL_SUBDIV {
+                        let t = k.to_f64() / SWEEP_EVAL_SUBDIV.to_f64()
+                        let wx = ax + (bx - ax) * t
+                        let wy = ay + (by - ay) * t
+                        acc.push((wx - center_w.x) * scale_z, (wy - center_w.y) * scale_z, r_screen, tan_off)
+                    }
+                }
+                .Quad { p0, ctrl, p1, .. } => {
+                    quad_count += 1u64
+                    let p0x = tile.origin_x + p0.x.to_f64()
+                    let p0y = tile.origin_y + p0.y.to_f64()
+                    let cx = tile.origin_x + ctrl.x.to_f64()
+                    let cy = tile.origin_y + ctrl.y.to_f64()
+                    let p1x = tile.origin_x + p1.x.to_f64()
+                    let p1y = tile.origin_y + p1.y.to_f64()
+                    for k in 0u64..=SWEEP_EVAL_SUBDIV {
+                        let t = k.to_f64() / SWEEP_EVAL_SUBDIV.to_f64()
+                        let u = 1.0 - t
+                        let wx = u * u * p0x + 2.0 * u * t * cx + t * t * p1x
+                        let wy = u * u * p0y + 2.0 * u * t * cy + t * t * p1y
+                        acc.push((wx - center_w.x) * scale_z, (wy - center_w.y) * scale_z, r_screen, tan_off)
+                    }
+                }
+            }
+            appended += 1u64
+            idx += 1u64
+        }
+    }
+    (appended, acc.finish(quad_count, line_count, 0.0, 0.0))
+}
+
+priv struct SweepSummary {
+    name: str
+    circles: u64 = 0u64
+    wheel_clicks: u64 = 0u64
+    worst_cl_rad_err: f64 = 0.0
+    worst_cl_err_tag: str = ""
+    worst_gpu_rad_err: f64 = 0.0
+    worst_gpu_err_tag: str = ""
+    worst_band: f64 = 0.0
+    min_ratio: f64 = 1.0
+    worst_turn_deg: f64 = 0.0
+    worst_tangent_err: f64 = 0.0
+    max_new_tiles: u64 = 0u64
+    max_total_tiles: u64 = 0u64
+    draw_avg_us: Vec<u64> = []
+    commit_us: Vec<u64> = []
+    ui_us: Vec<u64> = []
+    wheel_us: Vec<u64> = []
+}
+
+priv fn SweepSummary.new(name: str) -> SweepSummary {
+    SweepSummary { name: name.clone() }
+}
+
+priv fn SweepSummary.record_wheel(mut s: SweepSummary, wheel_ns: u64) {
+    s.wheel_clicks += 1u64
+    s.wheel_us.push(wheel_ns / 1000u64)
+}
+
+priv fn SweepSummary.record_circle(
+    mut s: SweepSummary,
+    tag: str,
+    cl: SweepRoundness,
+    gpu: SweepRoundness,
+    new_tiles: u64,
+    total_tiles: u64,
+    draw_avg_us: u64,
+    commit_us: u64,
+    ui_us: u64,
+    strict_dense: bool,
+) {
+    s.circles += 1u64
+    if cl.max_rad_err_px > s.worst_cl_rad_err {
+        s.worst_cl_rad_err = cl.max_rad_err_px
+        s.worst_cl_err_tag = tag.clone()
+    }
+    if gpu.max_rad_err_px > s.worst_gpu_rad_err {
+        s.worst_gpu_rad_err = gpu.max_rad_err_px
+        s.worst_gpu_err_tag = tag.clone()
+    }
+    if strict_dense {
+        if cl.band_px > s.worst_band { s.worst_band = cl.band_px }
+        if cl.ratio < s.min_ratio { s.min_ratio = cl.ratio }
+    }
+    if cl.max_turn_deg > s.worst_turn_deg { s.worst_turn_deg = cl.max_turn_deg }
+    if cl.tangent_err_px > s.worst_tangent_err { s.worst_tangent_err = cl.tangent_err_px }
+    if gpu.tangent_err_px > s.worst_tangent_err { s.worst_tangent_err = gpu.tangent_err_px }
+    if new_tiles > s.max_new_tiles { s.max_new_tiles = new_tiles }
+    if total_tiles > s.max_total_tiles { s.max_total_tiles = total_tiles }
+    s.draw_avg_us.push(draw_avg_us)
+    s.commit_us.push(commit_us)
+    s.ui_us.push(ui_us)
+}
+
+priv fn SweepSummary.merge_into(s: SweepSummary, mut dst: SweepSummary) {
+    dst.circles += s.circles
+    dst.wheel_clicks += s.wheel_clicks
+    if s.worst_cl_rad_err > dst.worst_cl_rad_err {
+        dst.worst_cl_rad_err = s.worst_cl_rad_err
+        dst.worst_cl_err_tag = s.worst_cl_err_tag.clone()
+    }
+    if s.worst_gpu_rad_err > dst.worst_gpu_rad_err {
+        dst.worst_gpu_rad_err = s.worst_gpu_rad_err
+        dst.worst_gpu_err_tag = s.worst_gpu_err_tag.clone()
+    }
+    if s.worst_band > dst.worst_band { dst.worst_band = s.worst_band }
+    if s.min_ratio < dst.min_ratio { dst.min_ratio = s.min_ratio }
+    if s.worst_turn_deg > dst.worst_turn_deg { dst.worst_turn_deg = s.worst_turn_deg }
+    if s.worst_tangent_err > dst.worst_tangent_err { dst.worst_tangent_err = s.worst_tangent_err }
+    if s.max_new_tiles > dst.max_new_tiles { dst.max_new_tiles = s.max_new_tiles }
+    if s.max_total_tiles > dst.max_total_tiles { dst.max_total_tiles = s.max_total_tiles }
+    for v in s.draw_avg_us { dst.draw_avg_us.push(v) }
+    for v in s.commit_us { dst.commit_us.push(v) }
+    for v in s.ui_us { dst.ui_us.push(v) }
+    for v in s.wheel_us { dst.wheel_us.push(v) }
+}
+
+priv fn SweepSummary.print(mut s: SweepSummary) needs { std.sys.Stdio } {
+    sweep_sort_u64(mut s.draw_avg_us)
+    sweep_sort_u64(mut s.commit_us)
+    sweep_sort_u64(mut s.ui_us)
+    sweep_sort_u64(mut s.wheel_us)
+    let d50 = sweep_percentile_u64(s.draw_avg_us, 50u64)
+    let d95 = sweep_percentile_u64(s.draw_avg_us, 95u64)
+    let dmax = sweep_percentile_u64(s.draw_avg_us, 100u64)
+    let c50 = sweep_percentile_u64(s.commit_us, 50u64)
+    let c95 = sweep_percentile_u64(s.commit_us, 95u64)
+    let cmax = sweep_percentile_u64(s.commit_us, 100u64)
+    let u50 = sweep_percentile_u64(s.ui_us, 50u64)
+    let u95 = sweep_percentile_u64(s.ui_us, 95u64)
+    let umax = sweep_percentile_u64(s.ui_us, 100u64)
+    let w50 = sweep_percentile_u64(s.wheel_us, 50u64)
+    let w95 = sweep_percentile_u64(s.wheel_us, 95u64)
+    let wmax = sweep_percentile_u64(s.wheel_us, 100u64)
+    let line = "INK_CIRCLE_SUMMARY name=${s.name} circles=${s.circles} wheel_clicks=${s.wheel_clicks} worst_cl_err=${sweep_fmt_f64_3(s.worst_cl_rad_err)}(${s.worst_cl_err_tag}) worst_gpu_err=${sweep_fmt_f64_3(s.worst_gpu_rad_err)}(${s.worst_gpu_err_tag}) worst_band=${sweep_fmt_f64_3(s.worst_band)} min_ratio=${sweep_fmt_f64_4(s.min_ratio)} worst_turn=${sweep_fmt_f64_3(s.worst_turn_deg)} worst_tan=${sweep_fmt_f64_3(s.worst_tangent_err)} max_new_tiles=${s.max_new_tiles} max_total_tiles=${s.max_total_tiles} draw_us=${d50}/${d95}/${dmax} commit_us=${c50}/${c95}/${cmax} ui_us=${u50}/${u95}/${umax} wheel_us=${w50}/${w95}/${wmax}"
+    sweep_eprintln(line)
+}
+
+priv fn sweep_circle_pt(center_s: Vec2, r_screen: f64, ang: f64, quantize_px: bool) -> Vec2 {
+    let sx = center_s.x.to_f64() + r_screen * std.f64.cos(ang)
+    let sy = center_s.y.to_f64() + r_screen * std.f64.sin(ang)
+    if quantize_px {
+        Vec2.new(std.f64.floor(sx + 0.5).to_f32(), std.f64.floor(sy + 0.5).to_f32())
+    } else {
+        Vec2.new(sx.to_f32(), sy.to_f32())
+    }
+}
+
+priv fn sweep_draw_and_check_circle(
+    mut state: HostState,
+    mut sc: ui.Scene<HostMsg>,
+    mut sh: ui.Window,
+    mut sum: SweepSummary,
+    center_s: Vec2,
+    r_screen: f64,
+    steps: u64,
+    quantize_px: bool,
+    tangent_w: Option<Vec2d>,
+    label: str,
+    strict_dense: bool,
+    log_row: bool,
+) -> (SweepRoundness, SweepRoundness) needs { std.sys.Clock, std.sys.Stdio, std.test.Asserts } {
+    let vt = state.view_transform()
+    let center_w = vt.viewport_to_world_d(center_s)
+    let center_sd = Vec2d.from_vec2(center_s)
+    let scale_z = vt.zoom.to_f64()
+    let tangent_s: Option<Vec2d> = match tangent_w {
+        .Some(tw) => .Some(Vec2d.from_vec2(sweep_world_to_viewport_d(vt, tw)))
+        .None => .None
+    }
+
+    // Baseline frame before starting the stroke isolates the active stroke slice in fb.strokes.
+    sweep_step_frame(state, mut sc, mut sh)
+    let base_fb_count = sh.core.fb.strokes.len()
+    let pre_tile_count = state.ink_prim_cache.active_layer().tiles.len()
+    let pre_tile_prims = sweep_layer_prim_count(state.ink_prim_cache.active_layer())
+    let tile_snaps = sweep_snapshot_tiles(state.ink_prim_cache.active_layer())
+    let pre_strokes = state.drawing.strokes.len()
+
+    let p0 = sweep_circle_pt(center_s, r_screen, 0.0, quantize_px)
+    let _ = state.handle_pointer_down(.Primary, p0)
+    let draw_total_ns: u64 = 0u64
+    let draw_max_ns: u64 = 0u64
+    let move_count: u64 = 0u64
+    let p_last = p0
+    for k in 1u64..=steps {
+        let ang = SWEEP_TAU * k.to_f64() / steps.to_f64()
+        let pk = if k == steps { p0 } else { sweep_circle_pt(center_s, r_screen, ang, quantize_px) }
+        p_last = pk
+        let t0 = sweep_now_ns()
+        let _ = state.handle_pointer_move(pk)
+        let t1 = sweep_now_ns()
+        let dt = t1 - t0
+        draw_total_ns += dt
+        if dt > draw_max_ns { draw_max_ns = dt }
+        move_count += 1u64
+    }
+
+    let active_seg_count = state.ink_prim_cache.active_prims.len()
+    let active_lod = state.ink_prim_cache.active_lod
+    sweep_step_frame(state, mut sc, mut sh)
+    let active_fb_len = sh.core.fb.strokes.len()
+    std.test.assert_msg(
+        active_fb_len > base_fb_count,
+        "$label: active stroke emitted 0 GPU strokes (base=$base_fb_count, active=$active_fb_len)",
+    )
+    let active_fb_count = active_fb_len - base_fb_count
+    let gpu_res = sweep_eval_fb_strokes(sh.core.fb.strokes, base_fb_count, active_fb_len, center_sd, r_screen, tangent_s)
+
+    let c0 = sweep_now_ns()
+    std.test.assert_msg(state.handle_pointer_up(.Primary, p_last, false), "$label: handle_pointer_up returned false")
+    state.sync_caches()
+    let c1 = sweep_now_ns()
+    let commit_us = (c1 - c0) / 1000u64
+
+    std.test.assert_msg(state.drawing.strokes.len() == pre_strokes + 1u64, "$label: stroke count did not increment")
+    let committed = state.drawing.strokes[pre_strokes]
+    let raw_pts = committed.points_f64.len()
+
+    let (base_cl_opt, filtered_pts, _) = stroke_centerline_stats_for_stroke(committed)
+    let .Some(base_cl) = base_cl_opt else {
+        std.test.fail_msg("$label: missing base centerline")
+        return (SweepRoundness {}, SweepRoundness {})
+    }
+    let .Some(lod_cl) = simplify_centerline_lod_at_zoom(base_cl, committed.style.width, committed.capture_zoom, active_lod) else {
+        std.test.fail_msg("$label: missing LOD centerline")
+        return (SweepRoundness {}, SweepRoundness {})
+    }
+    let lod_segs = lod_cl.segments.len()
+    let skip_angle_rad: f64 = if strict_dense { 0.0 } else { 1.2 }
+    let cl_res = sweep_eval_centerline(lod_cl, center_w, r_screen, scale_z, tangent_w, skip_angle_rad, label)
+
+    // Parity across tile assignment: segment count, tile growth bound, and tile-local world roundness.
+    let post_tile_count = state.ink_prim_cache.active_layer().tiles.len()
+    let post_tile_prims = sweep_layer_prim_count(state.ink_prim_cache.active_layer())
+    let new_tiles = if post_tile_count >= pre_tile_count { post_tile_count - pre_tile_count } else { 0u64 }
+    std.test.assert_msg(
+        post_tile_prims - pre_tile_prims == active_seg_count,
+        "$label: tile prim parity mismatch (delta=${post_tile_prims - pre_tile_prims}, active=$active_seg_count)",
+    )
+    std.test.assert_msg(
+        new_tiles <= SWEEP_MAX_NEW_TILES,
+        "$label: tile explosion new_tiles=$new_tiles > $SWEEP_MAX_NEW_TILES",
+    )
+    let (appended_cnt, tile_res) = sweep_eval_new_tile_prims(
+        state.ink_prim_cache.active_layer(),
+        tile_snaps,
+        state.view_transform(),
+        center_w,
+        r_screen,
+        tangent_w,
+    )
+    std.test.assert_msg(
+        appended_cnt == active_seg_count,
+        "$label: appended tile prim count mismatch ($appended_cnt != $active_seg_count)",
+    )
+    std.test.assert_msg(
+        std.f64.abs(tile_res.max_rad_err_px - gpu_res.max_rad_err_px) < 0.1,
+        "$label: tile-local roundness (${tile_res.max_rad_err_px}) diverged from active GPU (${gpu_res.max_rad_err_px})",
+    )
+
+    // Warmup + timed CPU projection frames.
+    sweep_step_frame(state, mut sc, mut sh)
+    let post_fb_len = sh.core.fb.strokes.len()
+    std.test.assert_msg(
+        post_fb_len == base_fb_count + active_fb_count,
+        "$label: post-commit fb.strokes mismatch (got=$post_fb_len, want=${base_fb_count + active_fb_count})",
+    )
+    let ui_ns: u64 = 0u64
+    let fi: u64 = 0u64
+    while fi < SWEEP_UI_FRAMES {
+        let u0 = sweep_now_ns()
+        sweep_step_frame(state, mut sc, mut sh)
+        let u1 = sweep_now_ns()
+        ui_ns += (u1 - u0)
+        fi += 1u64
+    }
+    let ui_us = ui_ns / (SWEEP_UI_FRAMES * 1000u64)
+    let draw_avg_us = if move_count > 0u64 { draw_total_ns / (move_count * 1000u64) } else { 0u64 }
+    let draw_max_us = draw_max_ns / 1000u64
+
+    // Roundness & C1 smoothness assertions.
+    std.test.assert_msg(cl_res.quad_count > 0u64, "$label: centerline emitted no Quad segments")
+    std.test.assert_msg(gpu_res.quad_count > 0u64, "$label: GPU fb.strokes emitted no STROKE_BEZIER segments")
+    std.test.assert_msg(cl_res.quadrant_mask == 0xFu32, "$label: centerline missing quadrant coverage (${cl_res.quadrant_mask})")
+    std.test.assert_msg(gpu_res.quadrant_mask == 0xFu32, "$label: GPU missing quadrant coverage (${gpu_res.quadrant_mask})")
+    std.test.assert_msg(cl_res.max_turn_deg <= 1.0, "$label: max_turn_deg=${cl_res.max_turn_deg} > 1.0")
+
+    if strict_dense {
+        let closure_limit = if quantize_px { 2.0 } else { 1.5 }
+        std.test.assert_msg(cl_res.max_rad_err_px < 1.5, "$label: cl max_rad_err_px=${cl_res.max_rad_err_px} >= 1.5")
+        std.test.assert_msg(gpu_res.max_rad_err_px < 1.5, "$label: gpu max_rad_err_px=${gpu_res.max_rad_err_px} >= 1.5")
+        std.test.assert_msg(cl_res.band_px < 1.2, "$label: cl band_px=${cl_res.band_px} >= 1.2")
+        std.test.assert_msg(gpu_res.band_px < 1.2, "$label: gpu band_px=${gpu_res.band_px} >= 1.2")
+        std.test.assert_msg(cl_res.ratio >= 0.988, "$label: cl ratio=${cl_res.ratio} < 0.988")
+        std.test.assert_msg(gpu_res.ratio >= 0.988, "$label: gpu ratio=${gpu_res.ratio} < 0.988")
+        std.test.assert_msg(cl_res.closure_gap_px < closure_limit, "$label: closure_gap_px=${cl_res.closure_gap_px} >= $closure_limit")
+        if tangent_w is .Some(_) {
+            std.test.assert_msg(cl_res.tangent_err_px < 1.5, "$label: cl tangent_err_px=${cl_res.tangent_err_px} >= 1.5")
+            std.test.assert_msg(gpu_res.tangent_err_px < 1.5, "$label: gpu tangent_err_px=${gpu_res.tangent_err_px} >= 1.5")
+        }
+    } else {
+        std.test.assert_msg(cl_res.max_rad_err_px < 7.5, "$label: sparse cl max_rad_err_px=${cl_res.max_rad_err_px} >= 7.5 (segs=$lod_segs r=${cl_res.r_min_px}..${cl_res.r_max_px})")
+        std.test.assert_msg(cl_res.band_px < 2.0, "$label: sparse cl steady band_px=${cl_res.band_px} >= 2.0 (segs=$lod_segs r=${cl_res.r_min_px}..${cl_res.r_max_px})")
+        std.test.assert_msg(cl_res.ratio >= 0.98, "$label: sparse cl steady ratio=${cl_res.ratio} < 0.98")
+        std.test.assert_msg(cl_res.closure_gap_px < 2.0, "$label: sparse closure_gap_px=${cl_res.closure_gap_px} >= 2.0")
+    }
+
+    sum.record_circle(label, cl_res, gpu_res, new_tiles, post_tile_count, draw_avg_us, commit_us, ui_us, strict_dense)
+
+    if log_row {
+        let row = "INK_CIRCLE_SWEEP label=$label zoom=${sweep_fmt_f64_4(scale_z)} lod=${active_lod.tag()} strokes=${state.drawing.strokes.len()} raw=$raw_pts filt=$filtered_pts segs=$lod_segs gpu=$active_fb_count fb_total=$post_fb_len tiles=$new_tiles/$post_tile_count cl_err=${sweep_fmt_f64_3(cl_res.max_rad_err_px)} gpu_err=${sweep_fmt_f64_3(gpu_res.max_rad_err_px)} band=${sweep_fmt_f64_3(cl_res.band_px)} ratio=${sweep_fmt_f64_4(cl_res.ratio)} turn=${sweep_fmt_f64_3(cl_res.max_turn_deg)} tan=${sweep_fmt_f64_3(cl_res.tangent_err_px)} draw_us=$draw_avg_us/$draw_max_us commit_us=$commit_us ui_us=$ui_us"
+        sweep_eprintln(row)
+    }
+
+    (cl_res, gpu_res)
+}
+
+priv fn sweep_scenario_concentric(mode: PenWidthMode, out_to_in: bool, mut global: SweepSummary) needs { std.sys.Clock, std.sys.Stdio, std.test.Asserts } {
+    let mtag = mode.as_str()
+    let sname = if out_to_in { "concentric-out-in-$mtag" } else { "concentric-in-out-$mtag" }
+    let sum = SweepSummary.new(sname)
+    let state = sweep_new_state(mode)
+    let (sc, sh) = sweep_new_scene()
+    let anchor = Vec2.new(SWEEP_CX, SWEEP_CY)
+
+    let setup_clicks = sweep_wheel_to_extreme(mut state, anchor, !out_to_in)
+    std.test.assert_msg(setup_clicks == 58u64, "$sname: expected 58 clicks to extreme, got $setup_clicks")
+
+    let step: u64 = 0u64
+    while true {
+        let log_row = step == 0u64 || step == 50u64 || step == 62u64 || step == 116u64 || step % 20u64 == 0u64
+        let label = "$sname#$step"
+        let _ = sweep_draw_and_check_circle(
+            mut state, mut sc, mut sh, mut sum, anchor, SWEEP_RADIUS_PX, SWEEP_DENSE_STEPS, false, .None, label, true, log_row,
+        )
+        if out_to_in && (step == 0u64 || step == 50u64 || step == 62u64 || step == 116u64) {
+            let (r30, _) = sweep_draw_and_check_circle(
+                mut state, mut sc, mut sh, mut sum, anchor, 30.0, SWEEP_DENSE_STEPS, false, .None, "$label-r30", true, false,
+            )
+            let (r80, _) = sweep_draw_and_check_circle(
+                mut state, mut sc, mut sh, mut sum, anchor, 80.0, SWEEP_DENSE_STEPS, false, .None, "$label-r80", true, false,
+            )
+            let (r150, _) = sweep_draw_and_check_circle(
+                mut state, mut sc, mut sh, mut sum, anchor, 150.0, SWEEP_DENSE_STEPS, false, .None, "$label-r150", true, false,
+            )
+            std.test.assert_msg(r30.r_max_px < r80.r_min_px, "$label: concentric ordering violated (30 >= 80)")
+            std.test.assert_msg(r80.r_max_px < r150.r_min_px, "$label: concentric ordering violated (80 >= 150)")
+        }
+        let (changed, wns) = sweep_wheel_click(mut state, anchor, out_to_in)
+        if !changed { break }
+        sum.record_wheel(wns)
+        step += 1u64
+        std.test.assert_msg(step <= 150u64, "$sname: too many wheel levels")
+    }
+    std.test.assert_msg(step == 116u64, "$sname: expected 117 zoom levels (step 0..116), got ${step + 1u64}")
+    sum.merge_into(mut global)
+    sum.print()
+}
+
+priv fn sweep_scenario_tangent(mode: PenWidthMode, mut global: SweepSummary) needs { std.sys.Clock, std.sys.Stdio, std.test.Asserts } {
+    let mtag = mode.as_str()
+    let sname = "tangent-$mtag"
+    let sum = SweepSummary.new(sname)
+    let state = sweep_new_state(mode)
+    let (sc, sh) = sweep_new_scene()
+    let t_screen = Vec2.new(SWEEP_CX + SWEEP_RADIUS_PX.to_f32(), SWEEP_CY)
+    let center_s = Vec2.new(SWEEP_CX, SWEEP_CY)
+
+    // Pass A: out -> in anchored at right tangent edge.
+    let _ = sweep_wheel_to_extreme(mut state, t_screen, false)
+    let t_world = state.view_transform().viewport_to_world_d(t_screen)
+    let step: u64 = 0u64
+    while true {
+        let proj = sweep_world_to_viewport_d(state.view_transform(), t_world)
+        let drift = std.f64.hypot((proj.x - t_screen.x).to_f64(), (proj.y - t_screen.y).to_f64())
+        std.test.assert_msg(drift < 0.1, "$sname-out-in#$step: anchor drift=$drift px")
+        let log_row = step == 0u64 || step == 58u64 || step == 116u64
+        let label = "$sname-out-in#$step"
+        let _ = sweep_draw_and_check_circle(
+            mut state, mut sc, mut sh, mut sum, center_s, SWEEP_RADIUS_PX, SWEEP_DENSE_STEPS, false, .Some(t_world), label, true, log_row,
+        )
+        if step == 0u64 || step == 50u64 || step == 62u64 || step == 116u64 {
+            let _ = sweep_draw_and_check_circle(
+                mut state, mut sc, mut sh, mut sum, Vec2.new(t_screen.x - 80.0, SWEEP_CY), 80.0, SWEEP_DENSE_STEPS, false, .Some(t_world), "$label-r80", true, false,
+            )
+            let _ = sweep_draw_and_check_circle(
+                mut state, mut sc, mut sh, mut sum, Vec2.new(t_screen.x - 40.0, SWEEP_CY), 40.0, SWEEP_DENSE_STEPS, false, .Some(t_world), "$label-r40", true, false,
+            )
+        }
+        let (changed, wns) = sweep_wheel_click(mut state, t_screen, true)
+        if !changed { break }
+        sum.record_wheel(wns)
+        step += 1u64
+    }
+    std.test.assert_msg(step == 116u64, "$sname-out-in: expected 117 levels, got ${step + 1u64}")
+
+    // Pass B: in -> out anchored at a second right tangent edge.
+    sweep_pan_middle(mut state, center_s, -240.0, 120.0)
+    let _ = sweep_wheel_to_extreme(mut state, t_screen, true)
+    let t_world_2 = state.view_transform().viewport_to_world_d(t_screen)
+    step = 0u64
+    while true {
+        let proj = sweep_world_to_viewport_d(state.view_transform(), t_world_2)
+        let drift = std.f64.hypot((proj.x - t_screen.x).to_f64(), (proj.y - t_screen.y).to_f64())
+        std.test.assert_msg(drift < 0.1, "$sname-in-out#$step: anchor drift=$drift px")
+        let log_row = step == 0u64 || step == 58u64 || step == 116u64
+        let label = "$sname-in-out#$step"
+        let _ = sweep_draw_and_check_circle(
+            mut state, mut sc, mut sh, mut sum, center_s, SWEEP_RADIUS_PX, SWEEP_DENSE_STEPS, false, .Some(t_world_2), label, true, log_row,
+        )
+        let (changed, wns) = sweep_wheel_click(mut state, t_screen, false)
+        if !changed { break }
+        sum.record_wheel(wns)
+        step += 1u64
+    }
+    std.test.assert_msg(step == 116u64, "$sname-in-out: expected 117 levels, got ${step + 1u64}")
+
+    sum.merge_into(mut global)
+    sum.print()
+}
+
+priv fn sweep_scenario_moving_areas(mode: PenWidthMode, mut global: SweepSummary) needs { std.sys.Clock, std.sys.Stdio, std.test.Asserts } {
+    let mtag = mode.as_str()
+    let sname = "moving-areas-$mtag"
+    let sum = SweepSummary.new(sname)
+    let state = sweep_new_state(mode)
+    let (sc, sh) = sweep_new_scene()
+    let center_s = Vec2.new(SWEEP_CX, SWEEP_CY)
+
+    let regions: [Vec2d] = [
+        Vec2d.new(0.0, 0.0),
+        Vec2d.new(25_000.0, -18_000.0),
+        Vec2d.new(250_000.0, -180_000.0),
+        Vec2d.new(-400_000.0, 300_000.0),
+    ]
+
+    // Out -> In with middle-drag pans between clicks and periodic jumps across regions.
+    let _ = sweep_wheel_to_extreme(mut state, center_s, false)
+    let step: u64 = 0u64
+    while true {
+        if step == 30u64 { sweep_pan_to_world(mut state, regions[1u64]) }
+        if step == 65u64 { sweep_pan_to_world(mut state, regions[2u64]) }
+        if step == 95u64 { sweep_pan_to_world(mut state, regions[3u64]) }
+        let log_row = step == 0u64 || step == 30u64 || step == 65u64 || step == 95u64 || step == 116u64
+        let _ = sweep_draw_and_check_circle(
+            mut state, mut sc, mut sh, mut sum, center_s, SWEEP_RADIUS_PX, SWEEP_DENSE_STEPS, false, .None, "$sname-out-in#$step", true, log_row,
+        )
+        let pan_dx: f32 = if step % 2u64 == 0u64 { 26.0 } else { -18.0 }
+        let pan_dy: f32 = if step % 3u64 == 0u64 { 16.0 } else { -14.0 }
+        sweep_pan_middle(mut state, center_s, pan_dx, pan_dy)
+        let (changed, wns) = sweep_wheel_click(mut state, center_s, true)
+        if !changed { break }
+        sum.record_wheel(wns)
+        step += 1u64
+    }
+    std.test.assert_msg(step == 116u64, "$sname-out-in: expected 117 levels, got ${step + 1u64}")
+
+    // In -> Out continuing to accumulate across regions.
+    step = 0u64
+    while true {
+        if step == 25u64 { sweep_pan_to_world(mut state, regions[2u64]) }
+        if step == 60u64 { sweep_pan_to_world(mut state, regions[1u64]) }
+        if step == 95u64 { sweep_pan_to_world(mut state, regions[0u64]) }
+        let log_row = step == 0u64 || step == 25u64 || step == 60u64 || step == 95u64 || step == 116u64
+        let _ = sweep_draw_and_check_circle(
+            mut state, mut sc, mut sh, mut sum, center_s, SWEEP_RADIUS_PX, SWEEP_DENSE_STEPS, false, .None, "$sname-in-out#$step", true, log_row,
+        )
+        let pan_dx: f32 = if step % 2u64 == 0u64 { -22.0 } else { 15.0 }
+        let pan_dy: f32 = if step % 3u64 == 0u64 { -14.0 } else { 19.0 }
+        sweep_pan_middle(mut state, center_s, pan_dx, pan_dy)
+        let (changed, wns) = sweep_wheel_click(mut state, center_s, false)
+        if !changed { break }
+        sum.record_wheel(wns)
+        step += 1u64
+    }
+    std.test.assert_msg(step == 116u64, "$sname-in-out: expected 117 levels, got ${step + 1u64}")
+
+    // Explicit InkTile boundary seam circles at matching LOD zooms.
+    let seam_cases: [(f64, f32, str)] = [
+        (256.0, 2.0, "detail-256"),
+        (1024.0, 1.0, "fine-1024"),
+        (4096.0, 0.5, "medium-4096"),
+        (131072.0, 0.1, "coarse-131072"),
+    ]
+    for (seam, z, tag) in seam_cases {
+        state.camera.camera = Camera { center: Vec2.new(seam.to_f32(), seam.to_f32()), zoom: z }
+        state.sync_caches()
+        let _ = sweep_draw_and_check_circle(
+            mut state, mut sc, mut sh, mut sum, center_s, SWEEP_RADIUS_PX, SWEEP_DENSE_STEPS, false, .None, "$sname-seam-$tag", true, true,
+        )
+    }
+
+    // Viewport tile culling check at far off-origin 1000x zoom.
+    state.camera.camera.set_center_d(Vec2d.new(250_000.0, -180_000.0))
+    state.camera.camera.zoom = MAX_ZOOM
+    state.sync_caches()
+    let total_detail_prims = sweep_layer_prim_count(state.ink_prim_cache.detail)
+    sweep_step_frame(state, mut sc, mut sh)
+    let visible_fb = sh.core.fb.strokes.len()
+    std.test.assert_msg(
+        visible_fb < total_detail_prims,
+        "$sname: culling failed (visible_fb=$visible_fb >= total_detail_prims=$total_detail_prims)",
+    )
+
+    sum.merge_into(mut global)
+    sum.print()
+}
+
+priv fn sweep_check_mid_stroke_case(
+    mut state: HostState,
+    mut sum: SweepSummary,
+    center_w: Vec2d,
+    z0: f32,
+    zoom_cross: bool,
+    label: str,
+) needs { std.sys.Clock, std.sys.Stdio, std.test.Asserts } {
+    state.camera.camera.set_center_d(center_w)
+    state.camera.camera.zoom = z0
+    state.sync_caches()
+    let r_w = SWEEP_RADIUS_PX / z0.to_f64()
+    let pre_strokes = state.drawing.strokes.len()
+
+    let p0_w = Vec2d.new(center_w.x + r_w, center_w.y)
+    let p0_s = sweep_world_to_viewport_d(state.view_transform(), p0_w)
+    let _ = state.handle_pointer_down(.Primary, p0_s)
+
+    let draw_total_ns: u64 = 0u64
+    let last_s = p0_s
+    for k in 1u64..=SWEEP_DENSE_STEPS {
+        if zoom_cross {
+            if k == 32u64 || k == 64u64 || k == 96u64 {
+                let (changed, wns) = sweep_wheel_click(mut state, Vec2.new(SWEEP_CX, SWEEP_CY), true)
+                std.test.assert_msg(changed, "$label: mid-stroke wheel zoom returned false at k=$k")
+                sum.record_wheel(wns)
+            }
+        } else {
+            if k >= 16u64 && k % 16u64 == 0u64 {
+                let t0 = sweep_now_ns()
+                let changed = state.handle_wheel(WheelInput { x: SWEEP_CX, y: SWEEP_CY, dx: 18.0, dy: -12.0, precise: true })
+                let t1 = sweep_now_ns()
+                std.test.assert_msg(changed, "$label: mid-stroke wheel pan returned false at k=$k")
+                sum.record_wheel(t1 - t0)
+            }
+        }
+        let ang = SWEEP_TAU * k.to_f64() / SWEEP_DENSE_STEPS.to_f64()
+        let pw = if k == SWEEP_DENSE_STEPS {
+            p0_w
+        } else {
+            Vec2d.new(center_w.x + r_w * std.f64.cos(ang), center_w.y + r_w * std.f64.sin(ang))
+        }
+        let ps = sweep_world_to_viewport_d(state.view_transform(), pw)
+        last_s = ps
+        let t0 = sweep_now_ns()
+        let _ = state.handle_pointer_move(ps)
+        let t1 = sweep_now_ns()
+        draw_total_ns += (t1 - t0)
+    }
+
+    let c0 = sweep_now_ns()
+    std.test.assert_msg(state.handle_pointer_up(.Primary, last_s, false), "$label: pointer_up failed")
+    state.sync_caches()
+    let c1 = sweep_now_ns()
+    std.test.assert_msg(state.drawing.strokes.len() == pre_strokes + 1u64, "$label: stroke missing")
+
+    let st = state.drawing.strokes[pre_strokes]
+    let (base_opt, _, _) = stroke_centerline_stats_for_stroke(st)
+    let .Some(cl) = base_opt else {
+        std.test.fail_msg("$label: missing centerline")
+        return
+    }
+    let cl_res = sweep_eval_centerline(cl, center_w, SWEEP_RADIUS_PX, z0.to_f64(), .None, 0.0, label)
+    std.test.assert_msg(cl_res.quad_count > 0u64, "$label: missing Quad segments")
+    std.test.assert_msg(cl_res.quadrant_mask == 0xFu32, "$label: incomplete quadrant mask ${cl_res.quadrant_mask}")
+    std.test.assert_msg(cl_res.max_rad_err_px < 1.5, "$label: max_rad_err_px=${cl_res.max_rad_err_px} >= 1.5")
+    std.test.assert_msg(cl_res.band_px < 1.2, "$label: band_px=${cl_res.band_px} >= 1.2")
+    std.test.assert_msg(cl_res.ratio >= 0.988, "$label: ratio=${cl_res.ratio} < 0.988")
+    std.test.assert_msg(cl_res.max_turn_deg <= 1.0, "$label: max_turn_deg=${cl_res.max_turn_deg} > 1.0")
+    sum.record_circle(
+        label,
+        cl_res,
+        cl_res,
+        0u64,
+        state.ink_prim_cache.active_layer().tiles.len(),
+        draw_total_ns / (SWEEP_DENSE_STEPS * 1000u64),
+        (c1 - c0) / 1000u64,
+        0u64,
+        true,
+    )
+    sweep_eprintln("INK_CIRCLE_SWEEP label=$label zoom=${sweep_fmt_f64_4(z0.to_f64())} cl_err=${sweep_fmt_f64_3(cl_res.max_rad_err_px)} band=${sweep_fmt_f64_3(cl_res.band_px)} ratio=${sweep_fmt_f64_4(cl_res.ratio)} turn=${sweep_fmt_f64_3(cl_res.max_turn_deg)}")
+}
+
+priv fn sweep_scenario_mid_stroke_move(mode: PenWidthMode, mut global: SweepSummary) needs { std.sys.Clock, std.sys.Stdio, std.test.Asserts } {
+    let mtag = mode.as_str()
+    let sname = "mid-stroke-move-$mtag"
+    let sum = SweepSummary.new(sname)
+    let state = sweep_new_state(mode)
+
+    let pan_zooms: [f32] = [0.001, 0.1, 0.5, 1.0, 10.0, 1000.0]
+    let origins: [(Vec2d, str)] = [
+        (Vec2d.new(0.0, 0.0), "orig"),
+        (Vec2d.new(250_000.0, -180_000.0), "far"),
+    ]
+    for (cw, otag) in origins {
+        for z in pan_zooms {
+            sweep_check_mid_stroke_case(mut state, mut sum, cw, z, false, "$sname-pan-$otag-$z")
+        }
+    }
+    let cross_zooms: [(f32, str)] = [
+        (0.20, "coarse-to-med"),
+        (0.60, "med-to-fine"),
+        (1.20, "fine-to-detail"),
+    ]
+    for (z, ctag) in cross_zooms {
+        sweep_check_mid_stroke_case(mut state, mut sum, Vec2d.new(0.0, 0.0), z, true, "$sname-zoom-$ctag")
+    }
+    sum.merge_into(mut global)
+    sum.print()
+}
+
+priv fn sweep_scenario_capture_variants(mode: PenWidthMode, mut global: SweepSummary) needs { std.sys.Clock, std.sys.Stdio, std.test.Asserts } {
+    let mtag = mode.as_str()
+    let sname = "capture-variants-$mtag"
+    let sum = SweepSummary.new(sname)
+    let state = sweep_new_state(mode)
+    let (sc, sh) = sweep_new_scene()
+    let center_s = Vec2.new(SWEEP_CX, SWEEP_CY)
+    let zooms: [f32] = [0.001, 0.05, 0.24, 0.5, 1.0, 2.0, 50.0, 1000.0]
+
+    for z in zooms {
+        state.camera.camera = Camera { center: Vec2.zero(), zoom: z }
+        state.sync_caches()
+        let _ = sweep_draw_and_check_circle(
+            mut state, mut sc, mut sh, mut sum, center_s, SWEEP_RADIUS_PX, SWEEP_DENSE_STEPS, false, .None, "$sname-smooth-$z", true, false,
+        )
+        let _ = sweep_draw_and_check_circle(
+            mut state, mut sc, mut sh, mut sum, center_s, SWEEP_RADIUS_PX, SWEEP_DENSE_STEPS, true, .None, "$sname-quant-$z", true, true,
+        )
+        let _ = sweep_draw_and_check_circle(
+            mut state, mut sc, mut sh, mut sum, center_s, SWEEP_RADIUS_PX, SWEEP_SPARSE_STEPS, false, .None, "$sname-sparse32-$z", false, false,
+        )
+    }
+    sum.merge_into(mut global)
+    sum.print()
+}
+
+priv fn sweep_scenario_reinspection(mode: PenWidthMode, mut global: SweepSummary) needs { std.sys.Clock, std.sys.Stdio, std.test.Asserts } {
+    let mtag = mode.as_str()
+    let sname = "reinspection-$mtag"
+    let sum = SweepSummary.new(sname)
+    let state = sweep_new_state(mode)
+    let (sc, sh) = sweep_new_scene()
+    let center_s = Vec2.new(SWEEP_CX, SWEEP_CY)
+
+    let cap_zooms: [f32] = [0.001, 0.1, 0.5, 1.0, 10.0, 1000.0]
+    for z in cap_zooms {
+        state.camera.camera = Camera { center: Vec2.zero(), zoom: z }
+        state.sync_caches()
+        let _ = sweep_draw_and_check_circle(
+            mut state, mut sc, mut sh, mut sum, center_s, SWEEP_RADIUS_PX, SWEEP_DENSE_STEPS, false, .None, "$sname-cap-$z", true, false,
+        )
+    }
+    // Off-origin deep-zoom circle for persistence precision check.
+    let far_c = Vec2d.new(250_000.0, -180_000.0)
+    state.camera.camera.set_center_d(far_c)
+    state.camera.camera.zoom = MAX_ZOOM
+    state.sync_caches()
+    let _ = sweep_draw_and_check_circle(
+        mut state, mut sc, mut sh, mut sum, center_s, SWEEP_RADIUS_PX, SWEEP_DENSE_STEPS, false, .None, "$sname-cap-far-1000", true, false,
+    )
+
+    // Warm all 4 LOD caches at origin before measuring pure view-only wheel sweeps.
+    state.camera.camera = Camera { center: Vec2.zero(), zoom: MIN_ZOOM }
+    for z in [0.1f32, 0.5, 1.0, 4.0] {
+        state.camera.camera = Camera { center: Vec2.zero(), zoom: z }
+        state.sync_caches()
+    }
+
+    // Re-sweep Out -> In and In -> Out with zero completed_misses inside each LOD bucket.
+    let _ = sweep_wheel_to_extreme(mut state, center_s, false)
+    let prev_lod = state.ink_prim_cache.active_lod
+    let prev_misses = state.ink_prim_cache.completed_misses
+    let step: u64 = 0u64
+    while true {
+        let (changed, wns) = sweep_wheel_click(mut state, center_s, true)
+        if !changed { break }
+        sum.record_wheel(wns)
+        let cur_lod = state.ink_prim_cache.active_lod
+        let cur_misses = state.ink_prim_cache.completed_misses
+        std.test.assert_msg(
+            cur_misses == prev_misses,
+            "$sname-out-in#$step: unexpected completed_misses (${prev_misses} -> ${cur_misses}, ${prev_lod.tag()} -> ${cur_lod.tag()})",
+        )
+        prev_lod = cur_lod
+        prev_misses = cur_misses
+        step += 1u64
+    }
+    std.test.assert_msg(step == 116u64, "$sname-out-in: expected 116 wheel clicks, got $step")
+
+    step = 0u64
+    while true {
+        let (changed, wns) = sweep_wheel_click(mut state, center_s, false)
+        if !changed { break }
+        sum.record_wheel(wns)
+        let cur_lod = state.ink_prim_cache.active_lod
+        let cur_misses = state.ink_prim_cache.completed_misses
+        std.test.assert_msg(
+            cur_misses == prev_misses,
+            "$sname-in-out#$step: unexpected completed_misses (${prev_misses} -> ${cur_misses}, ${prev_lod.tag()} -> ${cur_lod.tag()})",
+        )
+        prev_lod = cur_lod
+        prev_misses = cur_misses
+        step += 1u64
+    }
+    std.test.assert_msg(step == 116u64, "$sname-in-out: expected 116 wheel clicks, got $step")
+
+    // Cross-LOD centerline roundness check for origin 0.001, 1.0, and 1000.0 strokes.
+    let check_indices: [u64] = [0u64, 3u64, 5u64]
+    for si in check_indices {
+        let st = state.drawing.strokes[si]
+        let (base_opt, _, _) = stroke_centerline_stats_for_stroke(st)
+        let .Some(base_cl) = base_opt else {
+            std.test.fail_msg("$sname: missing base centerline for stroke $si")
+            return
+        }
+        let cap_z = st.capture_zoom.to_f64()
+        for lod in [InkLod.Detail, InkLod.Fine, InkLod.Medium, InkLod.Coarse] {
+            let .Some(lcl) = simplify_centerline_lod_at_zoom(base_cl, st.style.width, st.capture_zoom, lod) else {
+                std.test.fail_msg("$sname: missing LOD centerline for stroke $si @ ${lod.tag()}")
+                return
+            }
+            let lod_max_z = match lod {
+                .Detail => cap_z
+                .Fine => 1.5
+                .Medium => 0.75
+                .Coarse => 0.25
+            }
+            let view_z = if cap_z < lod_max_z { cap_z } else { lod_max_z }
+            let r_expected = (SWEEP_RADIUS_PX / cap_z) * view_z
+            let lr = sweep_eval_centerline(lcl, Vec2d.zero(), r_expected, view_z, .None, 0.0, "$sname-xlod-$si-${lod.tag()}")
+            std.test.assert_msg(lr.max_rad_err_px < 2.0, "$sname: stroke $si @ ${lod.tag()} err=${lr.max_rad_err_px} >= 2.0")
+            if r_expected >= 1.0 {
+                std.test.assert_msg(lr.max_turn_deg <= 1.0, "$sname: stroke $si @ ${lod.tag()} turn=${lr.max_turn_deg} > 1.0")
+            }
+        }
+    }
+
+    // SpatialIndex hit_test spot-checks on 0.001, 1.0, and 1000.0 origin circles.
+    for si in check_indices {
+        let st = state.drawing.strokes[si]
+        let z = st.capture_zoom
+        let hit_r = 10.0 / z
+        let hit_x = (SWEEP_RADIUS_PX / z.to_f64()).to_f32()
+        std.test.assert_msg(
+            state.drawing.hit_test(hit_x, 0.0, hit_r) is .Some(_),
+            "$sname: hit_test missed circle $si at ($hit_x, 0) r=$hit_r",
+        )
+    }
+
+    // WorkspaceSnapshot encode/decode round-trip precision check on far off-origin 1000x circle.
+    let saved_strokes: Vec<Stroke> = []
+    for st in state.drawing.strokes {
+        saved_strokes.push(clone_stroke(st))
+    }
+    let snap = WorkspaceSnapshot {
+        schema_version: WORKSPACE_SCHEMA_VERSION
+        ink: PersistedInk {
+            default_width: state.drawing.default_width
+            default_color: state.drawing.default_color
+            width_mode: state.drawing.width_mode
+            strokes: move saved_strokes
+        }
+    }
+    let encoded = snap.encode()
+    let decoded = WorkspaceSnapshot.decode(encoded) catch {
+        e => {
+            std.test.fail_msg("$sname: WorkspaceSnapshot decode failed: ${e.message}")
+            return
+        }
+    }
+    std.test.assert_msg(decoded.ink.strokes.len() == state.drawing.strokes.len(), "$sname: decoded stroke count mismatch")
+    let orig_far = state.drawing.strokes[6u64]
+    let dec_far = decoded.ink.strokes[6u64]
+    let op = orig_far.points_f64[1u64]
+    let dp = dec_far.points_f64[1u64]
+    let err_px = std.f64.hypot(dp.x - op.x, dp.y - op.y) * MAX_ZOOM.to_f64()
+    std.test.assert_msg(err_px < 0.01, "$sname: far-circle round-trip precision err=$err_px px >= 0.01")
+
+    sum.merge_into(mut global)
+    sum.print()
+}
+
+test "ink zoom-sweep circle roundness and performance" {
+    let sel = provide { std.sys.Host } {
+        match std.sys.Env.var("HIPPOCOMPASS_INK_CIRCLE_SWEEP") {
+            .Some(v) => v
+            .None => ""
+        }
+    }
+    if sel == "" || sel == "0" { return }
+
+    let run_all = sel == "1" || sel == "all"
+    let valid_name = run_all
+        || sel == "concentric-out-in"
+        || sel == "concentric-in-out"
+        || sel == "tangent"
+        || sel == "moving-areas"
+        || sel == "mid-stroke-move"
+        || sel == "capture-variants"
+        || sel == "reinspection"
+    std.test.assert_msg(
+        valid_name,
+        "unknown HIPPOCOMPASS_INK_CIRCLE_SWEEP='$sel' (expected 1|all|concentric-out-in|concentric-in-out|tangent|moving-areas|mid-stroke-move|capture-variants|reinspection)",
+    )
+
+    provide { std.sys.Host } {
+        let t_start = sweep_now_ns()
+        sweep_eprintln("INK_CIRCLE_HEADER mode='$sel' viewport=1280x800 wheel_dy=24.0 levels=117 radius_px=120.0 timing=p50/p95/max_us")
+        let global = SweepSummary.new("ALL")
+
+        for mode in [PenWidthMode.Screen, PenWidthMode.World] {
+            if run_all || sel == "concentric-out-in" {
+                sweep_scenario_concentric(mode, true, mut global)
+            }
+            if run_all || sel == "concentric-in-out" {
+                sweep_scenario_concentric(mode, false, mut global)
+            }
+            if run_all || sel == "tangent" {
+                sweep_scenario_tangent(mode, mut global)
+            }
+            if run_all || sel == "moving-areas" {
+                sweep_scenario_moving_areas(mode, mut global)
+            }
+            if run_all || sel == "mid-stroke-move" {
+                sweep_scenario_mid_stroke_move(mode, mut global)
+            }
+            if run_all || sel == "capture-variants" {
+                sweep_scenario_capture_variants(mode, mut global)
+            }
+            if run_all || sel == "reinspection" {
+                sweep_scenario_reinspection(mode, mut global)
+            }
+        }
+
+        let elapsed_ms = (sweep_now_ns() - t_start) / 1_000_000u64
+        global.print()
+        sweep_eprintln("INK_CIRCLE_DONE elapsed_ms=$elapsed_ms")
+    }
+}

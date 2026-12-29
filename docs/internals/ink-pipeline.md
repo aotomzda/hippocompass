@@ -209,6 +209,7 @@ Granted only to Content, Extension, and `scene.nodes` VMs (denied in per-Element
 
 - **`HIPPOCOMPASS_DRAW_LOG`** (`src/draw_diag.blood`): opt-in observational monitor with zero clock reads, allocations, or I/O when disabled. Reports per-stroke commit/cancel summaries and ~1 s rolling timings/cache hit-miss counts.
 - **`HIPPOCOMPASS_PERF_PROBE`** (`src/perf_tests.blood`): opt-in headless CPU scaling benchmark (`PERF_PROBE`, `LOD_SWEEP`, `TILED_4X4`).
+- **`HIPPOCOMPASS_INK_CIRCLE_SWEEP`** (`src/ink_zoom_sweep_tests.blood`): opt-in scroll-wheel zoom-sweep circle roundness and performance suite (`1` | `all` | `<scenario>`) across both `PenWidthMode`s, accumulated canvases, and all 117 discrete `dy = ±24.0` wheel levels (`0.001..1000.0`).
 - **`HIPPOCOMPASS_SEED_STROKES`** (`parse_seed_strokes` / `seed_probe_strokes`): seeds deterministic 64-pt sinusoidal strokes (`<N>`, `<N>:dense`, `<N>:tiled`, capped at `MAX_SEED_STROKES = 10_000`) at startup while bypassing both `state/workspace-view.json` and `state/workspace.json`.
 
 See [Development, diagnostics, and profiling](../guides/development.md) for usage commands.
@@ -226,3 +227,4 @@ See [Development, diagnostics, and profiling](../guides/development.md) for usag
 - [Unlimited zoom Stage 1 and togglable pen width mode](../../.agents/notes/implemented/architecture/2026-12-28-unlimited-zoom-stage1-and-pen-width-mode.md)
 - [Living persistent workspace and off-screen VM hibernation](../../.agents/notes/implemented/architecture/2026-12-28-living-workspace-persistence-and-hibernation.md)
 - [Native SVG rendering, GPU vector paths, ink export, and headless SVG test suite](../../.agents/notes/implemented/architecture/2026-12-28-native-svg-rendering-and-export.md)
+- [Opt-in thorough scroll-wheel zoom-sweep circle ink test](../../.agents/notes/implemented/testing/2026-12-29-zoom-sweep-circle-ink-test.md)
