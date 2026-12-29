@@ -234,6 +234,11 @@ pub struct ScriptBridge {
     pub shapes: ShapeDocument = ShapeDocument.new()
     pub sketch_archive: SketchArchive = SketchArchive.new()
     pub workspace_bus: WorkspaceBus = WorkspaceBus.new()
+    pub opencode: OpenCodeBridgeState = OpenCodeBridgeState.new()
+    pub allow_studio: bool = false
+    pub now_ms: u64 = 0u64
+    pub workspace_dirty: bool = false
+    pub pending_app_removes: Vec<str> = []
     pub history: HistorySession = HistorySession.new()
     pub system_dark: bool = true
     pub active_leader: LeaderState = LeaderState {}
@@ -248,9 +253,27 @@ pub struct ScriptBridge {
     pub resumed_elements: Vec<NodeId> = []
 }
 
+priv fn unit_allows_studio(state: HostState, scope: ScriptScope) -> bool {
+    match scope {
+        .NodeVm { .. } => false
+        .Content { content_id, .. } => {
+            for u in state.units {
+                if u.content_id == content_id {
+                    return u.origin != .WorkspaceApp
+                }
+            }
+            match state.root_scene.node_key(content_id) {
+                .Some(k) => !k.starts_with(WORKSPACE_APP_KEY_PREFIX)
+                .None => true
+            }
+        }
+    }
+}
+
 /// Snapshot a `ScriptBridge` from `HostState` (clones state; used for isolated candidate reloads).
 pub fn bridge_from_state(state: HostState, scope: ScriptScope, sources: Map<str, str>) -> ScriptBridge {
     let cid = scope.content_id()
+    let allow_studio = unit_allows_studio(state, scope)
     let sigs = SignalGraph.new()
     for u in state.units {
         if u.content_id == cid {
@@ -278,6 +301,9 @@ pub fn bridge_from_state(state: HostState, scope: ScriptScope, sources: Map<str,
         shapes: state.shapes.clone_doc()
         sketch_archive: state.sketch_archive.clone_archive()
         workspace_bus: state.workspace_bus.clone_bus()
+        opencode: state.opencode.clone_state()
+        allow_studio
+        now_ms: state.last_now_ms
         history: HistorySession.clone_readonly(state.history)
         system_dark: state.system_dark
         active_leader: state.active_leader.clone()
@@ -292,6 +318,7 @@ pub fn bridge_from_state(state: HostState, scope: ScriptScope, sources: Map<str,
 pub fn bridge_take_from_state(mut state: HostState, scope: ScriptScope) -> ScriptBridge {
     let world_id = state.world.id
     let cid = scope.content_id()
+    let allow_studio = unit_allows_studio(state, scope)
     let scene = std.mem.replace(mut state.root_scene, RootScene.empty_placeholder(world_id))
     let tools = std.mem.replace(mut state.tools, ToolLayer.new())
     let commands = std.mem.replace(mut state.commands, CommandRegistry.new())
@@ -302,6 +329,7 @@ pub fn bridge_take_from_state(mut state: HostState, scope: ScriptScope) -> Scrip
     let shapes = std.mem.replace(mut state.shapes, ShapeDocument.new())
     let sketch_archive = std.mem.replace(mut state.sketch_archive, SketchArchive.new())
     let workspace_bus = std.mem.replace(mut state.workspace_bus, WorkspaceBus.new())
+    let opencode = std.mem.replace(mut state.opencode, OpenCodeBridgeState.new())
     let history = std.mem.replace(mut state.history, HistorySession.new())
     let active_leader = state.active_leader.clone()
     let camera = std.mem.replace(mut state.camera, CameraController.new(Camera.new(), .None))
@@ -321,6 +349,9 @@ pub fn bridge_take_from_state(mut state: HostState, scope: ScriptScope) -> Scrip
         shapes: move shapes
         sketch_archive: move sketch_archive
         workspace_bus: move workspace_bus
+        opencode: move opencode
+        allow_studio
+        now_ms: state.last_now_ms
         history: move history
         system_dark: state.system_dark
         active_leader: move active_leader
@@ -343,6 +374,13 @@ pub fn bridge_return_to_state(mut state: HostState, move b: ScriptBridge) {
     state.shapes = move b.shapes
     state.sketch_archive = move b.sketch_archive
     state.workspace_bus = move b.workspace_bus
+    state.opencode = move b.opencode
+    if b.workspace_dirty {
+        state.pending_workspace_save = true
+    }
+    for app_id in b.pending_app_removes {
+        state.pending_app_removes.push(app_id.clone())
+    }
     if b.history.recording_enabled {
         b.history.abort_all_tx()
         state.history = move b.history
@@ -2037,6 +2075,314 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         return .Value { value: ps.str(buf.to_str() catch { std.Malformed { .. } => "[]" }) }
     }
 
+    // --- @app/workspace (available to ALL VMs; removeApp requires allow_studio) ---
+    if op == "workspace.publish" {
+        let .Some(topic) = json_str(payload, "topic") else { return .Value { value: ps.str("0") } }
+        let payload_s = match payload.get_view("payload") {
+            .Some(pv) => pv.encode()
+            .None => "null"
+        }
+        let n = b.workspace_bus.publish(topic, payload_s)
+        return .Value { value: ps.str("$n") }
+    }
+    if op == "workspace.subscribe" {
+        let .Some(topic) = json_str(payload, "topic") else { return .Value { value: ps.str("false") } }
+        let .Some(raw_h) = json_str(payload, "handler") else { return .Value { value: ps.str("false") } }
+        let .Some(handler) = valid_export_name(raw_h) else { return .Value { value: ps.str("false") } }
+        let wake = json_bool(payload, "wakeOnEvent") ?? true
+        let ok = b.workspace_bus.subscribe(content_id, generation, topic, handler, wake)
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "workspace.unsubscribe" {
+        let .Some(topic) = json_str(payload, "topic") else { return .Value { value: ps.str("false") } }
+        let ok = b.workspace_bus.unsubscribe(content_id, topic)
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "workspace.topics" {
+        return .Value { value: ps.str(b.workspace_bus.topics_json()) }
+    }
+    if op == "workspace.getResource" {
+        let .Some(key) = json_str(payload, "key") else { return .Value { value: ps.str("null") } }
+        return .Value { value: ps.str(b.workspace_bus.get_resource(key) ?? "null") }
+    }
+    if op == "workspace.setResource" {
+        let .Some(key) = json_str(payload, "key") else { return .Value { value: ps.str("false") } }
+        let val_s = match payload.get_view("value") {
+            .Some(vv) => vv.encode()
+            .None => "null"
+        }
+        let ok = b.workspace_bus.set_resource(key, val_s)
+        if ok { b.workspace_dirty = true }
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "workspace.watchResource" {
+        let .Some(key) = json_str(payload, "key") else { return .Value { value: ps.str("false") } }
+        let .Some(raw_h) = json_str(payload, "handler") else { return .Value { value: ps.str("false") } }
+        let .Some(handler) = valid_export_name(raw_h) else { return .Value { value: ps.str("false") } }
+        let ok = b.workspace_bus.watch_resource(content_id, generation, key, handler)
+        return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+    }
+    if op == "workspace.listResources" {
+        return .Value { value: ps.str(b.workspace_bus.resources_json()) }
+    }
+    if op == "workspace.listApps" {
+        return .Value { value: ps.str(b.workspace_bus.apps_summary_json()) }
+    }
+    if op == "workspace.focusApp" {
+        let .Some(app_id) = json_str(payload, "appId") else { return .Value { value: ps.str("false") } }
+        let .Some(app) = b.workspace_bus.find_app(app_id) else { return .Value { value: ps.str("false") } }
+        let changed = b.camera.fit_bounds(b.viewport, app.bounds, 48.0)
+        return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+    }
+    if op == "workspace.removeApp" {
+        if !b.allow_studio {
+            return .Fail { failure: ps.failure("PermissionDenied", "workspace.removeApp is not permitted in this VM scope") }
+        }
+        let .Some(app_id) = json_str(payload, "appId") else { return .Value { value: ps.str("false") } }
+        if !is_valid_app_id(app_id) { return .Value { value: ps.str("false") } }
+        b.pending_app_removes.push(app_id)
+        b.workspace_dirty = true
+        return .Value { value: ps.str("true") }
+    }
+
+    // --- @app/shapes (studio-only: denied for WorkspaceApp and NodeVm) ---
+    if op.starts_with("shapes.") {
+        if !b.allow_studio {
+            return .Fail { failure: ps.failure("PermissionDenied", "module '@app/shapes' is not available in this VM scope") }
+        }
+        if op == "shapes.getTool" {
+            return .Value { value: ps.str(json_escape_str(b.shapes.active_tool.as_str())) }
+        }
+        if op == "shapes.setTool" {
+            let .Some(name) = json_str(payload, "name") else { return .Value { value: ps.str("false") } }
+            let .Some(tool) = ActiveSketchTool.parse(name) else { return .Value { value: ps.str("false") } }
+            b.shapes.active_tool = tool
+            return .Value { value: ps.str("true") }
+        }
+        if op == "shapes.getRegion" {
+            return .Value { value: ps.str(match b.shapes.selected_region {
+                .Some(r) => "{\"x\":${r.x},\"y\":${r.y},\"width\":${r.width},\"height\":${r.height}}"
+                .None => "null"
+            }) }
+        }
+        if op == "shapes.setRegion" {
+            match payload.get_view("rect") {
+                .Some(rv) => {
+                    if rv.is_null() {
+                        b.shapes.selected_region = .None
+                    } else {
+                        let .Some(r) = parse_bounds_obj(rv) else { return .Value { value: ps.str("false") } }
+                        b.shapes.selected_region = .Some(Rectd.new(r.x.to_f64(), r.y.to_f64(), r.width.to_f64(), r.height.to_f64()))
+                    }
+                }
+                .None => { b.shapes.selected_region = .None }
+            }
+            return .Value { value: ps.str("true") }
+        }
+        if op == "shapes.select" {
+            match payload.get_view("id") {
+                .Some(iv) => {
+                    if iv.is_null() { b.shapes.selected_shape = .None }
+                    else if iv.as_u64() is .Some(sid) { b.shapes.selected_shape = .Some(sid) }
+                    else { return .Value { value: ps.str("false") } }
+                }
+                .None => { b.shapes.selected_shape = .None }
+            }
+            return .Value { value: ps.str("true") }
+        }
+        if op == "shapes.list" {
+            let buf = std.bytes.Bytes.new()
+            buf.push_byte('[')
+            for i in 0u64..b.shapes.shapes.len() {
+                if i > 0u64 { buf.push_byte(',') }
+                let s = b.shapes.shapes[i]
+                buf.push_str("{\"id\":${s.id},\"kind\":")
+                buf.push_str(json_escape_str(s.kind.tag()))
+                buf.push_str(",\"x0\":${s.x0},\"y0\":${s.y0},\"x1\":${s.x1},\"y1\":${s.y1},\"role\":")
+                buf.push_str(json_escape_str(s.role_hint))
+                buf.push_str(",\"label\":")
+                buf.push_str(json_escape_str(s.label))
+                buf.push_str(",\"filled\":${if s.fill_color is .Some(_) { "true" } else { "false" }}}")
+            }
+            buf.push_byte(']')
+            return .Value { value: ps.str(buf.to_str() catch { std.Malformed { .. } => "[]" }) }
+        }
+        if op == "shapes.add" {
+            let ks = json_str(payload, "kind") ?? "rect"
+            let x0 = json_f64(payload, "x0") ?? (json_f64(payload, "x") ?? 0.0)
+            let y0 = json_f64(payload, "y0") ?? (json_f64(payload, "y") ?? 0.0)
+            let x1 = json_f64(payload, "x1") ?? (x0 + (json_f64(payload, "width") ?? 120.0))
+            let y1 = json_f64(payload, "y1") ?? (y0 + (json_f64(payload, "height") ?? 60.0))
+            let kind: ShapeKind = if ks == "ellipse" {
+                .Ellipse
+            } else if ks == "line" {
+                .Line
+            } else if ks == "arrow" {
+                .Arrow
+            } else if ks == "text" {
+                .Text { text: json_str(payload, "text") ?? (json_str(payload, "label") ?? "Label"), size: (json_f64(payload, "size") ?? 16.0).to_f32() }
+            } else {
+                .Rect { radius: json_f64(payload, "radius") ?? 6.0 }
+            }
+            let stroke_col = StrokeStyle.theme_default(b.system_dark).color
+            let fill_col: Option<ui.Color> = if json_bool(payload, "filled") == .Some(true) {
+                .Some(ui.Color { r: stroke_col.r, g: stroke_col.g, b: stroke_col.b, a: 0.14 })
+            } else {
+                .None
+            }
+            let sh = CanvasShape {
+                id: 0u64
+                kind
+                x0
+                y0
+                x1
+                y1
+                stroke_color: stroke_col
+                fill_color: fill_col
+                stroke_width: (json_f64(payload, "strokeWidth") ?? 2.0).to_f32()
+                role_hint: json_str(payload, "role") ?? ""
+                label: json_str(payload, "label") ?? ""
+            }
+            match b.shapes.add_shape(sh) {
+                .Some(created) => {
+                    let _ = b.history.record_op("Add Shape", b.now_ms, .None, .Shape { op: .AddShape { shape: clone_shape(created) } })
+                    b.workspace_dirty = true
+                    return .Value { value: ps.str("{\"id\":${created.id},\"kind\":${json_escape_str(created.kind.tag())}}") }
+                }
+                .None => return .Value { value: ps.str("null") }
+            }
+        }
+        if op == "shapes.update" {
+            let .Some(sid) = json_u64(payload, "id") else { return .Value { value: ps.str("false") } }
+            let .Some(existing) = b.shapes.get(sid) else { return .Value { value: ps.str("false") } }
+            let updated = clone_shape(existing)
+            if json_f64(payload, "x0") is .Some(v) { updated.x0 = v }
+            if json_f64(payload, "y0") is .Some(v) { updated.y0 = v }
+            if json_f64(payload, "x1") is .Some(v) { updated.x1 = v }
+            if json_f64(payload, "y1") is .Some(v) { updated.y1 = v }
+            if json_str(payload, "role") is .Some(v) { updated.role_hint = v }
+            if json_str(payload, "label") is .Some(v) { updated.label = v }
+            if json_bool(payload, "filled") is .Some(v) {
+                updated.fill_color = if v {
+                    .Some(ui.Color { r: updated.stroke_color.r, g: updated.stroke_color.g, b: updated.stroke_color.b, a: 0.14 })
+                } else {
+                    .None
+                }
+            }
+            if b.shapes.update_shape(updated) is .Some(sop) {
+                let _ = b.history.record_op("Update Shape", b.now_ms, .None, .Shape { op: move sop })
+                b.workspace_dirty = true
+                return .Value { value: ps.str("true") }
+            }
+            return .Value { value: ps.str("false") }
+        }
+        if op == "shapes.remove" {
+            let .Some(sid) = json_u64(payload, "id") else { return .Value { value: ps.str("false") } }
+            if b.shapes.remove_shape_op(sid) is .Some(sop) {
+                let _ = b.history.record_op("Delete Shape", b.now_ms, .None, .Shape { op: move sop })
+                if b.shapes.selected_shape == .Some(sid) { b.shapes.selected_shape = .None }
+                b.workspace_dirty = true
+                return .Value { value: ps.str("true") }
+            }
+            return .Value { value: ps.str("false") }
+        }
+        if op == "shapes.sketchBundle" {
+            let vr_f = b.camera.view_transform(b.viewport).visible_world_rect(0.0)
+            let vr = Rectd.new(vr_f.x.to_f64(), vr_f.y.to_f64(), vr_f.width.to_f64(), vr_f.height.to_f64())
+            let area_opt: Option<Rectd> = match payload.get_view("region") {
+                .Some(rv) if !rv.is_null() => match parse_bounds_obj(rv) {
+                    .Some(r) => .Some(Rectd.new(r.x.to_f64(), r.y.to_f64(), r.width.to_f64(), r.height.to_f64()))
+                    .None => b.shapes.selected_region
+                }
+                _ => b.shapes.selected_region
+            }
+            return .Value { value: ps.str(build_semantic_sketch_bundle_json(b.drawing, b.shapes, b.workspace_bus.apps, area_opt, vr)) }
+        }
+        if op == "shapes.listArchives" {
+            return .Value { value: ps.str(b.sketch_archive.list_json()) }
+        }
+        if op == "shapes.restoreArchive" {
+            let .Some(aid) = json_str(payload, "id") else { return .Value { value: ps.str("false") } }
+            let ok = restore_archived_sketch_core(mut b.shapes, mut b.drawing, b.sketch_archive, mut b.history, aid, b.now_ms)
+            if ok { b.workspace_dirty = true }
+            return .Value { value: ps.str(if ok { "true" } else { "false" }) }
+        }
+    }
+
+    // --- @app/agent (studio-only: strictly denied for WorkspaceApp and NodeVm) ---
+    if op.starts_with("agent.") {
+        if !b.allow_studio {
+            return .Fail { failure: ps.failure("PermissionDenied", "module '@app/agent' is not available in this VM scope") }
+        }
+        if op == "agent.status" {
+            return .Value { value: ps.str(b.opencode.status_json()) }
+        }
+        if op == "agent.models" {
+            return .Value { value: ps.str(opencode_models_json()) }
+        }
+        if op == "agent.setModel" {
+            let .Some(mid) = json_str(payload, "id") else {
+                return .Value { value: ps.str("{\"ok\":false,\"error\":\"missing model id\"}") }
+            }
+            let var_opt = json_str(payload, "variant")
+            match b.opencode.set_model(mid, var_opt) {
+                .Ok(()) => return .Value { value: ps.str("{\"ok\":true,\"model\":${json_escape_str(b.opencode.selected_model)}}") }
+                .Err(e) => return .Value { value: ps.str("{\"ok\":false,\"error\":${json_escape_str(e)}}") }
+            }
+        }
+        if op == "agent.prompt" {
+            let raw_text = json_str(payload, "text") ?? ""
+            let full_text = ""
+            if json_str(payload, "targetAppId") is .Some(tid) {
+                if !tid.is_empty() {
+                    full_text.push("Edit existing mini-app '$tid' using playground_create({ draftId, fromAppId: \"$tid\" }).\n\n")
+                }
+            }
+            if json_bool(payload, "includeSketch") == .Some(true) {
+                let vr_f = b.camera.view_transform(b.viewport).visible_world_rect(0.0)
+                let vr = Rectd.new(vr_f.x.to_f64(), vr_f.y.to_f64(), vr_f.width.to_f64(), vr_f.height.to_f64())
+                let area_opt: Option<Rectd> = match payload.get_view("region") {
+                    .Some(rv) if !rv.is_null() => match parse_bounds_obj(rv) {
+                        .Some(r) => .Some(Rectd.new(r.x.to_f64(), r.y.to_f64(), r.width.to_f64(), r.height.to_f64()))
+                        .None => b.shapes.selected_region
+                    }
+                    _ => b.shapes.selected_region
+                }
+                let bundle = build_semantic_sketch_bundle_json(b.drawing, b.shapes, b.workspace_bus.apps, area_opt, vr)
+                full_text.push("CANVAS SKETCH & CONTEXT (JSON):\n$bundle\n\n")
+            }
+            full_text.push(raw_text)
+            match b.opencode.queue_prompt(full_text, b.now_ms) {
+                .Ok(()) => return .Value { value: ps.str("{\"ok\":true}") }
+                .Err(e) => return .Value { value: ps.str("{\"ok\":false,\"error\":${json_escape_str(e)}}") }
+            }
+        }
+        if op == "agent.interrupt" {
+            b.opencode.queue_interrupt()
+            return .Value { value: ps.str("true") }
+        }
+        if op == "agent.newSession" {
+            b.opencode.new_session()
+            return .Value { value: ps.str("true") }
+        }
+        if op == "agent.messages" {
+            return .Value { value: ps.str(b.opencode.messages_json()) }
+        }
+        if op == "agent.onEvent" {
+            let .Some(raw_h) = json_str(payload, "handler") else { return .Value { value: ps.str("false") } }
+            let .Some(handler) = valid_export_name(raw_h) else { return .Value { value: ps.str("false") } }
+            let kept: Vec<AgentListener> = []
+            for l in b.opencode.listeners {
+                if !(l.owner_content == content_id && l.generation == generation && l.handler_export == handler) {
+                    kept.push(l.clone())
+                }
+            }
+            kept.push(AgentListener { owner_content: content_id, generation, handler_export: handler })
+            b.opencode.listeners = move kept
+            return .Value { value: ps.str("true") }
+        }
+    }
+
     .Fail { failure: ps.failure("UnknownOp", "unknown host operation '$op'") }
 }
 
@@ -2067,6 +2413,7 @@ pub layer HippoPsHost(move bridge: Shared<Mutex<ScriptBridge>>): ps.Host {
 @derive(Copy, Eq, Show)
 pub enum BootstrapMode {
     Content
+    WorkspaceApp
     NodeVm
 }
 
@@ -2074,11 +2421,13 @@ pub enum BootstrapMode {
 /// `@app/*` modules, `@rune/ui`, deterministic virtual-clock timers, console forwarding,
 /// UI action registry, and cached relative `require("./...")` over the source snapshot.
 pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
-    let tools_flag = match mode { .Content => "true", .NodeVm => "false" }
+    let tools_flag = match mode { .Content => "true", .WorkspaceApp => "true", .NodeVm => "false" }
+    let studio_flag = match mode { .Content => "true", .WorkspaceApp => "false", .NodeVm => "false" }
     let header = """
 (function() {
   const __ALLOW_CONTENT__ = true;
   const __ALLOW_TOOLS__ = $tools_flag;
+  const __ALLOW_STUDIO__ = $studio_flag;
   function __hc(op, payload) {
     const raw = __hippo_call(op, JSON.stringify(payload === undefined ? null : payload));
     return raw === undefined || raw === null ? null : JSON.parse(raw);
@@ -2380,6 +2729,45 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     },
     ports(nodeId) { return __hc("signals.ports", { nodeId }); },
     connections() { return __hc("signals.connections"); },
+  };
+  const __workspaceMod = {
+    publish(topic, payload) { return __hc("workspace.publish", { topic, payload: payload === undefined ? null : payload }); },
+    subscribe(topic, handler, opts) {
+      return __hc("workspace.subscribe", { topic, handler, wakeOnEvent: !(opts && opts.wakeOnEvent === false) });
+    },
+    unsubscribe(topic) { return __hc("workspace.unsubscribe", { topic }); },
+    topics() { return __hc("workspace.topics"); },
+    getResource(key) { return __hc("workspace.getResource", { key }); },
+    setResource(key, value) { return __hc("workspace.setResource", { key, value: value === undefined ? null : value }); },
+    watchResource(key, handler) { return __hc("workspace.watchResource", { key, handler }); },
+    listResources() { return __hc("workspace.listResources"); },
+    listApps() { return __hc("workspace.listApps"); },
+    focusApp(appId) { return __hc("workspace.focusApp", { appId }); },
+    removeApp(appId) { return __hc("workspace.removeApp", { appId }); },
+  };
+  const __shapesMod = {
+    add(spec) { return __hc("shapes.add", spec || {}); },
+    update(id, patch) { return __hc("shapes.update", Object.assign({ id }, patch || {})); },
+    remove(id) { return __hc("shapes.remove", { id }); },
+    list() { return __hc("shapes.list"); },
+    select(id) { return __hc("shapes.select", { id: id === undefined ? null : id }); },
+    setRegion(rect) { return __hc("shapes.setRegion", { rect: rect === undefined ? null : rect }); },
+    getRegion() { return __hc("shapes.getRegion"); },
+    setTool(name) { return __hc("shapes.setTool", { name }); },
+    getTool() { return __hc("shapes.getTool"); },
+    sketchBundle(region) { return __hc("shapes.sketchBundle", { region: region === undefined ? null : region }); },
+    listArchives() { return __hc("shapes.listArchives"); },
+    restoreArchive(id) { return __hc("shapes.restoreArchive", { id }); },
+  };
+  const __agentMod = {
+    status() { return __hc("agent.status"); },
+    models() { return __hc("agent.models"); },
+    setModel(id, variant) { return __hc("agent.setModel", { id, variant: variant === undefined ? null : variant }); },
+    prompt(text, opts) { return __hc("agent.prompt", Object.assign({ text }, opts || {})); },
+    interrupt() { return __hc("agent.interrupt"); },
+    newSession() { return __hc("agent.newSession"); },
+    messages() { return __hc("agent.messages"); },
+    onEvent(handler) { return __hc("agent.onEvent", { handler }); },
   };
   const __uiMod = {
     box(props, children) { return { __kind: "box", props: props || {}, children: Array.isArray(children) ? children : [] }; },
@@ -2755,6 +3143,7 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
       if (__ALLOW_CONTENT__) {
         if (spec === "@app/nodes") return __nodesMod;
         if (spec === "@app/signals") return __signalsMod;
+        if (spec === "@app/workspace") return __workspaceMod;
         if (spec === "@rune/ui" || spec === "@hippo/ui") return __uiMod;
         if (__ALLOW_TOOLS__ && spec === "@app/tools") return __toolsMod;
         if (__ALLOW_TOOLS__ && spec === "@app/commands") return __commandsMod;
@@ -2765,6 +3154,11 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
         if (__ALLOW_TOOLS__ && spec === "@app/history") return __historyMod;
         if (__ALLOW_TOOLS__ && spec === "@app/selection") return __selectionMod;
         if (__ALLOW_TOOLS__ && spec === "@app/clipboard") return __clipboardMod;
+        if (__ALLOW_STUDIO__ && spec === "@app/shapes") return __shapesMod;
+        if (__ALLOW_STUDIO__ && spec === "@app/agent") return __agentMod;
+        if (!__ALLOW_STUDIO__ && (spec === "@app/shapes" || spec === "@app/agent")) {
+          throw new Error("module '" + spec + "' is not available in this VM scope");
+        }
         if (!__ALLOW_TOOLS__ && (spec === "@app/tools" || spec === "@app/commands" || spec === "@app/slots" || spec === "@app/input" || spec === "@app/overlays" || spec === "@app/ink" || spec === "@app/history" || spec === "@app/selection" || spec === "@app/clipboard")) {
           throw new Error("module '" + spec + "' is not available in node VM scope");
         }

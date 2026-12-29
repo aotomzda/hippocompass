@@ -357,14 +357,62 @@ pub fn WorkspaceBus.remove_owned_except(mut bus: WorkspaceBus, owner: NodeId, ke
     removed
 }
 
+/// Drop non-waking subscriptions, resource watchers, and pending deliveries when hibernating
+/// `owner` off-screen, while keeping `wake_on_event: true` topic subscriptions so Event Bus
+/// publishes can wake the hibernated mini-app.
+pub fn WorkspaceBus.remove_owned_for_hibernate(mut bus: WorkspaceBus, owner: NodeId) -> u64 {
+    let removed = 0u64
+    let kept_subs: Vec<TopicSubscription> = []
+    for s in bus.topic_subs {
+        if s.owner_content == owner && !s.wake_on_event {
+            removed += 1u64
+        } else {
+            kept_subs.push(s.clone_sub())
+        }
+    }
+    bus.topic_subs = move kept_subs
+
+    let kept_w: Vec<ResourceWatcher> = []
+    for w in bus.resource_watchers {
+        if w.owner_content == owner {
+            removed += 1u64
+        } else {
+            kept_w.push(w.clone_watch())
+        }
+    }
+    bus.resource_watchers = move kept_w
+
+    let kept_q: Vec<BusDelivery> = []
+    for d in bus.pending_deliveries {
+        if d.target_owner == owner && !d.wake_if_hibernated {
+            removed += 1u64
+        } else {
+            let kind = match d.kind {
+                .Topic { topic } => BusDeliveryKind.Topic { topic: topic.clone() }
+                .ResourceChanged { key } => BusDeliveryKind.ResourceChanged { key: key.clone() }
+            }
+            kept_q.push(BusDelivery {
+                target_owner: d.target_owner
+                target_generation: d.target_generation
+                handler_export: d.handler_export.clone()
+                kind
+                payload_json: d.payload_json.clone()
+                wake_if_hibernated: d.wake_if_hibernated
+            })
+        }
+    }
+    bus.pending_deliveries = move kept_q
+    removed
+}
+
 pub fn WorkspaceBus.upsert_app(mut bus: WorkspaceBus, rec: WorkspaceAppRecord) {
-    let found = false
-    for i in 0u64..bus.apps.len() {
+    let found = for i in 0u64..bus.apps.len() {
         if bus.apps[i].id == rec.id {
             bus.apps[i] = rec.clone_rec()
-            found = true
-            break
+            break true
         }
+    } else {
+        false
     }
     if !found {
         bus.apps.push(rec.clone_rec())

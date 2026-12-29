@@ -1,6 +1,6 @@
 # Agent canvas research: Hex Annotate, OpenCode v2.6.7, and Godot scene communication
 
-Research notes gathered on 2026-12-29 to ground the `exp/opencode-canvas-studio` experiment (connecting a local OpenCode server with free Go-subscription models to an infinite-canvas PsychoScript mini-app workspace). Design decisions and implementation trade-offs live in [.agents/notes/proposed/architecture/2026-12-29-opencode-canvas-studio.md](../../.agents/notes/proposed/architecture/2026-12-29-opencode-canvas-studio.md).
+Research notes gathered on 2026-12-29 to ground the `exp/opencode-canvas-studio` experiment (connecting a local OpenCode server with free Go-subscription models to an infinite-canvas PsychoScript mini-app workspace). Design decisions and implementation trade-offs live in [.agents/notes/proposed/architecture/2026-12-29-opencode-canvas-studio.md](../../.agents/notes/implemented/architecture/2026-12-29-opencode-canvas-studio.md).
 
 ## 1. Hex Annotate (`anomalyco/hex`)
 

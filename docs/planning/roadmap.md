@@ -37,7 +37,7 @@ Unchecked items are explicitly deferred or next-idea candidates, not commitments
 - [ ] Node catalog or additional node kinds beyond the generic `Element`.
 - [ ] 3D editor, 3D nodes/transforms, or 3D navigation/tools (2D only).
 - [ ] General arbitrary subtree and script-runtime serialization beyond schema-v1 `state/workspace.json` (ink, host-owned `Element` nodes, and `ScriptUnit` hot states are persisted; `SceneOp` undo/redo is in `UndoTree`).
-- [ ] Live coding-agent wiring or no-reload live execution of agent-authored PsychoScript UI.
+- [ ] Live coding-agent wiring or no-reload live execution of agent-authored PsychoScript UI (experimental opt-in branch `exp/opencode-canvas-studio` prototypes local OpenCode v2.6.7 loopback MCP + playground staging + `agent-studio` extension; see [implemented canvas studio note](../../.agents/notes/implemented/architecture/2026-12-29-opencode-canvas-studio.md)).
 - [ ] Selection/focus auto-pruning on general host node detach beyond content generation cleanup.
 - [ ] Time-windowed scripted tool diagnostics.
 - [ ] Broader controller parent command set beyond narrow `Background`/`Grid` commands.

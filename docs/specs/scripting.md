@@ -9,7 +9,7 @@ Contract between the native Blood host (`src/*.blood`) and embedded pure-Blood P
   - `--extensions DIR` / `HIPPOCOMPASS_EXTENSIONS=DIR`: reconciles immediate subdirectories in sorted order as independent `Content` nodes (`UnitOrigin.Extension`) with isolated VMs (`ExtensionsPipeline` in `src/extensions.blood`). Reference extensions live in `scripts/extensions/{composer,hold-menu,ink-editor,leader-hud,undo-tree}`.
   - `scene.nodes` in `config.json`: declaratively reconciles `{ id, script, enabled?, props?, bounds?, keepAlive?, hidden?, suspended?, hibernateMs? }` entries as independent `Content` nodes (`UnitOrigin.SceneNode`, `editor.scene.<id>`) with isolated VMs (`SceneNodesPipeline` in `src/extensions.blood`), passing `props` into `exports.enter(props)` and hot-reloading on source, `props`, or lifecycle edits. Reference nodes: `scripts/nodes/menu-button/init.js` (top-left round hamburger button using `ui.morphPanel` + direct-fold `ui.morphIcon` to morph non-modally into the menu panel with workspace, view, history, ink, and `menu.main` slot actions; registers `menu.toggle` with `{ fallback: true }`) and `scripts/nodes/help-button/init.js` (bottom-right round `?` button; registers `help.toggle` with `{ fallback: true }`).
 - **Snapshot loading:** each unit loads `init.js` (or `init.ts`) and recursive `.js`/`.ts`/`.jsx`/`.tsx`/`.json`/`.svg` sources from its directory (keeping `caps: []`). Keep `config.json` outside script directories so config edits do not trigger source reloads.
-- **Sandbox:** `vendor/psychoscript/` runs with `caps: []` and zero FFI. Scripts receive `@rune/ui` plus only the `@app/*` modules granted to their VM scope. No filesystem, network, process, or coding-agent capability is granted.
+- **Sandbox:** `vendor/psychoscript/` runs with `caps: []` and zero FFI. Scripts receive `@rune/ui` plus only the `@app/*` modules granted to their VM scope. No filesystem, network, or process capability is granted; opt-in `@app/agent` and `@app/shapes` are granted only to `Tool`/`Extension`/`SceneNode` VMs and strictly denied inside published `WorkspaceApp` and `NodeVm` VMs.
 
 ## Native wheel default
 
@@ -51,6 +51,9 @@ Retired in microkernel Phase 4 (`src/input_hooks.blood` and `--hooks`/`HIPPOCOMP
 | `@app/selection` | Yes | No | `get()`, `select(id\|null)`, `focus(id\|null)`, `selectAt(wx, wy)`, `clear()` (owner/visibility-scoped) |
 | `@app/clipboard` | Yes | No | Write-only `writeText(text)` (capped at `65_536` UTF-8 bytes; no clipboard read) |
 | `@app/input` | Yes (narrow) | No | `setContext`/`clearContext`/`getContext` (reserved host keys protected), `leader()`, `onLeaderChange(handlerExportName)` — never raw global input events |
+| `@app/workspace` | Yes (`removeApp` studio-only) | Yes (no `removeApp`) | Godot-inspired inter-app Event Bus (`publish`, `subscribe` with `wakeOnEvent`, `unsubscribe`, `topics`), durable Shared Resources (`getResource`, `setResource`, `watchResource`, `listResources`), and app registry (`listApps`, `focusApp`, studio-only `removeApp`). Available to `WorkspaceApp` VMs |
+| `@app/shapes` | Yes (studio-only; denied in `WorkspaceApp`) | No | Premade canvas shapes (`add`, `update`, `remove`, `list`, `select`), region selection (`setRegion`, `getRegion`), tool toggle (`setTool`, `getTool`), text-native semantic sketch bundle (`sketchBundle`), and sketch archive (`listArchives`, `restoreArchive`) |
+| `@app/agent` | Yes (studio-only; denied in `WorkspaceApp`) | No | Opt-in local OpenCode bridge (`status`, `models`, `setModel` restricted to free Go allowlist, `prompt` with `includeSketch`/`targetAppId`, `interrupt`, `newSession`, `messages`, `onEvent`) |
 
 ## Node and tool capabilities (content only)
 

@@ -676,7 +676,7 @@ pub fn mount_or_reload_unit(
     ))
     let cand_node_vms: Map<u64, NodeVmUnit> = Map.new()
     let cand_rt = new_sandboxed_runtime()
-    let wrapped = script_bootstrap_source(entry_code, .Content)
+    let wrapped = script_bootstrap_source(entry_code, if origin == .WorkspaceApp { .WorkspaceApp } else { .Content })
 
     let start_out = provide { HippoPsHost(cand_bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
         ps.rt_session_start(mut cand_rt, wrapped)
@@ -794,8 +794,8 @@ pub fn mount_or_reload_unit(
     let _ = final_b.overlays.remove_owned_except(content_id, .Some(cand_gen))
     let _ = final_b.input_state.remove_owned_except(content_id, .Some(cand_gen))
     state.history.remove_owned_except(content_id, .Some(cand_gen))
-    let _ = state.workspace_bus.remove_owned_except(content_id, .Some(cand_gen))
-    let _ = state.opencode.remove_owned_except(content_id, .Some(cand_gen))
+    let _ = final_b.workspace_bus.remove_owned_except(content_id, .Some(cand_gen))
+    let _ = final_b.opencode.remove_owned_except(content_id, .Some(cand_gen))
     for i in 0u64..final_b.history.listeners.len() {
         let l = final_b.history.listeners[i]
         let _ = state.history.add_listener(l.owner_content, l.generation, l.handler_export)
@@ -1021,7 +1021,7 @@ pub fn hibernate_script_unit(mut state: HostState, content_id: NodeId) needs { s
     let _ = state.overlays.remove_owned_except(content_id, .None)
     let _ = state.input_state.remove_owned_except(content_id, .None)
     state.history.remove_owned_except(content_id, .None)
-    let _ = state.workspace_bus.remove_owned_except(content_id, .None)
+    let _ = state.workspace_bus.remove_owned_for_hibernate(content_id)
     let _ = state.opencode.remove_owned_except(content_id, .None)
 
     let list = std.mem.take(mut state.units)
@@ -1756,6 +1756,20 @@ pub fn dispatch_script_raw_args(
         state.sync_input_contexts()
     }
     drain_history_effects_at_depth(mut state, depth + 1u64)
+    if depth == 0u64 {
+        provide { std.sys.Clock.Fixed } {
+            let bus_ran = drain_workspace_bus_deliveries(mut state, now_ms, depth + 1u64)
+            if bus_ran {
+                let _ = resolve_element_runtimes(mut state, now_ms)
+                refresh_element_surfaces(mut state, now_ms)
+                state.sync_caches()
+            }
+        }
+        if state.opencode.pending_notify {
+            state.opencode.pending_notify = false
+            dispatch_agent_event_listeners(mut state)
+        }
+    }
     ok
 }
 

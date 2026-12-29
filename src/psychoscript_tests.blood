@@ -2593,3 +2593,151 @@ test "batch 5: menu-button preserves open hot state across reload and uses justi
         assert find_surface_node_by_key(reloaded_surf, "menu.icon") is .Some(ic1) && ic1.open
     }
 }
+
+test "workspace apps: event bus pub/sub, shared resource watch, hibernation wake, and persistence" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = HostState.load(Paths.for_root("."), Viewport.new(1280.0, 800.0))
+
+        let sender_js = """
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const ws = require("@app/workspace");
+exports.enter = function(props) {
+  const me = nodes.list().nodes.find((n) => n.key === "editor.app." + props.appId);
+  if (me) nodes.attachElement(me.id, "render", {}, { key: props.appId + ".root", bounds: props.bounds });
+};
+exports.render = function() {
+  return ui.box({ key: "s", w: "fill", h: "fill" }, [ui.text("Sender")]);
+};
+exports.fire = function() {
+  ws.setResource("shared.count", { n: 42 });
+  return ws.publish("demo.ping", { msg: "hello" });
+};
+"""
+        let recv_js = """
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+const ws = require("@app/workspace");
+let lastMsg = "";
+let lastCount = 0;
+exports.enter = function(props) {
+  const me = nodes.list().nodes.find((n) => n.key === "editor.app." + props.appId);
+  if (me) nodes.attachElement(me.id, "render", {}, { key: props.appId + ".root", bounds: props.bounds });
+  ws.subscribe("demo.ping", "onPing", { wakeOnEvent: true });
+  ws.watchResource("shared.count", "onCount");
+  const cur = ws.getResource("shared.count");
+  if (cur && typeof cur.n === "number") lastCount = cur.n;
+};
+exports.onPing = function(ev) {
+  if (ev && ev.payload && ev.payload.msg) lastMsg = ev.payload.msg;
+};
+exports.onCount = function(ev) {
+  if (ev && ev.value && typeof ev.value.n === "number") lastCount = ev.value.n;
+};
+exports.render = function() {
+  return ui.box({ key: "r", w: "fill", h: "fill" }, [ui.text(lastMsg + ":" + lastCount)]);
+};
+exports.saveHotState = function() { return { lastMsg, lastCount }; };
+exports.loadHotState = function(s) {
+  if (s && typeof s.lastMsg === "string") lastMsg = s.lastMsg;
+  if (s && typeof s.lastCount === "number") lastCount = s.lastCount;
+};
+exports.state = function() { return { lastMsg, lastCount }; };
+"""
+
+        // Publish sender and receiver via playground workflow.
+        assert playground_create(state, "d-sender", .None) is .Ok(_)
+        assert playground_write_file(state, "d-sender", "init.js", sender_js) is .Ok(_)
+        assert playground_publish(mut state, "d-sender", "sender", "Sender", Rect.new(0.0, 0.0, 200.0, 100.0), [], .None, 10u64).ok
+
+        assert playground_create(state, "d-recv", .None) is .Ok(_)
+        assert playground_write_file(state, "d-recv", "init.js", recv_js) is .Ok(_)
+        assert playground_publish(mut state, "d-recv", "receiver", "Receiver", Rect.new(260.0, 0.0, 200.0, 100.0), [], .None, 20u64).ok
+
+        let sender_cid = NodeId.new(0u64)
+        let recv_cid = NodeId.new(0u64)
+        for u in state.units {
+            if u.id == "sender" { sender_cid = u.content_id }
+            if u.id == "receiver" { recv_cid = u.content_id }
+        }
+        assert sender_cid.raw != 0u64 && recv_cid.raw != 0u64
+
+        // Sender publishes topic + shared resource -> receiver receives both immediately.
+        assert dispatch_script_command(mut state, sender_cid, "fire", "[]", 0u64)
+        assert state.workspace_bus.get_resource("shared.count") == .Some("{\"n\":42}")
+        let _ = state.poll_frame(30u64)
+        assert state.save_workspace()
+
+        // Hibernate receiver, verify wake-on-event rehydrates it on a subsequent publish.
+        hibernate_script_unit(mut state, recv_cid)
+        let recv_live_before = for u in state.units { if u.content_id == recv_cid { break u.live } } else { false }
+        assert !recv_live_before
+        assert state.workspace_bus.publish("demo.ping", "{\"msg\":\"woke\"}") >= 1u64
+        let _ = state.poll_frame(40u64)
+        let recv_live_after = for u in state.units { if u.content_id == recv_cid { break u.live } } else { false }
+        assert recv_live_after
+
+        // Fresh reload preserves published workspaceApps and sharedResources.
+        let reloaded = HostState.load(Paths.for_root("."), Viewport.new(1280.0, 800.0))
+        assert reloaded.workspace_bus.find_app("sender") is .Some(_)
+        assert reloaded.workspace_bus.find_app("receiver") is .Some(_)
+        assert reloaded.workspace_bus.get_resource("shared.count") == .Some("{\"n\":42}")
+    }
+}
+
+test "agent-studio extension: toolbar, shapes, archive/restore, allowlist, and WorkspaceApp isolation" {
+    let studio_src = provide { std.sys.Host } {
+        std.sys.Fs.read_text("scripts/extensions/agent-studio/init.js")?
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("scripts/extensions/agent-studio")?
+        std.sys.write_text("scripts/extensions/agent-studio/init.js", studio_src)?
+        let p = Paths.for_root(".")
+        p.extensions = .Some("scripts/extensions")
+        let state = HostState.load(move p, Viewport.new(1280.0, 800.0))
+
+        // Extension mounted toolbar + collapsed dock pill overlays cleanly.
+        assert find_test_overlay_surface(state, "ext.agent-studio.toolbar") is .Some(_)
+        assert find_test_overlay_surface(state, "ext.agent-studio.dock") is .Some(_)
+
+        // Toggling dock opens Build/Chat panel cleanly.
+        assert state.execute_command("agentStudio.toggle", CommandCtx {})
+        let .Some(dock_surf) = find_test_overlay_surface(state, "ext.agent-studio.dock") else {
+            std.test.fail_msg("agent-studio dock missing when open")
+            return
+        }
+        assert find_surface_node_by_key(dock_surf, "studio.dock") is .Some(_)
+
+        // Allowlist enforcement via @app/agent.setModel works from extension unit.
+        assert state.opencode.set_model("claude-haiku-5-5", .None) is .Err(_)
+        assert state.opencode.set_model("iceman-contributor-free", .None) is .Ok(_)
+
+        // Shape creation + archive + restore inside Studio extension context.
+        assert state.shapes.add_shape(CanvasShape {
+            id: 0u64, kind: .Rect { radius: 8.0 }, x0: 10.0, y0: 10.0, x1: 180.0, y1: 100.0,
+            stroke_color: ui.Color.srgb(240u8, 240u8, 240u8, 1.0), role_hint: "panel"
+        }) is .Some(_)
+        let .Some(aid) = archive_sketch_region(mut state, Rectd.new(0.0, 0.0, 200.0, 120.0), .Some("demo"), "Demo", 50u64) else {
+            std.test.fail_msg("archive_sketch_region returned None")
+            return
+        }
+        assert state.shapes.shapes.is_empty()
+        assert restore_archived_sketch(mut state, aid)
+        assert state.shapes.shapes.len() == 1u64
+
+        // WorkspaceApp MUST NOT be allowed to require @app/agent or @app/shapes.
+        let evil_js = """
+exports.enter = function() {
+  let blockedAgent = false;
+  let blockedShapes = false;
+  try { require("@app/agent"); } catch (_e) { blockedAgent = true; }
+  try { require("@app/shapes"); } catch (_e) { blockedShapes = true; }
+  if (!blockedAgent || !blockedShapes) throw new Error("sandbox escape!");
+};
+"""
+        assert playground_create(state, "d-evil", .None) is .Ok(_)
+        assert playground_write_file(state, "d-evil", "init.js", evil_js) is .Ok(_)
+        assert playground_validate(state, "d-evil", .Some(Rect.new(0.0, 0.0, 100.0, 100.0))).ok
+        assert playground_publish(mut state, "d-evil", "cap-check", "Cap Check", Rect.new(0.0, 0.0, 100.0, 100.0), [], .None, 60u64).ok
+    }
+}

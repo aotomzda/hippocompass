@@ -34,6 +34,13 @@ Explicit CLI flags (`--tool DIR`, `--tool=DIR`, `--extensions DIR`, `--extension
 - `HIPPOCOMPASS_WORKSPACE`: path to durable schema-v1 workspace store JSON (default: `./state/workspace.json`, gitignored, atomic writes; ink strokes + pen defaults, host-owned `Element` nodes, and `ScriptUnit` bounds/lifecycle/hot-state snapshots; Day-0 blank invariant).
 - `HIPPOCOMPASS_TOOL` / `--tool DIR`: optional mounted PsychoScript content directory (default: none).
 - `HIPPOCOMPASS_EXTENSIONS` / `--extensions DIR`: optional multi-extension directory loading immediate subdirectories in sorted order (default: none).
+- `HIPPOCOMPASS_OPENCODE` / `--opencode`: opt-in loopback bridge to a running local OpenCode v2.6.7 server (`service.json` Basic auth, restricted strictly to free Go-subscription models `opencode-go/beam-contributor` and `opencode-go/iceman-contributor-free`). Pair with `--extensions scripts/extensions` to mount the floating Sketch & Shape toolbar and collapsible Agent Studio dock:
+  ```bash
+  blood run --release -- --opencode --extensions scripts/extensions
+  ```
+- `HIPPOCOMPASS_OPENCODE_URL` / `--opencode-url URL`: optional explicit loopback OpenCode URL override (non-loopback URLs are rejected).
+- `HIPPOCOMPASS_OPENCODE_SERVICE` / `--opencode-service PATH`: optional override for OpenCode `service.json`.
+- `HIPPOCOMPASS_OPENCODE_LIVE_TEST`: set to `1` to enable the opt-in live smoke test (`opencode_live_smoke`) against the local OpenCode daemon.
 - `HIPPOCOMPASS_DRAW_LOG`: opt-in drawing monitor sink (see below).
 - `HIPPOCOMPASS_PERF_PROBE`: opt-in headless CPU scaling benchmark (see below).
 - `HIPPOCOMPASS_INK_CIRCLE_SWEEP`: opt-in scroll-wheel zoom-sweep circle roundness and performance ink test (see below).
