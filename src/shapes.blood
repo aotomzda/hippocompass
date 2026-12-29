@@ -128,7 +128,7 @@ priv fn point_to_rectd_dist(px: f64, py: f64, r: Rectd) -> f64 {
 }
 
 /// Active interactive drawing/sketch tool mode (read by host commands & psychoScript toolbar).
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub enum ActiveSketchTool {
     Pen
     Rect
@@ -213,7 +213,7 @@ pub fn ShapeDocument.clone_doc(src: ShapeDocument) -> ShapeDocument {
         shapes: move shapes
         selected_shape: src.selected_shape
         selected_region: src.selected_region
-        active_tool: src.active_tool.clone()
+        active_tool: src.active_tool
         spatial: SpatialIndex.new()
         revision: src.revision
     }
@@ -368,7 +368,7 @@ pub fn ShapeDocument.restore_persisted(mut doc: ShapeDocument, move shapes: Vec<
     doc.revision += 1u64
 }
 
-pub fn ShapeDocument.hit_test_d(doc: ShapeDocument, wx: f64, wy: f64, tol: f64) -> Option<u64> {
+priv fn ShapeDocument.hit_test_d(doc: ShapeDocument, wx: f64, wy: f64, tol: f64) -> Option<u64> {
     if !is_finite_f64(wx) || !is_finite_f64(wy) || !is_finite_f64(tol) { return .None }
     let r = if tol > 0.0 { tol } else { 0.0 }
     let cands = doc.spatial.query_rect_d(Rectd.new(wx - r, wy - r, r * 2.0, r * 2.0), 0.0)
@@ -604,7 +604,7 @@ priv fn stroke_to_compact_svg_path(s: Stroke) -> str {
     if pts.len() > 1u64 {
         buf.push_str(" L ${last.x} ${last.y}")
     }
-    buf.to_str() catch { std.Malformed { .. } => "" }
+    buf.to_str() catch { std.Malformed { .. } => "M 0 0" }
 }
 
 priv fn find_arrow_endpoint_target(

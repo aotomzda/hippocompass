@@ -103,6 +103,7 @@ pub struct HostState {
     pub workspace_last_saved_shapes_rev: u64 = 0u64
     pub workspace_last_saved_archive_rev: u64 = 0u64
     pub opencode: OpenCodeBridgeState = OpenCodeBridgeState.new()
+    pub pending_app_removes: Vec<str> = []
     pub svg_cache: SvgTextureCache = SvgTextureCache.new()
 }
 
@@ -1258,6 +1259,14 @@ pub fn HostState.poll_watch_at(mut state: HostState, now_ms: u64) -> bool needs 
     if scene_nodes_reconcile(mut state, now_ms) {
         changed = true
     }
+    if !state.pending_app_removes.is_empty() {
+        let to_remove = std.mem.take(mut state.pending_app_removes)
+        for app_id in to_remove {
+            if remove_workspace_app(mut state, app_id) {
+                changed = true
+            }
+        }
+    }
     if changed {
         let _ = resolve_element_runtimes(mut state, now_ms)
         refresh_element_surfaces(mut state, now_ms)
@@ -2151,24 +2160,46 @@ pub fn archive_sketch_region(
     .Some(aid)
 }
 
-/// Restore a previously archived sketch back onto the active canvas inside one undoable transaction.
-pub fn restore_archived_sketch(mut state: HostState, archive_id: str) -> bool {
-    let .Some(entry) = state.sketch_archive.find(archive_id) else { return false }
+/// Core restore helper usable both on `HostState` and inside `ScriptBridge`.
+pub fn restore_archived_sketch_core(
+    mut shapes: ShapeDocument,
+    mut drawing: DrawingDocument,
+    sketch_archive: SketchArchive,
+    mut history: HistorySession,
+    archive_id: str,
+    now_ms: u64,
+) -> bool {
+    let .Some(entry) = sketch_archive.find(archive_id) else { return false }
     if entry.strokes.is_empty() && entry.shapes.is_empty() { return false }
-    state.history.begin_tx("Restore Sketch ${entry.id}", .None)
+    history.begin_tx("Restore Sketch ${entry.id}", .None)
     for sh in entry.shapes {
-        if state.shapes.add_shape(sh) is .Some(created) {
-            let _ = state.history.record_op("Restore Shape", state.last_now_ms, .None, .Shape { op: .AddShape { shape: clone_shape(created) } })
+        if shapes.add_shape(sh) is .Some(created) {
+            let _ = history.record_op("Restore Shape", now_ms, .None, .Shape { op: .AddShape { shape: clone_shape(created) } })
         }
     }
     for st in entry.strokes {
         let copy = clone_stroke(st)
-        copy.id = state.drawing.next_id
-        state.drawing.next_id += 1u64
-        state.drawing.apply_ink_op_forward(.CommitStroke { stroke: clone_stroke(copy) })
-        let _ = state.history.record_op("Restore Stroke", state.last_now_ms, .None, .Ink { op: .CommitStroke { stroke: move copy } })
+        copy.id = drawing.next_id
+        drawing.next_id += 1u64
+        drawing.apply_ink_op_forward(.CommitStroke { stroke: clone_stroke(copy) })
+        let _ = history.record_op("Restore Stroke", now_ms, .None, .Ink { op: .CommitStroke { stroke: move copy } })
     }
-    let _ = state.history.commit_tx(state.last_now_ms)
+    let _ = history.commit_tx(now_ms)
+    true
+}
+
+/// Restore a previously archived sketch back onto the active canvas inside one undoable transaction.
+pub fn restore_archived_sketch(mut state: HostState, archive_id: str) -> bool {
+    if !restore_archived_sketch_core(
+        mut state.shapes,
+        mut state.drawing,
+        state.sketch_archive,
+        mut state.history,
+        archive_id,
+        state.last_now_ms,
+    ) {
+        return false
+    }
     drain_history_effects(mut state)
     state.pending_workspace_save = true
     state.sync_caches()

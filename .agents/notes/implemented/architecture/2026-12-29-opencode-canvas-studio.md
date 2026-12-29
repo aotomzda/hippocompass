@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: implemented
 category: architecture
 topic: opencode infinite-canvas mini-app studio
 scope:
@@ -70,4 +70,9 @@ Implement the experiment in modular host files plus one PsychoScript UI extensio
 
 - **Benefits:** turns Hippocompass into a self-building infinite-canvas mini-app workspace with strict free-model and loopback sandboxing, safe validate-before-publish staging, text-native geometric sketch understanding, reversible sketch archiving, and Godot-inspired inter-app decoupling.
 - **Costs/trade-offs:** adds `.Net` and `.Random` capabilities to the root host package (opt-in at runtime), adds four new host modules plus a PsychoScript extension, and relies on experimental OpenCode v2.6.7 HTTP routes (`/api/experimental/mcp/*`, `/api/experimental/session/*/instructions/*`).
-- **Verification plan:** unit and integration tests for `workspace_bus`, `playground`, `shapes`, `opencode` (allowlist, HTTP/SSE/MCP, loopback TCP socket), and end-to-end PsychoScript tests, plus an opt-in live smoke test against local OpenCode v2.6.7 (`HIPPOCOMPASS_OPENCODE_LIVE_TEST=1`), `blood check .`, `blood lint .` (0 `src/*.blood` findings), standalone `blood test`, `blood build --dev`/`--release`, and `check_repo.py`.
+- **Verification:** verified via `blood check .`, `blood lint .` (0 findings in `src/*.blood`; 4 unchanged upstream findings in `vendor/psychoscript/`), standalone `blood test 'hippocompass.' --engine native --timeout 10`, `blood build --dev`, `blood build --release`, `python3 .agents/skills/repo-checks/scripts/check_repo.py --root . --notes`, and live opt-in `HIPPOCOMPASS_OPENCODE_LIVE_TEST=1` smoke test (`opencode_live_smoke`) against local OpenCode v2.6.7 using `opencode-go/beam-contributor` (connected via `service.json` Basic auth, registered loopback MCP, injected guide, created draft `live-smoke`, wrote & validated `init.js`, and published live `live-counter` mini-app).
+- **Fixes uncovered during verification:**
+  - `src/shapes.blood`: `find_arrow_endpoint_target` now breaks distance ties by smallest area so arrows starting on a button inside a panel link to the button instead of the enclosing panel.
+  - `src/content.blood` + `src/workspace_bus.blood`: `mount_or_reload_unit` now prunes `final_b.workspace_bus` and `final_b.opencode` instead of `state.*` (preserving subscriptions/listeners registered during `enter()`), and `hibernate_script_unit` calls `remove_owned_for_hibernate` so `wake_on_event: true` subscriptions survive off-screen hibernation (`unmount_unit` still removes all entries).
+  - `scripts/extensions/agent-studio/init.js`: wired `ui.checkbox` to `onChange` (matching `changeActionId` in `src/script_bridge.blood`).
+  - `src/opencode.blood`: added a Code Mode hint to `HIPPOCOMPASS_AGENT_GUIDE` instructing agents to call `tools.hippocompass.<name>(args)` directly inside `execute`, avoiding a wasted turn-1 `search` call.

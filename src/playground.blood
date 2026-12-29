@@ -131,10 +131,10 @@ priv fn remove_dir_recursive(path: str) needs { std.sys.Fs } {
         if entry.kind is std.sys.FileKind.Dir {
             remove_dir_recursive(child)
         } else {
-            let _ = try std.sys.Fs.remove(child)
+            if (try std.sys.Fs.remove(child)) is .Err(_) { return }
         }
     }
-    let _ = try std.sys.Fs.remove(path)
+    if (try std.sys.Fs.remove(path)) is .Err(_) { return }
 }
 
 priv fn write_file_atomic_in_dir(base_dir: str, rel_path: str, content: str) -> Result<(), str> needs { std.sys.Fs } {
@@ -155,7 +155,9 @@ priv fn write_file_atomic_in_dir(base_dir: str, rel_path: str, content: str) -> 
     match (try std.sys.Fs.rename(tmp, full)) {
         .Ok(_) => .Ok(())
         .Err(e) => {
-            let _ = try std.sys.Fs.remove(tmp)
+            if (try std.sys.Fs.remove(tmp)) is .Err(re) {
+                return .Err("rename failed: $e (cleanup failed: $re)")
+            }
             .Err("rename failed: $e")
         }
     }
@@ -339,9 +341,10 @@ pub fn playground_validate(
     }
     for line in sandbox.logs {
         if line.contains("error") || line.contains("failed") || line.contains("Error") {
-            let dup = false
-            for e in errors {
-                if e == line { dup = true; break }
+            let dup = for e in errors {
+                if e == line { break true }
+            } else {
+                false
             }
             if !dup && !ok {
                 errors.push(line.clone())
@@ -437,18 +440,30 @@ pub fn playground_publish(
     remove_dir_recursive(backup_dir)
     let app_existed = std.sys.Fs.exists(app_dir) catch { std.sys.IoError { .. } => false }
     if app_existed {
-        let _ = try std.sys.Fs.rename(app_dir, backup_dir)
+        match (try std.sys.Fs.rename(app_dir, backup_dir)) {
+            .Ok(_) => {}
+            .Err(e) => {
+                remove_dir_recursive(stage_dir)
+                let errs: Vec<str> = ["failed backing up app dir: $e"]
+                return PlaygroundPublishResult { ok: false, app_id: app_id.clone(), errors: move errs, validation: move val }
+            }
+        }
     }
     match (try std.sys.Fs.rename(stage_dir, app_dir)) {
         .Ok(_) => {
             if app_existed { remove_dir_recursive(backup_dir) }
         }
         .Err(e) => {
-            if app_existed {
-                let _ = try std.sys.Fs.rename(backup_dir, app_dir)
+            let restore_note = if app_existed {
+                match (try std.sys.Fs.rename(backup_dir, app_dir)) {
+                    .Ok(_) => ""
+                    .Err(re) => " (backup restore failed: $re)"
+                }
+            } else {
+                ""
             }
             remove_dir_recursive(stage_dir)
-            let errs: Vec<str> = ["failed promoting app dir: $e"]
+            let errs: Vec<str> = ["failed promoting app dir: $e$restore_note"]
             return PlaygroundPublishResult { ok: false, app_id: app_id.clone(), errors: move errs, validation: move val }
         }
     }
@@ -485,7 +500,7 @@ pub fn playground_publish(
         now_ms,
     )
     let archived_id: Option<str> = match archive_area {
-        .Some(area) => archive_sketch_region(mut state, area, .Some(app_id.clone()), eff_title.clone(), now_ms)
+        .Some(area) => archive_sketch_region(mut state, area, .Some(app_id.clone()), eff_title, now_ms)
         .None => .None
     }
     let _ = resolve_element_runtimes(mut state, now_ms)
