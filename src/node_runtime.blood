@@ -2251,7 +2251,7 @@ pub fn refresh_element_surfaces(mut state: HostState, now_ms: u64) needs { std.s
     if targets.is_empty() { return }
 
     let vt = state.view_transform()
-    let view_info = "{\"width\":${vt.viewport_width},\"height\":${vt.viewport_height},\"zoom\":${vt.zoom}}"
+    let view_info = "{\"width\":${vt.viewport_width},\"height\":${vt.viewport_height},\"zoom\":${vt.zoom_d()}}"
 
     for pair in targets {
         let content_id = pair.0

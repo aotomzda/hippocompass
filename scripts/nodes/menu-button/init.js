@@ -40,10 +40,22 @@ let lastZoomLabel = "";
 let lastMaxH = 0;
 
 function formatZoomLabel(zoom) {
-  const z = typeof zoom === "number" && isFinite(zoom) ? zoom : 1;
+  const z = typeof zoom === "number" && isFinite(zoom) && zoom > 0 ? zoom : 1;
   const pct = z * 100;
   if (pct >= 1) return Math.round(pct) + "%";
-  return (Math.round(pct * 10) / 10) + "%";
+  let digits = 1;
+  if (pct < 0.0001) digits = 5;
+  else if (pct < 0.001) digits = 4;
+  else if (pct < 0.01) digits = 3;
+  else if (pct < 0.1) digits = 2;
+  let s = pct.toFixed(digits);
+  if (s.indexOf(".") >= 0) {
+    let end = s.length;
+    while (end > 0 && s.charAt(end - 1) === "0") end -= 1;
+    if (end > 0 && s.charAt(end - 1) === ".") end -= 1;
+    s = s.slice(0, end);
+  }
+  return s + "%";
 }
 
 function normalizeProps(raw) {

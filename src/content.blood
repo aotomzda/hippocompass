@@ -1544,8 +1544,10 @@ pub fn units_fire_viewport_changed(mut state: HostState) {
     }
     if target_ids.is_empty() { return }
     let vt = state.camera.view_transform(state.viewport)
+    let c = vt.center_d()
+    let z = vt.zoom_d()
     let vis = vt.visible_world_rect(0.0)
-    let vp_json = "{\"centerX\":${vt.center.x},\"centerY\":${vt.center.y},\"zoom\":${vt.zoom},\"viewportWidth\":${vt.viewport_width},\"viewportHeight\":${vt.viewport_height},\"visibleWorld\":{\"x\":${vis.x},\"y\":${vis.y},\"w\":${vis.width},\"h\":${vis.height}}}"
+    let vp_json = "{\"centerX\":${c.x},\"centerY\":${c.y},\"zoom\":$z,\"viewportWidth\":${vt.viewport_width},\"viewportHeight\":${vt.viewport_height},\"visibleWorld\":{\"x\":${vis.x},\"y\":${vis.y},\"w\":${vis.width},\"h\":${vis.height}}}"
     for cid in target_ids {
         let _ = dispatch_script_raw_args(mut state, cid, "__hippo_fire_viewport", "[$vp_json]", 0u64)
     }

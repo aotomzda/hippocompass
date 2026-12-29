@@ -1716,3 +1716,143 @@ test "super-zoom tile occupancy mask, chunk AABBs, empty safe-box, and opaque co
         "expected 1 occluded cover prim for 20 opaque covering strokes, got ${cstate.ink_prim_cache.superzoom_prims.len()}",
     )
 }
+
+test "off-origin drawing past 200719 percent stays exact and super-zoom renders behind fine detail" {
+    let vw: f32 = 960.0
+    let vh: f32 = 640.0
+    let state = HostState.new_in_memory(Viewport.new(vw, vh))
+    state.drawing.set_width_mode(.Screen)
+    state.drawing.set_style(.Some(4.0), .None, false)
+
+    // Zoom all the way out to MIN_ZOOM_F64 anchored 300 px off center so camera.center shifts to ~ -3e8 wu.
+    let anchor = Vec2.new(vw * 0.5 + 300.0, vh * 0.5 + 200.0)
+    let ok = state.camera.zoom_by_log_delta_at_screen(
+        state.viewport,
+        anchor,
+        MIN_LOG_ZOOM - state.camera.camera.log_zoom_d(),
+    )
+    assert ok
+    let far_center = state.camera.camera.center_d()
+    assert std.f64.abs(far_center.x) > 2.5e8
+
+    let sc = ui.Scene.open<HostMsg>(512, vw, vh)
+    sc.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+
+    // Test drawing past 200719% across octaves k=-11 (2500x), k=-13 (10000x), and k=-19 (1e6x).
+    let zooms: [f64; 3] = [2500.0, 10000.0, 1_000_000.0]
+    let p_start = Vec2.new(400.0, 260.0)
+    let p_mid = Vec2.new(520.0, 320.0)
+    let p_end = Vec2.new(560.0, 380.0)
+    for zi in 0u64..3u64 {
+        let z = zooms[zi]
+        state.camera.camera.set_center_d(Vec2d.new(far_center.x + zi.to_f64() * 10.0, far_center.y))
+        state.camera.camera.set_zoom_d(z)
+        state.sync_caches()
+        sc.pending = .Rebuild(.Msg)
+        let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+        let base_fb = sh.core.fb.strokes.len()
+        let oct_k = ink_scale_octave(z)
+        let tile_sz = INK_OCTAVE_TILE_BASE * ink_octave_scale(oct_k)
+
+        let _ = state.handle_pointer_down(.Primary, p_start)
+        let _ = state.handle_pointer_move(p_mid)
+        let _ = state.handle_pointer_move(p_end)
+        sc.pending = .Rebuild(.Msg)
+        let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+        let active_fb = sh.core.fb.strokes.len()
+        std.test.assert_msg(active_fb > base_fb, "zoom $z: active stroke emitted 0 GPU strokes")
+        let st_active = sh.core.fb.strokes[base_fb]
+        let ac = std.simd.f32x4.to_array(st_active.ctrl)
+        std.test.assert_msg(
+            std.f32.abs(ac[0u64] - p_start.x) < 0.5 && std.f32.abs(ac[1u64] - p_start.y) < 0.5,
+            "zoom $z: active start drifted (${ac[0u64]}, ${ac[1u64]}) vs (${p_start.x}, ${p_start.y})",
+        )
+
+        assert state.handle_pointer_up(.Primary, p_end, false)
+        state.sync_caches()
+        sc.pending = .Rebuild(.Msg)
+        let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+        let post_fb = sh.core.fb.strokes.len()
+        std.test.assert_msg(post_fb > base_fb, "zoom $z: committed stroke emitted 0 GPU strokes")
+        let st_post = sh.core.fb.strokes[base_fb]
+        let pc = std.simd.f32x4.to_array(st_post.ctrl)
+        std.test.assert_msg(
+            std.f32.abs(pc[0u64] - p_start.x) < 0.5 && std.f32.abs(pc[1u64] - p_start.y) < 0.5,
+            "zoom $z: committed start drifted (${pc[0u64]}, ${pc[1u64]}) vs (${p_start.x}, ${p_start.y})",
+        )
+
+        let .Some(oct) = state.ink_prim_cache.octaves.get_view(oct_k) else {
+            std.test.fail_msg("zoom $z: missing octave $oct_k")
+            return
+        }
+        let cur_center = state.camera.camera.center_d()
+        let origin_ok = false
+        oct.full.tiles.for_each { _tk, tile =>
+            if std.f64.abs(tile.origin_x - cur_center.x) < tile_sz * 4.0
+                && std.f64.abs(tile.origin_y - cur_center.y) < tile_sz * 4.0
+            {
+                origin_ok = true
+            }
+        }
+        std.test.assert_msg(origin_ok, "zoom $z: tile origin was clamped away from far center")
+
+        let hit_w = state.view_transform().viewport_to_world_d(p_start)
+        let miss_w = state.view_transform().viewport_to_world_d(Vec2.new(100.0, 100.0))
+        let hit_r = DEFAULT_ERASE_RADIUS.to_f64() / z
+        let sid = state.drawing.strokes[state.drawing.strokes.len() - 1u64].id
+        std.test.assert_msg(state.drawing.hit_test_d(hit_w.x, hit_w.y, hit_r) == .Some(sid), "zoom $z: hit_test_d missed stroke")
+        std.test.assert_msg(state.drawing.hit_test_d(miss_w.x, miss_w.y, hit_r) is .None, "zoom $z: hit_test_d false positive")
+    }
+
+    // Also verify a World-mode stroke at far off-origin zoom 2500.0 stays accurate.
+    state.drawing.set_width_mode(.World)
+    state.drawing.set_style(.Some(0.01), .None, false)
+    state.camera.camera.set_center_d(Vec2d.new(far_center.x + 100.0, far_center.y))
+    state.camera.camera.set_zoom_d(2500.0)
+    state.sync_caches()
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let w_base = sh.core.fb.strokes.len()
+    let _ = state.handle_pointer_down(.Primary, p_start)
+    let _ = state.handle_pointer_move(p_end)
+    assert state.handle_pointer_up(.Primary, p_end, false)
+    state.sync_caches()
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    assert sh.core.fb.strokes.len() > w_base
+    let w_ctrl = std.simd.f32x4.to_array(sh.core.fb.strokes[w_base].ctrl)
+    assert std.f32.abs(w_ctrl[0u64] - p_start.x) < 0.5 && std.f32.abs(w_ctrl[1u64] - p_start.y) < 0.5
+
+    // Verify super-zoom Z-order: coarse stroke drawn at 1.0 renders beneath fine detail stroke drawn at 2500.0.
+    let zstate = HostState.new_in_memory(Viewport.new(vw, vh))
+    zstate.drawing.set_width_mode(.World)
+    zstate.drawing.set_style(.Some(8.0), .Some(ui.Color.srgb(220u8, 40u8, 40u8, 1.0)), false)
+    assert zstate.drawing.begin_at_zoom_d(Vec2d.new(-20.0, 0.0), zstate.drawing.effective_style_at_zoom(true, 1.0), 1.0)
+    let _ = zstate.drawing.extend_d(Vec2d.new(20.0, 0.0))
+    assert zstate.drawing.finish() is .Some(_)
+
+    zstate.camera.camera.set_center_d(Vec2d.zero())
+    zstate.camera.camera.set_zoom_d(2500.0)
+    zstate.drawing.set_width_mode(.Screen)
+    zstate.drawing.set_style(.Some(4.0), .Some(ui.Color.srgb(40u8, 220u8, 80u8, 1.0)), false)
+    assert zstate.drawing.begin_at_zoom_d(Vec2d.new(-0.02, 0.0), zstate.drawing.effective_style_at_zoom(true, 2500.0), 2500.0)
+    let _ = zstate.drawing.extend_d(Vec2d.new(0.02, 0.0))
+    assert zstate.drawing.finish() is .Some(_)
+    zstate.sync_caches()
+    assert !zstate.ink_prim_cache.superzoom_prims.is_empty()
+
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(zstate, mut sh, ui.OutlineText {}, host_draw)
+    let vp_id = ui.Id.root().child(VIEWPORT_KEY)
+    let ink_id = vp_id.child(INK_KEY)
+    let .Some(sz_ix) = sc.slab.shown.find(ink_id.child("editor.ink.superzoom")) else {
+        std.test.fail_msg("missing editor.ink.superzoom node")
+        return
+    }
+    let .Some(comp_ix) = sc.slab.shown.find(ink_id.child(INK_COMPLETED_KEY)) else {
+        std.test.fail_msg("missing editor.ink.completed node")
+        return
+    }
+    std.test.assert_msg(sz_ix < comp_ix, "expected editor.ink.superzoom ($sz_ix) before editor.ink.completed ($comp_ix)")
+}

@@ -11,8 +11,14 @@ namespace hippocompass
 priv const SPATIAL_MIN_LEVEL: i32 = -20i32
 priv const SPATIAL_MAX_LEVEL: i32 = 20i32
 priv const SPATIAL_OVERSIZED_LEVEL: i32 = 1_000_000i32
-priv const SPATIAL_MAX_CELL_COORD: i64 = 2_000_000_000i64
+priv const SPATIAL_MAX_CELL_COORD: i64 = 4_000_000_000_000_000i64
 priv const SPATIAL_MAX_PROBE_CELLS: u64 = 256u64
+
+@derive(Copy, Eq, Hash)
+priv struct SpatialCellKey {
+    cx: i64
+    cy: i64
+}
 
 @derive(Copy, Eq, Show)
 pub struct SpatialEntry {
@@ -23,7 +29,7 @@ pub struct SpatialEntry {
 
 pub struct SpatialLevel {
     pub cell_size: f64
-    pub cells: Map<u64, Vec<u64>> = Map.new()
+    pub cells: Map<SpatialCellKey, Vec<u64>> = Map.new()
     pub count: u64 = 0u64
 }
 
@@ -49,10 +55,8 @@ priv fn clamp_cell_coord(v: f64) -> i64 {
     }
 }
 
-priv fn spatial_cell_key(cx: i64, cy: i64) -> u64 {
-    let ux = (cx.to_u64()) & 0xffff_ffffu64
-    let uy = (cy.to_u64()) & 0xffff_ffffu64
-    (ux << 32u64) | uy
+priv fn spatial_cell_key(cx: i64, cy: i64) -> SpatialCellKey {
+    SpatialCellKey { cx, cy }
 }
 
 priv fn spatial_cell_range_d(bounds: Rectd, cell_size: f64) -> (i64, i64, i64, i64) {
@@ -140,7 +144,7 @@ priv fn vec_remove_u64(mut list: Vec<u64>, target: u64) -> bool {
     false
 }
 
-priv fn spatial_insert_into_cell(mut level: SpatialLevel, key: u64, id: u64) {
+priv fn spatial_insert_into_cell(mut level: SpatialLevel, key: SpatialCellKey, id: u64) {
     match level.cells.remove(key) {
         .Some(bucket) => {
             let b = bucket
@@ -153,7 +157,7 @@ priv fn spatial_insert_into_cell(mut level: SpatialLevel, key: u64, id: u64) {
     }
 }
 
-priv fn spatial_remove_from_cell(mut level: SpatialLevel, key: u64, id: u64) {
+priv fn spatial_remove_from_cell(mut level: SpatialLevel, key: SpatialCellKey, id: u64) {
     if level.cells.remove(key) is .Some(bucket) {
         let b = bucket
         let _ = vec_remove_u64(mut b, id)
@@ -332,9 +336,11 @@ pub fn SpatialIndex.query_rect_d(idx: SpatialIndex, rect: Rectd, min_world_size:
                 continue
             }
             let (cx0, cy0, cx1, cy1) = spatial_cell_range_d(rect, cs)
-            let nx = (cx1 - cx0 + 1i64).to_u64()
-            let ny = (cy1 - cy0 + 1i64).to_u64()
-            let use_probe = nx <= SPATIAL_MAX_PROBE_CELLS
+            let nx = if cx1 >= cx0 { (cx1 - cx0 + 1i64).to_u64() } else { 0u64 }
+            let ny = if cy1 >= cy0 { (cy1 - cy0 + 1i64).to_u64() } else { 0u64 }
+            let use_probe = nx > 0u64
+                && ny > 0u64
+                && nx <= SPATIAL_MAX_PROBE_CELLS
                 && ny <= SPATIAL_MAX_PROBE_CELLS
                 && nx * ny <= SPATIAL_MAX_PROBE_CELLS
                 && nx * ny <= lvl.cells.len() * 2u64
@@ -454,10 +460,24 @@ test "spatial index handles off-origin micro-bounds (0.0001) and macro-bounds (1
     assert q11.contains(11u64)
     assert q11.contains(12u64)
 
+    // Distinguish adjacent 0.0001 micro-rects far beyond the old 32-bit cell coordinate cap (2e9).
+    let fx = -300_000_000.0
+    let fy = 250_000_000.0
+    idx.upsert_d(13u64, Rectd.new(fx, fy, 0.0001, 0.0001))
+    idx.upsert_d(14u64, Rectd.new(fx + 0.0002, fy, 0.0001, 0.0001))
+    let hit13 = idx.query_point_d(Vec2d.new(fx + 0.00005, fy + 0.00005))
+    assert hit13.contains(13u64)
+    assert !hit13.contains(14u64)
+    let hit_far_gap = idx.query_point_d(Vec2d.new(fx + 0.00015, fy + 0.00005))
+    assert !hit_far_gap.contains(13u64)
+    assert !hit_far_gap.contains(14u64)
+
     // Remove cleans up empty dynamic levels cleanly.
     assert idx.remove(10u64)
     assert idx.remove(11u64)
     assert idx.remove(12u64)
+    assert idx.remove(13u64)
+    assert idx.remove(14u64)
     assert idx.len() == 0u64
     assert idx.level_keys.is_empty()
 }

@@ -2251,5 +2251,29 @@ test "menu-button zoom badge updates live on wheel scroll and camera reset" {
             return
         }
         assert find_surface_node_by_key(s3, "menu.zoom.badge") is .Some(b3) && b3.label == "100%"
+
+        // Sub-0.1% zoom labels down to MIN_ZOOM_F64 (1e-6) and high zoom percentages.
+        let zoom_cases: [(f64, str); 6] = [
+            (0.001, "0.1%"),
+            (0.0005, "0.05%"),
+            (0.0001, "0.01%"),
+            (0.00001, "0.001%"),
+            (MIN_ZOOM_F64, "0.0001%"),
+            (2500.0, "250000%"),
+        ]
+        for zc in zoom_cases {
+            state.camera.camera.set_zoom_d(zc.0)
+            state.sync_caches()
+            units_fire_viewport_changed(mut state)
+            let .Some(sz) = find_test_overlay_surface(state, "scene.menu-button") else {
+                std.test.fail_msg("menu overlay missing at zoom ${zc.0}")
+                return
+            }
+            let got = match find_surface_node_by_key(sz, "menu.zoom.badge") {
+                .Some(b) => b.label.clone()
+                .None => "<missing>"
+            }
+            std.test.assert_msg(got == zc.1, "zoom ${zc.0}: expected badge '${zc.1}', got '$got'")
+        }
     }
 }

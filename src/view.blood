@@ -101,13 +101,19 @@ pub fn TransformKey.from_vt(vt: ViewTransform) -> TransformKey {
 }
 
 pub const INK_TILE_WORLD_SIZE: f32 = 1024.0
-priv const INK_TILE_MAX_COORD: i64 = 2_000_000_000i64
+priv const INK_TILE_MAX_COORD: i64 = 4_000_000_000_000_000i64
 priv const INK_TILE_MAX_PROBE_CELLS: u64 = 256u64
 priv const INK_SUPERZOOM_MAX_SCREEN_SPAN: f64 = 4096.0
 priv const INK_SUPERZOOM_MAX_DEPTH: u32 = 32u32
 priv const INK_SUPERZOOM_SAFE_HW_PX: f64 = 65536.0
 priv const INK_SUPERZOOM_CHUNK_SEGS: u64 = 16u64
 priv const INK_SUPERZOOM_MAX_PROBE_TILES: u64 = 16u64
+
+@derive(Copy, Eq, Hash)
+pub struct InkTileKey {
+    pub tx: i64
+    pub ty: i64
+}
 
 priv fn ink_tile_coord_f64(v: f64, tile_size: f64) -> i64 {
     let fl = std.f64.floor(v / tile_size)
@@ -120,10 +126,8 @@ priv fn ink_tile_coord_f64(v: f64, tile_size: f64) -> i64 {
     }
 }
 
-priv fn ink_tile_key(tx: i64, ty: i64) -> u64 {
-    let ux = (tx.to_u64()) & 0xffff_ffffu64
-    let uy = (ty.to_u64()) & 0xffff_ffffu64
-    (ux << 32u64) | uy
+priv fn ink_tile_key(tx: i64, ty: i64) -> InkTileKey {
+    InkTileKey { tx, ty }
 }
 
 priv fn ink_bounds_intersect_f64(
@@ -317,7 +321,7 @@ pub struct BaseStrokeCache {
 /// One lazily populated relative-LOD tile map inside a `ScaleOctave`.
 pub struct OctaveLodTier {
     pub built_count: u64 = 0u64
-    pub tiles: Map<u64, ScaleTile> = Map.new()
+    pub tiles: Map<InkTileKey, ScaleTile> = Map.new()
     pub segments: u64 = 0u64
 }
 
@@ -383,7 +387,7 @@ priv fn ScaleOctave.expand_bounds(mut oct: ScaleOctave, x0: f64, y0: f64, x1: f6
 }
 
 priv fn append_prim_to_tile_map(
-    mut tiles: Map<u64, ScaleTile>,
+    mut tiles: Map<InkTileKey, ScaleTile>,
     tx: i64,
     ty: i64,
     tile_size: f64,
@@ -705,7 +709,13 @@ priv fn InkPrimCache.sync_active_layer(mut cache: InkPrimCache, doc: DrawingDocu
                 let oty = ink_tile_coord_f64(cl.start.y, tile_size)
                 cache.active_octave = k
                 cache.active_octave_scale = oct_scale
-                cache.active_origin = Vec2d.new(otx.to_f64() * tile_size, oty.to_f64() * tile_size)
+                if std.f64.abs(cl.start.x / tile_size) >= INK_TILE_MAX_COORD.to_f64()
+                    || std.f64.abs(cl.start.y / tile_size) >= INK_TILE_MAX_COORD.to_f64()
+                {
+                    cache.active_origin = cl.start
+                } else {
+                    cache.active_origin = Vec2d.new(otx.to_f64() * tile_size, oty.to_f64() * tile_size)
+                }
                 cache.active_segments = cl.segments.len()
                 append_world_centerline_prims(cl, cache.active_origin, oct_scale, active_stroke.style, mut cache.active_prims)
             }
@@ -1050,9 +1060,11 @@ priv fn scan_superzoom_octave(
     let ty0 = ink_tile_coord_f64(qy0, ts)
     let tx1 = ink_tile_coord_f64(qx1, ts)
     let ty1 = ink_tile_coord_f64(qy1, ts)
-    let nx = (tx1 - tx0 + 1i64).to_u64()
-    let ny = (ty1 - ty0 + 1i64).to_u64()
-    let use_probe = nx <= INK_SUPERZOOM_MAX_PROBE_TILES
+    let nx = if tx1 >= tx0 { (tx1 - tx0 + 1i64).to_u64() } else { 0u64 }
+    let ny = if ty1 >= ty0 { (ty1 - ty0 + 1i64).to_u64() } else { 0u64 }
+    let use_probe = nx > 0u64
+        && ny > 0u64
+        && nx <= INK_SUPERZOOM_MAX_PROBE_TILES
         && ny <= INK_SUPERZOOM_MAX_PROBE_TILES
         && nx * ny <= INK_SUPERZOOM_MAX_PROBE_TILES
         && nx * ny <= oct.full.tiles.len() * 2u64
@@ -3337,9 +3349,11 @@ priv fn emit_octave_tier(
     let ty0 = ink_tile_coord_f64(vis_f64.1 - pad, ts)
     let tx1 = ink_tile_coord_f64(vis_f64.2 + pad, ts)
     let ty1 = ink_tile_coord_f64(vis_f64.3 + pad, ts)
-    let nx = (tx1 - tx0 + 1i64).to_u64()
-    let ny = (ty1 - ty0 + 1i64).to_u64()
-    let use_probe = nx <= INK_TILE_MAX_PROBE_CELLS
+    let nx = if tx1 >= tx0 { (tx1 - tx0 + 1i64).to_u64() } else { 0u64 }
+    let ny = if ty1 >= ty0 { (ty1 - ty0 + 1i64).to_u64() } else { 0u64 }
+    let use_probe = nx > 0u64
+        && ny > 0u64
+        && nx <= INK_TILE_MAX_PROBE_CELLS
         && ny <= INK_TILE_MAX_PROBE_CELLS
         && nx * ny <= INK_TILE_MAX_PROBE_CELLS
         && nx * ny <= tier.tiles.len() * 2u64
@@ -3434,7 +3448,6 @@ priv fn draw_ink_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransfor
     if !s.drawing.has_ink() { return }
     let vis_f64 = vt.visible_world_bounds_f64(0.0)
     v.stack(INK_KEY, ui.Box.fill()) { mut v =>
-        emit_world_ink_octaves(mut v, INK_COMPLETED_KEY, vt, s.ink_prim_cache, vis_f64)
         if !s.ink_prim_cache.superzoom_prims.is_empty() {
             v.stack("editor.ink.superzoom", ui.Box.fill()) { mut v =>
                 if v.begin_memo("sz", s.ink_prim_cache.superzoom_rev) is .Some(m) {
@@ -3443,6 +3456,7 @@ priv fn draw_ink_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransfor
                 }
             }
         }
+        emit_world_ink_octaves(mut v, INK_COMPLETED_KEY, vt, s.ink_prim_cache, vis_f64)
         if !s.ink_prim_cache.active_prims.is_empty() {
             let awt = world_ink_transform_scaled(
                 vt,

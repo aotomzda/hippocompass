@@ -634,8 +634,10 @@ priv fn parse_groups_strict(v: std.json.Value) -> Option<Vec<str>> {
 
 priv fn camera_state_json(b: ScriptBridge) -> str {
     let vt = b.camera.view_transform(b.viewport)
+    let c = vt.center_d()
+    let z = vt.zoom_d()
     let vis = vt.visible_world_rect(0.0)
-    "{\"centerX\":${vt.center.x},\"centerY\":${vt.center.y},\"zoom\":${vt.zoom},\"viewportWidth\":${vt.viewport_width},\"viewportHeight\":${vt.viewport_height},\"visibleWorld\":{\"x\":${vis.x},\"y\":${vis.y},\"w\":${vis.width},\"h\":${vis.height}}}"
+    "{\"centerX\":${c.x},\"centerY\":${c.y},\"zoom\":$z,\"viewportWidth\":${vt.viewport_width},\"viewportHeight\":${vt.viewport_height},\"visibleWorld\":{\"x\":${vis.x},\"y\":${vis.y},\"w\":${vis.width},\"h\":${vis.height}}}"
 }
 
 priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) -> ps.Return {
