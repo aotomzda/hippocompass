@@ -33,6 +33,55 @@ pub fn Vec2d.from_vec2(p: Vec2) -> Vec2d { Vec2d { x: p.x.to_f64(), y: p.y.to_f6
 pub fn Vec2d.to_vec2(p: Vec2d) -> Vec2 { Vec2 { x: p.x.to_f32(), y: p.y.to_f32() } }
 pub fn Vec2d.is_finite(p: Vec2d) -> bool { is_finite_f64(p.x) && is_finite_f64(p.y) }
 
+/// Double-precision axis-aligned world-space rectangle (`f64` precision across `[1e-6, 1e6]` zoom).
+@derive(Copy, Eq, Show)
+pub struct Rectd {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+}
+
+pub fn Rectd.new(x: f64, y: f64, width: f64, height: f64) -> Rectd {
+    Rectd { x, y, width, height }
+}
+
+pub fn Rectd.from_rect(r: Rect) -> Rectd {
+    Rectd {
+        x: r.x.to_f64()
+        y: r.y.to_f64()
+        width: r.width.to_f64()
+        height: r.height.to_f64()
+    }
+}
+
+pub fn Rectd.is_valid(r: Rectd) -> bool {
+    is_finite_f64(r.x)
+        && is_finite_f64(r.y)
+        && is_finite_f64(r.width)
+        && is_finite_f64(r.height)
+        && r.width >= 0.0
+        && r.height >= 0.0
+}
+
+pub fn Rectd.intersects(a: Rectd, b: Rectd) -> bool {
+    a.is_valid()
+        && b.is_valid()
+        && a.x <= b.x + b.width
+        && a.x + a.width >= b.x
+        && a.y <= b.y + b.height
+        && a.y + a.height >= b.y
+}
+
+pub fn Rectd.contains_point(r: Rectd, p: Vec2d) -> bool {
+    r.is_valid()
+        && p.is_finite()
+        && p.x >= r.x
+        && p.x <= r.x + r.width
+        && p.y >= r.y
+        && p.y <= r.y + r.height
+}
+
 /// Helper: whether an f32 is finite (neither NaN nor +/-Inf).
 pub fn is_finite_f32(v: f32) -> bool {
     v == v && v - v == 0.0

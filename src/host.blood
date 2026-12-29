@@ -583,8 +583,6 @@ priv fn HostState.begin_active_drag(
         _ => .None
     }
     let vt = state.view_transform()
-    let start_world = vt.viewport_to_world(start_screen)
-    let cur_world = vt.viewport_to_world(current_screen)
 
     let replay = state.pointer.take_pending_samples()
 
@@ -630,16 +628,18 @@ priv fn HostState.begin_active_drag(
         }
         return false
     } else if drag_cmd == .Some(CMD_INK_MOVE) {
-        let hit_r = DEFAULT_ERASE_RADIUS / vt.zoom
-        let target: Option<u64> = match state.drawing.hit_test(start_world.x, start_world.y, hit_r) {
+        let start_world_d = vt.viewport_to_world_d(start_screen)
+        let cur_world_d = vt.viewport_to_world_d(current_screen)
+        let hit_r = DEFAULT_ERASE_RADIUS.to_f64() / vt.zoom_d()
+        let target: Option<u64> = match state.drawing.hit_test_d(start_world_d.x, start_world_d.y, hit_r) {
             .Some(sid) => .Some(sid)
             .None => state.drawing.selected_stroke
         }
         if target is .Some(sid) {
             let _ = state.drawing.select_stroke(.Some(sid))
             let _ = state.tools.select_node(state.root_scene, .None)
-            let wdx = cur_world.x - start_world.x
-            let wdy = cur_world.y - start_world.y
+            let wdx = (cur_world_d.x - start_world_d.x).to_f32()
+            let wdy = (cur_world_d.y - start_world_d.y).to_f32()
             let moved = state.drawing.translate_stroke_raw(sid, wdx, wdy)
             let total_dx = if moved { wdx } else { 0.0 }
             let total_dy = if moved { wdy } else { 0.0 }
@@ -652,15 +652,17 @@ priv fn HostState.begin_active_drag(
     } else if drag_cmd == .Some(CMD_INK_ERASE) {
         state.active_drag = .Some(.Erase)
         state.input_state.begin_gesture(drag_trigger, CMD_INK_ERASE, now_ns / 1_000_000u64)
-        let erase_r = DEFAULT_ERASE_RADIUS / vt.zoom
+        let start_world_d = vt.viewport_to_world_d(start_screen)
+        let cur_world_d = vt.viewport_to_world_d(current_screen)
+        let erase_r = DEFAULT_ERASE_RADIUS.to_f64() / vt.zoom_d()
         let changed = false
-        if state.drawing.hit_test(start_world.x, start_world.y, erase_r) is .Some(sid) {
+        if state.drawing.hit_test_d(start_world_d.x, start_world_d.y, erase_r) is .Some(sid) {
             if state.drawing.remove_stroke_op(sid) is .Some(iop) {
                 let _ = state.history.record_op("Erase Stroke", now_ns / 1_000_000u64, .None, .Ink { op: move iop })
                 changed = true
             }
         }
-        if state.drawing.hit_test(cur_world.x, cur_world.y, erase_r) is .Some(sid) {
+        if state.drawing.hit_test_d(cur_world_d.x, cur_world_d.y, erase_r) is .Some(sid) {
             if state.drawing.remove_stroke_op(sid) is .Some(iop) {
                 let _ = state.history.record_op("Erase Stroke", now_ns / 1_000_000u64, .None, .Ink { op: move iop })
                 changed = true
@@ -731,9 +733,9 @@ priv fn HostState.update_active_drag(
         }
         .Erase => {
             let vt = state.view_transform()
-            let world_point = vt.viewport_to_world(current_screen)
-            let erase_r = DEFAULT_ERASE_RADIUS / vt.zoom
-            if state.drawing.hit_test(world_point.x, world_point.y, erase_r) is .Some(sid) {
+            let world_point = vt.viewport_to_world_d(current_screen)
+            let erase_r = DEFAULT_ERASE_RADIUS.to_f64() / vt.zoom_d()
+            if state.drawing.hit_test_d(world_point.x, world_point.y, erase_r) is .Some(sid) {
                 if state.drawing.remove_stroke_op(sid) is .Some(iop) {
                     let _ = state.history.record_op("Erase Stroke", 0u64, .None, .Ink { op: move iop })
                     state.sync_caches()
@@ -1677,12 +1679,12 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
         return true
     } else if id == CMD_INK_SELECT {
         let vt = state.view_transform()
-        let wp = if ctx.world_x != 0.0 || ctx.world_y != 0.0 {
-            Vec2.new(ctx.world_x, ctx.world_y)
+        let wp_d = if ctx.x != 0.0 || ctx.y != 0.0 {
+            vt.viewport_to_world_d(Vec2.new(ctx.x, ctx.y))
         } else {
-            vt.viewport_to_world(Vec2.new(ctx.x, ctx.y))
+            Vec2d.new(ctx.world_x.to_f64(), ctx.world_y.to_f64())
         }
-        let hit = state.drawing.hit_test(wp.x, wp.y, DEFAULT_ERASE_RADIUS / vt.zoom)
+        let hit = state.drawing.hit_test_d(wp_d.x, wp_d.y, DEFAULT_ERASE_RADIUS.to_f64() / vt.zoom_d())
         let _ = state.drawing.select_stroke(hit)
         if hit is .Some(_) {
             let _ = state.tools.select_node(state.root_scene, .None)

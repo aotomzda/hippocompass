@@ -388,10 +388,6 @@ priv fn point_segment_dist_sq_d(p: Vec2d, a: Vec2d, b: Vec2d) -> f64 {
     ex * ex + ey * ey
 }
 
-priv fn point_segment_dist_sq(p: Vec2, a: Vec2, b: Vec2) -> f64 {
-    point_segment_dist_sq_d(Vec2d.from_vec2(p), Vec2d.from_vec2(a), Vec2d.from_vec2(b))
-}
-
 priv const MAX_STREAM_SIMPLIFY_SPAN: u64 = 32u64
 
 /// Deterministic prefix-stable left-to-right streaming chord-error simplification (`f64`).
@@ -824,8 +820,8 @@ pub fn DrawingDocument.restore_persisted(
 }
 
 priv fn sync_stroke_spatial(mut doc: DrawingDocument, stroke: Stroke) {
-    match stroke_padded_bounds(stroke) {
-        .Some(b) => doc.spatial.upsert(stroke.id, b)
+    match stroke_padded_bounds_d(stroke) {
+        .Some((x0, y0, x1, y1)) => doc.spatial.upsert_d(stroke.id, Rectd.new(x0, y0, x1 - x0, y1 - y0))
         .None => { let _ = doc.spatial.remove(stroke.id) }
     }
 }
@@ -1233,41 +1229,44 @@ pub fn DrawingDocument.clear(mut doc: DrawingDocument) -> u64 {
 }
 
 /// Hit-test completed strokes in reverse draw order (topmost first) within `radius` world units
-/// using the hierarchical spatial index.
-pub fn DrawingDocument.hit_test(doc: DrawingDocument, world_x: f32, world_y: f32, radius: f32) -> Option<u64> {
-    if !is_finite_f32(world_x) || !is_finite_f32(world_y) { return .None }
-    let r = if is_finite_f32(radius) && radius >= 0.0 { radius } else { 6.0 }
-    let query_rect = Rect.new(world_x - r, world_y - r, r * 2.0, r * 2.0)
-    let cand_ids = doc.spatial.query_rect(query_rect, 0.0)
+/// using double precision (`f64`) and the hierarchical spatial index.
+pub fn DrawingDocument.hit_test_d(doc: DrawingDocument, world_x: f64, world_y: f64, radius: f64) -> Option<u64> {
+    if !is_finite_f64(world_x) || !is_finite_f64(world_y) { return .None }
+    let r = if is_finite_f64(radius) && radius >= 0.0 { radius } else { 6.0 }
+    let query_rect = Rectd.new(world_x - r, world_y - r, r * 2.0, r * 2.0)
+    let cand_ids = doc.spatial.query_rect_d(query_rect, 0.0)
     if cand_ids.is_empty() { return .None }
     let cand_set: Set<u64> = Set.new()
     for cid in cand_ids { cand_set.insert(cid) }
-    let query = Vec2.new(world_x, world_y)
-    let px = world_x.to_f64()
-    let py = world_y.to_f64()
+    let query = Vec2d.new(world_x, world_y)
     let i = doc.strokes.len()
     while i > 0u64 {
         i -= 1u64
         let s = doc.strokes[i]
         if !cand_set.contains(s.id) { continue }
-        let tol = r.to_f64() + s.style.width.to_f64() * 0.5
+        let tol = r + s.style.width.to_f64() * 0.5
         let tol_sq = tol * tol
-        let pn = s.points.len()
+        let pts = stroke_points_d(s)
+        let pn = pts.len()
         if pn == 1u64 {
-            let ex = px - s.points[0].x.to_f64()
-            let ey = py - s.points[0].y.to_f64()
+            let ex = world_x - pts[0].x
+            let ey = world_y - pts[0].y
             if ex * ex + ey * ey <= tol_sq { return .Some(s.id) }
         } else if pn >= 2u64 {
             for j in 0u64..(pn - 1u64) {
-                let a = s.points[j]
-                let c = s.points[j + 1u64]
-                if point_segment_dist_sq(query, a, c) <= tol_sq {
+                if point_segment_dist_sq_d(query, pts[j], pts[j + 1u64]) <= tol_sq {
                     return .Some(s.id)
                 }
             }
         }
     }
     .None
+}
+
+/// Hit-test completed strokes in reverse draw order (topmost first) within `radius` world units
+/// using the hierarchical spatial index.
+pub fn DrawingDocument.hit_test(doc: DrawingDocument, world_x: f32, world_y: f32, radius: f32) -> Option<u64> {
+    doc.hit_test_d(world_x.to_f64(), world_y.to_f64(), radius.to_f64())
 }
 
 /// Export completed strokes to a standalone SVG document using Stage-2 smoothed quadratic Bézier

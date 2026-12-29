@@ -1213,7 +1213,7 @@ priv fn sweep_scenario_reinspection(mode: PenWidthMode, mut global: SweepSummary
         }
     }
 
-    // SpatialIndex hit_test spot-checks on 0.001, 1.0, and 1000.0 origin circles.
+    // SpatialIndex hit_test spot-checks on 0.001, 1.0, and 1000.0 origin circles, plus far off-origin 1000x ring.
     for si in check_indices {
         let st = state.drawing.strokes[si]
         let z = st.capture_zoom
@@ -1224,6 +1224,15 @@ priv fn sweep_scenario_reinspection(mode: PenWidthMode, mut global: SweepSummary
             "$sname: hit_test missed circle $si at ($hit_x, 0) r=$hit_r",
         )
     }
+    let far_id = state.drawing.strokes[6u64].id
+    std.test.assert_msg(
+        state.drawing.hit_test_d(far_c.x + SWEEP_RADIUS_PX / 1000.0, far_c.y, 10.0 / 1000.0) == .Some(far_id),
+        "$sname: hit_test_d missed far off-origin 1000x circle",
+    )
+    std.test.assert_msg(
+        state.drawing.hit_test_d(far_c.x, far_c.y, 10.0 / 1000.0) is .None,
+        "$sname: hit_test_d falsely hit center of far off-origin 1000x circle",
+    )
 
     // WorkspaceSnapshot encode/decode round-trip precision check on far off-origin 1000x circle.
     let saved_strokes: Vec<Stroke> = []
