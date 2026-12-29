@@ -104,7 +104,8 @@ pub const INK_TILE_WORLD_SIZE: f32 = 1024.0
 priv const INK_TILE_MAX_COORD: i64 = 2_000_000_000i64
 priv const INK_TILE_MAX_PROBE_CELLS: u64 = 256u64
 priv const INK_SUPERZOOM_MAX_SCREEN_SPAN: f64 = 4096.0
-priv const INK_SUPERZOOM_MAX_DEPTH: u32 = 16u32
+priv const INK_SUPERZOOM_MAX_DEPTH: u32 = 32u32
+priv const INK_SUPERZOOM_SAFE_HW_PX: f64 = 65536.0
 
 priv fn ink_tile_coord_f64(v: f64, tile_size: f64) -> i64 {
     let fl = std.f64.floor(v / tile_size)
@@ -188,6 +189,7 @@ pub struct BaseStrokeCache {
     pub stroke_id: u64
     pub filtered_len: u64 = 0u64
     pub octave: i32 = 0i32
+    pub style: StrokeStyle
     pub bounds_f64: Option<(f64, f64, f64, f64)> = .None
     pub centerline: Option<SmoothedCenterline> = .None
 }
@@ -426,7 +428,8 @@ pub struct InkPrimCache {
     pub active_filtered_points: u64 = 0u64
     pub active_segments: u64 = 0u64
     pub active_filter: ActiveStrokeFilter = ActiveStrokeFilter.new()
-    priv superzoom_key: Option<(TransformKey, u64, u64)> = .None
+    priv superzoom_key: Option<(TransformKey, u64)> = .None
+    priv superzoom_seen_strokes: u64 = 0u64
     pub superzoom_rev: u64 = 0u64
     pub superzoom_prims: Vec<CanvasPrim> = []
 }
@@ -457,6 +460,7 @@ priv fn InkPrimCache.clear_octaves(mut cache: InkPrimCache) {
     cache.completed_filtered_points = 0u64
     cache.completed_segments = 0u64
     cache.superzoom_key = .None
+    cache.superzoom_seen_strokes = 0u64
     cache.superzoom_prims.clear()
 }
 
@@ -500,6 +504,7 @@ pub fn InkPrimCache.sync_base(mut cache: InkPrimCache, doc: DrawingDocument) {
             stroke_id: st.id
             filtered_len: flen
             octave: k
+            style: st.style
             bounds_f64: b64
             centerline: move cl_opt
         })
@@ -550,6 +555,60 @@ priv fn InkPrimCache.sync_active_layer(mut cache: InkPrimCache, doc: DrawingDocu
     false
 }
 
+priv fn superzoom_emit_cover(
+    half_w: f64,
+    half_h: f64,
+    vp_rad: f64,
+    ink: ui.Color,
+    mut out: Vec<CanvasPrim>,
+) {
+    let st = ui.canvas.StrokeStyle {
+        width: (vp_rad * 2.0 + 8.0).to_f32()
+        ink
+        caps: ui.CAP_ROUND
+    }
+    out.push(.Line {
+        a: ui.canvas.Pt.new(0.0, half_h.to_f32())
+        b: ui.canvas.Pt.new((half_w * 2.0).to_f32(), half_h.to_f32())
+        style: st
+    })
+}
+
+priv fn superzoom_emit_tangent_edge(
+    closest_x: f64,
+    closest_y: f64,
+    dist_px: f64,
+    cx: f64,
+    cy: f64,
+    half_w: f64,
+    half_h: f64,
+    hw_px: f64,
+    z: f64,
+    ink: ui.Color,
+    mut out: Vec<CanvasPrim>,
+) {
+    let (nx, ny): (f64, f64) = if dist_px > 1.0e-9 {
+        ((cx - closest_x) * z / dist_px, (cy - closest_y) * z / dist_px)
+    } else {
+        (1.0, 0.0)
+    }
+    let shift = hw_px - dist_px - INK_SUPERZOOM_SAFE_HW_PX
+    let px = half_w + shift * nx
+    let py = half_h + shift * ny
+    let tx = -ny * 4096.0
+    let ty = nx * 4096.0
+    let st = ui.canvas.StrokeStyle {
+        width: (INK_SUPERZOOM_SAFE_HW_PX * 2.0).to_f32()
+        ink
+        caps: ui.CAP_ROUND
+    }
+    out.push(.Line {
+        a: ui.canvas.Pt.new((px - tx).to_f32(), (py - ty).to_f32())
+        b: ui.canvas.Pt.new((px + tx).to_f32(), (py + ty).to_f32())
+        style: st
+    })
+}
+
 priv fn superzoom_clip_line(
     p0: Vec2d,
     p1: Vec2d,
@@ -557,7 +616,10 @@ priv fn superzoom_clip_line(
     cy: f64,
     half_w: f64,
     half_h: f64,
+    vp_rad: f64,
     z: f64,
+    hw_px: f64,
+    max_span: f64,
     vis_x0: f64,
     vis_y0: f64,
     vis_x1: f64,
@@ -565,13 +627,34 @@ priv fn superzoom_clip_line(
     st: ui.canvas.StrokeStyle,
     depth: u32,
     mut out: Vec<CanvasPrim>,
-) {
+) -> bool {
+    let dx = p1.x - p0.x
+    let dy = p1.y - p0.y
+    let len_sq = dx * dx + dy * dy
+    let (qx, qy) = if len_sq <= 1.0e-30 {
+        (p0.x, p0.y)
+    } else {
+        let t = clamp_f64(((cx - p0.x) * dx + (cy - p0.y) * dy) / len_sq, 0.0, 1.0)
+        (p0.x + dx * t, p0.y + dy * t)
+    }
+    let dist_px = std.f64.hypot((qx - cx) * z, (qy - cy) * z)
+    if dist_px > hw_px + vp_rad + 2.0 {
+        return false
+    }
+    if dist_px + vp_rad <= hw_px - 2.0 {
+        superzoom_emit_cover(half_w, half_h, vp_rad, st.ink, mut out)
+        return true
+    }
+    if hw_px > INK_SUPERZOOM_SAFE_HW_PX * 2.0 {
+        superzoom_emit_tangent_edge(qx, qy, dist_px, cx, cy, half_w, half_h, hw_px, z, st.ink, mut out)
+        return false
+    }
     let min_x = if p0.x < p1.x { p0.x } else { p1.x }
     let max_x = if p0.x > p1.x { p0.x } else { p1.x }
     let min_y = if p0.y < p1.y { p0.y } else { p1.y }
     let max_y = if p0.y > p1.y { p0.y } else { p1.y }
     if !ink_bounds_intersect_f64(min_x, min_y, max_x, max_y, vis_x0, vis_y0, vis_x1, vis_y1) {
-        return
+        return false
     }
     let sx0 = (p0.x - cx) * z + half_w
     let sy0 = (p0.y - cy) * z + half_h
@@ -580,17 +663,19 @@ priv fn superzoom_clip_line(
     let span_x = std.f64.abs(sx1 - sx0)
     let span_y = std.f64.abs(sy1 - sy0)
     let span = if span_x >= span_y { span_x } else { span_y }
-    if span > INK_SUPERZOOM_MAX_SCREEN_SPAN && depth < INK_SUPERZOOM_MAX_DEPTH {
+    if span > max_span && depth < INK_SUPERZOOM_MAX_DEPTH {
         let mid = Vec2d.new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5)
-        superzoom_clip_line(p0, mid, cx, cy, half_w, half_h, z, vis_x0, vis_y0, vis_x1, vis_y1, st, depth + 1u32, mut out)
-        superzoom_clip_line(mid, p1, cx, cy, half_w, half_h, z, vis_x0, vis_y0, vis_x1, vis_y1, st, depth + 1u32, mut out)
-        return
+        if superzoom_clip_line(p0, mid, cx, cy, half_w, half_h, vp_rad, z, hw_px, max_span, vis_x0, vis_y0, vis_x1, vis_y1, st, depth + 1u32, mut out) {
+            return true
+        }
+        return superzoom_clip_line(mid, p1, cx, cy, half_w, half_h, vp_rad, z, hw_px, max_span, vis_x0, vis_y0, vis_x1, vis_y1, st, depth + 1u32, mut out)
     }
     out.push(.Line {
         a: ui.canvas.Pt.new(sx0.to_f32(), sy0.to_f32())
         b: ui.canvas.Pt.new(sx1.to_f32(), sy1.to_f32())
         style: st
     })
+    false
 }
 
 priv fn superzoom_clip_quad(
@@ -601,7 +686,10 @@ priv fn superzoom_clip_quad(
     cy: f64,
     half_w: f64,
     half_h: f64,
+    vp_rad: f64,
     z: f64,
+    hw_px: f64,
+    max_span: f64,
     vis_x0: f64,
     vis_y0: f64,
     vis_x1: f64,
@@ -609,7 +697,24 @@ priv fn superzoom_clip_quad(
     st: ui.canvas.StrokeStyle,
     depth: u32,
     mut out: Vec<CanvasPrim>,
-) {
+) -> bool {
+    let cover_lim = hw_px - 2.0 - vp_rad
+    if cover_lim >= 0.0 {
+        if std.f64.hypot((p0.x - cx) * z, (p0.y - cy) * z) <= cover_lim {
+            superzoom_emit_cover(half_w, half_h, vp_rad, st.ink, mut out)
+            return true
+        }
+        if std.f64.hypot((p1.x - cx) * z, (p1.y - cy) * z) <= cover_lim {
+            superzoom_emit_cover(half_w, half_h, vp_rad, st.ink, mut out)
+            return true
+        }
+        let mx = 0.25 * p0.x + 0.5 * ctrl.x + 0.25 * p1.x
+        let my = 0.25 * p0.y + 0.5 * ctrl.y + 0.25 * p1.y
+        if std.f64.hypot((mx - cx) * z, (my - cy) * z) <= cover_lim {
+            superzoom_emit_cover(half_w, half_h, vp_rad, st.ink, mut out)
+            return true
+        }
+    }
     let min_x = p0.x
     if ctrl.x < min_x { min_x = ctrl.x }
     if p1.x < min_x { min_x = p1.x }
@@ -622,8 +727,10 @@ priv fn superzoom_clip_quad(
     let max_y = p0.y
     if ctrl.y > max_y { max_y = ctrl.y }
     if p1.y > max_y { max_y = p1.y }
-    if !ink_bounds_intersect_f64(min_x, min_y, max_x, max_y, vis_x0, vis_y0, vis_x1, vis_y1) {
-        return
+    let bx = clamp_f64(cx, min_x, max_x)
+    let by = clamp_f64(cy, min_y, max_y)
+    if std.f64.hypot((bx - cx) * z, (by - cy) * z) > hw_px + vp_rad + 2.0 {
+        return false
     }
     let sx0 = (p0.x - cx) * z + half_w
     let sy0 = (p0.y - cy) * z + half_h
@@ -644,13 +751,17 @@ priv fn superzoom_clip_quad(
     if scy > smax_y { smax_y = scy }
     if sy1 > smax_y { smax_y = sy1 }
     let span = if (smax_x - smin_x) >= (smax_y - smin_y) { smax_x - smin_x } else { smax_y - smin_y }
-    if span > INK_SUPERZOOM_MAX_SCREEN_SPAN && depth < INK_SUPERZOOM_MAX_DEPTH {
+    if span > max_span && depth < INK_SUPERZOOM_MAX_DEPTH {
         let m01 = Vec2d.new((p0.x + ctrl.x) * 0.5, (p0.y + ctrl.y) * 0.5)
         let m12 = Vec2d.new((ctrl.x + p1.x) * 0.5, (ctrl.y + p1.y) * 0.5)
         let m012 = Vec2d.new((m01.x + m12.x) * 0.5, (m01.y + m12.y) * 0.5)
-        superzoom_clip_quad(p0, m01, m012, cx, cy, half_w, half_h, z, vis_x0, vis_y0, vis_x1, vis_y1, st, depth + 1u32, mut out)
-        superzoom_clip_quad(m012, m12, p1, cx, cy, half_w, half_h, z, vis_x0, vis_y0, vis_x1, vis_y1, st, depth + 1u32, mut out)
-        return
+        if superzoom_clip_quad(p0, m01, m012, cx, cy, half_w, half_h, vp_rad, z, hw_px, max_span, vis_x0, vis_y0, vis_x1, vis_y1, st, depth + 1u32, mut out) {
+            return true
+        }
+        return superzoom_clip_quad(m012, m12, p1, cx, cy, half_w, half_h, vp_rad, z, hw_px, max_span, vis_x0, vis_y0, vis_x1, vis_y1, st, depth + 1u32, mut out)
+    }
+    if hw_px > INK_SUPERZOOM_SAFE_HW_PX * 2.0 {
+        return superzoom_clip_line(p0, p1, cx, cy, half_w, half_h, vp_rad, z, hw_px, max_span, vis_x0, vis_y0, vis_x1, vis_y1, st, depth, mut out)
     }
     out.push(.Quad {
         p0: ui.canvas.Pt.new(sx0.to_f32(), sy0.to_f32())
@@ -658,60 +769,108 @@ priv fn superzoom_clip_quad(
         p1: ui.canvas.Pt.new(sx1.to_f32(), sy1.to_f32())
         style: st
     })
+    false
 }
 
-priv fn InkPrimCache.sync_superzoom(mut cache: InkPrimCache, doc: DrawingDocument, vt: ViewTransform) {
-    let tk = TransformKey.from_vt(vt)
-    let key = (tk, doc.completed_revision, doc.mutated_revision)
-    if cache.superzoom_key == .Some(key) {
-        return
+priv fn append_superzoom_stroke(
+    entry: BaseStrokeCache,
+    cx: f64,
+    cy: f64,
+    half_w: f64,
+    half_h: f64,
+    vp_rad: f64,
+    z: f64,
+    v0x: f64,
+    v0y: f64,
+    v1x: f64,
+    v1y: f64,
+    mut out: Vec<CanvasPrim>,
+) {
+    if entry.bounds_f64 is .Some((bx0, by0, bx1, by1)) {
+        if !ink_bounds_intersect_f64(bx0, by0, bx1, by1, v0x, v0y, v1x, v1y) { return }
     }
+    let .Some(cl) = entry.centerline else { return }
+    let width_w = entry.style.width.to_f64()
+    if !is_finite_f64(width_w) || width_w <= 0.0 { return }
+    let hw_w = width_w * 0.5
+    let hw_px = hw_w * z
+    let max_span = if hw_px * 0.5 > INK_SUPERZOOM_MAX_SCREEN_SPAN {
+        hw_px * 0.5
+    } else {
+        INK_SUPERZOOM_MAX_SCREEN_SPAN
+    }
+    let pad_w = hw_w + 2.0 / z
+    let vis_x0 = v0x - pad_w
+    let vis_y0 = v0y - pad_w
+    let vis_x1 = v1x + pad_w
+    let vis_y1 = v1y + pad_w
+    let st = ui.canvas.StrokeStyle {
+        width: (width_w * z).to_f32()
+        ink: entry.style.effective_color()
+        caps: ui.CAP_ROUND
+    }
+    let cur = cl.start
+    for seg in cl.segments {
+        let covered = match seg {
+            .Line { to } => {
+                let c = superzoom_clip_line(cur, to, cx, cy, half_w, half_h, vp_rad, z, hw_px, max_span, vis_x0, vis_y0, vis_x1, vis_y1, st, 0u32, mut out)
+                cur = to
+                c
+            }
+            .Quad { control, to } => {
+                let c = superzoom_clip_quad(cur, control, to, cx, cy, half_w, half_h, vp_rad, z, hw_px, max_span, vis_x0, vis_y0, vis_x1, vis_y1, st, 0u32, mut out)
+                cur = to
+                c
+            }
+        }
+        if covered { break }
+    }
+}
+
+priv fn InkPrimCache.sync_superzoom(mut cache: InkPrimCache, vt: ViewTransform) {
+    let tk = TransformKey.from_vt(vt)
+    let key = (tk, cache.base_mutated_rev)
     let z = vt.zoom_d()
     let (v0x, v0y, v1x, v1y) = vt.visible_world_bounds_f64(0.0)
     let c = vt.center_d()
     let half_w = vt.viewport_width.to_f64() * 0.5
     let half_h = vt.viewport_height.to_f64() * 0.5
+    let vp_rad = std.f64.hypot(half_w, half_h)
+    let n_base = cache.base_entries.len()
+    if cache.superzoom_key == .Some(key) {
+        if cache.superzoom_seen_strokes == n_base {
+            return
+        }
+        let prev_len = cache.superzoom_prims.len()
+        let si = cache.superzoom_seen_strokes
+        while si < n_base {
+            if z * ink_octave_scale(cache.base_entries[si].octave) > INK_SUPERZOOM_REL_THRESHOLD {
+                append_superzoom_stroke(cache.base_entries[si], c.x, c.y, half_w, half_h, vp_rad, z, v0x, v0y, v1x, v1y, mut cache.superzoom_prims)
+            }
+            si += 1u64
+        }
+        cache.superzoom_seen_strokes = n_base
+        if cache.superzoom_prims.len() != prev_len {
+            cache.superzoom_rev += 1u64
+        }
+        return
+    }
+    let had_prims = !cache.superzoom_prims.is_empty()
     cache.superzoom_prims.clear()
     for k in cache.octave_keys {
         let .Some(oct) = cache.octaves.get_view(k) else { continue }
         if z * oct.scale <= INK_SUPERZOOM_REL_THRESHOLD { continue }
         if !oct.intersects_bounds_f64(v0x, v0y, v1x, v1y) { continue }
         for si in oct.stroke_indices {
-            if si >= cache.base_entries.len() || si >= doc.strokes.len() { continue }
-            if cache.base_entries[si].bounds_f64 is .Some((bx0, by0, bx1, by1)) {
-                if !ink_bounds_intersect_f64(bx0, by0, bx1, by1, v0x, v0y, v1x, v1y) { continue }
-            }
-            let .Some(cl) = cache.base_entries[si].centerline else { continue }
-            let st_raw = doc.strokes[si].style
-            let width_w = st_raw.width.to_f64()
-            if !is_finite_f64(width_w) || width_w <= 0.0 { continue }
-            let pad = width_w * 0.5 + 2.0 / z
-            let vis_x0 = v0x - pad
-            let vis_y0 = v0y - pad
-            let vis_x1 = v1x + pad
-            let vis_y1 = v1y + pad
-            let st = ui.canvas.StrokeStyle {
-                width: (width_w * z).to_f32()
-                ink: st_raw.effective_color()
-                caps: ui.CAP_ROUND
-            }
-            let cur = cl.start
-            for seg in cl.segments {
-                match seg {
-                    .Line { to } => {
-                        superzoom_clip_line(cur, to, c.x, c.y, half_w, half_h, z, vis_x0, vis_y0, vis_x1, vis_y1, st, 0u32, mut cache.superzoom_prims)
-                        cur = to
-                    }
-                    .Quad { control, to } => {
-                        superzoom_clip_quad(cur, control, to, c.x, c.y, half_w, half_h, z, vis_x0, vis_y0, vis_x1, vis_y1, st, 0u32, mut cache.superzoom_prims)
-                        cur = to
-                    }
-                }
-            }
+            if si >= n_base { continue }
+            append_superzoom_stroke(cache.base_entries[si], c.x, c.y, half_w, half_h, vp_rad, z, v0x, v0y, v1x, v1y, mut cache.superzoom_prims)
         }
     }
     cache.superzoom_key = .Some(key)
-    cache.superzoom_rev += 1u64
+    cache.superzoom_seen_strokes = n_base
+    if had_prims || !cache.superzoom_prims.is_empty() {
+        cache.superzoom_rev += 1u64
+    }
 }
 
 pub fn InkPrimCache.sync_with_diag(
@@ -846,7 +1005,7 @@ pub fn InkPrimCache.sync_with_diag(
         cache.completed_smoothed_appends += appends
     }
 
-    cache.sync_superzoom(doc, vt)
+    cache.sync_superzoom(vt)
     let active_hit = cache.sync_active_layer(doc)
     (completed_hit, active_hit, committed_geom)
 }
