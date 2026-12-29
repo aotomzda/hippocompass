@@ -350,7 +350,7 @@ pub fn HostState.sync_caches_timed(mut state: HostState, view_start_ns: u64) nee
     let t0 = std.sys.Clock.now()
     state.ink_prim_cache.sync_base(state.drawing)
     let t1 = std.sys.Clock.now()
-    let (completed_hit, active_hit, committed_geom) = state.ink_prim_cache.sync_with_diag(state.drawing, vt.zoom, true)
+    let (completed_hit, active_hit, committed_geom) = state.ink_prim_cache.sync_with_diag(state.drawing, vt, true)
     let t2 = std.sys.Clock.now()
     if state.drawing.has_ink() {
         let active = state.drawing.active is .Some(_)
@@ -564,8 +564,7 @@ priv fn HostState.sync_if_unmonitored(mut state: HostState) {
 /// `ink_prim_cache`'s active stroke layer without touching grid, scene, or completed LOD caches.
 priv fn HostState.sync_active_ink_if_unmonitored(mut state: HostState) {
     if !state.draw_diag.enabled {
-        let vt = state.view_transform()
-        state.ink_prim_cache.sync_active_only(state.drawing, vt.zoom)
+        state.ink_prim_cache.sync_active_only(state.drawing)
     }
 }
 

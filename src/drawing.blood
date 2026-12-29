@@ -13,6 +13,9 @@ pub const DEFAULT_ERASE_RADIUS: f32 = 10.0
 pub const DEFAULT_STROKE_OPACITY: f32 = 1.0
 pub const DEFAULT_STREAMLINE: f32 = 0.5
 pub const STREAMLINE_ALPHA: f32 = 0.45
+priv const STREAMLINE_ALPHA_FAST: f64 = 0.95
+priv const STREAMLINE_RAMP_MIN_PX: f64 = 2.0
+priv const STREAMLINE_RAMP_MAX_PX: f64 = 10.0
 priv const CORNER_DEFLECT_COS: f64 = 0.5
 priv const CORNER_LAG_PX: f64 = 2.5
 priv const CORNER_OUT_PX: f64 = 2.5
@@ -21,6 +24,9 @@ priv const MICRO_MOVE_MIN_PX: f32 = 0.5
 priv const MICRO_MOVE_BASE_WIDTH_PX: f32 = 4.5
 priv const MICRO_MOVE_MAX_CAPTURE_PX: f64 = 0.25
 pub const INK_BOUNDS_EXTRA_MARGIN: f32 = 1.25
+pub const INK_OCTAVE_TILE_BASE: f64 = 256.0
+pub const INK_SUBPIXEL_CULL_PX: f64 = 1.5
+pub const INK_SUPERZOOM_REL_THRESHOLD: f64 = 16.0
 
 /// Pen-width sizing mode for newly captured strokes.
 @derive(Copy, Eq, Show)
@@ -185,7 +191,17 @@ priv fn filter_step_point(
         } else {
             cur
         }
-        point_lerp(prev, target, STREAMLINE_ALPHA)
+        let step_px = (if lu < lv { lu } else { lv }) / px_world
+        let ramp = clamp_f64(
+            (step_px - STREAMLINE_RAMP_MIN_PX) / (STREAMLINE_RAMP_MAX_PX - STREAMLINE_RAMP_MIN_PX),
+            0.0,
+            1.0,
+        )
+        let alpha = STREAMLINE_ALPHA.to_f64() + (STREAMLINE_ALPHA_FAST - STREAMLINE_ALPHA.to_f64()) * ramp
+        Vec2d {
+            x: prev.x + (target.x - prev.x) * alpha
+            y: prev.y + (target.y - prev.y) * alpha
+        }
     }
 }
 
@@ -263,16 +279,66 @@ pub struct SmoothedCenterline {
     pub segments: Vec<CenterlineSegment>
 }
 
-/// Discrete zoom-level LOD bucket for completed ink simplification.
+/// Intrinsic scale octave index for a stroke captured at `capture_zoom`:
+/// `k = -floor(log2(capture_zoom))`, so `tile_world_size(k) = 256.0 * 2^k`.
+pub fn ink_scale_octave(capture_zoom: f64) -> i32 {
+    (-std.f64.floor(std.f64.log2(sanitize_zoom_d(capture_zoom)))).to_i64().to_i32()
+}
+
+/// World-unit scale factor `2^octave` for scale octave `k`.
+pub fn ink_octave_scale(octave: i32) -> f64 {
+    std.f64.exp2(octave.to_f64())
+}
+
+/// World-space tile edge length `256.0 * 2^octave` for scale octave `k`.
+pub fn ink_octave_tile_world_size(octave: i32) -> f64 {
+    INK_OCTAVE_TILE_BASE * ink_octave_scale(octave)
+}
+
+/// Stroke-relative LOD bucket keyed by `rel_zoom = view_zoom * 2^octave`.
 @derive(Copy, Eq, Show)
-pub enum InkLod {
+pub enum InkRelLod {
+    Full
+    Mid
+    Low
+}
+
+pub fn InkRelLod.for_rel_zoom(rel_zoom: f64) -> InkRelLod {
+    if !is_finite_f64(rel_zoom) || rel_zoom >= 0.5 {
+        .Full
+    } else if rel_zoom >= 0.125 {
+        .Mid
+    } else {
+        .Low
+    }
+}
+
+pub fn InkRelLod.tolerance(lod: InkRelLod, octave_scale: f64) -> f64 {
+    match lod {
+        .Full => 0.0
+        .Mid => 0.35 * octave_scale
+        .Low => 2.0 * octave_scale
+    }
+}
+
+pub fn InkRelLod.tag(lod: InkRelLod) -> str {
+    match lod {
+        .Full => "full"
+        .Mid => "mid"
+        .Low => "low"
+    }
+}
+
+/// Discrete zoom-level LOD bucket used by unit/geometry tests.
+@derive(Copy, Eq, Show)
+priv enum InkLod {
     Detail
     Fine
     Medium
     Coarse
 }
 
-pub fn InkLod.for_zoom(zoom: f32) -> InkLod {
+priv fn ink_lod_for_zoom(zoom: f32) -> InkLod {
     if !is_finite_f32(zoom) {
         .Fine
     } else if zoom >= 1.5 {
@@ -286,7 +352,7 @@ pub fn InkLod.for_zoom(zoom: f32) -> InkLod {
     }
 }
 
-pub fn InkLod.tolerance(lod: InkLod, _width: f32) -> f64 {
+priv fn ink_lod_tolerance(lod: InkLod, _width: f32) -> f64 {
     match lod {
         .Detail => 0.0
         .Fine => 0.18
@@ -295,7 +361,7 @@ pub fn InkLod.tolerance(lod: InkLod, _width: f32) -> f64 {
     }
 }
 
-pub fn InkLod.tag(lod: InkLod) -> str {
+priv fn ink_lod_tag(lod: InkLod) -> str {
     match lod {
         .Detail => "detail"
         .Fine => "fine"
@@ -495,17 +561,10 @@ priv fn smooth_polyline_centerline(pts: [Vec2d], max_dev: f64) -> Option<Smoothe
     .Some(SmoothedCenterline { start: pts[0u64], segments: move segments })
 }
 
-/// Simplify an already-smoothed Stage-2 centerline for `lod` at `capture_zoom`, flattening
+/// Simplify a Stage-2 centerline at explicit world-space tolerance `tol`, flattening
 /// before prefix-stable streaming simplification and reconstructing bounded-deviation C1 quads.
-pub fn simplify_centerline_lod_at_zoom(
-    base: SmoothedCenterline,
-    width: f32,
-    capture_zoom: f32,
-    lod: InkLod,
-) -> Option<SmoothedCenterline> {
-    let tol = lod.tolerance(width)
-    let cz = normalize_capture_zoom(capture_zoom)
-    if tol <= 0.0 || base.segments.len() <= 1u64 || tol < 0.15 / cz.to_f64() {
+pub fn simplify_centerline_with_tol(base: SmoothedCenterline, tol: f64) -> Option<SmoothedCenterline> {
+    if tol <= 0.0 || base.segments.len() <= 1u64 {
         let copy: Vec<CenterlineSegment> = Vec.with_capacity(base.segments.len())
         for seg in base.segments { copy.push(seg) }
         return .Some(SmoothedCenterline { start: base.start, segments: move copy })
@@ -515,8 +574,25 @@ pub fn simplify_centerline_lod_at_zoom(
     smooth_polyline_centerline(simp, tol * 0.65)
 }
 
+/// Simplify an already-smoothed Stage-2 centerline for `lod` at `capture_zoom`, flattening
+/// before prefix-stable streaming simplification and reconstructing bounded-deviation C1 quads.
+priv fn simplify_centerline_lod_at_zoom(
+    base: SmoothedCenterline,
+    width: f32,
+    capture_zoom: f32,
+    lod: InkLod,
+) -> Option<SmoothedCenterline> {
+    let tol = ink_lod_tolerance(lod, width)
+    let cz = normalize_capture_zoom(capture_zoom)
+    if tol <= 0.0 || base.segments.len() <= 1u64 || tol < 0.15 / cz.to_f64() {
+        simplify_centerline_with_tol(base, 0.0)
+    } else {
+        simplify_centerline_with_tol(base, tol)
+    }
+}
+
 /// Simplify an already-smoothed Stage-2 centerline for `lod` (at `DEFAULT_ZOOM`).
-pub fn simplify_centerline_lod(base: SmoothedCenterline, width: f32, lod: InkLod) -> Option<SmoothedCenterline> {
+priv fn simplify_centerline_lod(base: SmoothedCenterline, width: f32, lod: InkLod) -> Option<SmoothedCenterline> {
     simplify_centerline_lod_at_zoom(base, width, DEFAULT_ZOOM, lod)
 }
 
@@ -596,36 +672,65 @@ priv fn smoothed_centerline(points: [Vec2], width: f32) -> Option<SmoothedCenter
     smoothed_centerline_at_zoom(points, width, DEFAULT_ZOOM)
 }
 
-/// Conservative padded world-space bounds for culling a stroke against `visible_world_rect`.
-pub fn stroke_padded_bounds(stroke: Stroke) -> Option<Rect> {
+/// Conservative double-precision padded world-space bounds `(min_x, min_y, max_x, max_y)`
+/// with capture-scale-normalized extra margin so deep-zoom strokes stay tightly bounded.
+pub fn stroke_padded_bounds_d(stroke: Stroke) -> Option<(f64, f64, f64, f64)> {
     let has_any = false
-    let min_x: f32 = 0.0
-    let min_y: f32 = 0.0
-    let max_x: f32 = 0.0
-    let max_y: f32 = 0.0
-    for p in stroke.points {
-        if !p.is_finite() { continue }
-        if !has_any {
-            min_x = p.x
-            min_y = p.y
-            max_x = p.x
-            max_y = p.y
-            has_any = true
-        } else {
-            if p.x < min_x { min_x = p.x }
-            if p.y < min_y { min_y = p.y }
-            if p.x > max_x { max_x = p.x }
-            if p.y > max_y { max_y = p.y }
+    let min_x: f64 = 0.0
+    let min_y: f64 = 0.0
+    let max_x: f64 = 0.0
+    let max_y: f64 = 0.0
+    let use_f64 = stroke.points_f64.len() == stroke.points.len() && !stroke.points_f64.is_empty()
+    if use_f64 {
+        for p in stroke.points_f64 {
+            if !p.is_finite() { continue }
+            if !has_any {
+                min_x = p.x
+                min_y = p.y
+                max_x = p.x
+                max_y = p.y
+                has_any = true
+            } else {
+                if p.x < min_x { min_x = p.x }
+                if p.y < min_y { min_y = p.y }
+                if p.x > max_x { max_x = p.x }
+                if p.y > max_y { max_y = p.y }
+            }
+        }
+    } else {
+        for p in stroke.points {
+            if !p.is_finite() { continue }
+            let px = p.x.to_f64()
+            let py = p.y.to_f64()
+            if !has_any {
+                min_x = px
+                min_y = py
+                max_x = px
+                max_y = py
+                has_any = true
+            } else {
+                if px < min_x { min_x = px }
+                if py < min_y { min_y = py }
+                if px > max_x { max_x = px }
+                if py > max_y { max_y = py }
+            }
         }
     }
     if !has_any { return .None }
     let half_w = if is_finite_f32(stroke.style.width) && stroke.style.width > 0.0 {
-        stroke.style.width * 0.5
+        stroke.style.width.to_f64() * 0.5
     } else {
         0.0
     }
-    let pad = half_w + INK_BOUNDS_EXTRA_MARGIN
-    .Some(Rect.new(min_x - pad, min_y - pad, (max_x - min_x) + 2.0 * pad, (max_y - min_y) + 2.0 * pad))
+    let cz = normalize_capture_zoom(stroke.capture_zoom).to_f64()
+    let pad = half_w + INK_BOUNDS_EXTRA_MARGIN.to_f64() / cz
+    .Some((min_x - pad, min_y - pad, max_x + pad, max_y + pad))
+}
+
+/// Conservative padded world-space bounds for culling a stroke against `visible_world_rect`.
+pub fn stroke_padded_bounds(stroke: Stroke) -> Option<Rect> {
+    let .Some((x0, y0, x1, y1)) = stroke_padded_bounds_d(stroke) else { return .None }
+    .Some(Rect.new(x0.to_f32(), y0.to_f32(), (x1 - x0).to_f32(), (y1 - y0).to_f32()))
 }
 
 /// Session-only world-space drawing document held in host state.

@@ -101,25 +101,54 @@ pub fn TransformKey.from_vt(vt: ViewTransform) -> TransformKey {
 }
 
 pub const INK_TILE_WORLD_SIZE: f32 = 1024.0
+priv const INK_TILE_MAX_COORD: i64 = 2_000_000_000i64
+priv const INK_TILE_MAX_PROBE_CELLS: u64 = 256u64
+priv const INK_SUPERZOOM_MAX_SCREEN_SPAN: f64 = 4096.0
+priv const INK_SUPERZOOM_MAX_DEPTH: u32 = 16u32
 
-/// World-space tile size for each zoom LOD layer:
-/// - `Detail` uses `256` so tile-local `f32` coords stay sub-pixel accurate even at `zoom = 1000.0`
-/// - `Coarse` uses `131072` so extreme zoom-out (`0.001`) does not fragment strokes into hundreds of tiles
-pub fn ink_tile_world_size(lod: InkLod) -> f32 {
-    match lod {
-        .Detail => 256.0
-        .Fine => INK_TILE_WORLD_SIZE
-        .Medium => 4096.0
-        .Coarse => 131072.0
+priv fn ink_tile_coord_f64(v: f64, tile_size: f64) -> i64 {
+    let fl = std.f64.floor(v / tile_size)
+    if fl <= -INK_TILE_MAX_COORD.to_f64() {
+        -INK_TILE_MAX_COORD
+    } else if fl >= INK_TILE_MAX_COORD.to_f64() {
+        INK_TILE_MAX_COORD
+    } else {
+        fl.to_i64()
     }
 }
 
-priv fn ink_tile_coord_f64(v: f64, tile_size: f32) -> i64 {
-    std.f64.floor(v / tile_size.to_f64()).to_i64()
+priv fn ink_tile_key(tx: i64, ty: i64) -> u64 {
+    let ux = (tx.to_u64()) & 0xffff_ffffu64
+    let uy = (ty.to_u64()) & 0xffff_ffffu64
+    (ux << 32u64) | uy
 }
 
-/// One fixed world-space tile holding tile-local completed ink primitives whose midpoints fall inside `(tx, ty)`.
-pub struct InkTile {
+priv fn ink_bounds_intersect_f64(
+    ax0: f64, ay0: f64, ax1: f64, ay1: f64,
+    bx0: f64, by0: f64, bx1: f64, by1: f64,
+) -> bool {
+    ax0 <= bx1 && ax1 >= bx0 && ay0 <= by1 && ay1 >= by0
+}
+
+priv fn insert_sorted_i32(mut keys: Vec<i32>, k: i32) {
+    let lo: u64 = 0u64
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if keys[mid] < k {
+            lo = mid + 1u64
+        } else if keys[mid] > k {
+            hi = mid
+        } else {
+            return
+        }
+    }
+    let _ = (try keys.insert(lo, k)).ok()
+}
+
+/// One octave-normalized completed-ink tile holding primitives in `[0, 256]` local space
+/// (world position = `origin + pt * octave_scale`) whose midpoints fall inside `(tx, ty)`.
+pub struct ScaleTile {
     pub tx: i64
     pub ty: i64
     pub origin_x: f64 = 0.0
@@ -133,11 +162,11 @@ pub struct InkTile {
     pub prims: Vec<CanvasPrim> = []
 }
 
-pub fn InkTile.intersects_bounds_f64(t: InkTile, left: f64, top: f64, right: f64, bottom: f64) -> bool {
-    t.has_bounds && t.min_x <= right && t.max_x >= left && t.min_y <= bottom && t.max_y >= top
+pub fn ScaleTile.intersects_bounds_f64(t: ScaleTile, left: f64, top: f64, right: f64, bottom: f64) -> bool {
+    t.has_bounds && ink_bounds_intersect_f64(t.min_x, t.min_y, t.max_x, t.max_y, left, top, right, bottom)
 }
 
-pub fn InkTile.append_prim(mut t: InkTile, prim: CanvasPrim, min_x: f64, min_y: f64, max_x: f64, max_y: f64, rev: u64) {
+priv fn ScaleTile.append_prim(mut t: ScaleTile, prim: CanvasPrim, min_x: f64, min_y: f64, max_x: f64, max_y: f64, rev: u64) {
     if !t.has_bounds {
         t.min_x = min_x
         t.min_y = min_y
@@ -154,85 +183,129 @@ pub fn InkTile.append_prim(mut t: InkTile, prim: CanvasPrim, min_x: f64, min_y: 
     t.rev = rev
 }
 
-/// Cached Stage-1/Stage-2 centerline for one completed stroke, reused across all 4 zoom LODs.
+/// Cached Stage-1/Stage-2 centerline for one completed stroke, reused across relative LODs and super-zoom clipping.
 pub struct BaseStrokeCache {
     pub stroke_id: u64
     pub filtered_len: u64 = 0u64
+    pub octave: i32 = 0i32
+    pub bounds_f64: Option<(f64, f64, f64, f64)> = .None
     pub centerline: Option<SmoothedCenterline> = .None
 }
 
-/// One lazily built zoom-LOD completed-ink layer partitioned into sorted world-space tiles.
-pub struct InkLodLayer {
-    pub completed_rev: Option<u64> = .None
-    pub mutated_rev: u64 = 0u64
-    pub stroke_ids: Vec<u64> = []
-    pub tiles: Vec<InkTile> = []
-    pub raw_points: u64 = 0u64
-    pub filtered_points: u64 = 0u64
+/// One lazily populated relative-LOD tile map inside a `ScaleOctave`.
+pub struct OctaveLodTier {
+    pub built_count: u64 = 0u64
+    pub tiles: Map<u64, ScaleTile> = Map.new()
     pub segments: u64 = 0u64
 }
 
-pub fn InkLodLayer.new() -> InkLodLayer { InkLodLayer {} }
+pub fn OctaveLodTier.new() -> OctaveLodTier { OctaveLodTier {} }
 
-pub fn InkLodLayer.clear(mut layer: InkLodLayer) {
-    layer.completed_rev = .None
-    layer.mutated_rev = 0u64
-    layer.stroke_ids.clear()
-    layer.tiles.clear()
-    layer.raw_points = 0u64
-    layer.filtered_points = 0u64
-    layer.segments = 0u64
+pub fn OctaveLodTier.clear(mut tier: OctaveLodTier) {
+    tier.built_count = 0u64
+    tier.tiles.clear()
+    tier.segments = 0u64
 }
 
-priv fn lod_prim_count(layer: InkLodLayer) -> u64 {
-    let total = 0u64
-    for t in layer.tiles { total += t.prims.len() }
-    total
+/// Intrinsic scale octave holding all strokes captured near `capture_zoom ≈ 2^(-octave)`.
+pub struct ScaleOctave {
+    pub octave: i32
+    pub scale: f64
+    pub tile_world_size: f64
+    pub stroke_indices: Vec<u64> = []
+    pub min_x: f64 = 0.0
+    pub min_y: f64 = 0.0
+    pub max_x: f64 = 0.0
+    pub max_y: f64 = 0.0
+    pub has_bounds: bool = false
+    pub max_extent_w: f64 = 0.0
+    pub raw_points: u64 = 0u64
+    pub filtered_points: u64 = 0u64
+    pub full: OctaveLodTier = OctaveLodTier.new()
+    pub mid: OctaveLodTier = OctaveLodTier.new()
+    pub low: OctaveLodTier = OctaveLodTier.new()
 }
 
-priv fn find_or_insert_tile(mut tiles: Vec<InkTile>, tx: i64, ty: i64, tile_size: f32) -> u64 {
-    let lo: u64 = 0u64
-    let hi: u64 = tiles.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2u64
-        let t = tiles[mid]
-        if t.ty < ty || (t.ty == ty && t.tx < tx) {
-            lo = mid + 1u64
-        } else if t.ty > ty || t.tx > tx {
-            hi = mid
-        } else {
-            return mid
+priv fn ScaleOctave.new(octave: i32) -> ScaleOctave {
+    let sc = ink_octave_scale(octave)
+    ScaleOctave {
+        octave
+        scale: sc
+        tile_world_size: INK_OCTAVE_TILE_BASE * sc
+    }
+}
+
+priv fn ScaleOctave.intersects_bounds_f64(oct: ScaleOctave, left: f64, top: f64, right: f64, bottom: f64) -> bool {
+    oct.has_bounds && ink_bounds_intersect_f64(oct.min_x, oct.min_y, oct.max_x, oct.max_y, left, top, right, bottom)
+}
+
+priv fn ScaleOctave.expand_bounds(mut oct: ScaleOctave, x0: f64, y0: f64, x1: f64, y1: f64) {
+    if !oct.has_bounds {
+        oct.min_x = x0
+        oct.min_y = y0
+        oct.max_x = x1
+        oct.max_y = y1
+        oct.has_bounds = true
+    } else {
+        if x0 < oct.min_x { oct.min_x = x0 }
+        if y0 < oct.min_y { oct.min_y = y0 }
+        if x1 > oct.max_x { oct.max_x = x1 }
+        if y1 > oct.max_y { oct.max_y = y1 }
+    }
+    let bw = x1 - x0
+    let bh = y1 - y0
+    let ext = if bw >= bh { bw } else { bh }
+    if ext > oct.max_extent_w { oct.max_extent_w = ext }
+}
+
+priv fn append_prim_to_tile_map(
+    mut tiles: Map<u64, ScaleTile>,
+    tx: i64,
+    ty: i64,
+    tile_size: f64,
+    prim: CanvasPrim,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    rev: u64,
+) {
+    let key = ink_tile_key(tx, ty)
+    match tiles.remove(key) {
+        .Some(existing) => {
+            let t = existing
+            t.append_prim(prim, min_x, min_y, max_x, max_y, rev)
+            tiles.insert(key, move t)
+        }
+        .None => {
+            let t = ScaleTile {
+                tx
+                ty
+                origin_x: tx.to_f64() * tile_size
+                origin_y: ty.to_f64() * tile_size
+            }
+            t.append_prim(prim, min_x, min_y, max_x, max_y, rev)
+            tiles.insert(key, move t)
         }
     }
-    let ts = tile_size.to_f64()
-    let nt = InkTile {
-        tx
-        ty
-        origin_x: tx.to_f64() * ts
-        origin_y: ty.to_f64() * ts
-    }
-    let _ = (try tiles.insert(lo, move nt)).ok()
-    lo
 }
 
-priv fn append_centerline_to_tiles(
-    mut layer: InkLodLayer,
+priv fn append_centerline_to_octave_tier(
+    mut tier: OctaveLodTier,
     cl: SmoothedCenterline,
     style: StrokeStyle,
     rev: u64,
-    tile_size: f32,
+    octave_scale: f64,
+    tile_size: f64,
 ) {
-    let width = style.width
-    if !is_finite_f32(width) || width <= 0.0 { return }
-    let hw = width.to_f64() * 0.5
-    let ts = tile_size.to_f64()
+    let width_w = style.width.to_f64()
+    if !is_finite_f64(width_w) || width_w <= 0.0 { return }
+    let inv_scale = 1.0 / octave_scale
+    let width_local = (width_w * inv_scale).to_f32()
+    let hw = width_w * 0.5
     let ink = style.effective_color()
-    let st = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+    let st = ui.canvas.StrokeStyle { width: width_local, ink, caps: ui.CAP_ROUND }
     let cur = cl.start
-    let last_tx: i64 = 0i64
-    let last_ty: i64 = 0i64
-    let last_idx: u64 = 0u64
-    let has_last = false
     for seg in cl.segments {
         match seg {
             .Line { to } => {
@@ -240,28 +313,18 @@ priv fn append_centerline_to_tiles(
                 let my = (cur.y + to.y) * 0.5
                 let tx = ink_tile_coord_f64(mx, tile_size)
                 let ty = ink_tile_coord_f64(my, tile_size)
-                let ox = tx.to_f64() * ts
-                let oy = ty.to_f64() * ts
+                let ox = tx.to_f64() * tile_size
+                let oy = ty.to_f64() * tile_size
                 let prim = CanvasPrim.Line {
-                    a: ui.canvas.Pt.new((cur.x - ox).to_f32(), (cur.y - oy).to_f32())
-                    b: ui.canvas.Pt.new((to.x - ox).to_f32(), (to.y - oy).to_f32())
+                    a: ui.canvas.Pt.new(((cur.x - ox) * inv_scale).to_f32(), ((cur.y - oy) * inv_scale).to_f32())
+                    b: ui.canvas.Pt.new(((to.x - ox) * inv_scale).to_f32(), ((to.y - oy) * inv_scale).to_f32())
                     style: st
                 }
                 let min_x = (if cur.x < to.x { cur.x } else { to.x }) - hw
                 let max_x = (if cur.x > to.x { cur.x } else { to.x }) + hw
                 let min_y = (if cur.y < to.y { cur.y } else { to.y }) - hw
                 let max_y = (if cur.y > to.y { cur.y } else { to.y }) + hw
-                let idx = if has_last && tx == last_tx && ty == last_ty {
-                    last_idx
-                } else {
-                    let found = find_or_insert_tile(mut layer.tiles, tx, ty, tile_size)
-                    last_tx = tx
-                    last_ty = ty
-                    last_idx = found
-                    has_last = true
-                    found
-                }
-                layer.tiles[idx].append_prim(prim, min_x, min_y, max_x, max_y, rev)
+                append_prim_to_tile_map(mut tier.tiles, tx, ty, tile_size, prim, min_x, min_y, max_x, max_y, rev)
                 cur = to
             }
             .Quad { control, to } => {
@@ -269,12 +332,12 @@ priv fn append_centerline_to_tiles(
                 let my = (cur.y + to.y) * 0.5
                 let tx = ink_tile_coord_f64(mx, tile_size)
                 let ty = ink_tile_coord_f64(my, tile_size)
-                let ox = tx.to_f64() * ts
-                let oy = ty.to_f64() * ts
+                let ox = tx.to_f64() * tile_size
+                let oy = ty.to_f64() * tile_size
                 let prim = CanvasPrim.Quad {
-                    p0: ui.canvas.Pt.new((cur.x - ox).to_f32(), (cur.y - oy).to_f32())
-                    ctrl: ui.canvas.Pt.new((control.x - ox).to_f32(), (control.y - oy).to_f32())
-                    p1: ui.canvas.Pt.new((to.x - ox).to_f32(), (to.y - oy).to_f32())
+                    p0: ui.canvas.Pt.new(((cur.x - ox) * inv_scale).to_f32(), ((cur.y - oy) * inv_scale).to_f32())
+                    ctrl: ui.canvas.Pt.new(((control.x - ox) * inv_scale).to_f32(), ((control.y - oy) * inv_scale).to_f32())
+                    p1: ui.canvas.Pt.new(((to.x - ox) * inv_scale).to_f32(), ((to.y - oy) * inv_scale).to_f32())
                     style: st
                 }
                 let min_x = cur.x
@@ -289,99 +352,62 @@ priv fn append_centerline_to_tiles(
                 let max_y = cur.y
                 if control.y > max_y { max_y = control.y }
                 if to.y > max_y { max_y = to.y }
-                let idx = if has_last && tx == last_tx && ty == last_ty {
-                    last_idx
-                } else {
-                    let found = find_or_insert_tile(mut layer.tiles, tx, ty, tile_size)
-                    last_tx = tx
-                    last_ty = ty
-                    last_idx = found
-                    has_last = true
-                    found
-                }
-                layer.tiles[idx].append_prim(prim, min_x - hw, min_y - hw, max_x + hw, max_y + hw, rev)
+                append_prim_to_tile_map(mut tier.tiles, tx, ty, tile_size, prim, min_x - hw, min_y - hw, max_x + hw, max_y + hw, rev)
                 cur = to
             }
         }
     }
 }
 
-priv fn sync_lod_layer(
-    mut layer: InkLodLayer,
+priv fn sync_octave_tier_suffix(
+    mut tier: OctaveLodTier,
+    stroke_indices: [u64],
     doc: DrawingDocument,
     base_entries: [BaseStrokeCache],
-    lod: InkLod,
-    collect_diag: bool,
-) -> (bool, u64, Vec<DrawStrokeGeom>) {
-    let committed_geom: Vec<DrawStrokeGeom> = []
-    if layer.completed_rev == .Some(doc.completed_revision) && layer.mutated_rev == doc.mutated_revision {
-        return (true, 0u64, committed_geom)
-    }
-    let prefix_ok = layer.mutated_rev == doc.mutated_revision && layer.stroke_ids.len() <= doc.strokes.len()
-    if prefix_ok {
-        for i in 0..layer.stroke_ids.len() {
-            if layer.stroke_ids[i] != doc.strokes[i].id {
-                prefix_ok = false
-                break
-            }
-        }
-    }
-    if !prefix_ok {
-        layer.clear()
-    }
-    let start_i = layer.stroke_ids.len()
-    let tile_size = ink_tile_world_size(lod)
+    rel_lod: InkRelLod,
+    octave_scale: f64,
+    tile_size: f64,
+) -> u64 {
+    let target_len = stroke_indices.len()
+    if tier.built_count >= target_len { return 0u64 }
+    let tol = rel_lod.tolerance(octave_scale)
     let appends = 0u64
-    for i in start_i..doc.strokes.len() {
-        let st = doc.strokes[i]
-        let filtered_pts = base_entries[i].filtered_len
-        let seg_count: u64 = 0u64
-        if base_entries[i].centerline is .Some(base_cl) {
-            match lod {
-                .Detail => {
-                    seg_count = base_cl.segments.len()
-                    append_centerline_to_tiles(mut layer, base_cl, st.style, doc.completed_revision, tile_size)
-                }
-                _ => {
-                    if simplify_centerline_lod_at_zoom(base_cl, st.style.width, st.capture_zoom, lod) is .Some(cl) {
-                        seg_count = cl.segments.len()
-                        append_centerline_to_tiles(mut layer, cl, st.style, doc.completed_revision, tile_size)
-                    }
-                }
+    let idx = tier.built_count
+    while idx < target_len {
+        let si = stroke_indices[idx]
+        let st = doc.strokes[si]
+        if base_entries[si].centerline is .Some(base_cl) {
+            if tol <= 0.0 {
+                tier.segments += base_cl.segments.len()
+                append_centerline_to_octave_tier(mut tier, base_cl, st.style, doc.completed_revision, octave_scale, tile_size)
+            } else if simplify_centerline_with_tol(base_cl, tol) is .Some(cl) {
+                tier.segments += cl.segments.len()
+                append_centerline_to_octave_tier(mut tier, cl, st.style, doc.completed_revision, octave_scale, tile_size)
             }
         }
-        layer.stroke_ids.push(st.id)
-        layer.raw_points += st.points.len()
-        layer.filtered_points += filtered_pts
-        layer.segments += seg_count
+        idx += 1u64
         appends += 1u64
-        if collect_diag {
-            committed_geom.push(DrawStrokeGeom {
-                id: st.id
-                filtered: filtered_pts
-                segments: seg_count
-            })
-        }
     }
-    layer.completed_rev = .Some(doc.completed_revision)
-    layer.mutated_rev = doc.mutated_revision
-    (false, appends, committed_geom)
+    tier.built_count = target_len
+    appends
 }
 
-/// World-space completed/active ink primitive cache with a unified per-stroke base centerline
-/// cache and 4 lazy zoom-LOD tiled layers. Pan, zoom within an LOD, and viewport resize never
-/// rebuild completed or active ink primitives; committing a stroke smooths it once and appends
-/// only to the touched tile(s).
+/// Multi-scale intrinsic octave ink cache:
+/// - Strokes are bucketed once by `k = -floor(log2(capture_zoom))` into hash-keyed `[0, 256]`
+///   scale-normalized tiles (`tile_world_size = 256 * 2^k`).
+/// - Octaves projecting `< 1.5 px` cull in O(1); octaves at `rel_zoom > 16.0` render through
+///   a viewport-clipped `f64 -> f32` screen-space fast path without shattering into fine tiles.
+/// - Active freehand strokes always render at their native octave `Full` LOD in O(1).
 pub struct InkPrimCache {
     pub base_entries: Vec<BaseStrokeCache> = []
     pub base_completed_rev: u64 = 0u64
     pub base_mutated_rev: u64 = 0u64
     pub smoothed_count: u64 = 0u64
-    pub detail: InkLodLayer = InkLodLayer.new()
-    pub fine: InkLodLayer = InkLodLayer.new()
-    pub medium: InkLodLayer = InkLodLayer.new()
-    pub coarse: InkLodLayer = InkLodLayer.new()
-    pub active_lod: InkLod = .Fine
+    pub octaves: Map<i32, ScaleOctave> = Map.new()
+    pub octave_keys: Vec<i32> = []
+    priv completed_rev: Option<u64> = .None
+    priv mutated_rev: u64 = 0u64
+    priv stroke_ids: Vec<u64> = []
     pub completed_hits: u64 = 0u64
     pub completed_misses: u64 = 0u64
     pub completed_smoothed_appends: u64 = 0u64
@@ -389,9 +415,10 @@ pub struct InkPrimCache {
     pub completed_filtered_points: u64 = 0u64
     pub completed_segments: u64 = 0u64
     priv active_rev: Option<u64> = .None
-    priv active_built_lod: Option<InkLod> = .None
     pub active_prims_rev: u64 = 0u64
     pub active_origin: Vec2d = Vec2d.zero()
+    pub active_octave: i32 = 0i32
+    pub active_octave_scale: f64 = 1.0
     pub active_prims: Vec<CanvasPrim> = []
     pub active_hits: u64 = 0u64
     pub active_misses: u64 = 0u64
@@ -399,20 +426,41 @@ pub struct InkPrimCache {
     pub active_filtered_points: u64 = 0u64
     pub active_segments: u64 = 0u64
     pub active_filter: ActiveStrokeFilter = ActiveStrokeFilter.new()
+    priv superzoom_key: Option<(TransformKey, u64, u64)> = .None
+    pub superzoom_rev: u64 = 0u64
+    pub superzoom_prims: Vec<CanvasPrim> = []
 }
 
 pub fn InkPrimCache.new() -> InkPrimCache { InkPrimCache {} }
 
-pub fn InkPrimCache.active_layer(cache: InkPrimCache) -> view InkLodLayer {
-    match cache.active_lod {
-        .Detail => cache.detail
-        .Fine => cache.fine
-        .Medium => cache.medium
-        .Coarse => cache.coarse
-    }
+priv fn ink_cache_octave_count(cache: InkPrimCache) -> u64 {
+    cache.octave_keys.len()
 }
 
-/// Incrementally smooth newly committed strokes once into `base_entries` (reused across all LODs).
+priv fn ink_cache_total_tile_count(cache: InkPrimCache) -> u64 {
+    let total = 0u64
+    for k in cache.octave_keys {
+        if cache.octaves.get_view(k) is .Some(oct) {
+            total += oct.full.tiles.len() + oct.mid.tiles.len() + oct.low.tiles.len()
+        }
+    }
+    total
+}
+
+priv fn InkPrimCache.clear_octaves(mut cache: InkPrimCache) {
+    cache.octaves.clear()
+    cache.octave_keys.clear()
+    cache.stroke_ids.clear()
+    cache.completed_rev = .None
+    cache.mutated_rev = 0u64
+    cache.completed_raw_points = 0u64
+    cache.completed_filtered_points = 0u64
+    cache.completed_segments = 0u64
+    cache.superzoom_key = .None
+    cache.superzoom_prims.clear()
+}
+
+/// Incrementally smooth newly committed strokes once into `base_entries` (reused across all relative LODs).
 pub fn InkPrimCache.sync_base(mut cache: InkPrimCache, doc: DrawingDocument) {
     if !doc.has_ink() {
         if !cache.base_entries.is_empty() {
@@ -446,9 +494,13 @@ pub fn InkPrimCache.sync_base(mut cache: InkPrimCache, doc: DrawingDocument) {
     for i in start_i..doc.strokes.len() {
         let st = doc.strokes[i]
         let (cl_opt, flen, _) = stroke_centerline_stats_for_stroke(st)
+        let k = ink_scale_octave(normalize_capture_zoom(st.capture_zoom).to_f64())
+        let b64 = stroke_padded_bounds_d(st)
         cache.base_entries.push(BaseStrokeCache {
             stroke_id: st.id
             filtered_len: flen
+            octave: k
+            bounds_f64: b64
             centerline: move cl_opt
         })
         cache.smoothed_count += 1u64
@@ -457,14 +509,16 @@ pub fn InkPrimCache.sync_base(mut cache: InkPrimCache, doc: DrawingDocument) {
     cache.base_mutated_rev = doc.mutated_revision
 }
 
-priv fn InkPrimCache.sync_active_layer(mut cache: InkPrimCache, doc: DrawingDocument, lod: InkLod) -> bool {
-    let active_hit = cache.active_rev == .Some(doc.revision) && cache.active_built_lod == .Some(lod)
+priv fn InkPrimCache.sync_active_layer(mut cache: InkPrimCache, doc: DrawingDocument) -> bool {
+    let active_hit = cache.active_rev == .Some(doc.revision)
     if active_hit {
         cache.active_hits += 1u64
         return true
     }
     cache.active_prims.clear()
     cache.active_origin = Vec2d.zero()
+    cache.active_octave = 0i32
+    cache.active_octave_scale = 1.0
     cache.active_raw_points = 0u64
     cache.active_filtered_points = 0u64
     cache.active_segments = 0u64
@@ -474,17 +528,16 @@ priv fn InkPrimCache.sync_active_layer(mut cache: InkPrimCache, doc: DrawingDocu
             let (cl_opt, flen, _slen) = cache.active_filter.centerline_with_stats(active_stroke)
             cache.active_filtered_points = flen
             if cl_opt is .Some(cl) {
-                let render_cl = match lod {
-                    .Detail => cl
-                    _ => simplify_centerline_lod_at_zoom(cl, active_stroke.style.width, active_stroke.capture_zoom, lod) ?? cl
-                }
-                let tile_size = ink_tile_world_size(lod)
-                let ts = tile_size.to_f64()
-                let otx = ink_tile_coord_f64(render_cl.start.x, tile_size)
-                let oty = ink_tile_coord_f64(render_cl.start.y, tile_size)
-                cache.active_origin = Vec2d.new(otx.to_f64() * ts, oty.to_f64() * ts)
-                cache.active_segments = render_cl.segments.len()
-                append_world_centerline_prims(render_cl, cache.active_origin, active_stroke.style, mut cache.active_prims)
+                let k = ink_scale_octave(normalize_capture_zoom(active_stroke.capture_zoom).to_f64())
+                let oct_scale = ink_octave_scale(k)
+                let tile_size = INK_OCTAVE_TILE_BASE * oct_scale
+                let otx = ink_tile_coord_f64(cl.start.x, tile_size)
+                let oty = ink_tile_coord_f64(cl.start.y, tile_size)
+                cache.active_octave = k
+                cache.active_octave_scale = oct_scale
+                cache.active_origin = Vec2d.new(otx.to_f64() * tile_size, oty.to_f64() * tile_size)
+                cache.active_segments = cl.segments.len()
+                append_world_centerline_prims(cl, cache.active_origin, oct_scale, active_stroke.style, mut cache.active_prims)
             }
         }
         .None => {
@@ -492,16 +545,179 @@ priv fn InkPrimCache.sync_active_layer(mut cache: InkPrimCache, doc: DrawingDocu
         }
     }
     cache.active_rev = .Some(doc.revision)
-    cache.active_built_lod = .Some(lod)
     cache.active_prims_rev += 1u64
     cache.active_misses += 1u64
     false
 }
 
+priv fn superzoom_clip_line(
+    p0: Vec2d,
+    p1: Vec2d,
+    cx: f64,
+    cy: f64,
+    half_w: f64,
+    half_h: f64,
+    z: f64,
+    vis_x0: f64,
+    vis_y0: f64,
+    vis_x1: f64,
+    vis_y1: f64,
+    st: ui.canvas.StrokeStyle,
+    depth: u32,
+    mut out: Vec<CanvasPrim>,
+) {
+    let min_x = if p0.x < p1.x { p0.x } else { p1.x }
+    let max_x = if p0.x > p1.x { p0.x } else { p1.x }
+    let min_y = if p0.y < p1.y { p0.y } else { p1.y }
+    let max_y = if p0.y > p1.y { p0.y } else { p1.y }
+    if !ink_bounds_intersect_f64(min_x, min_y, max_x, max_y, vis_x0, vis_y0, vis_x1, vis_y1) {
+        return
+    }
+    let sx0 = (p0.x - cx) * z + half_w
+    let sy0 = (p0.y - cy) * z + half_h
+    let sx1 = (p1.x - cx) * z + half_w
+    let sy1 = (p1.y - cy) * z + half_h
+    let span_x = std.f64.abs(sx1 - sx0)
+    let span_y = std.f64.abs(sy1 - sy0)
+    let span = if span_x >= span_y { span_x } else { span_y }
+    if span > INK_SUPERZOOM_MAX_SCREEN_SPAN && depth < INK_SUPERZOOM_MAX_DEPTH {
+        let mid = Vec2d.new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5)
+        superzoom_clip_line(p0, mid, cx, cy, half_w, half_h, z, vis_x0, vis_y0, vis_x1, vis_y1, st, depth + 1u32, mut out)
+        superzoom_clip_line(mid, p1, cx, cy, half_w, half_h, z, vis_x0, vis_y0, vis_x1, vis_y1, st, depth + 1u32, mut out)
+        return
+    }
+    out.push(.Line {
+        a: ui.canvas.Pt.new(sx0.to_f32(), sy0.to_f32())
+        b: ui.canvas.Pt.new(sx1.to_f32(), sy1.to_f32())
+        style: st
+    })
+}
+
+priv fn superzoom_clip_quad(
+    p0: Vec2d,
+    ctrl: Vec2d,
+    p1: Vec2d,
+    cx: f64,
+    cy: f64,
+    half_w: f64,
+    half_h: f64,
+    z: f64,
+    vis_x0: f64,
+    vis_y0: f64,
+    vis_x1: f64,
+    vis_y1: f64,
+    st: ui.canvas.StrokeStyle,
+    depth: u32,
+    mut out: Vec<CanvasPrim>,
+) {
+    let min_x = p0.x
+    if ctrl.x < min_x { min_x = ctrl.x }
+    if p1.x < min_x { min_x = p1.x }
+    let max_x = p0.x
+    if ctrl.x > max_x { max_x = ctrl.x }
+    if p1.x > max_x { max_x = p1.x }
+    let min_y = p0.y
+    if ctrl.y < min_y { min_y = ctrl.y }
+    if p1.y < min_y { min_y = p1.y }
+    let max_y = p0.y
+    if ctrl.y > max_y { max_y = ctrl.y }
+    if p1.y > max_y { max_y = p1.y }
+    if !ink_bounds_intersect_f64(min_x, min_y, max_x, max_y, vis_x0, vis_y0, vis_x1, vis_y1) {
+        return
+    }
+    let sx0 = (p0.x - cx) * z + half_w
+    let sy0 = (p0.y - cy) * z + half_h
+    let scx = (ctrl.x - cx) * z + half_w
+    let scy = (ctrl.y - cy) * z + half_h
+    let sx1 = (p1.x - cx) * z + half_w
+    let sy1 = (p1.y - cy) * z + half_h
+    let smin_x = sx0
+    if scx < smin_x { smin_x = scx }
+    if sx1 < smin_x { smin_x = sx1 }
+    let smax_x = sx0
+    if scx > smax_x { smax_x = scx }
+    if sx1 > smax_x { smax_x = sx1 }
+    let smin_y = sy0
+    if scy < smin_y { smin_y = scy }
+    if sy1 < smin_y { smin_y = sy1 }
+    let smax_y = sy0
+    if scy > smax_y { smax_y = scy }
+    if sy1 > smax_y { smax_y = sy1 }
+    let span = if (smax_x - smin_x) >= (smax_y - smin_y) { smax_x - smin_x } else { smax_y - smin_y }
+    if span > INK_SUPERZOOM_MAX_SCREEN_SPAN && depth < INK_SUPERZOOM_MAX_DEPTH {
+        let m01 = Vec2d.new((p0.x + ctrl.x) * 0.5, (p0.y + ctrl.y) * 0.5)
+        let m12 = Vec2d.new((ctrl.x + p1.x) * 0.5, (ctrl.y + p1.y) * 0.5)
+        let m012 = Vec2d.new((m01.x + m12.x) * 0.5, (m01.y + m12.y) * 0.5)
+        superzoom_clip_quad(p0, m01, m012, cx, cy, half_w, half_h, z, vis_x0, vis_y0, vis_x1, vis_y1, st, depth + 1u32, mut out)
+        superzoom_clip_quad(m012, m12, p1, cx, cy, half_w, half_h, z, vis_x0, vis_y0, vis_x1, vis_y1, st, depth + 1u32, mut out)
+        return
+    }
+    out.push(.Quad {
+        p0: ui.canvas.Pt.new(sx0.to_f32(), sy0.to_f32())
+        ctrl: ui.canvas.Pt.new(scx.to_f32(), scy.to_f32())
+        p1: ui.canvas.Pt.new(sx1.to_f32(), sy1.to_f32())
+        style: st
+    })
+}
+
+priv fn InkPrimCache.sync_superzoom(mut cache: InkPrimCache, doc: DrawingDocument, vt: ViewTransform) {
+    let tk = TransformKey.from_vt(vt)
+    let key = (tk, doc.completed_revision, doc.mutated_revision)
+    if cache.superzoom_key == .Some(key) {
+        return
+    }
+    let z = vt.zoom_d()
+    let (v0x, v0y, v1x, v1y) = vt.visible_world_bounds_f64(0.0)
+    let c = vt.center_d()
+    let half_w = vt.viewport_width.to_f64() * 0.5
+    let half_h = vt.viewport_height.to_f64() * 0.5
+    cache.superzoom_prims.clear()
+    for k in cache.octave_keys {
+        let .Some(oct) = cache.octaves.get_view(k) else { continue }
+        if z * oct.scale <= INK_SUPERZOOM_REL_THRESHOLD { continue }
+        if !oct.intersects_bounds_f64(v0x, v0y, v1x, v1y) { continue }
+        for si in oct.stroke_indices {
+            if si >= cache.base_entries.len() || si >= doc.strokes.len() { continue }
+            if cache.base_entries[si].bounds_f64 is .Some((bx0, by0, bx1, by1)) {
+                if !ink_bounds_intersect_f64(bx0, by0, bx1, by1, v0x, v0y, v1x, v1y) { continue }
+            }
+            let .Some(cl) = cache.base_entries[si].centerline else { continue }
+            let st_raw = doc.strokes[si].style
+            let width_w = st_raw.width.to_f64()
+            if !is_finite_f64(width_w) || width_w <= 0.0 { continue }
+            let pad = width_w * 0.5 + 2.0 / z
+            let vis_x0 = v0x - pad
+            let vis_y0 = v0y - pad
+            let vis_x1 = v1x + pad
+            let vis_y1 = v1y + pad
+            let st = ui.canvas.StrokeStyle {
+                width: (width_w * z).to_f32()
+                ink: st_raw.effective_color()
+                caps: ui.CAP_ROUND
+            }
+            let cur = cl.start
+            for seg in cl.segments {
+                match seg {
+                    .Line { to } => {
+                        superzoom_clip_line(cur, to, c.x, c.y, half_w, half_h, z, vis_x0, vis_y0, vis_x1, vis_y1, st, 0u32, mut cache.superzoom_prims)
+                        cur = to
+                    }
+                    .Quad { control, to } => {
+                        superzoom_clip_quad(cur, control, to, c.x, c.y, half_w, half_h, z, vis_x0, vis_y0, vis_x1, vis_y1, st, 0u32, mut cache.superzoom_prims)
+                        cur = to
+                    }
+                }
+            }
+        }
+    }
+    cache.superzoom_key = .Some(key)
+    cache.superzoom_rev += 1u64
+}
+
 pub fn InkPrimCache.sync_with_diag(
     mut cache: InkPrimCache,
     doc: DrawingDocument,
-    zoom: f32,
+    vt: ViewTransform,
     collect_diag: bool,
 ) -> (bool, bool, Vec<DrawStrokeGeom>) {
     let committed_geom: Vec<DrawStrokeGeom> = []
@@ -509,16 +725,9 @@ pub fn InkPrimCache.sync_with_diag(
         cache.base_entries.clear()
         cache.base_completed_rev = doc.completed_revision
         cache.base_mutated_rev = doc.mutated_revision
-        cache.detail.clear()
-        cache.fine.clear()
-        cache.medium.clear()
-        cache.coarse.clear()
+        cache.clear_octaves()
         cache.active_prims.clear()
         cache.active_rev = .None
-        cache.active_built_lod = .None
-        cache.completed_raw_points = 0u64
-        cache.completed_filtered_points = 0u64
-        cache.completed_segments = 0u64
         cache.active_raw_points = 0u64
         cache.active_filtered_points = 0u64
         cache.active_segments = 0u64
@@ -527,58 +736,128 @@ pub fn InkPrimCache.sync_with_diag(
     }
 
     cache.sync_base(doc)
-    let lod = InkLod.for_zoom(zoom)
-    cache.active_lod = lod
-    let (completed_hit, appends, geom_out) = match lod {
-        .Detail => sync_lod_layer(mut cache.detail, doc, cache.base_entries, lod, collect_diag)
-        .Fine => sync_lod_layer(mut cache.fine, doc, cache.base_entries, lod, collect_diag)
-        .Medium => sync_lod_layer(mut cache.medium, doc, cache.base_entries, lod, collect_diag)
-        .Coarse => sync_lod_layer(mut cache.coarse, doc, cache.base_entries, lod, collect_diag)
+
+    let completed_hit = true
+    let appends = 0u64
+    let need_struct_sync = !(cache.completed_rev == .Some(doc.completed_revision)
+        && cache.mutated_rev == doc.mutated_revision
+        && cache.stroke_ids.len() == doc.strokes.len())
+
+    if need_struct_sync {
+        completed_hit = false
+        let prefix_ok = cache.mutated_rev == doc.mutated_revision
+            && cache.stroke_ids.len() <= doc.strokes.len()
+        if prefix_ok {
+            for i in 0..cache.stroke_ids.len() {
+                if cache.stroke_ids[i] != doc.strokes[i].id {
+                    prefix_ok = false
+                    break
+                }
+            }
+        }
+        if !prefix_ok {
+            cache.clear_octaves()
+        }
+        let start_i = cache.stroke_ids.len()
+        for i in start_i..doc.strokes.len() {
+            let st = doc.strokes[i]
+            let k = cache.base_entries[i].octave
+            let flen = cache.base_entries[i].filtered_len
+            let b64 = cache.base_entries[i].bounds_f64
+            let seg_count: u64 = 0u64
+            let oct = match cache.octaves.remove(k) {
+                .Some(existing) => existing
+                .None => {
+                    insert_sorted_i32(mut cache.octave_keys, k)
+                    ScaleOctave.new(k)
+                }
+            }
+            oct.stroke_indices.push(i)
+            oct.raw_points += st.points.len()
+            oct.filtered_points += flen
+            if b64 is .Some((x0, y0, x1, y1)) {
+                oct.expand_bounds(x0, y0, x1, y1)
+            }
+            let prev_segs = oct.full.segments
+            let _ = sync_octave_tier_suffix(mut oct.full, oct.stroke_indices, doc, cache.base_entries, .Full, oct.scale, oct.tile_world_size)
+            seg_count = oct.full.segments - prev_segs
+            cache.octaves.insert(k, move oct)
+            cache.stroke_ids.push(st.id)
+            cache.completed_raw_points += st.points.len()
+            cache.completed_filtered_points += flen
+            cache.completed_segments += seg_count
+            appends += 1u64
+            if collect_diag {
+                committed_geom.push(DrawStrokeGeom {
+                    id: st.id
+                    filtered: flen
+                    segments: seg_count
+                })
+            }
+        }
+        cache.completed_rev = .Some(doc.completed_revision)
+        cache.mutated_rev = doc.mutated_revision
     }
+
+    // Lazily populate Mid/Low relative-LOD tiers only for visible non-culled octaves.
+    let z = vt.zoom_d()
+    let (v0x, v0y, v1x, v1y) = vt.visible_world_bounds_f64(0.0)
+    for k in cache.octave_keys {
+        let should_build: Option<InkRelLod> = match cache.octaves.get_view(k) {
+            .Some(oct) => {
+                let rel_z = z * oct.scale
+                if !oct.has_bounds
+                    || oct.max_extent_w * z < INK_SUBPIXEL_CULL_PX
+                    || rel_z > INK_SUPERZOOM_REL_THRESHOLD
+                    || !oct.intersects_bounds_f64(v0x, v0y, v1x, v1y)
+                {
+                    .None
+                } else {
+                    match InkRelLod.for_rel_zoom(rel_z) {
+                        .Full => .None
+                        .Mid => if oct.mid.built_count < oct.stroke_indices.len() { .Some(.Mid) } else { .None }
+                        .Low => if oct.low.built_count < oct.stroke_indices.len() { .Some(.Low) } else { .None }
+                    }
+                }
+            }
+            .None => .None
+        }
+        if should_build is .Some(rel_lod) {
+            if cache.octaves.remove(k) is .Some(oct) {
+                let o = oct
+                let added = match rel_lod {
+                    .Full => 0u64
+                    .Mid => sync_octave_tier_suffix(mut o.mid, o.stroke_indices, doc, cache.base_entries, .Mid, o.scale, o.tile_world_size)
+                    .Low => sync_octave_tier_suffix(mut o.low, o.stroke_indices, doc, cache.base_entries, .Low, o.scale, o.tile_world_size)
+                }
+                cache.octaves.insert(k, move o)
+                if added > 0u64 {
+                    completed_hit = false
+                    appends += added
+                }
+            }
+        }
+    }
+
     if completed_hit {
         cache.completed_hits += 1u64
     } else {
         cache.completed_misses += 1u64
         cache.completed_smoothed_appends += appends
-        committed_geom = move geom_out
-    }
-    match lod {
-        .Detail => {
-            cache.completed_raw_points = cache.detail.raw_points
-            cache.completed_filtered_points = cache.detail.filtered_points
-            cache.completed_segments = cache.detail.segments
-        }
-        .Fine => {
-            cache.completed_raw_points = cache.fine.raw_points
-            cache.completed_filtered_points = cache.fine.filtered_points
-            cache.completed_segments = cache.fine.segments
-        }
-        .Medium => {
-            cache.completed_raw_points = cache.medium.raw_points
-            cache.completed_filtered_points = cache.medium.filtered_points
-            cache.completed_segments = cache.medium.segments
-        }
-        .Coarse => {
-            cache.completed_raw_points = cache.coarse.raw_points
-            cache.completed_filtered_points = cache.coarse.filtered_points
-            cache.completed_segments = cache.coarse.segments
-        }
     }
 
-    let active_hit = cache.sync_active_layer(doc, lod)
+    cache.sync_superzoom(doc, vt)
+    let active_hit = cache.sync_active_layer(doc)
     (completed_hit, active_hit, committed_geom)
 }
 
 /// Fast path for active freehand drawing: updates only `active_prims` for `doc.active`
-/// at the current zoom LOD without touching completed LOD layers or `base_entries`.
+/// at its native scale octave (`Full` relative LOD) without touching completed octaves.
 pub fn InkPrimCache.sync_active_only(
     mut cache: InkPrimCache,
     doc: DrawingDocument,
-    zoom: f32,
 ) {
-    let lod = InkLod.for_zoom(zoom)
-    cache.active_lod = lod
-    let _ = cache.sync_active_layer(doc, lod)
+    let _ = cache.sync_active_layer(doc)
 }
 
 pub fn InkPrimCache.sync(
@@ -586,7 +865,7 @@ pub fn InkPrimCache.sync(
     doc: DrawingDocument,
     vt: ViewTransform,
 ) {
-    let (_, _, _) = cache.sync_with_diag(doc, vt.zoom, false)
+    let (_, _, _) = cache.sync_with_diag(doc, vt, false)
 }
 
 /// Projected adaptive grid primitive cache keyed by `(TransformKey, minor, major)`.
@@ -643,24 +922,26 @@ pub fn GridPrimCache.sync(
 priv fn append_world_centerline_prims(
     cl: SmoothedCenterline,
     origin: Vec2d,
+    octave_scale: f64,
     style: StrokeStyle,
     mut out: Vec<CanvasPrim>,
 ) {
-    let width = style.width
-    if !is_finite_f32(width) || width <= 0.0 { return }
+    let width_w = style.width.to_f64()
+    if !is_finite_f64(width_w) || width_w <= 0.0 { return }
+    let inv_scale = 1.0 / octave_scale
     let ink = style.effective_color()
-    let st = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
-    let cur = ui.canvas.Pt.new((cl.start.x - origin.x).to_f32(), (cl.start.y - origin.y).to_f32())
+    let st = ui.canvas.StrokeStyle { width: (width_w * inv_scale).to_f32(), ink, caps: ui.CAP_ROUND }
+    let cur = ui.canvas.Pt.new(((cl.start.x - origin.x) * inv_scale).to_f32(), ((cl.start.y - origin.y) * inv_scale).to_f32())
     for seg in cl.segments {
         match seg {
             .Line { to } => {
-                let next = ui.canvas.Pt.new((to.x - origin.x).to_f32(), (to.y - origin.y).to_f32())
+                let next = ui.canvas.Pt.new(((to.x - origin.x) * inv_scale).to_f32(), ((to.y - origin.y) * inv_scale).to_f32())
                 out.push(.Line { a: cur, b: next, style: st })
                 cur = next
             }
             .Quad { control, to } => {
-                let ctrl = ui.canvas.Pt.new((control.x - origin.x).to_f32(), (control.y - origin.y).to_f32())
-                let next = ui.canvas.Pt.new((to.x - origin.x).to_f32(), (to.y - origin.y).to_f32())
+                let ctrl = ui.canvas.Pt.new(((control.x - origin.x) * inv_scale).to_f32(), ((control.y - origin.y) * inv_scale).to_f32())
+                let next = ui.canvas.Pt.new(((to.x - origin.x) * inv_scale).to_f32(), ((to.y - origin.y) * inv_scale).to_f32())
                 out.push(.Quad { p0: cur, ctrl, p1: next, style: st })
                 cur = next
             }
@@ -2447,7 +2728,7 @@ priv struct WorldInkTransform {
     zoom_scale: f32
 }
 
-priv fn world_ink_transform_at(vt: ViewTransform, origin_x: f64, origin_y: f64) -> WorldInkTransform {
+priv fn world_ink_transform_scaled(vt: ViewTransform, origin_x: f64, origin_y: f64, octave_scale: f64) -> WorldInkTransform {
     let c = vt.center_d()
     let z = vt.zoom_d()
     let tx_f64 = vt.viewport_width.to_f64() * 0.5 + (origin_x - c.x) * z
@@ -2460,7 +2741,7 @@ priv fn world_ink_transform_at(vt: ViewTransform, origin_x: f64, origin_y: f64) 
         pad: ui.Insets { left: pos_x, top: pos_y, right: 0.0, bottom: 0.0, specified: true }
         neg_x
         neg_y
-        zoom_scale: (z * 0.5).to_f32()
+        zoom_scale: (z * octave_scale * 0.5).to_f32()
     }
 }
 
@@ -2486,17 +2767,114 @@ priv fn emit_world_ink_layer(
     }
 }
 
-priv fn emit_world_ink_tiles(
+priv fn emit_one_scale_tile(
+    mut v: ui.View<HostMsg>,
+    octave_k: i32,
+    octave_scale: f64,
+    lod_tag: str,
+    tile: view ScaleTile,
+    vt: ViewTransform,
+    shift_st: ui.StyleId,
+    unit: ui.Size,
+) {
+    let twt = world_ink_transform_scaled(vt, tile.origin_x, tile.origin_y, octave_scale)
+    let zoom_st = v.style(ui.Style { scale: twt.zoom_scale, anchor_x: 0.0, anchor_y: 0.0, transition: .Snap })
+    let tkey = "t_${octave_k}_${lod_tag}_${tile.tx}_${tile.ty}"
+    v.stack(tkey, ui.Box { w: .Fill, h: .Fill, pad: twt.pad }) { mut v =>
+        v.stack("shift", ui.Box { w: .Fixed(twt.neg_x), h: .Fixed(twt.neg_y), style: shift_st }) { mut v =>
+            v.stack("zoom", ui.Box { w: .Fixed(0.0), h: .Fixed(0.0), style: zoom_st }) { mut v =>
+                if v.begin_memo("m", tile.rev) is .Some(m) {
+                    emit_chunked_canvas(mut v, "c", unit, tile.prims)
+                    v.end_memo(move m)
+                }
+            }
+        }
+    }
+}
+
+priv fn emit_octave_tier(
+    mut v: ui.View<HostMsg>,
+    oct: view ScaleOctave,
+    rel_lod: InkRelLod,
+    tier: view OctaveLodTier,
+    vt: ViewTransform,
+    vis_f64: (f64, f64, f64, f64),
+    shift_st: ui.StyleId,
+    unit: ui.Size,
+) {
+    if tier.tiles.is_empty() { return }
+    let lod_tag = rel_lod.tag()
+    let ts = oct.tile_world_size
+    let pad = oct.max_extent_w
+    let tx0 = ink_tile_coord_f64(vis_f64.0 - pad, ts)
+    let ty0 = ink_tile_coord_f64(vis_f64.1 - pad, ts)
+    let tx1 = ink_tile_coord_f64(vis_f64.2 + pad, ts)
+    let ty1 = ink_tile_coord_f64(vis_f64.3 + pad, ts)
+    let nx = (tx1 - tx0 + 1i64).to_u64()
+    let ny = (ty1 - ty0 + 1i64).to_u64()
+    let use_probe = nx <= INK_TILE_MAX_PROBE_CELLS
+        && ny <= INK_TILE_MAX_PROBE_CELLS
+        && nx * ny <= INK_TILE_MAX_PROBE_CELLS
+        && nx * ny <= tier.tiles.len() * 2u64
+    if use_probe {
+        let ty = ty0
+        while ty <= ty1 {
+            let tx = tx0
+            while tx <= tx1 {
+                if tier.tiles.get_view(ink_tile_key(tx, ty)) is .Some(tile) {
+                    if !tile.prims.is_empty() && tile.intersects_bounds_f64(vis_f64.0, vis_f64.1, vis_f64.2, vis_f64.3) {
+                        emit_one_scale_tile(mut v, oct.octave, oct.scale, lod_tag, tile, vt, shift_st, unit)
+                    }
+                }
+                tx += 1i64
+            }
+            ty += 1i64
+        }
+    } else {
+        let keys: Vec<(i64, i64)> = []
+        tier.tiles.for_each { _k, tile =>
+            if !tile.prims.is_empty() && tile.intersects_bounds_f64(vis_f64.0, vis_f64.1, vis_f64.2, vis_f64.3) {
+                keys.push((tile.ty, tile.tx))
+            }
+        }
+        // Insertion sort visible tile coordinates by (ty, tx) for deterministic Z-order.
+        let i: u64 = 1u64
+        while i < keys.len() {
+            let cur = keys[i]
+            let j = i
+            while j > 0u64 && (keys[j - 1u64].0 > cur.0 || (keys[j - 1u64].0 == cur.0 && keys[j - 1u64].1 > cur.1)) {
+                keys[j] = keys[j - 1u64]
+                j -= 1u64
+            }
+            keys[j] = cur
+            i += 1u64
+        }
+        for pair in keys {
+            if tier.tiles.get_view(ink_tile_key(pair.1, pair.0)) is .Some(tile) {
+                emit_one_scale_tile(mut v, oct.octave, oct.scale, lod_tag, tile, vt, shift_st, unit)
+            }
+        }
+    }
+}
+
+priv fn emit_world_ink_octaves(
     mut v: ui.View<HostMsg>,
     layer_key: str,
-    lod: InkLod,
     vt: ViewTransform,
-    layer: InkLodLayer,
+    cache: view InkPrimCache,
     vis_f64: (f64, f64, f64, f64),
 ) {
-    let any_visible = for tile in layer.tiles {
-        if !tile.prims.is_empty() && tile.intersects_bounds_f64(vis_f64.0, vis_f64.1, vis_f64.2, vis_f64.3) {
-            break true
+    let z = vt.zoom_d()
+    let any_visible = for k in cache.octave_keys {
+        if cache.octaves.get_view(k) is .Some(oct) {
+            let rel_z = z * oct.scale
+            if oct.has_bounds
+                && oct.max_extent_w * z >= INK_SUBPIXEL_CULL_PX
+                && rel_z <= INK_SUPERZOOM_REL_THRESHOLD
+                && oct.intersects_bounds_f64(vis_f64.0, vis_f64.1, vis_f64.2, vis_f64.3)
+            {
+                break true
+            }
         }
     } else {
         false
@@ -2504,37 +2882,47 @@ priv fn emit_world_ink_tiles(
     if !any_visible { return }
     let shift_st = v.style(ui.Style { scale: 2.0, anchor_x: 1.0, anchor_y: 1.0, transition: .Snap })
     let unit = ui.Size { w: 1.0, h: 1.0 }
-    let lod_tag = lod.tag()
     v.stack(layer_key, ui.Box.fill()) { mut v =>
-        for tile in layer.tiles {
-            if tile.prims.is_empty() || !tile.intersects_bounds_f64(vis_f64.0, vis_f64.1, vis_f64.2, vis_f64.3) {
+        for k in cache.octave_keys {
+            let .Some(oct) = cache.octaves.get_view(k) else { continue }
+            let rel_z = z * oct.scale
+            if !oct.has_bounds
+                || oct.max_extent_w * z < INK_SUBPIXEL_CULL_PX
+                || rel_z > INK_SUPERZOOM_REL_THRESHOLD
+                || !oct.intersects_bounds_f64(vis_f64.0, vis_f64.1, vis_f64.2, vis_f64.3)
+            {
                 continue
             }
-            let twt = world_ink_transform_at(vt, tile.origin_x, tile.origin_y)
-            let zoom_st = v.style(ui.Style { scale: twt.zoom_scale, anchor_x: 0.0, anchor_y: 0.0, transition: .Snap })
-            let tkey = "t_${lod_tag}_${tile.tx}_${tile.ty}"
-            v.stack(tkey, ui.Box { w: .Fill, h: .Fill, pad: twt.pad }) { mut v =>
-                v.stack("shift", ui.Box { w: .Fixed(twt.neg_x), h: .Fixed(twt.neg_y), style: shift_st }) { mut v =>
-                    v.stack("zoom", ui.Box { w: .Fixed(0.0), h: .Fixed(0.0), style: zoom_st }) { mut v =>
-                        if v.begin_memo("m", tile.rev) is .Some(m) {
-                            emit_chunked_canvas(mut v, "c", unit, tile.prims)
-                            v.end_memo(move m)
-                        }
-                    }
-                }
+            let rel_lod = InkRelLod.for_rel_zoom(rel_z)
+            match rel_lod {
+                .Full => emit_octave_tier(mut v, oct, rel_lod, oct.full, vt, vis_f64, shift_st, unit)
+                .Mid => emit_octave_tier(mut v, oct, rel_lod, oct.mid, vt, vis_f64, shift_st, unit)
+                .Low => emit_octave_tier(mut v, oct, rel_lod, oct.low, vt, vis_f64, shift_st, unit)
             }
         }
     }
 }
 
-priv fn draw_ink_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransform, _size: ui.Size) {
+priv fn draw_ink_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransform, size: ui.Size) {
     if !s.drawing.has_ink() { return }
     let vis_f64 = vt.visible_world_bounds_f64(0.0)
-    let lod = s.ink_prim_cache.active_lod
     v.stack(INK_KEY, ui.Box.fill()) { mut v =>
-        emit_world_ink_tiles(mut v, INK_COMPLETED_KEY, lod, vt, s.ink_prim_cache.active_layer(), vis_f64)
+        emit_world_ink_octaves(mut v, INK_COMPLETED_KEY, vt, s.ink_prim_cache, vis_f64)
+        if !s.ink_prim_cache.superzoom_prims.is_empty() {
+            v.stack("editor.ink.superzoom", ui.Box.fill()) { mut v =>
+                if v.begin_memo("sz", s.ink_prim_cache.superzoom_rev) is .Some(m) {
+                    emit_chunked_canvas(mut v, "c", size, s.ink_prim_cache.superzoom_prims)
+                    v.end_memo(move m)
+                }
+            }
+        }
         if !s.ink_prim_cache.active_prims.is_empty() {
-            let awt = world_ink_transform_at(vt, s.ink_prim_cache.active_origin.x, s.ink_prim_cache.active_origin.y)
+            let awt = world_ink_transform_scaled(
+                vt,
+                s.ink_prim_cache.active_origin.x,
+                s.ink_prim_cache.active_origin.y,
+                s.ink_prim_cache.active_octave_scale,
+            )
             emit_world_ink_layer(mut v, INK_ACTIVE_KEY, s.ink_prim_cache.active_prims_rev, awt, s.ink_prim_cache.active_prims)
         }
     }
