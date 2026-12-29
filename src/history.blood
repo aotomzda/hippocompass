@@ -12,6 +12,7 @@
 namespace hippocompass
 
 pub const MAX_HISTORY_NODES: u64 = 1024u64
+pub const MAX_COALESCED_OPS: u64 = 256u64
 pub const MAX_HISTORY_TX_DEPTH: u64 = 16u64
 pub const MAX_HISTORY_LISTENERS: u64 = 64u64
 pub const MAX_PENDING_PLUGIN_OPS: u64 = 128u64
@@ -356,6 +357,7 @@ pub fn UndoTree.switch_branch<T>(mut tree: UndoTree<T>, delta: i64) -> BranchSwi
             .None => len - 1u64
         }
         let next_ix = rotate_index(cur_ix, len, delta)
+        if next_ix == cur_ix { return .None }
         let next_child = cur_children[next_ix]
         if tree.nodes.remove(tree.current) is .Some(cn) {
             cn.active_child = .Some(next_child)
@@ -374,6 +376,7 @@ pub fn UndoTree.switch_branch<T>(mut tree: UndoTree<T>, delta: i64) -> BranchSwi
                     0u64
                 }
                 let next_ix = rotate_index(cur_ix, len, delta)
+                if next_ix == cur_ix { return .None }
                 return .GotoSibling { target: pn.children[next_ix] }
             }
         }
@@ -458,10 +461,17 @@ priv fn prune_one_node<T>(mut tree: UndoTree<T>) -> bool {
     true
 }
 
-pub fn UndoTree.record_child<T>(
+pub fn UndoTree.prune_to_limit<T>(mut tree: UndoTree<T>) {
+    while tree.nodes.len() > MAX_HISTORY_NODES {
+        if !prune_one_node(mut tree) { break }
+    }
+}
+
+pub fn UndoTree.record_child_deferred<T>(
     mut tree: UndoTree<T>,
     move meta: HistoryNodeMeta,
     move payload: T,
+    prune: bool,
 ) -> u64 {
     let id = tree.next_id
     tree.next_id += 1u64
@@ -482,10 +492,18 @@ pub fn UndoTree.record_child<T>(
     }
     tree.current = id
     tree.revision += 1u64
-    while tree.nodes.len() > MAX_HISTORY_NODES {
-        if !prune_one_node(mut tree) { break }
+    if prune {
+        tree.prune_to_limit()
     }
     id
+}
+
+pub fn UndoTree.record_child<T>(
+    mut tree: UndoTree<T>,
+    move meta: HistoryNodeMeta,
+    move payload: T,
+) -> u64 {
+    tree.record_child_deferred(move meta, move payload, true)
 }
 
 pub fn UndoTree.clear<T>(mut tree: UndoTree<T>, move root_payload: T) {
@@ -681,11 +699,14 @@ pub fn HistorySession.record_op(
         if session.tree.can_coalesce_leaf(mk) {
             let cur_id = session.tree.current
             if session.tree.nodes.remove(cur_id) is .Some(cn) {
-                cn.payload.ops.push(move op)
-                cn.timestamp_ms = timestamp_ms
+                if cn.payload.ops.len() < MAX_COALESCED_OPS {
+                    cn.payload.ops.push(move op)
+                    cn.timestamp_ms = timestamp_ms
+                    session.tree.nodes.insert(cur_id, move cn)
+                    session.tree.revision += 1u64
+                    return .Some(cur_id)
+                }
                 session.tree.nodes.insert(cur_id, move cn)
-                session.tree.revision += 1u64
-                return .Some(cur_id)
             }
         }
     }
@@ -712,6 +733,7 @@ pub fn HistorySession.begin_tx(mut session: HistorySession, label: str, merge_ke
 }
 
 pub fn HistorySession.commit_tx(mut session: HistorySession, timestamp_ms: u64) -> Option<u64> {
+    if session.replaying || !session.recording_enabled { return .None }
     let tx = session.tx_stack.pop() catch { NotFound {} => return .None }
     if tx.ops.is_empty() { return .None }
     if !session.tx_stack.is_empty() {
@@ -720,6 +742,23 @@ pub fn HistorySession.commit_tx(mut session: HistorySession, timestamp_ms: u64) 
             session.tx_stack[top].ops.push(clone_history_op(tx.ops[i]))
         }
         return .None
+    }
+    if tx.merge_key is .Some(mk) {
+        if session.tree.can_coalesce_leaf(mk) {
+            let cur_id = session.tree.current
+            if session.tree.nodes.remove(cur_id) is .Some(cn) {
+                if cn.payload.ops.len() + tx.ops.len() <= MAX_COALESCED_OPS {
+                    for op in move tx.ops {
+                        cn.payload.ops.push(move op)
+                    }
+                    cn.timestamp_ms = timestamp_ms
+                    session.tree.nodes.insert(cur_id, move cn)
+                    session.tree.revision += 1u64
+                    return .Some(cur_id)
+                }
+                session.tree.nodes.insert(cur_id, move cn)
+            }
+        }
     }
     let id = session.tree.record_child(
         HistoryNodeMeta {
@@ -901,4 +940,27 @@ test "UndoTree pruning drops oldest inactive leaves and compacts linear spines p
     assert t.nodes.contains(t.current)
     assert t.nodes.contains(t.root)
     assert !t.nodes.contains(1u64) // oldest inactive leaf pruned first
+}
+
+test "history switch_branch single-child no-op, commit_tx merge_key, and MAX_COALESCED_OPS cap" {
+    let t = UndoTree.new<i64>(0i64)
+    let _n1 = t.record_child(HistoryNodeMeta { label: "only" }, 1i64)
+    t.commit_step_to_parent()
+    assert t.switch_branch(1i64) == .None
+
+    let sess = HistorySession.new()
+    let sid_owner = NodeId.new(5u64)
+    assert sess.begin_tx("Move", .Some("drag"))
+    let _ = sess.record_op("Move", 100u64, .None, .Plugin { op: PluginOp { domain: "test", owner_content: sid_owner, generation: 1u64, undo_export: "u", redo_export: "r", payload_json: "1" } })
+    assert sess.commit_tx(100u64) is .Some(_)
+    assert sess.begin_tx("Move", .Some("drag"))
+    let _ = sess.record_op("Move", 150u64, .None, .Plugin { op: PluginOp { domain: "test", owner_content: sid_owner, generation: 1u64, undo_export: "u", redo_export: "r", payload_json: "2" } })
+    assert sess.commit_tx(150u64) is .Some(_)
+    assert sess.tree.node_count() == 2u64 // root + 1 coalesced tx node
+
+    // MAX_COALESCED_OPS caps coalescing per leaf node.
+    for k in 0u64..(MAX_COALESCED_OPS + 5u64) {
+        let _ = sess.record_op("Tick", 200u64 + k, .Some("tick"), .Plugin { op: PluginOp { domain: "test", owner_content: sid_owner, generation: 1u64, undo_export: "u", redo_export: "r", payload_json: "$k" } })
+    }
+    assert sess.tree.node_count() >= 3u64
 }

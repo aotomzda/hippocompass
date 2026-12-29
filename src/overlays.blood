@@ -198,6 +198,18 @@ pub fn OverlayRegistry.reload(mut reg: OverlayRegistry) {
             visible.push(out[i].clone())
         }
     }
+    let vn = visible.len()
+    let vi = 1u64
+    while vi < vn {
+        let vj = vi
+        while vj > 0u64 && overlay_entry_less(visible[vj], visible[vj - 1u64]) {
+            let tmp = visible[vj].clone()
+            visible[vj] = visible[vj - 1u64].clone()
+            visible[vj - 1u64] = move tmp
+            vj -= 1u64
+        }
+        vi += 1u64
+    }
     reg.entries = move visible
 }
 
@@ -341,13 +353,35 @@ pub fn OverlayRegistry.patch(
     if id.is_empty() { return false }
     let seq = reg.next_seq
     reg.next_seq += 1u64
-    reg.transforms.push(OverlayTransform {
+    let eff_ax = anchor_x
+    let eff_ay = anchor_y
+    let eff_z = z_order
+    let eff_hidden = hidden
+    let kept: Vec<OverlayTransform> = []
+    for t in reg.transforms {
+        let same_patch = t.owner_content == owner && t.generation == generation && t.priority == priority && match t.op {
+            .Patch { id: pid, .. } => pid == id
+            _ => false
+        }
+        if same_patch {
+            if t.op is .Patch { anchor_x: oax, anchor_y: oay, z_order: oz, hidden: oh, .. } {
+                if eff_ax is .None { eff_ax = oax }
+                if eff_ay is .None { eff_ay = oay }
+                if eff_z is .None { eff_z = oz }
+                if eff_hidden is .None { eff_hidden = oh }
+            }
+        } else {
+            kept.push(t.clone())
+        }
+    }
+    kept.push(OverlayTransform {
         owner_content: owner
         generation
         priority
         seq
-        op: .Patch { id: id.clone(), anchor_x, anchor_y, z_order, hidden }
+        op: .Patch { id: id.clone(), anchor_x: eff_ax, anchor_y: eff_ay, z_order: eff_z, hidden: eff_hidden }
     })
+    reg.transforms = move kept
     reg.reload()
     true
 }
@@ -374,9 +408,9 @@ pub fn OverlayRegistry.close_owned(mut reg: OverlayRegistry, id: str, owner: Nod
     found
 }
 
-/// Close the highest-z modal overlay (used on `escape` dismissal) by dropping its `Open` transforms.
-/// Returns true if one closed.
-pub fn OverlayRegistry.close_modal_on_escape(mut reg: OverlayRegistry) -> bool {
+/// Close the highest-z modal overlay (used on `escape` dismissal) by dropping its `Open` and
+/// `Patch` transforms. Returns `(owner, overlay_id)` when one closed so the host can clear JS actions.
+pub fn OverlayRegistry.take_modal_on_escape(mut reg: OverlayRegistry) -> Option<(NodeId, str)> {
     let best_id: Option<str> = .None
     let best_owner: Option<NodeId> = .None
     let best_z: i64 = -9_223_372_036_854_775_807i64
@@ -393,16 +427,16 @@ pub fn OverlayRegistry.close_modal_on_escape(mut reg: OverlayRegistry) -> bool {
             }
         }
     }
-    let .Some(target) = best_id else { return false }
-    let .Some(owner) = best_owner else { return false }
+    let .Some(target) = best_id else { return .None }
+    let .Some(owner) = best_owner else { return .None }
     let kept: Vec<OverlayTransform> = []
     let removed = false
     for t in reg.transforms {
-        let is_target_open = match t.op {
-            .Open { entry } => entry.id == target && t.owner_content == owner
-            _ => false
+        let is_target = t.owner_content == owner && match t.op {
+            .Open { entry } => entry.id == target
+            .Patch { id: pid, .. } => pid == target
         }
-        if is_target_open {
+        if is_target {
             removed = true
         } else {
             kept.push(t.clone())
@@ -411,8 +445,9 @@ pub fn OverlayRegistry.close_modal_on_escape(mut reg: OverlayRegistry) -> bool {
     if removed {
         reg.transforms = move kept
         reg.reload()
+        return .Some((owner, target))
     }
-    removed
+    .None
 }
 
 /// Remove overlay transforms owned by `owner` whose generation does not match `keep_gen`, then rebuild.
@@ -513,9 +548,9 @@ test "overlay registry open, update, ownership, z-order, escape modal close, and
     assert reg.list_json().contains("\"id\":\"menu\"")
 
     // Escape closes topmost modal ("menu") and leaves non-modal ("hud").
-    assert reg.close_modal_on_escape()
+    assert reg.take_modal_on_escape() == .Some((owner_a, "menu"))
     assert reg.entries.len() == 1u64 && reg.entries[0].id == "hud"
-    assert !reg.close_modal_on_escape()
+    assert reg.take_modal_on_escape() is .None
 
     // Generation cleanup removes gen 1 when keeping gen 2.
     assert reg.remove_owned_except(owner_a, .Some(2u64)) == 1u64
@@ -545,9 +580,17 @@ test "overlay registry State.reload composes Patch, survives upstream reload, an
     assert reg.entries.len() == 1u64
     assert reg.entries[0].anchor_x == 10.0 && reg.entries[0].z_order == 5i64
 
-    // Escape removes modal Open transform so reload() does not resurrect it.
+    // Escape removes modal Open and Patch transforms so reload() does not resurrect it; entries stay pre-sorted.
     assert reg.open(OverlayEntry { id: "dlg", owner_content: owner, generation: 2u64, z_order: 99i64, modal: true })
-    assert reg.close_modal_on_escape()
+    assert reg.patch("dlg", .Some(5.0), .None, .None, .None, 0i64, 2u64, owner)
+    assert reg.patch("dlg", .Some(15.0), .None, .None, .None, 0i64, 2u64, owner)
+    assert reg.entries.len() == 2u64 && reg.entries[0].id == "panel" && reg.entries[1].id == "dlg"
+    assert reg.entries[1].anchor_x == 15.0
+    assert reg.take_modal_on_escape() == .Some((owner, "dlg"))
     reg.reload()
     assert reg.entries.len() == 1u64 && reg.entries[0].id == "panel"
+    for t in reg.transforms {
+        let is_dlg_patch = match t.op { .Patch { id: pid, .. } => pid == "dlg", _ => false }
+        assert !is_dlg_patch
+    }
 }

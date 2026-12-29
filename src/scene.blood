@@ -2205,6 +2205,27 @@ pub fn RootScene.selection_probe(scene: RootScene, id: NodeId) -> Option<Selecti
     }
 }
 
+/// Whether every ancestor of `id` allows rendering/selection (no culled ancestor Element,
+/// no Controller ancestor, and no Hidden/Suspended Content ancestor).
+pub fn RootScene.is_node_renderable_ancestry(scene: RootScene, id: NodeId) -> bool {
+    let cur = scene.node_parent(id)
+    while cur is .Some(aid) {
+        let .Some(an) = scene.nodes.get_view(aid.raw) else { return false }
+        match an.state {
+            .Element { state } => {
+                if !state.runtime.visible || state.runtime.render_culled { return false }
+            }
+            .Content { lifecycle, .. } => {
+                if lifecycle is .Hidden || lifecycle is .Suspended { return false }
+            }
+            .Controller { .. } => return false
+            _ => {}
+        }
+        cur = an.parent
+    }
+    true
+}
+
 test "root scene default tree, lifecycle, reorder, and controller commands" {
     let scene = RootScene.new(FIRST_WORLD_ID)
     assert scene_node_count(scene) == 4u64

@@ -394,7 +394,7 @@ priv const MAX_STREAM_SIMPLIFY_SPAN: u64 = 32u64
 /// Caps un-committed spans at `MAX_STREAM_SIMPLIFY_SPAN` for strictly O(N) worst-case runtime.
 pub fn simplify_centerline_streaming_d(points: [Vec2d], tolerance: f64) -> Vec<Vec2d> {
     let n = points.len()
-    if n <= 2u64 || tolerance <= 0.0 {
+    if n <= 2u64 || !is_finite_f64(tolerance) || tolerance <= 0.0 {
         let copy: Vec<Vec2d> = Vec.with_capacity(n)
         for p in points { copy.push(p) }
         return copy
@@ -560,7 +560,7 @@ priv fn smooth_polyline_centerline(pts: [Vec2d], max_dev: f64) -> Option<Smoothe
 /// Simplify a Stage-2 centerline at explicit world-space tolerance `tol`, flattening
 /// before prefix-stable streaming simplification and reconstructing bounded-deviation C1 quads.
 pub fn simplify_centerline_with_tol(base: SmoothedCenterline, tol: f64) -> Option<SmoothedCenterline> {
-    if tol <= 0.0 || base.segments.len() <= 1u64 {
+    if !is_finite_f64(tol) || tol <= 0.0 || base.segments.len() <= 1u64 {
         let copy: Vec<CenterlineSegment> = Vec.with_capacity(base.segments.len())
         for seg in base.segments { copy.push(seg) }
         return .Some(SmoothedCenterline { start: base.start, segments: move copy })
@@ -585,11 +585,6 @@ priv fn simplify_centerline_lod_at_zoom(
     } else {
         simplify_centerline_with_tol(base, tol)
     }
-}
-
-/// Simplify an already-smoothed Stage-2 centerline for `lod` (at `DEFAULT_ZOOM`).
-priv fn simplify_centerline_lod(base: SmoothedCenterline, width: f32, lod: InkLod) -> Option<SmoothedCenterline> {
-    simplify_centerline_lod_at_zoom(base, width, DEFAULT_ZOOM, lod)
 }
 
 /// Build Stage-2 smoothed segments from Stage-1 filtered `Vec2d` points and simplify for `lod`.
@@ -776,6 +771,7 @@ pub struct DrawingDocument {
     priv next_id: u64 = 1u64
     pub revision: u64 = 0u64
     pub completed_revision: u64 = 0u64
+    pub defaults_revision: u64 = 0u64
     pub mutated_revision: u64 = 0u64
     pub default_width: f32 = DEFAULT_STROKE_WIDTH
     pub default_color: Option<ui.Color> = .None
@@ -797,10 +793,15 @@ pub fn DrawingDocument.restore_persisted(
     move strokes: Vec<Stroke>,
 ) {
     let max_id = 0u64
-    for i in 0u64..strokes.len() {
-        if strokes[i].id > max_id {
-            max_id = strokes[i].id
+    let seen_ids: Set<u64> = Set.new()
+    let deduped: Vec<Stroke> = []
+    for s in move strokes {
+        if s.id == 0u64 || s.id == 18_446_744_073_709_551_615u64 { continue }
+        if !seen_ids.insert(s.id) { continue }
+        if s.id > max_id {
+            max_id = s.id
         }
+        deduped.push(move s)
     }
     doc.default_width = if is_finite_f32(default_width) && default_width > 0.0 {
         clamp_f32(default_width, MIN_PEN_WIDTH, MAX_PEN_WIDTH)
@@ -809,7 +810,7 @@ pub fn DrawingDocument.restore_persisted(
     }
     doc.default_color = default_color
     doc.width_mode = width_mode
-    doc.strokes = move strokes
+    doc.strokes = move deduped
     doc.active = .None
     doc.selected_stroke = .None
     doc.next_id = max_id + 1u64
@@ -899,10 +900,16 @@ pub fn DrawingDocument.translate_stroke_raw(mut doc: DrawingDocument, id: u64, d
                 let pd = doc.strokes[i].points_f64[j]
                 let nx = pd.x + dx.to_f64()
                 let ny = pd.y + dy.to_f64()
-                if is_finite_f64(nx) && is_finite_f64(ny) && is_finite_f32(nx.to_f32()) && is_finite_f32(ny.to_f32()) {
-                    doc.strokes[i].points_f64[j] = Vec2d.new(nx, ny)
-                    doc.strokes[i].points[j] = Vec2.new(nx.to_f32(), ny.to_f32())
+                if !is_finite_f64(nx) || !is_finite_f64(ny) || !is_finite_f32(nx.to_f32()) || !is_finite_f32(ny.to_f32()) {
+                    return false
                 }
+            }
+            for j in 0u64..n {
+                let pd = doc.strokes[i].points_f64[j]
+                let nx = pd.x + dx.to_f64()
+                let ny = pd.y + dy.to_f64()
+                doc.strokes[i].points_f64[j] = Vec2d.new(nx, ny)
+                doc.strokes[i].points[j] = Vec2.new(nx.to_f32(), ny.to_f32())
             }
             sync_stroke_spatial(mut doc, doc.strokes[i])
             break true
@@ -952,10 +959,13 @@ pub fn DrawingDocument.restyle_stroke_op(mut doc: DrawingDocument, id: u64, widt
     }
     let .Some(before) = before_opt else { return .None }
     let next_w = match width {
-        .Some(w) if is_finite_f32(w) && w > 0.0 => clamp_f32(w, MIN_PEN_WIDTH, MAX_PEN_WIDTH)
+        .Some(w) if is_finite_f32(w) && w > 0.0 => clamp_f32(w, 1.0e-6, 1.0e6)
         _ => before.width
     }
-    let next_c = color ?? before.color
+    let next_c = match color {
+        .Some(c) if is_finite_f32(c.r) && is_finite_f32(c.g) && is_finite_f32(c.b) && is_finite_f32(c.a) => c
+        _ => before.color
+    }
     let after = StrokeStyle { color: next_c, width: next_w, ..before }
     if after == before { return .None }
     if !doc.apply_stroke_style_raw(id, after) { return .None }
@@ -1031,16 +1041,28 @@ pub fn DrawingDocument.effective_style(doc: DrawingDocument, system_dark: bool) 
 
 /// Update active default pen style (`@app/ink.setStyle`).
 pub fn DrawingDocument.set_style(mut doc: DrawingDocument, width: Option<f32>, color: Option<ui.Color>, clear_color: bool) {
+    let changed = false
     if width is .Some(w) {
         if is_finite_f32(w) && w > 0.0 {
-            doc.default_width = clamp_f32(w, MIN_PEN_WIDTH, MAX_PEN_WIDTH)
+            let nw = clamp_f32(w, MIN_PEN_WIDTH, MAX_PEN_WIDTH)
+            if nw != doc.default_width {
+                doc.default_width = nw
+                changed = true
+            }
         }
     }
     if clear_color {
-        doc.default_color = .None
+        if doc.default_color is .Some(_) {
+            doc.default_color = .None
+            changed = true
+        }
     } else if color is .Some(c) {
-        doc.default_color = .Some(c)
+        if is_finite_f32(c.r) && is_finite_f32(c.g) && is_finite_f32(c.b) && is_finite_f32(c.a) {
+            doc.default_color = .Some(c)
+            changed = true
+        }
     }
+    if changed { doc.defaults_revision += 1u64 }
 }
 
 /// Active pen style for new `ink.draw` strokes at `zoom`.
@@ -1061,7 +1083,10 @@ pub fn DrawingDocument.effective_style_at_zoom(doc: DrawingDocument, system_dark
 
 /// Set active pen-width mode (`World` fixed world units vs. `Screen` capture-time screen-relative).
 pub fn DrawingDocument.set_width_mode(mut doc: DrawingDocument, mode: PenWidthMode) {
-    doc.width_mode = mode
+    if doc.width_mode != mode {
+        doc.width_mode = mode
+        doc.defaults_revision += 1u64
+    }
 }
 
 /// Toggle active pen-width mode between `World` and `Screen`, returning the new mode.
@@ -1071,6 +1096,7 @@ pub fn DrawingDocument.toggle_width_mode(mut doc: DrawingDocument) -> PenWidthMo
         .Screen => PenWidthMode.World
     }
     doc.width_mode = next
+    doc.defaults_revision += 1u64
     next
 }
 
@@ -1294,20 +1320,20 @@ pub fn DrawingDocument.to_svg(doc: DrawingDocument, padding: f32) -> str {
             }
         }
     }
-    let vx = if has_bounds { min_x - pad } else { 0.0 }
-    let vy = if has_bounds { min_y - pad } else { 0.0 }
-    let vw = if has_bounds {
+    let vx = finite_or_f32(if has_bounds { min_x - pad } else { 0.0 }, 0.0)
+    let vy = finite_or_f32(if has_bounds { min_y - pad } else { 0.0 }, 0.0)
+    let vw = finite_or_f32(if has_bounds {
         let w = (max_x - min_x) + pad * 2.0
         if w > 1.0 { w } else { 1.0 }
     } else {
         100.0
-    }
-    let vh = if has_bounds {
+    }, 100.0)
+    let vh = finite_or_f32(if has_bounds {
         let h = (max_y - min_y) + pad * 2.0
         if h > 1.0 { h } else { 1.0 }
     } else {
         100.0
-    }
+    }, 100.0)
     let buf = std.bytes.Bytes.new()
     buf.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"$vx $vy $vw $vh\" width=\"$vw\" height=\"$vh\">")
     for i in 0u64..doc.strokes.len() {
@@ -1361,11 +1387,16 @@ pub fn DrawingDocument.list_json(doc: DrawingDocument) -> str {
         if i > 0u64 { buf.push_byte(',') }
         let s = doc.strokes[i]
         let b = stroke_padded_bounds(s) ?? Rect.new(0.0, 0.0, 0.0, 0.0)
+        let sw = finite_or_f32(s.style.width, DEFAULT_STROKE_WIDTH)
+        let bx = finite_or_f32(b.x, 0.0)
+        let by = finite_or_f32(b.y, 0.0)
+        let bw = finite_or_f32(b.width, 0.0)
+        let bh = finite_or_f32(b.height, 0.0)
         buf.push_str("{\"id\":")
         buf.push_u64(s.id)
         buf.push_str(",\"points\":")
         buf.push_u64(s.points.len())
-        buf.push_str(",\"width\":${s.style.width},\"bounds\":{\"x\":${b.x},\"y\":${b.y},\"w\":${b.width},\"h\":${b.height}}}")
+        buf.push_str(",\"width\":$sw,\"bounds\":{\"x\":$bx,\"y\":$by,\"w\":$bw,\"h\":$bh}}")
     }
     buf.push_byte(']')
     buf.to_str() catch { std.Malformed { .. } => "[]" }
@@ -1842,4 +1873,30 @@ test "pen width mode toggles between fixed world width and capture-time screen-r
     let cloned = doc.clone_document()
     assert cloned.width_mode == .Screen
     assert doc.toggle_width_mode() == .World
+}
+
+test "drawing NaN tolerance guard, translate overflow rejection, and defaults_revision bump" {
+    let pts: Vec<Vec2d> = [Vec2d.new(0.0, 0.0), Vec2d.new(10.0, 0.0), Vec2d.new(20.0, 0.0)]
+    let nan = 0.0 / 0.0
+    assert simplify_centerline_streaming_d(pts, nan).len() == 3u64
+    let base = SmoothedCenterline {
+        start: Vec2d.new(0.0, 0.0)
+        segments: [.Line { to: Vec2d.new(10.0, 0.0) }, .Line { to: Vec2d.new(20.0, 0.0) }]
+    }
+    assert simplify_centerline_with_tol(base, nan) is .Some(sc) && sc.segments.len() == 2u64
+
+    let doc = DrawingDocument.new()
+    let rev0 = doc.defaults_revision
+    doc.set_width_mode(.Screen)
+    assert doc.defaults_revision > rev0
+    let rev1 = doc.defaults_revision
+    let _ = doc.toggle_width_mode()
+    assert doc.defaults_revision > rev1
+
+    let style = StrokeStyle.theme_default(true)
+    assert doc.begin_at_zoom(Vec2.new(1.0e38, 0.0), style, 1.0)
+    assert doc.extend(Vec2.new(1.0e38, 10.0))
+    let .Some((sid, _)) = doc.finish_op() else { assert false; return }
+    assert !doc.translate_stroke_raw(sid, 3.0e38, 0.0)
+    assert doc.strokes[0].points[0].x == 1.0e38
 }

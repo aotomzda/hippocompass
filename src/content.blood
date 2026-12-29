@@ -1801,6 +1801,12 @@ pub fn invoke_overlay_action_with_str(mut state: HostState, owner: NodeId, actio
     dispatch_script_raw_args(mut state, owner, "__hippo_invoke_action", args, 0u64)
 }
 
+/// Clear JS action callbacks registered for a closed overlay owned by `owner`.
+pub fn clear_overlay_js_actions(mut state: HostState, owner: NodeId, overlay_id: str) {
+    let args = "[${json_escape_str(overlay_id)}]"
+    let _ = dispatch_script_raw_args(mut state, owner, "__hippo_clear_overlay_actions", args, 0u64)
+}
+
 /// Deliver queued `PluginOp` replays and `history.onChange` snapshots at host boundaries.
 pub fn drain_history_effects_at_depth(mut state: HostState, depth: u64) {
     if depth >= MAX_COMMAND_RUN_DEPTH {

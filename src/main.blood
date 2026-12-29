@@ -41,7 +41,7 @@ pub fn main() -> u8 {
                 let is_frame = msg is .FrameTick
                 let is_el_action = msg is .ElementAction { .. }
                 let is_focus_key = match msg {
-                    .KeyDown { key, ctrl, .. } => (s.focused_widget is .Some(_)) || (key is .Tab && !ctrl && s.overlays.has_active())
+                    .KeyDown { key, ctrl, .. } => (s.focused_widget is .Some(_)) || (key is .Tab && !ctrl)
                     _ => false
                 }
                 let is_ptr = msg is .PointerDown { .. } || msg is .PointerMove { .. } || msg is .PointerUp { .. } || msg is .PointerCancel || msg is .HoldTimer { .. }
@@ -49,7 +49,9 @@ pub fn main() -> u8 {
                 let now_ms = if s.draw_diag.enabled { now_ns / 1_000_000u64 } else { host_clock_ms() }
                 s.last_now_ms = now_ms
                 if !s.frame_armed && !is_frame {
-                    if next_timer_wake_ms(s, now_ms) is .Some(wait_ms) {
+                    let wake_opt = next_timer_wake_ms(s, now_ms)
+                    if wake_opt is .Some(_) || !s.svg_cache.pending_requests.is_empty() {
+                        let wait_ms = wake_opt ?? 16u64
                         let clamped = if wait_ms < 16u64 { 16u64 } else if wait_ms > 200u64 { 200u64 } else { wait_ms }
                         s.frame_armed = true
                         cmds.after(std.time.millis(clamped.to_i64()), .FrameTick)
@@ -72,10 +74,13 @@ pub fn main() -> u8 {
                     }
                 } else if is_focus_key {
                     match msg {
-                        .KeyDown { key, ctrl, shift, alt, time_ms, vw, vh } => {
+                        .KeyDown { key, ctrl, shift, alt, vw, vh, .. } => {
                             if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
                             if !s.handle_focused_key(key, KeyMods { ctrl, shift, alt }, now_ms) {
-                                host_on(mut s, .KeyDown { key, ctrl, shift, alt, time_ms, vw, vh }, mut cmds)
+                                if key_in_name(key) is .Some(name) {
+                                    let trigger = format_key_trigger(name, KeyMods { ctrl, shift, alt })
+                                    let _ = s.dispatch_keymap(trigger, now_ms)
+                                }
                             }
                         }
                         _ => {}
@@ -113,28 +118,24 @@ pub fn main() -> u8 {
                 }
                 if is_frame {
                     let _ = s.poll_frame(now_ms)
-                    match next_timer_wake_ms(s, now_ms) {
-                        .Some(wait_ms) => {
-                            let clamped = if wait_ms < 16u64 { 16u64 } else if wait_ms > 200u64 { 200u64 } else { wait_ms }
-                            s.frame_armed = true
-                            cmds.after(std.time.millis(clamped.to_i64()), .FrameTick)
-                        }
-                        .None => {
-                            s.frame_armed = false
-                        }
+                    let wake_opt = next_timer_wake_ms(s, now_ms)
+                    if wake_opt is .Some(_) || !s.svg_cache.pending_requests.is_empty() {
+                        let wait_ms = wake_opt ?? 16u64
+                        let clamped = if wait_ms < 16u64 { 16u64 } else if wait_ms > 200u64 { 200u64 } else { wait_ms }
+                        s.frame_armed = true
+                        cmds.after(std.time.millis(clamped.to_i64()), .FrameTick)
+                    } else {
+                        s.frame_armed = false
                     }
                 }
                 if is_tick {
                     let _ = s.poll_watch_at(now_ms)
                 }
-                if is_wheel || is_up {
+                if is_wheel || is_up || is_tick || (s.camera.dirty && !s.camera.drag_active) {
                     s.flush_camera(false)
                 }
                 if is_up || is_tick || s.pending_workspace_save {
                     s.flush_workspace(false)
-                }
-                if is_frame {
-                    s.sync_svg_surfaces(now_ms)
                 }
                 if s.draw_diag.enabled {
                     s.draw_diag.flush()
@@ -189,6 +190,7 @@ pub fn main() -> u8 {
             }
         }
         if !opened && !runner.is_open(ui.app.MAIN) { return 2u8 }
+        state.flush_camera(true)
         state.flush_workspace(true)
         0u8
     }

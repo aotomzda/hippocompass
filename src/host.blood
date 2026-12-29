@@ -8,12 +8,13 @@ pub const DEFAULT_WINDOW_HEIGHT: f32 = 640.0
 pub const WATCH_INTERVAL_MS: u64 = 200u64
 
 /// Active Layer-2 world/tool drag operation (exists only between `DragBegin` and `DragEnd`).
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum ActiveDrag {
     Draw
-    MoveStroke { id: u64, total_dx: f32, total_dy: f32 }
+    MoveStroke { id: u64, total_dx_d: f64, total_dy_d: f64 }
     Erase
     Pan
+    Script { owner: NodeId, handler_export: str }
 }
 
 /// Active focused `@rune/ui` text input tracked by the host for `"text"` context and multiline editing.
@@ -85,6 +86,7 @@ pub struct HostState {
     pub workspace_store: Option<WorkspaceStore> = .None
     pub workspace_last_saved_ink_rev: u64 = 0u64
     pub workspace_last_saved_scene_rev: u64 = 0u64
+    pub workspace_last_saved_defaults_rev: u64 = 0u64
     pub workspace_ever_saved: bool = false
     pub pending_workspace_save: bool = false
     pub persisted_scene_hot_states: Map<str, str> = Map.new()
@@ -201,6 +203,7 @@ pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs 
     }
     state.workspace_last_saved_ink_rev = state.drawing.completed_revision
     state.workspace_last_saved_scene_rev = state.root_scene.revision
+    state.workspace_last_saved_defaults_rev = state.drawing.defaults_revision
     state.sync_caches()
     state
 }
@@ -349,8 +352,7 @@ pub fn HostState.sync_svg_surfaces(mut state: HostState, now_ms: u64) {
         }
     }
     if state.overlays.has_active() {
-        let sorted = state.overlays.sorted_entries()
-        for ov in sorted {
+        for ov in state.overlays.entries {
             if ov.surface is .Some(surf) {
                 collect_svg_requests_rec(surf, ov.owner_content.raw, 1.0, theme, false, .None, vis_world, mut state.svg_cache)
             }
@@ -368,6 +370,7 @@ pub fn HostState.sync_caches_timed(mut state: HostState, view_start_ns: u64) nee
     }
     let vt = state.view_transform()
     state.sync_scene_and_grid_caches(vt)
+    state.sync_svg_surfaces(state.last_now_ms)
     let t0 = std.sys.Clock.now()
     state.ink_prim_cache.sync_base(state.drawing)
     let t1 = std.sys.Clock.now()
@@ -426,6 +429,7 @@ pub fn HostState.select_at(mut state: HostState, world_point: Vec2) -> bool {
     let .Some(hit) = hit_test_element(state.root_scene, world_point) else {
         return false
     }
+    let _ = state.drawing.select_stroke(.None)
     state.tools.select_node(state.root_scene, .Some(hit))
 }
 
@@ -468,6 +472,8 @@ pub fn HostState.handle_click(mut state: HostState, button: BindingButton, scree
         y: screen_point.y
         world_x: world_point.x
         world_y: world_point.y
+        has_screen: true
+        has_world: true
     }
     state.execute_command(entry.command, ctx)
 }
@@ -509,6 +515,8 @@ pub fn HostState.handle_wheel(mut state: HostState, event: WheelInput) -> bool {
         dy: event.dy
         precise: event.precise
         phase: "moved"
+        has_screen: true
+        has_world: true
     }
     state.execute_command(entry.command, ctx)
 }
@@ -544,8 +552,8 @@ pub fn HostState.handle_wheel_full(mut state: HostState, event: WheelInput, now_
     }
     let changed = if !nav_active { false } else { state.handle_wheel(event) }
     if changed || state.camera.camera != before_cam {
-        state.sync_caches()
         if !changed {
+            state.sync_caches()
             state.notify_viewport_changed()
         }
         let _ = resolve_element_runtimes(mut state, now_ms)
@@ -553,20 +561,6 @@ pub fn HostState.handle_wheel_full(mut state: HostState, event: WheelInput, now_
         return true
     }
     false
-}
-
-/// Handle magnify gesture when `navigation` is active.
-priv fn host_handle_magnify(mut state: HostState, anchor_screen: Vec2, delta: f32) -> bool {
-    if !state.tools.is_active(NAVIGATION_TOOL) { return false }
-    let .Some(factor) = magnify_zoom_factor(delta) else { return false }
-    state.camera.begin_continuous_input()
-    let changed = state.camera.zoom_at_screen(state.viewport, anchor_screen, factor)
-    state.camera.end_continuous_input()
-    if changed {
-        state.sync_caches()
-        state.notify_viewport_changed()
-    }
-    changed
 }
 
 priv fn point_in_rect(p: Vec2, r: Rect) -> bool {
@@ -657,16 +651,16 @@ priv fn HostState.begin_active_drag(
             .None => state.drawing.selected_stroke
         }
         if target is .Some(sid) {
-            let _ = state.drawing.select_stroke(.Some(sid))
-            let _ = state.tools.select_node(state.root_scene, .None)
+            let sel_changed = state.drawing.select_stroke(.Some(sid))
+            let node_cleared = state.tools.select_node(state.root_scene, .None)
             let wdx = (cur_world_d.x - start_world_d.x).to_f32()
             let wdy = (cur_world_d.y - start_world_d.y).to_f32()
             let moved = state.drawing.translate_stroke_raw(sid, wdx, wdy)
-            let total_dx = if moved { wdx } else { 0.0 }
-            let total_dy = if moved { wdy } else { 0.0 }
-            state.active_drag = .Some(.MoveStroke { id: sid, total_dx, total_dy })
+            let total_dx_d = if moved { wdx.to_f64() } else { 0.0 }
+            let total_dy_d = if moved { wdy.to_f64() } else { 0.0 }
+            state.active_drag = .Some(.MoveStroke { id: sid, total_dx_d, total_dy_d })
             state.input_state.begin_gesture(drag_trigger, CMD_INK_MOVE, now_ns / 1_000_000u64)
-            if moved { state.sync_caches() }
+            if moved || sel_changed || node_cleared { state.sync_caches() }
             return moved
         }
         return false
@@ -683,10 +677,12 @@ priv fn HostState.begin_active_drag(
                 changed = true
             }
         }
-        if state.drawing.hit_test_d(cur_world_d.x, cur_world_d.y, erase_r) is .Some(sid) {
-            if state.drawing.remove_stroke_op(sid) is .Some(iop) {
-                let _ = state.history.record_op("Erase Stroke", now_ns / 1_000_000u64, .None, .Ink { op: move iop })
-                changed = true
+        if current_screen != start_screen {
+            if state.drawing.hit_test_d(cur_world_d.x, cur_world_d.y, erase_r) is .Some(sid) {
+                if state.drawing.remove_stroke_op(sid) is .Some(iop) {
+                    let _ = state.history.record_op("Erase Stroke", now_ns / 1_000_000u64, .None, .Ink { op: move iop })
+                    changed = true
+                }
             }
         }
         if changed {
@@ -707,6 +703,22 @@ priv fn HostState.begin_active_drag(
             return true
         }
         return false
+    } else if drag_cmd is .Some(cmd_id) {
+        if state.commands.find(cmd_id) is .Some(ce) {
+            if ce.owner_content is .Some(owner) {
+                state.active_drag = .Some(.Script { owner, handler_export: ce.handler_export.clone() })
+                state.input_state.begin_gesture(drag_trigger, cmd_id, now_ns / 1_000_000u64)
+                let cur_w = vt.viewport_to_world_d(current_screen)
+                let sx = finite_or_f32(current_screen.x, 0.0)
+                let sy = finite_or_f32(current_screen.y, 0.0)
+                let dx = finite_or_f32(current_screen.x - start_screen.x, 0.0)
+                let dy = finite_or_f32(current_screen.y - start_screen.y, 0.0)
+                let wx = finite_or_f64(cur_w.x, 0.0)
+                let wy = finite_or_f64(cur_w.y, 0.0)
+                let payload = "{\"phase\":\"begin\",\"x\":$sx,\"y\":$sy,\"dx\":$dx,\"dy\":$dy,\"worldX\":$wx,\"worldY\":$wy}"
+                return dispatch_script_command(mut state, owner, ce.handler_export, payload, 0u64)
+            }
+        }
     }
     false
 }
@@ -718,7 +730,7 @@ priv fn HostState.update_active_drag(
     prev_screen: Vec2,
     current_screen: Vec2,
 ) -> bool {
-    let .Some(drag) = state.active_drag else { return false }
+    let .Some(drag) = state.active_drag.clone() else { return false }
     match drag {
         .Draw => {
             if state.draw_diag.enabled { state.draw_diag.note_pointer_event() }
@@ -735,17 +747,17 @@ priv fn HostState.update_active_drag(
             }
             false
         }
-        .MoveStroke { id, total_dx, total_dy } => {
+        .MoveStroke { id, total_dx_d, total_dy_d } => {
             let vt = state.view_transform()
-            let prev_w = vt.viewport_to_world(prev_screen)
-            let cur_w = vt.viewport_to_world(current_screen)
-            let wdx = cur_w.x - prev_w.x
-            let wdy = cur_w.y - prev_w.y
+            let prev_w = vt.viewport_to_world_d(prev_screen)
+            let cur_w = vt.viewport_to_world_d(current_screen)
+            let wdx = (cur_w.x - prev_w.x).to_f32()
+            let wdy = (cur_w.y - prev_w.y).to_f32()
             if state.drawing.translate_stroke_raw(id, wdx, wdy) {
                 state.active_drag = .Some(.MoveStroke {
                     id
-                    total_dx: total_dx + wdx
-                    total_dy: total_dy + wdy
+                    total_dx_d: total_dx_d + wdx.to_f64()
+                    total_dy_d: total_dy_d + wdy.to_f64()
                 })
                 state.sync_caches()
                 return true
@@ -758,7 +770,7 @@ priv fn HostState.update_active_drag(
             let erase_r = DEFAULT_ERASE_RADIUS.to_f64() / vt.zoom_d()
             if state.drawing.hit_test_d(world_point.x, world_point.y, erase_r) is .Some(sid) {
                 if state.drawing.remove_stroke_op(sid) is .Some(iop) {
-                    let _ = state.history.record_op("Erase Stroke", 0u64, .None, .Ink { op: move iop })
+                    let _ = state.history.record_op("Erase Stroke", state.last_now_ms, .None, .Ink { op: move iop })
                     state.sync_caches()
                     drain_history_effects(mut state)
                     return true
@@ -776,6 +788,18 @@ priv fn HostState.update_active_drag(
             }
             false
         }
+        .Script { owner, handler_export } => {
+            let vt = state.view_transform()
+            let cur_w = vt.viewport_to_world_d(current_screen)
+            let sx = finite_or_f32(current_screen.x, 0.0)
+            let sy = finite_or_f32(current_screen.y, 0.0)
+            let dx = finite_or_f32(current_screen.x - prev_screen.x, 0.0)
+            let dy = finite_or_f32(current_screen.y - prev_screen.y, 0.0)
+            let wx = finite_or_f64(cur_w.x, 0.0)
+            let wy = finite_or_f64(cur_w.y, 0.0)
+            let payload = "{\"phase\":\"update\",\"x\":$sx,\"y\":$sy,\"dx\":$dx,\"dy\":$dy,\"worldX\":$wx,\"worldY\":$wy}"
+            dispatch_script_command(mut state, owner, handler_export, payload, 0u64)
+        }
     }
 }
 
@@ -787,8 +811,7 @@ priv fn HostState.end_active_drag(
     cancelled: bool,
     now_ns: u64,
 ) -> bool {
-    let .Some(drag) = state.active_drag else { return false }
-    state.active_drag = .None
+    let .Some(drag) = std.mem.replace(mut state.active_drag, .None) else { return false }
     state.input_state.end_gesture()
     let changed = false
     match drag {
@@ -830,7 +853,9 @@ priv fn HostState.end_active_drag(
             }
             state.sync_if_unmonitored()
         }
-        .MoveStroke { id, total_dx, total_dy } => {
+        .MoveStroke { id, total_dx_d, total_dy_d } => {
+            let total_dx = total_dx_d.to_f32()
+            let total_dy = total_dy_d.to_f32()
             if cancelled {
                 if state.drawing.translate_stroke_raw(id, -total_dx, -total_dy) {
                     changed = true
@@ -858,6 +883,19 @@ priv fn HostState.end_active_drag(
                 }
             }
         }
+        .Script { owner, handler_export } => {
+            let vt = state.view_transform()
+            let cur_w = vt.viewport_to_world_d(current_screen)
+            let sx = finite_or_f32(current_screen.x, 0.0)
+            let sy = finite_or_f32(current_screen.y, 0.0)
+            let dx = finite_or_f32(current_screen.x - start_screen.x, 0.0)
+            let dy = finite_or_f32(current_screen.y - start_screen.y, 0.0)
+            let wx = finite_or_f64(cur_w.x, 0.0)
+            let wy = finite_or_f64(cur_w.y, 0.0)
+            let phase = if cancelled { "cancel" } else { "end" }
+            let payload = "{\"phase\":\"$phase\",\"x\":$sx,\"y\":$sy,\"dx\":$dx,\"dy\":$dy,\"worldX\":$wx,\"worldY\":$wy}"
+            changed = dispatch_script_command(mut state, owner, handler_export, payload, 0u64)
+        }
     }
     changed
 }
@@ -884,6 +922,8 @@ priv fn HostState.dispatch_pointer_action(mut state: HostState, action: PointerA
                 y: screen.y
                 world_x: anchor_world.x
                 world_y: anchor_world.y
+                has_screen: true
+                has_world: true
             }
             state.execute_command(entry.command, ctx)
         }
@@ -905,6 +945,8 @@ priv fn HostState.dispatch_pointer_action(mut state: HostState, action: PointerA
                 dx
                 dy
                 phase: "rawMove"
+                has_screen: true
+                has_world: true
             }
             state.execute_command(entry.command, ctx)
         }
@@ -929,6 +971,9 @@ priv fn HostState.dispatch_pointer_action(mut state: HostState, action: PointerA
 /// Automatically selects Layer-1 `Raw` or `Managed` lane on the fly from the active keymap/command context.
 /// Returns an optional hold-menu timer token when the caller should arm a `LONG_PRESS_DELAY_MS` timer.
 pub fn HostState.handle_pointer_down_at(mut state: HostState, button: BindingButton, screen_point: Vec2, now_ns: u64) -> Option<u64> {
+    if !(state.pointer.phase is .Idle) || state.active_drag is .Some(_) {
+        let _ = state.handle_pointer_cancel_at(now_ns)
+    }
     // Passive outside primary press closes open menu and blurs focused widget without consuming the press.
     if button is .Primary {
         if state.focused_widget is .Some(_) {
@@ -977,7 +1022,7 @@ pub fn HostState.handle_pointer_down_at(mut state: HostState, button: BindingBut
 
 /// Handle raw pointer button down at viewport-local `screen_point`.
 pub fn HostState.handle_pointer_down(mut state: HostState, button: BindingButton, screen_point: Vec2) -> Option<u64> {
-    state.handle_pointer_down_at(button, screen_point, 0u64)
+    state.handle_pointer_down_at(button, screen_point, state.last_now_ms * 1_000_000u64)
 }
 
 /// Handle raw pointer move at viewport-local `screen_point`, recording draw diagnostics at `now_ns` when enabled.
@@ -997,7 +1042,7 @@ pub fn HostState.handle_pointer_move_at(mut state: HostState, screen_point: Vec2
 
 /// Handle raw pointer move at viewport-local `screen_point`.
 pub fn HostState.handle_pointer_move(mut state: HostState, screen_point: Vec2) -> bool {
-    state.handle_pointer_move_at(screen_point, 0u64)
+    state.handle_pointer_move_at(screen_point, state.last_now_ms * 1_000_000u64)
 }
 
 /// Handle raw pointer release or cancellation, recording draw diagnostics at `now_ns` when enabled.
@@ -1008,7 +1053,7 @@ pub fn HostState.handle_pointer_up_at(mut state: HostState, button: BindingButto
 
 /// Handle raw pointer release or cancellation.
 pub fn HostState.handle_pointer_up(mut state: HostState, button: BindingButton, screen_point: Vec2, cancelled: bool) -> bool {
-    state.handle_pointer_up_at(button, screen_point, cancelled, 0u64)
+    state.handle_pointer_up_at(button, screen_point, cancelled, state.last_now_ms * 1_000_000u64)
 }
 
 /// Handle raw pointer cancellation (e.g. `PointerCancel`), recording draw diagnostics at `now_ns` when enabled.
@@ -1019,7 +1064,7 @@ pub fn HostState.handle_pointer_cancel_at(mut state: HostState, now_ns: u64) -> 
 
 /// Handle raw pointer cancellation.
 pub fn HostState.handle_pointer_cancel(mut state: HostState) -> bool {
-    state.handle_pointer_cancel_at(0u64)
+    state.handle_pointer_cancel_at(state.last_now_ms * 1_000_000u64)
 }
 
 /// Handle firing of a scheduled hold-left timer token, recording draw diagnostics at `now_ns` when enabled.
@@ -1030,7 +1075,7 @@ pub fn HostState.handle_hold_timer_at(mut state: HostState, token: u64, now_ns: 
 
 /// Handle firing of a scheduled hold-left timer token.
 pub fn HostState.handle_hold_timer(mut state: HostState, token: u64) -> bool {
-    state.handle_hold_timer_at(token, 0u64)
+    state.handle_hold_timer_at(token, state.last_now_ms * 1_000_000u64)
 }
 
 /// Handle pressing one of the host placeholder menu items (`1` or `2`).
@@ -1050,11 +1095,15 @@ pub fn HostState.handle_menu_item(mut state: HostState, index: u8) -> bool {
 /// signals/events, and Element surface caches at `now_ms`.
 pub fn HostState.poll_frame(mut state: HostState, now_ms: u64) -> bool needs { std.sys.Clock } {
     state.last_now_ms = now_ms
-    if state.units.is_empty() { return false }
+    let prev_leader_rev = state.leader_revision
+    state.input_state.tick(now_ms)
+    state.sync_leader_state()
+    let leader_expired = state.leader_revision != prev_leader_rev
+    if state.units.is_empty() { return leader_expired }
     let unit_changed = poll_unit_timers(mut state, now_ms)
     let node_changed = poll_node_vms(mut state, now_ms)
-    let changed = unit_changed || node_changed
-    if changed {
+    let changed = leader_expired || unit_changed || node_changed
+    if unit_changed || node_changed {
         state.sync_caches()
     } else {
         state.sync_svg_surfaces(now_ms)
@@ -1064,7 +1113,14 @@ pub fn HostState.poll_frame(mut state: HostState, now_ms: u64) -> bool needs { s
 
 /// Scan config, mounted content sources, and hook sources on the 200 ms watch cadence at `now_ms`.
 pub fn HostState.poll_watch_at(mut state: HostState, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    state.last_now_ms = now_ms
     let changed = false
+    let prev_leader_rev = state.leader_revision
+    state.input_state.tick(now_ms)
+    state.sync_leader_state()
+    if state.leader_revision != prev_leader_rev {
+        changed = true
+    }
     match state.config.scan(mut state.logs) {
         .Valid { value } => {
             let _ = state.keymap.apply_config(value, mut state.logs)
@@ -1117,6 +1173,7 @@ pub fn HostState.save_workspace(mut state: HostState) -> bool needs { std.sys.Fs
     state.pending_workspace_save = false
     state.workspace_last_saved_ink_rev = state.drawing.completed_revision
     state.workspace_last_saved_scene_rev = state.root_scene.revision
+    state.workspace_last_saved_defaults_rev = state.drawing.defaults_revision
     true
 }
 
@@ -1124,9 +1181,12 @@ pub fn HostState.save_workspace(mut state: HostState) -> bool needs { std.sys.Fs
 /// Preserves Day-0 empty workspace invariant: never creates `workspace.json` while empty and unmodified.
 pub fn HostState.flush_workspace(mut state: HostState, force: bool) needs { std.sys.Fs, std.sys.Clock } {
     if state.workspace_store is .None { return }
+    let defaults_dirty = state.workspace_ever_saved
+        && state.drawing.defaults_revision != state.workspace_last_saved_defaults_rev
     let dirty = state.pending_workspace_save
         || state.drawing.completed_revision != state.workspace_last_saved_ink_rev
         || state.root_scene.revision != state.workspace_last_saved_scene_rev
+        || defaults_dirty
     if !dirty && !force { return }
     if !state.workspace_ever_saved && !state.pending_workspace_save {
         let snap_empty = state.drawing.strokes.is_empty()
@@ -1187,7 +1247,10 @@ test "host state click selection, draw precedence, middle pan, and hold menu" {
 /// Sync built-in dynamic contexts (`overlay`, `selection`, `inkSelection`, `text`) from live host state into `input_state`.
 pub fn HostState.sync_input_contexts(mut state: HostState) {
     let has_overlay = if state.tools.menu is .Some(_) || state.overlays.has_blocking_or_modal() { "true" } else { "false" }
-    let has_selection = if state.tools.session.selected_node is .Some(_) { "true" } else { "false" }
+    let has_selection = match state.tools.session.selected_node {
+        .Some(nid) => if state.root_scene.contains(nid) { "true" } else { "false" }
+        .None => "false"
+    }
     let has_ink_sel = if state.drawing.selected_stroke is .Some(_) { "true" } else { "false" }
     let has_text = if state.focused_widget is .Some(.TextInput { .. }) { "true" } else { "false" }
     state.set_runtime_context("overlay", has_overlay)
@@ -1209,9 +1272,10 @@ priv fn HostState.sync_leader_state(mut state: HostState) {
 
 /// Cancel active leader sequence, input capture, and focused widget on window/viewport blur.
 pub fn HostState.handle_blur(mut state: HostState) {
+    let _ = state.handle_pointer_cancel()
     state.focused_widget = .None
     state.sync_input_contexts()
-    let _ = InputStateMachine.dispatch_entry(mut state.input_state, state.keymap.current, "blur", 0u64)
+    let _ = InputStateMachine.dispatch_entry(mut state.input_state, state.keymap.current, "blur", state.last_now_ms)
     state.sync_leader_state()
 }
 
@@ -1246,6 +1310,7 @@ priv fn push_utf8_char(mut buf: std.bytes.Bytes, ch: u32) {
         buf.push_byte((0xC0u32 | (ch >> 6u32)).to_u8())
         buf.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
     } else if ch < 0x10000u32 {
+        if ch >= 0xD800u32 && ch <= 0xDFFFu32 { return }
         buf.push_byte((0xE0u32 | (ch >> 12u32)).to_u8())
         buf.push_byte((0x80u32 | ((ch >> 6u32) & 0x3Fu32)).to_u8())
         buf.push_byte((0x80u32 | (ch & 0x3Fu32)).to_u8())
@@ -1479,6 +1544,12 @@ pub fn HostState.handle_focused_text_key(
         state.sync_input_contexts()
         return true
     }
+    if !changed && !submitted {
+        let is_nav = key is .Left || key is .Right || key is .Home || key is .End || key is .Up || key is .Down || key is .Backspace || key is .Delete
+        if ctrl || !is_nav {
+            return false
+        }
+    }
     state.focused_widget = .Some(.TextInput { input: FocusedTextInput {
         owner_or_node_id: owner
         is_overlay: is_ov
@@ -1490,26 +1561,36 @@ pub fn HostState.handle_focused_text_key(
         submit_action_id: sid
     } })
     if changed {
+        let invoked = false
         if cid is .Some(c_id) {
-            if is_ov {
-                let _ = invoke_overlay_action_with_str(mut state, NodeId.new(owner), c_id, next_val.clone())
+            invoked = if is_ov {
+                invoke_overlay_action_with_str(mut state, NodeId.new(owner), c_id, next_val.clone())
             } else {
-                let _ = invoke_element_action_with_str(mut state, NodeId.new(owner), c_id, .Some(next_val.clone()), now_ms)
+                invoke_element_action_with_str(mut state, NodeId.new(owner), c_id, .Some(next_val.clone()), now_ms)
             }
         }
-        if lookup_surface_input_by_key(state, owner, is_ov, ikey) is .Some((_, _, new_cid, new_sid)) {
-            cid = new_cid
-            sid = new_sid
-            state.focused_widget = .Some(.TextInput { input: FocusedTextInput {
-                owner_or_node_id: owner
-                is_overlay: is_ov
-                input_key: ikey.clone()
-                value: next_val.clone()
-                caret: next_caret
-                multiline: multi
-                change_action_id: cid
-                submit_action_id: sid
-            } })
+        match lookup_surface_input_by_key(state, owner, is_ov, ikey) {
+            .Some((live_key, live_val, new_cid, new_sid)) => {
+                cid = new_cid
+                sid = new_sid
+                let adopted_val = if invoked && live_val != next_val { live_val } else { next_val.clone() }
+                let adopted_caret = if adopted_val != next_val { adopted_val.len() } else { next_caret }
+                state.focused_widget = .Some(.TextInput { input: FocusedTextInput {
+                    owner_or_node_id: owner
+                    is_overlay: is_ov
+                    input_key: live_key
+                    value: adopted_val
+                    caret: adopted_caret
+                    multiline: multi
+                    change_action_id: cid
+                    submit_action_id: sid
+                } })
+            }
+            .None => {
+                state.focused_widget = .None
+                state.sync_input_contexts()
+                return true
+            }
         }
     }
     if submitted {
@@ -1546,11 +1627,18 @@ pub fn HostState.handle_focused_text_key(
 /// Dispatch a normalized trigger string with populated `CommandCtx` through the unified keymap/state machine.
 /// Returns the resolved command ID, if any; executes the resolved built-in command.
 pub fn HostState.dispatch_keymap_ctx(mut state: HostState, trigger: str, ctx: CommandCtx, now_ms: u64) -> Option<str> {
+    state.input_state.tick(now_ms)
+    state.sync_leader_state()
     if trigger == "escape" {
+        let _ = state.handle_pointer_cancel()
+        state.input_state.end_gesture()
         state.input_state.clear_capture()
-        if state.input_state.leader_prefix.is_empty() && state.overlays.close_modal_on_escape() {
-            state.sync_input_contexts()
-            return .None
+        if state.input_state.leader_prefix.is_empty() {
+            if state.overlays.take_modal_on_escape() is .Some((ov_owner, ov_id)) {
+                clear_overlay_js_actions(mut state, ov_owner, ov_id)
+                state.sync_input_contexts()
+                return .None
+            }
         }
     }
     state.sync_input_contexts()
@@ -1560,10 +1648,14 @@ pub fn HostState.dispatch_keymap_ctx(mut state: HostState, trigger: str, ctx: Co
     if resolved is .Some(entry) {
         let mut_world_x = ctx.world_x
         let mut_world_y = ctx.world_y
-        if mut_world_x == 0.0 && mut_world_y == 0.0 && (ctx.x != 0.0 || ctx.y != 0.0) {
+        let has_world = ctx.has_world
+        if !has_world && (ctx.has_screen || ctx.x != 0.0 || ctx.y != 0.0) {
             let wp = state.view_transform().viewport_to_world(Vec2.new(ctx.x, ctx.y))
             mut_world_x = wp.x
             mut_world_y = wp.y
+            has_world = true
+        } else if !has_world && (ctx.world_x != 0.0 || ctx.world_y != 0.0) {
+            has_world = true
         }
         let populated = CommandCtx {
             id: entry.command.clone()
@@ -1576,6 +1668,8 @@ pub fn HostState.dispatch_keymap_ctx(mut state: HostState, trigger: str, ctx: Co
             dy: ctx.dy
             precise: ctx.precise
             phase: ctx.phase.clone()
+            has_screen: ctx.has_screen
+            has_world
         }
         let _ = state.execute_command(entry.command, populated)
         return .Some(entry.command)
@@ -1626,8 +1720,25 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
         return false
     }
     if entry.owner_content is .Some(owner) {
-        let payload = if ctx.phase == "rawMove" {
-            "{\"x\":${ctx.x},\"y\":${ctx.y},\"dx\":${ctx.dx},\"dy\":${ctx.dy},\"worldX\":${ctx.world_x},\"worldY\":${ctx.world_y}}"
+        let payload = if ctx.phase == "rawMove" || ctx.has_screen || ctx.has_world {
+            let sx = finite_or_f32(ctx.x, 0.0)
+            let sy = finite_or_f32(ctx.y, 0.0)
+            let dx = finite_or_f32(ctx.dx, 0.0)
+            let dy = finite_or_f32(ctx.dy, 0.0)
+            let wx = finite_or_f32(ctx.world_x, 0.0)
+            let wy = finite_or_f32(ctx.world_y, 0.0)
+            let coords = "\"x\":$sx,\"y\":$sy,\"dx\":$dx,\"dy\":$dy,\"worldX\":$wx,\"worldY\":$wy"
+            let targs = std.text.trim(ctx.args)
+            if targs.len() >= 2u64 && targs.starts_with("{") && targs.ends_with("}") {
+                let inner = std.text.trim(targs[1u64..targs.len() - 1u64])
+                if !inner.is_empty() {
+                    "{$inner,$coords}"
+                } else {
+                    "{$coords}"
+                }
+            } else {
+                "{$coords}"
+            }
         } else {
             ctx.args
         }
@@ -1643,13 +1754,19 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
         return true
     } else if id == CMD_CAMERA_ZOOM {
         if ctx.dx != 0.0 || ctx.dy != 0.0 {
-            let _ = state.handle_wheel(WheelInput {
+            state.camera.begin_continuous_input()
+            let changed = apply_wheel_default(mut state.camera, state.viewport, WheelInput {
                 x: ctx.x
                 y: ctx.y
                 dx: ctx.dx
                 dy: ctx.dy
                 precise: ctx.precise
             })
+            state.camera.end_continuous_input()
+            if changed {
+                state.sync_caches()
+                state.notify_viewport_changed()
+            }
         }
         return true
     } else if id == CMD_CAMERA_RESET {
@@ -1659,7 +1776,7 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
         }
         return true
     } else if id == CMD_SELECTION_SELECT {
-        let world_point = if ctx.world_x != 0.0 || ctx.world_y != 0.0 {
+        let world_point = if ctx.has_world || ctx.world_x != 0.0 || ctx.world_y != 0.0 {
             Vec2.new(ctx.world_x, ctx.world_y)
         } else {
             state.view_transform().viewport_to_world(Vec2.new(ctx.x, ctx.y))
@@ -1668,7 +1785,7 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
         return true
     } else if id == CMD_MENU_OPEN {
         let vt = state.view_transform()
-        let world_point = if ctx.world_x != 0.0 || ctx.world_y != 0.0 {
+        let world_point = if ctx.has_world || ctx.world_x != 0.0 || ctx.world_y != 0.0 {
             Vec2.new(ctx.world_x, ctx.world_y)
         } else {
             vt.viewport_to_world(Vec2.new(ctx.x, ctx.y))
@@ -1700,7 +1817,7 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
         return true
     } else if id == CMD_INK_SELECT {
         let vt = state.view_transform()
-        let wp_d = if ctx.x != 0.0 || ctx.y != 0.0 {
+        let wp_d = if ctx.has_screen || ctx.x != 0.0 || ctx.y != 0.0 {
             vt.viewport_to_world_d(Vec2.new(ctx.x, ctx.y))
         } else {
             Vec2d.new(ctx.world_x.to_f64(), ctx.world_y.to_f64())
@@ -1779,7 +1896,10 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
     } else if id == CMD_HISTORY_SWITCH_BRANCH {
         let delta: i64 = match (try std.json.Value.parse(ctx.args)) {
             .Ok(av) => match av.get_view("delta") {
-                .Some(dv) => match dv.as_f64() { .Some(n) => n.to_i64(), .None => 1i64 }
+                .Some(dv) => match dv.as_f64() {
+                    .Some(n) => if is_finite_f64(n) && n >= -1_000_000.0 && n <= 1_000_000.0 { n.to_i64() } else { 1i64 }
+                    .None => 1i64
+                }
                 .None => 1i64
             }
             .Err(_) => 1i64
@@ -1912,6 +2032,7 @@ priv fn reapply_node_onto_current(
     mut history: HistorySession,
     source_id: u64,
     now_ms: u64,
+    prune: bool,
 ) -> (bool, u64, u64) {
     let label = ""
     let ops_copy: Vec<HistoryOp> = []
@@ -1941,13 +2062,14 @@ priv fn reapply_node_onto_current(
     if next_ops.is_empty() {
         return (false, 0u64, skipped)
     }
-    let _ = history.tree.record_child(
+    let _ = history.tree.record_child_deferred(
         HistoryNodeMeta {
             label
             timestamp_ms: now_ms
             source_id: .Some(source_id)
         },
         HistoryBatch { ops: move next_ops },
+        prune,
     )
     (true, applied, skipped)
 }
@@ -2019,10 +2141,11 @@ pub fn history_drop_core(
     let total_applied = 0u64
     let total_skipped = 0u64
     for i in 0u64..plan.replay_ids.len() {
-        let (_ok, app, skp) = reapply_node_onto_current(mut drawing, mut scene, mut history, plan.replay_ids[i], now_ms)
+        let (_ok, app, skp) = reapply_node_onto_current(mut drawing, mut scene, mut history, plan.replay_ids[i], now_ms, false)
         total_applied += app
         total_skipped += skp
     }
+    history.tree.prune_to_limit()
     history.replaying = prev_rep
     StructuralResult {
         ok: true
@@ -2044,7 +2167,7 @@ pub fn history_cherry_pick_core(
     }
     let prev_rep = history.replaying
     history.replaying = true
-    let (ok, applied, skipped) = reapply_node_onto_current(mut drawing, mut scene, mut history, source_id, now_ms)
+    let (ok, applied, skipped) = reapply_node_onto_current(mut drawing, mut scene, mut history, source_id, now_ms, true)
     history.replaying = prev_rep
     StructuralResult {
         ok
@@ -2079,10 +2202,11 @@ pub fn history_rebase_core(
     let total_applied = 0u64
     let total_skipped = 0u64
     for i in 0u64..plan.replay_ids.len() {
-        let (_ok, app, skp) = reapply_node_onto_current(mut drawing, mut scene, mut history, plan.replay_ids[i], now_ms)
+        let (_ok, app, skp) = reapply_node_onto_current(mut drawing, mut scene, mut history, plan.replay_ids[i], now_ms, false)
         total_applied += app
         total_skipped += skp
     }
+    history.tree.prune_to_limit()
     history.replaying = prev_rep
     StructuralResult {
         ok: true
@@ -2105,63 +2229,94 @@ pub fn history_switch_branch_core(
     }
 }
 
-priv fn HostState.finish_history_replay(mut state: HostState, prev_scene_rev: u64) {
-    if state.root_scene.revision != prev_scene_rev {
-        provide { std.sys.Clock.Fixed } {
-            let _ = resolve_element_runtimes(mut state, 0u64)
-            refresh_element_surfaces(mut state, 0u64)
+priv fn HostState.prepare_history_replay(mut state: HostState) {
+    if !(state.pointer.phase is .Idle) || state.active_drag is .Some(_) {
+        let _ = state.handle_pointer_cancel()
+    }
+    state.history.abort_all_tx()
+}
+
+priv fn HostState.finish_history_replay(mut state: HostState, prev_scene_rev: u64, now_ms: u64) {
+    if state.tools.session.selected_node is .Some(sn) {
+        if !state.root_scene.contains(sn) {
+            state.tools.session.selected_node = .None
         }
     }
+    if state.tools.session.focused_node is .Some(fn_id) {
+        if !state.root_scene.contains(fn_id) {
+            state.tools.session.focused_node = .None
+        }
+    }
+    if state.focused_widget is .Some(fw) {
+        let (owner, is_ov, _) = focused_widget_identity(fw)
+        if !is_ov && !state.root_scene.contains(NodeId.new(owner)) {
+            state.focused_widget = .None
+        }
+    }
+    if state.root_scene.revision != prev_scene_rev {
+        provide { std.sys.Clock.Fixed } {
+            let _ = resolve_element_runtimes(mut state, now_ms)
+            refresh_element_surfaces(mut state, now_ms)
+        }
+    }
+    state.sync_input_contexts()
     state.sync_caches()
     drain_history_effects(mut state)
 }
 
 pub fn HostState.history_undo(mut state: HostState) -> bool {
+    state.prepare_history_replay()
     let prev_rev = state.root_scene.revision
     let ok = history_undo_core(mut state.drawing, mut state.root_scene, mut state.history)
-    if ok { state.finish_history_replay(prev_rev) }
+    if ok { state.finish_history_replay(prev_rev, state.last_now_ms) }
     ok
 }
 
 pub fn HostState.history_redo(mut state: HostState, branch_index: Option<u64>) -> bool {
+    state.prepare_history_replay()
     let prev_rev = state.root_scene.revision
     let ok = history_redo_core(mut state.drawing, mut state.root_scene, mut state.history, branch_index)
-    if ok { state.finish_history_replay(prev_rev) }
+    if ok { state.finish_history_replay(prev_rev, state.last_now_ms) }
     ok
 }
 
 pub fn HostState.history_goto(mut state: HostState, target_id: u64) -> bool {
+    state.prepare_history_replay()
     let prev_rev = state.root_scene.revision
     let ok = history_goto_core(mut state.drawing, mut state.root_scene, mut state.history, target_id)
-    if ok { state.finish_history_replay(prev_rev) }
+    if ok { state.finish_history_replay(prev_rev, state.last_now_ms) }
     ok
 }
 
 pub fn HostState.history_drop(mut state: HostState, drop_id: u64, now_ms: u64) -> StructuralResult {
+    state.prepare_history_replay()
     let prev_rev = state.root_scene.revision
     let res = history_drop_core(mut state.drawing, mut state.root_scene, mut state.history, drop_id, now_ms)
-    if res.ok { state.finish_history_replay(prev_rev) }
+    if res.ok { state.finish_history_replay(prev_rev, now_ms) }
     res
 }
 
 pub fn HostState.history_cherry_pick(mut state: HostState, source_id: u64, now_ms: u64) -> StructuralResult {
+    state.prepare_history_replay()
     let prev_rev = state.root_scene.revision
     let res = history_cherry_pick_core(mut state.drawing, mut state.root_scene, mut state.history, source_id, now_ms)
-    if res.ok { state.finish_history_replay(prev_rev) }
+    if res.ok { state.finish_history_replay(prev_rev, now_ms) }
     res
 }
 
 pub fn HostState.history_rebase(mut state: HostState, start_id: u64, onto_id: u64, now_ms: u64) -> StructuralResult {
+    state.prepare_history_replay()
     let prev_rev = state.root_scene.revision
     let res = history_rebase_core(mut state.drawing, mut state.root_scene, mut state.history, start_id, onto_id, now_ms)
-    if res.ok { state.finish_history_replay(prev_rev) }
+    if res.ok { state.finish_history_replay(prev_rev, now_ms) }
     res
 }
 
 pub fn HostState.history_switch_branch(mut state: HostState, delta: i64) -> bool {
+    state.prepare_history_replay()
     let prev_rev = state.root_scene.revision
     let ok = history_switch_branch_core(mut state.drawing, mut state.root_scene, mut state.history, delta)
-    if ok { state.finish_history_replay(prev_rev) }
+    if ok { state.finish_history_replay(prev_rev, state.last_now_ms) }
     ok
 }
 
@@ -2493,4 +2648,98 @@ test "day-0 empty workspace creates no workspace.json and workspace.save flags p
         let exists3 = std.sys.Fs.exists(ws_path) catch { std.sys.IoError { .. } => false }
         assert exists3
     }
+}
+
+test "batch 3 host regressions: selection clear, drag cancel, surrogates, text passthrough, leader expiry, coords, switch_branch, defaults save" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    let el = state.root_scene.attach_node(state.root_scene.root, NodeSpec {
+        key: .Some("el.b3")
+        bounds: .Some(Rect.new(-40.0, -40.0, 80.0, 80.0))
+        state: .Element { state: ElementState { label: "b3" } }
+    })?
+    let sid = draw_test_stroke(mut state, -10.0, -10.0, 10.0, 10.0)
+    assert state.drawing.select_stroke(.Some(sid))
+    assert state.select_at(Vec2.new(0.0, 0.0))
+    assert state.tools.session.selected_node == .Some(el)
+    assert state.drawing.selected_stroke is .None
+
+    // handle_pointer_down_at cancels in-flight drag, and handle_blur cancels active drag.
+    let _ = state.handle_pointer_down(.Primary, Vec2.new(100.0, 100.0))
+    assert state.handle_pointer_move(Vec2.new(120.0, 100.0))
+    assert state.active_drag is .Some(_)
+    let _ = state.handle_pointer_down(.Primary, Vec2.new(140.0, 100.0))
+    assert state.active_drag is .None
+    assert state.handle_pointer_move(Vec2.new(160.0, 100.0))
+    assert state.active_drag is .Some(_)
+    state.handle_blur()
+    assert state.active_drag is .None
+    assert state.pointer.phase is .Idle
+
+    // push_utf8_char skips UTF-16 surrogates.
+    let (sv, _, sch, _, _) = apply_text_edit_key("a", 1u64, .Char { ch: 0xD800u32 }, false, false)
+    assert sv == "a" && !sch
+
+    // handle_focused_text_key passes through Ctrl shortcuts and non-nav keys.
+    state.focus_text_input(FocusedTextInput {
+        owner_or_node_id: 1u64
+        is_overlay: true
+        input_key: "k"
+        value: "hello"
+        multiline: false
+        change_action_id: .None
+        submit_action_id: .None
+    })
+    provide { std.sys.Clock.Fixed } {
+        assert !state.handle_focused_text_key(.Char { ch: 0x7Au32 }, true, 10u64)
+        assert !state.handle_focused_text_key(.Char { ch: 0x01u32 }, false, 10u64)
+        assert state.poll_frame(0u64) == false
+    }
+
+    // poll_frame expires leader prefix.
+    let cfg = std.json.Value.parse("{\"input\":{\"leaderTimeoutMs\":50,\"keymap\":[{\"trigger\":\"space a\",\"when\":\"canvas\",\"command\":\"camera.reset\"}]}}")?
+    let logs: Vec<str> = []
+    assert state.keymap.apply_config(cfg, mut logs)
+    let _ = state.dispatch_keymap("space", 10u64)
+    assert state.active_leader.prefix == "space"
+    provide { std.sys.Clock.Fixed } {
+        assert state.poll_frame(100u64)
+    }
+    assert state.active_leader.prefix == ""
+
+    // has_screen/has_world preserves genuine (0.0, 0.0) world coord.
+    state.camera.camera = Camera { center: Vec2.new(200.0, 200.0), zoom: 1.0 }
+    assert state.execute_command("selection.select", CommandCtx { world_x: 0.0, world_y: 0.0, has_world: true })
+    assert state.tools.session.selected_node == .Some(el)
+
+    // CMD_HISTORY_SWITCH_BRANCH handles non-finite/huge delta without crashing.
+    assert state.execute_command(CMD_HISTORY_SWITCH_BRANCH, CommandCtx { args: "{\"delta\":1e30}" })
+
+    // flush_workspace persists pen defaults changes on an already-saved workspace.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.write_text("config.json", "{}")?
+        let s2 = HostState.load(Paths.for_root("."), Viewport.new(960.0, 640.0))
+        let _ = s2.execute_command(CMD_WORKSPACE_SAVE, CommandCtx {})
+        s2.flush_workspace(false)
+        assert s2.workspace_ever_saved
+        assert s2.execute_command(CMD_INK_TOGGLE_WIDTH_MODE, CommandCtx {})
+        s2.flush_workspace(false)
+        let saved = std.sys.Fs.read_text(s2.paths.resolved_workspace_path())?
+        assert saved.contains("\"screen\"")
+    }
+
+    // history_drop_core at MAX_HISTORY_NODES preserves replayed nodes by deferring prune.
+    let ddoc = DrawingDocument.new()
+    let dscene = RootScene.new(FIRST_WORLD_ID)
+    let dhist = HistorySession.new()
+    let drop_id = 0u64
+    let owner = NodeId.new(9u64)
+    for i in 0u64..(MAX_HISTORY_NODES - 1u64) {
+        let nid = dhist.record_op("op$i", i, .None, .Plugin { op: PluginOp { domain: "test", owner_content: owner, generation: 1u64, undo_export: "u", redo_export: "r", payload_json: "$i" } }) ?? 0u64
+        if i == MAX_HISTORY_NODES - 4u64 {
+            drop_id = nid
+        }
+    }
+    let dres = history_drop_core(mut ddoc, mut dscene, mut dhist, drop_id, 999u64)
+    assert dres.ok && dres.applied == 2u64
+    assert dhist.tree.node_count() <= MAX_HISTORY_NODES
 }

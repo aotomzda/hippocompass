@@ -386,26 +386,6 @@ pub fn ToolLayer.is_active(tools: ToolLayer, id: ToolId) -> bool {
     }
 }
 
-pub fn ToolLayer.set_active(mut tools: ToolLayer, id: ToolId, active: bool) -> bool {
-    let changed = if id == NAVIGATION_TOOL {
-        let diff = tools.navigation_active != active
-        tools.navigation_active = active
-        diff
-    } else if id == MIDDLE_PAN_TOOL {
-        let diff = tools.middle_pan_active != active
-        tools.middle_pan_active = active
-        diff
-    } else if id == HOLD_MENU_TOOL {
-        let diff = tools.hold_menu_active != active
-        tools.hold_menu_active = active
-        diff
-    } else {
-        false
-    }
-    if changed { tools.revision += 1u64 }
-    changed
-}
-
 /// Update `session.selected_node`, validating `id` exists in `scene` when `.Some`.
 pub fn ToolLayer.select_node(mut tools: ToolLayer, scene: RootScene, id: Option<NodeId>) -> bool {
     if id is .Some(nid) && !scene.contains(nid) { return false }
@@ -544,6 +524,8 @@ pub struct CommandCtx {
     pub dy: f32 = 0.0
     pub precise: bool = false
     pub phase: str = ""
+    pub has_screen: bool = false
+    pub has_world: bool = false
 }
 
 @derive(Eq, Show)
@@ -854,7 +836,7 @@ pub fn CommandRegistry.register_script_opts(
         if t.owner_content == owner && t.generation == generation {
             return false
         }
-        if !fallback && !tfb && t.owner_content != owner && t.priority >= priority {
+        if !fallback && !tfb && t.owner_content != owner && t.priority == priority {
             return false
         }
     }
@@ -1270,13 +1252,33 @@ pub fn SlotRegistry.patch(
     if label is .Some(l) && l.is_empty() { return false }
     let seq = reg.next_seq
     reg.next_seq += 1u64
-    reg.transforms.push(SlotTransform {
+    let eff_label = label.clone()
+    let eff_when = when.clone()
+    let eff_order = order
+    let kept: Vec<SlotTransform> = []
+    for t in reg.transforms {
+        let same_patch = t.owner_content == owner && t.generation == generation && t.priority == priority && match t.op {
+            .Patch { slot: ts, id: tid, .. } => ts == slot && tid == id
+            _ => false
+        }
+        if same_patch {
+            if t.op is .Patch { label: ol, when: ow, order: oo, .. } {
+                if eff_label is .None { eff_label = ol.clone() }
+                if eff_when is .None { eff_when = ow.clone() }
+                if eff_order is .None { eff_order = oo }
+            }
+        } else {
+            kept.push(t.clone())
+        }
+    }
+    kept.push(SlotTransform {
         owner_content: owner
         generation
         priority
         seq
-        op: .Patch { slot: slot.clone(), id: id.clone(), label: label.clone(), when: when.clone(), order }
+        op: .Patch { slot: slot.clone(), id: id.clone(), label: eff_label, when: eff_when, order: eff_order }
     })
+    reg.transforms = move kept
     reg.reload()
     true
 }
@@ -1293,13 +1295,22 @@ pub fn SlotRegistry.hide(
     if slot.is_empty() || id.is_empty() { return false }
     let seq = reg.next_seq
     reg.next_seq += 1u64
-    reg.transforms.push(SlotTransform {
+    let kept: Vec<SlotTransform> = []
+    for t in reg.transforms {
+        let same_hide = t.owner_content == owner && t.generation == generation && match t.op {
+            .Hide { slot: ts, id: tid } => ts == slot && tid == id
+            _ => false
+        }
+        if !same_hide { kept.push(t.clone()) }
+    }
+    kept.push(SlotTransform {
         owner_content: owner
         generation
         priority
         seq
         op: .Hide { slot: slot.clone(), id: id.clone() }
     })
+    reg.transforms = move kept
     reg.reload()
     true
 }
@@ -1489,4 +1500,29 @@ test "slot registry State.reload composes Patch and Hide across upstream reloads
         }
     }
     assert found_one
+}
+
+test "command priority conflict uses equality and slot registry deduplicates repeated patch/hide" {
+    let cmds = CommandRegistry.new()
+    let a = NodeId.new(10u64)
+    let b = NodeId.new(20u64)
+    // Lower priority registered later does not get blocked by higher priority; equal priority keeps earlier.
+    assert cmds.register_script_opts("test.cmd", "fnA", .Managed, false, 10i64, 1u64, a)
+    assert cmds.register_script_opts("test.cmd", "fnB", .Managed, false, 5i64, 1u64, b)
+    assert cmds.find("test.cmd") is .Some(e) && e.handler_export == "fnA" && e.priority == 10i64
+    let cmds2 = CommandRegistry.new()
+    assert cmds2.register_script_opts("test.cmd", "fnB", .Managed, false, 5i64, 1u64, b)
+    assert cmds2.register_script_opts("test.cmd", "fnA", .Managed, false, 10i64, 1u64, a)
+    assert cmds2.find("test.cmd") is .Some(e2) && e2.handler_export == "fnA" && e2.priority == 10i64
+
+    let slots = SlotRegistry.new()
+    assert slots.contribute(SlotEntry { slot: "menu.hold", id: "x", label: "X", command: "c", order: 1i64, generation: 1u64, owner_content: a })
+    assert slots.patch("menu.hold", "x", .Some("X1"), .None, .None, 0i64, 1u64, b)
+    assert slots.patch("menu.hold", "x", .Some("X2"), .None, .None, 0i64, 1u64, b)
+    assert slots.transforms.len() == 2u64
+    assert slots.entries[0].label == "X2"
+    assert slots.hide("menu.hold", "x", 0i64, 1u64, b)
+    assert slots.hide("menu.hold", "x", 0i64, 1u64, b)
+    assert slots.transforms.len() == 3u64
+    assert slots.entries.is_empty()
 }

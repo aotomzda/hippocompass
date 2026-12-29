@@ -410,6 +410,20 @@ priv fn is_context_true(sm: InputStateMachine, key: str) -> bool {
 priv fn eval_clause(sm: InputStateMachine, clause: str) -> bool {
     let c = std.text.trim(clause)
     if c.is_empty() { return true }
+    if c.starts_with("!") && !c.contains("!=") {
+        let rest: view str = c[1u64..c.len()]
+        return !eval_clause(sm, rest.to_owned())
+    }
+    if c.contains("!=") {
+        let pos = std.text.find(c, "!=") catch { std.NotFound { .. } => return false }
+        let left = std.text.trim(c[0..pos])
+        let right_raw = std.text.trim(c[pos + 2..c.len()])
+        let right = trim_quotes(right_raw)
+        return match sm.context_value(left) {
+            .Some(v) => v != right
+            .None => true
+        }
+    }
     if c == "global" { return true }
     if c == "canvas" {
         return !is_context_true(sm, "overlay") && !is_context_true(sm, "text")
@@ -427,7 +441,7 @@ priv fn eval_clause(sm: InputStateMachine, clause: str) -> bool {
             .None => false
         }
     } else {
-        false
+        is_context_true(sm, c)
     }
 }
 
@@ -524,7 +538,7 @@ pub fn InputStateMachine.dispatch_entry(mut sm: InputStateMachine, keymap: Keyma
         return .None
     }
 
-    // Leader entry: space tap starts leader sequence.
+    // Default space leader entry takes precedence (matches existing config contract).
     if t == "space" || t == "space.down" {
         sm.leader_prefix = "space"
         sm.leader_deadline_ms = saturating_add_u64(now_ms, sm.leader_timeout_ms)
@@ -535,6 +549,16 @@ pub fn InputStateMachine.dispatch_entry(mut sm: InputStateMachine, keymap: Keyma
     for e in keymap.entries {
         if e.trigger == t && eval_guard(sm, e.when) {
             return .Some(e.clone())
+        }
+    }
+
+    // Generalized leader prefix entry: any trigger with a matching "<t> ..." rule.
+    let prefix_space = "$t "
+    for e in keymap.entries {
+        if e.trigger.starts_with(prefix_space) && eval_guard(sm, e.when) {
+            sm.leader_prefix = t
+            sm.leader_deadline_ms = saturating_add_u64(now_ms, sm.leader_timeout_ms)
+            return .None
         }
     }
     .None
@@ -1082,4 +1106,34 @@ test "pointer gesture recognizer enforces screen-space slop for click, hold, dra
         end_screen: Vec2.new(40.0, 10.0)
     }
     assert r.phase is .Idle
+}
+
+test "input guard supports negation, inequality, bare truthy keys, and generalized leader prefix" {
+    let sm = InputStateMachine.new()
+    let cfg = std.json.Value.parse("{\"input\":{\"leaderTimeoutMs\":500,\"keymap\":[{\"trigger\":\"g x\",\"when\":\"!overlay && mode != 'locked' && custom.flag\",\"command\":\"cmd.gx\"},{\"trigger\":\"space a\",\"when\":\"canvas\",\"command\":\"cmd.sa\"}]}}")?
+    let logs: Vec<str> = []
+    let km = KeymapState.new()
+    assert km.apply_config(cfg, mut logs)
+
+    // Guard blocks when bare truthy context is absent or false.
+    sm.set_context("overlay", "false")
+    sm.set_context("mode", "edit")
+    assert InputStateMachine.dispatch(mut sm, km.current, "g", 0u64) is .None
+    assert sm.leader_prefix == ""
+
+    // Guard passes with !overlay, mode != 'locked', and bare truthy key.
+    sm.set_context("custom.flag", "true")
+    assert InputStateMachine.dispatch(mut sm, km.current, "g", 10u64) is .None
+    assert sm.leader_prefix == "g"
+    assert InputStateMachine.dispatch(mut sm, km.current, "x", 20u64) == .Some("cmd.gx")
+    assert sm.leader_prefix == ""
+
+    // mode == 'locked' rejects != guard.
+    sm.set_context("mode", "locked")
+    assert InputStateMachine.dispatch(mut sm, km.current, "g", 30u64) is .None
+    assert sm.leader_prefix == ""
+
+    // Default "space" fallback remains preserved when no direct "space" binding matches.
+    assert InputStateMachine.dispatch(mut sm, km.current, "space", 40u64) is .None
+    assert sm.leader_prefix == "space"
 }

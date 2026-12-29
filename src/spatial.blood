@@ -73,7 +73,7 @@ priv fn spatial_cell_range_d(bounds: Rectd, cell_size: f64) -> (i64, i64, i64, i
 
 priv fn choose_spatial_level_d(bounds: Rectd) -> i32 {
     let span = if bounds.width >= bounds.height { bounds.width } else { bounds.height }
-    if span <= 1.0e-12 {
+    if span <= spatial_cell_size(SPATIAL_MIN_LEVEL) {
         return SPATIAL_MIN_LEVEL
     }
     let raw_l = std.f64.ceil(std.f64.log2(span) * 0.5).to_i64()
@@ -223,8 +223,19 @@ pub fn SpatialIndex.upsert_d(mut idx: SpatialIndex, id: u64, bounds: Rectd) {
     let (cx0, cy0, cx1, cy1) = spatial_cell_range_d(bounds, cs)
     let span_x = cx1 - cx0
     let span_y = cy1 - cy0
+    while (span_x > 1i64 || span_y > 1i64) && level < SPATIAL_MAX_LEVEL {
+        level += 1i32
+        cs = spatial_cell_size(level)
+        let (nx0, ny0, nx1, ny1) = spatial_cell_range_d(bounds, cs)
+        cx0 = nx0
+        cy0 = ny0
+        cx1 = nx1
+        cy1 = ny1
+        span_x = cx1 - cx0
+        span_y = cy1 - cy0
+    }
     if span_x > 1i64 || span_y > 1i64 {
-        // Guard against floating-point edge rounding pushing a rect across >2 cells.
+        // Guard against floating-point edge rounding pushing a rect across >2 cells at max level.
         idx.entries.insert(id, SpatialEntry { id, bounds, level: SPATIAL_OVERSIZED_LEVEL })
         idx.oversized.push(id)
         return
@@ -493,4 +504,14 @@ test "spatial index 5000-item localized query returns only overlapping entries" 
     let near = idx.query_rect(Rect.new(1000.0, 2000.0, 50.0, 50.0), 0.0)
     assert near.len() == 1u64
     assert near[0u64] == 1006u64
+}
+
+test "spatial index promotes straddling deep-zoom rect before falling back to oversized" {
+    let idx = SpatialIndex.new()
+    let cs = spatial_cell_size(SPATIAL_MIN_LEVEL)
+    // Straddles cell boundary at 0.0 with size cs * 0.25 -> must promote rather than land in oversized.
+    let r = Rectd.new(-cs * 0.125, -cs * 0.125, cs * 0.25, cs * 0.25)
+    idx.upsert_d(1u64, r)
+    assert idx.oversized.is_empty()
+    assert idx.query_point_d(Vec2d.new(0.0, 0.0)).contains(1u64)
 }

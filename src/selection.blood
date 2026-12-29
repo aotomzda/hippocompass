@@ -22,7 +22,7 @@ pub fn bounds_contain_point(bounds: Rect, point: Vec2) -> bool {
 /// World-space bounds of `id` when currently selectable.
 pub fn selectable_element_bounds(scene: RootScene, id: NodeId) -> Option<Rect> {
     let .Some(probe) = scene.selection_probe(id) else { return .None }
-    if !probe.visible || probe.render_culled { return .None }
+    if !probe.visible || probe.render_culled || !scene.is_node_renderable_ancestry(id) { return .None }
     let .Some(bounds) = probe.bounds else { return .None }
     if has_selectable_area(bounds) { .Some(bounds) } else { .None }
 }
@@ -39,7 +39,7 @@ pub fn hit_test_element(scene: RootScene, world_point: Vec2) -> Option<NodeId> {
     let hit: Option<NodeId> = .None
     for cid in candidates {
         let .Some(probe) = scene.selection_probe(NodeId.new(cid)) else { continue }
-        if !probe.visible || probe.render_culled { continue }
+        if !probe.visible || probe.render_culled || !scene.is_node_renderable_ancestry(probe.id) { continue }
         let .Some(bounds) = probe.bounds else { continue }
         if !bounds_contain_point(bounds, world_point) { continue }
         hit = match hit {
@@ -69,5 +69,11 @@ test "selection hit test picks topmost visible non-culled element" {
     // Render-culled child is skipped
     assert scene.set_element_runtime(child, ElementRuntime { visible: true, render_culled: true })?
     assert hit_test_element(scene, Vec2.new(30.0, 30.0)) == .Some(parent)
+    assert selection_outline_bounds(scene, .Some(child)) == .None
+
+    // Hidden ancestor blocks child hit-test and outline even when child itself is visible.
+    assert scene.set_element_runtime(child, ElementRuntime { visible: true, render_culled: false })?
+    assert scene.set_element_runtime(parent, ElementRuntime { visible: false, render_culled: false })?
+    assert hit_test_element(scene, Vec2.new(30.0, 30.0)) == .None
     assert selection_outline_bounds(scene, .Some(child)) == .None
 }
