@@ -231,6 +231,9 @@ pub struct ScriptBridge {
     pub overlays: OverlayRegistry = OverlayRegistry.new()
     pub input_state: InputStateMachine = InputStateMachine.new()
     pub drawing: DrawingDocument = DrawingDocument.new()
+    pub shapes: ShapeDocument = ShapeDocument.new()
+    pub sketch_archive: SketchArchive = SketchArchive.new()
+    pub workspace_bus: WorkspaceBus = WorkspaceBus.new()
     pub history: HistorySession = HistorySession.new()
     pub system_dark: bool = true
     pub active_leader: LeaderState = LeaderState {}
@@ -272,6 +275,9 @@ pub fn bridge_from_state(state: HostState, scope: ScriptScope, sources: Map<str,
         overlays: state.overlays.clone_registry()
         input_state: state.input_state.clone_machine()
         drawing: state.drawing.clone_document()
+        shapes: state.shapes.clone_doc()
+        sketch_archive: state.sketch_archive.clone_archive()
+        workspace_bus: state.workspace_bus.clone_bus()
         history: HistorySession.clone_readonly(state.history)
         system_dark: state.system_dark
         active_leader: state.active_leader.clone()
@@ -293,6 +299,9 @@ pub fn bridge_take_from_state(mut state: HostState, scope: ScriptScope) -> Scrip
     let overlays = std.mem.replace(mut state.overlays, OverlayRegistry.new())
     let input_state = std.mem.replace(mut state.input_state, InputStateMachine.new())
     let drawing = std.mem.replace(mut state.drawing, DrawingDocument.new())
+    let shapes = std.mem.replace(mut state.shapes, ShapeDocument.new())
+    let sketch_archive = std.mem.replace(mut state.sketch_archive, SketchArchive.new())
+    let workspace_bus = std.mem.replace(mut state.workspace_bus, WorkspaceBus.new())
     let history = std.mem.replace(mut state.history, HistorySession.new())
     let active_leader = state.active_leader.clone()
     let camera = std.mem.replace(mut state.camera, CameraController.new(Camera.new(), .None))
@@ -309,6 +318,9 @@ pub fn bridge_take_from_state(mut state: HostState, scope: ScriptScope) -> Scrip
         overlays: move overlays
         input_state: move input_state
         drawing: move drawing
+        shapes: move shapes
+        sketch_archive: move sketch_archive
+        workspace_bus: move workspace_bus
         history: move history
         system_dark: state.system_dark
         active_leader: move active_leader
@@ -328,6 +340,9 @@ pub fn bridge_return_to_state(mut state: HostState, move b: ScriptBridge) {
     state.overlays = move b.overlays
     state.input_state = move b.input_state
     state.drawing = move b.drawing
+    state.shapes = move b.shapes
+    state.sketch_archive = move b.sketch_archive
+    state.workspace_bus = move b.workspace_bus
     if b.history.recording_enabled {
         b.history.abort_all_tx()
         state.history = move b.history
@@ -1615,12 +1630,12 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
     }
     if op == "ink.undo" {
         if !is_content_vm { return .Value { value: ps.str("false") } }
-        let ok = history_undo_core(mut b.drawing, mut b.scene, mut b.history)
+        let ok = history_undo_core(mut b.drawing, mut b.scene, mut b.shapes, mut b.history)
         return .Value { value: ps.str(if ok { "true" } else { "false" }) }
     }
     if op == "ink.redo" {
         if !is_content_vm { return .Value { value: ps.str("false") } }
-        let ok = history_redo_core(mut b.drawing, mut b.scene, mut b.history, .None)
+        let ok = history_redo_core(mut b.drawing, mut b.scene, mut b.shapes, mut b.history, .None)
         return .Value { value: ps.str(if ok { "true" } else { "false" }) }
     }
     if op == "ink.canUndo" {
@@ -1690,19 +1705,19 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
     // --- @app/history (Unified UndoTree; Content / Extension / scene.nodes VM only) ---
     if op == "history.undo" {
         if !is_content_vm { return .Value { value: ps.str("false") } }
-        let ok = history_undo_core(mut b.drawing, mut b.scene, mut b.history)
+        let ok = history_undo_core(mut b.drawing, mut b.scene, mut b.shapes, mut b.history)
         return .Value { value: ps.str(if ok { "true" } else { "false" }) }
     }
     if op == "history.redo" {
         if !is_content_vm { return .Value { value: ps.str("false") } }
         let bi = json_u64(payload, "branchIndex")
-        let ok = history_redo_core(mut b.drawing, mut b.scene, mut b.history, bi)
+        let ok = history_redo_core(mut b.drawing, mut b.scene, mut b.shapes, mut b.history, bi)
         return .Value { value: ps.str(if ok { "true" } else { "false" }) }
     }
     if op == "history.goto" {
         if !is_content_vm { return .Value { value: ps.str("false") } }
         let .Some(tid) = json_u64(payload, "id") else { return .Value { value: ps.str("false") } }
-        let ok = history_goto_core(mut b.drawing, mut b.scene, mut b.history, tid)
+        let ok = history_goto_core(mut b.drawing, mut b.scene, mut b.shapes, mut b.history, tid)
         return .Value { value: ps.str(if ok { "true" } else { "false" }) }
     }
     if op == "history.drop" {
@@ -1710,7 +1725,7 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         let .Some(did) = json_u64(payload, "id") else {
             return .Value { value: ps.str("{\"ok\":false,\"current\":${b.history.tree.current},\"applied\":0,\"skipped\":0}") }
         }
-        let res = history_drop_core(mut b.drawing, mut b.scene, mut b.history, did, 0u64)
+        let res = history_drop_core(mut b.drawing, mut b.scene, mut b.shapes, mut b.history, did, 0u64)
         return .Value { value: ps.str(res.to_json()) }
     }
     if op == "history.cherryPick" {
@@ -1718,7 +1733,7 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         let .Some(sid) = json_u64(payload, "id") else {
             return .Value { value: ps.str("{\"ok\":false,\"current\":${b.history.tree.current},\"applied\":0,\"skipped\":0}") }
         }
-        let res = history_cherry_pick_core(mut b.drawing, mut b.scene, mut b.history, sid, 0u64)
+        let res = history_cherry_pick_core(mut b.drawing, mut b.scene, mut b.shapes, mut b.history, sid, 0u64)
         return .Value { value: ps.str(res.to_json()) }
     }
     if op == "history.rebase" {
@@ -1729,7 +1744,7 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         let .Some(oid) = json_u64(payload, "ontoId") else {
             return .Value { value: ps.str("{\"ok\":false,\"current\":${b.history.tree.current},\"applied\":0,\"skipped\":0}") }
         }
-        let res = history_rebase_core(mut b.drawing, mut b.scene, mut b.history, sid, oid, 0u64)
+        let res = history_rebase_core(mut b.drawing, mut b.scene, mut b.shapes, mut b.history, sid, oid, 0u64)
         return .Value { value: ps.str(res.to_json()) }
     }
     if op == "history.switchBranch" {
@@ -1738,7 +1753,7 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
             .Some(dv) => match dv.as_f64() { .Some(n) => n.to_i64(), .None => 1i64 }
             .None => 1i64
         }
-        let ok = history_switch_branch_core(mut b.drawing, mut b.scene, mut b.history, delta)
+        let ok = history_switch_branch_core(mut b.drawing, mut b.scene, mut b.shapes, mut b.history, delta)
         return .Value { value: ps.str(if ok { "true" } else { "false" }) }
     }
     if op == "history.canUndo" {

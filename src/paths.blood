@@ -8,22 +8,32 @@ pub const ENV_TOOL: str = "HIPPOCOMPASS_TOOL"
 pub const ENV_EXTENSIONS: str = "HIPPOCOMPASS_EXTENSIONS"
 pub const ENV_DRAW_LOG: str = "HIPPOCOMPASS_DRAW_LOG"
 pub const ENV_SEED_STROKES: str = "HIPPOCOMPASS_SEED_STROKES"
+pub const ENV_OPENCODE: str = "HIPPOCOMPASS_OPENCODE"
+pub const ENV_OPENCODE_URL: str = "HIPPOCOMPASS_OPENCODE_URL"
+pub const ENV_OPENCODE_SERVICE: str = "HIPPOCOMPASS_OPENCODE_SERVICE"
 
 pub const CONFIG_FILE: str = "config.json"
 pub const STATE_DIR: str = "state"
 pub const VIEW_STATE_FILE: str = "workspace-view.json"
 pub const WORKSPACE_STATE_FILE: str = "workspace.json"
+pub const APPS_DIR_NAME: str = "apps"
+pub const PLAYGROUND_DIR_NAME: str = "playground"
 
-/// Resolved host paths. `tool` and `extensions` default to `.None` (no script VMs, no dir scans).
+/// Resolved host paths. `tool`, `extensions`, and `opencode_enabled` default off (no script VMs, no dir scans, no sockets).
 @derive(Eq, Show)
 pub struct Paths {
     pub config: str
     pub state: str
     pub workspace: Option<str> = .None
+    pub apps_dir: Option<str> = .None
+    pub playground_dir: Option<str> = .None
     pub tool: Option<str> = .None
     pub extensions: Option<str> = .None
     pub draw_log: Option<str> = .None
     pub seed_strokes: Option<str> = .None
+    pub opencode_enabled: bool = false
+    pub opencode_url: Option<str> = .None
+    pub opencode_service_file: Option<str> = .None
 }
 
 /// Default paths under `root`.
@@ -49,6 +59,47 @@ pub fn Paths.resolved_workspace_path(p: Paths) -> str {
         }
     }
     WORKSPACE_STATE_FILE.clone()
+}
+
+/// Resolved directory for published living workspace mini-apps (`state/apps`).
+pub fn Paths.resolved_apps_dir(p: Paths) -> str {
+    if p.apps_dir is .Some(d) {
+        if !d.is_empty() { return d.clone() }
+    }
+    let ws = p.resolved_workspace_path()
+    if (try std.path.parent(ws)).ok() is .Some(parent) {
+        if !parent.is_empty() && parent != "." {
+            return std.path.join(parent, APPS_DIR_NAME)
+        }
+    }
+    APPS_DIR_NAME.clone()
+}
+
+/// Resolved directory for isolated agent staging drafts (`state/playground`).
+pub fn Paths.resolved_playground_dir(p: Paths) -> str {
+    if p.playground_dir is .Some(d) {
+        if !d.is_empty() { return d.clone() }
+    }
+    let ws = p.resolved_workspace_path()
+    if (try std.path.parent(ws)).ok() is .Some(parent) {
+        if !parent.is_empty() && parent != "." {
+            return std.path.join(parent, PLAYGROUND_DIR_NAME)
+        }
+    }
+    PLAYGROUND_DIR_NAME.clone()
+}
+
+priv fn parse_bool_flag(args: [str], flag: str) -> bool {
+    for arg in args {
+        if arg == "--" { break }
+        if arg == flag { return true }
+    }
+    false
+}
+
+priv fn is_truthy_env(v: str) -> bool {
+    let t = std.text.trim(v)
+    t == "1" || t == "true" || t == "yes" || t == "on"
 }
 
 priv fn parse_dir_arg(args: [str], flag: str) -> Option<str> {
@@ -121,7 +172,32 @@ pub fn Paths.from_env_at_and_args(root: str, args: [str]) -> Paths needs { std.s
     }
     let draw_log = non_empty_env(ENV_DRAW_LOG)
     let seed_strokes = non_empty_env(ENV_SEED_STROKES)
-    Paths { config, state, workspace, tool, extensions, draw_log, seed_strokes }
+    let opencode_url: Option<str> = match parse_dir_arg(args, "--opencode-url") {
+        .Some(v) => .Some(v)
+        .None => non_empty_env(ENV_OPENCODE_URL)
+    }
+    let opencode_service_file: Option<str> = match parse_dir_arg(args, "--opencode-service") {
+        .Some(v) => .Some(v)
+        .None => non_empty_env(ENV_OPENCODE_SERVICE)
+    }
+    let opencode_enabled = parse_bool_flag(args, "--opencode")
+        || match non_empty_env(ENV_OPENCODE) {
+            .Some(v) => is_truthy_env(v)
+            .None => false
+        }
+        || (opencode_url is .Some(_))
+    Paths {
+        config
+        state
+        workspace
+        tool
+        extensions
+        draw_log
+        seed_strokes
+        opencode_enabled
+        opencode_url
+        opencode_service_file
+    }
 }
 
 /// Resolve paths relative to the current working directory using env and process args.

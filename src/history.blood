@@ -547,6 +547,7 @@ pub struct PluginOp {
 pub enum HistoryOp {
     Ink { op: InkOp }
     Scene { op: SceneOp }
+    Shape { op: ShapeOp }
     Plugin { op: PluginOp }
 }
 
@@ -554,6 +555,7 @@ pub fn clone_history_op(op: HistoryOp) -> HistoryOp {
     match op {
         .Ink { op: io } => .Ink { op: clone_ink_op(io) }
         .Scene { op: so } => .Scene { op: clone_scene_op(so) }
+        .Shape { op: ho } => .Shape { op: clone_shape_op(ho) }
         .Plugin { op: po } => .Plugin { op: po.clone() }
     }
 }
@@ -562,6 +564,7 @@ pub fn HistoryOp.domain(op: HistoryOp) -> str {
     match op {
         .Ink { .. } => "ink"
         .Scene { .. } => "scene"
+        .Shape { .. } => "shape"
         .Plugin { op: po } => po.domain.clone()
     }
 }

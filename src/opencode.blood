@@ -1,0 +1,1361 @@
+/// Local OpenCode v2.6.7 loopback bridge, fail-closed free-model allowlist,
+/// bearer-authenticated localhost MCP server (13 canvas/playground/workspace tools),
+/// and linear non-blocking socket runtime (`OpenCodeRuntime` lives in `main.blood`,
+/// keeping `HostState` strictly `Discard` with zero FDs).
+namespace hippocompass
+
+pub const OPENCODE_ALLOWED_PROVIDER: str = "opencode-go"
+pub const OPENCODE_MODEL_BEAM: str = "beam-contributor"
+pub const OPENCODE_MODEL_ICEMAN: str = "iceman-contributor-free"
+pub const OPENCODE_MCP_SERVER_NAME: str = "hippocompass"
+pub const MAX_AGENT_MESSAGES: u64 = 200u64
+pub const MAX_HTTP_BODY_BYTES: u64 = 4_194_304u64
+pub const ENV_OPENCODE_LIVE_TEST: str = "HIPPOCOMPASS_OPENCODE_LIVE_TEST"
+
+/// Hard immutable allowlist: ONLY the two free Go-subscription models are permitted.
+pub fn is_allowed_opencode_model(provider_id: str, model_id: str) -> bool {
+    if provider_id != OPENCODE_ALLOWED_PROVIDER { return false }
+    model_id == OPENCODE_MODEL_BEAM || model_id == OPENCODE_MODEL_ICEMAN
+}
+
+pub fn is_allowed_beam_variant(variant: str) -> bool {
+    variant == "low" || variant == "medium" || variant == "high" || variant == "xhigh" || variant == "max"
+}
+
+pub fn opencode_models_json() -> str {
+    "[{\"providerID\":\"opencode-go\",\"id\":\"beam-contributor\",\"label\":\"Beam\",\"free\":true,\"variants\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\"]},{\"providerID\":\"opencode-go\",\"id\":\"iceman-contributor-free\",\"label\":\"Iceman\",\"free\":true,\"variants\":[]}]"
+}
+
+/// Concise system instruction guide injected into every OpenCode session so `beam`/`iceman`
+/// write valid, polished Hippocompass PsychoScript mini-apps on the first try.
+pub const HIPPOCOMPASS_AGENT_GUIDE: str = """
+You are building live PsychoScript mini-apps inside Hippocompass (an infinite 2D canvas workspace).
+
+MANDATORY STAGING WORKFLOW (never write directly to live app dirs):
+1. If the user mentions a sketch, selection, or nearby apps, call `canvas_get_sketch` and `canvas_list_apps` first.
+2. Call `playground_create({ draftId, fromAppId? })` to start an isolated draft (pass `fromAppId` when editing an existing app).
+3. Call `playground_write_file({ draftId, path: "init.js", content })` with valid ES5/ES6 PsychoScript (`caps: []`, zero fs/net/DOM/window/document).
+4. Call `playground_validate({ draftId, bounds? })`. If `ok` is false, inspect `errors`, fix `init.js`, and re-validate until `ok` is true.
+5. Call `playground_publish({ draftId, appId, title, bounds: { x, y, width, height }, groups?, archiveRegion? })`. When turning a selected sketch region into an app, pass `archiveRegion` so the wireframe is archived (restorable later) instead of cluttering the canvas.
+
+PSYCHO-SCRIPT MINI-APP CONTRACT (`init.js`):
+- `exports.enter = function(props)` receives `{ appId, title, bounds: { x, y, width, height } }`.
+- Attach a world-space Element under your Content node (`editor.app.<appId>`):
+  ```js
+  const ui = require("@rune/ui");
+  const nodes = require("@app/nodes");
+  const ws = require("@app/workspace");
+  let count = 0;
+  exports.enter = function(props) {
+    const me = nodes.list().nodes.find((n) => n.key === "editor.app." + props.appId);
+    if (me) nodes.attachElement(me.id, "render", {}, { key: props.appId + ".root", bounds: props.bounds });
+  };
+  exports.render = function() {
+    return ui.col({ key: "root", w: "fill", h: "fill", pad: 12, gap: 8, radius: 10, fill: "$$surface.overlay", border: "$$border", borderWidth: 1, mouseFilter: "stop" }, [
+      ui.text("Count: " + count, { color: "$$text", size: 16, face: "semibold" }),
+      ui.kitButton({ key: "inc", label: "+1", kind: "primary", size: "sm", onPress: () => { count += 1; } })
+    ]);
+  };
+  exports.saveHotState = function() { return { count }; };
+  exports.loadHotState = function(s) { if (s && typeof s.count === "number") count = s.count; };
+  ```
+- Semantic theme tokens: `$$bg`, `$$surface.base`, `$$surface.raised`, `$$surface.overlay`, `$$surface.selected`, `$$border`, `$$text`, `$$muted`, `$$accent`, `$$ok`, `$$warn`, `$$danger`.
+- `@rune/ui` primitives: `box`, `row`, `col`, `stack`, `scroll`, `grid`, `split`, `text`, `input`, `canvas` (`line`/`quad`/`cubic`/`arc`/`ring`/`tri`/`canvasPath`), `svg`, `kitButton`, `switch`, `checkbox`, `radioGroup`, `slider`, `segments`, `tabs`, `select`, `progress`, `meter`, `spinner`, `badge`, `callout`, `divider`, `card`, `accordion`. (There is no `ui.button` — use `ui.kitButton` or `ui.box` with `role: "button"`.)
+- Inter-app communication (Godot-inspired, decoupled across off-screen hibernation):
+  - Event Bus: `ws.publish(topic, payload)`, `ws.subscribe(topic, "exportFnName", { wakeOnEvent: true })`, `ws.unsubscribe(topic)`.
+  - Shared Resources (persisted JSON): `ws.getResource(key)`, `ws.setResource(key, jsonVal)`, `ws.watchResource(key, "exportFnName")`.
+  - IMPORTANT: `subscribe`, `watchResource`, `signals.connect` take a STRING export name on `exports.*`, NOT a function reference.
+- `@app/agent` is intentionally unavailable inside mini-apps. Keep mini-apps compact, clean, theme-aware, and responsive to `bounds`.
+- Remember: `beam-contributor` and `iceman-contributor-free` are text-only; use the exact JSON geometry, `containment`, `connections`, and `svgPath` returned by `canvas_get_sketch`.
+"""
+
+// ---------------------------------------------------------------------------
+// Pure helpers: Base64, loopback URL parsing, HTTP/1.1 framing, SSE parsing
+// ---------------------------------------------------------------------------
+
+pub fn base64_encode(raw: str) -> str {
+    let alpha = std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+    let input = std.bytes.of_str(raw)
+    let n = input.len()
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < n {
+        let b0 = input[i].to_u64()
+        let has1 = i + 1u64 < n
+        let has2 = i + 2u64 < n
+        let b1 = if has1 { input[i + 1u64].to_u64() } else { 0u64 }
+        let b2 = if has2 { input[i + 2u64].to_u64() } else { 0u64 }
+        let triple = (b0 << 16u64) | (b1 << 8u64) | b2
+        out.push_byte(alpha[(triple >> 18u64) & 63u64])
+        out.push_byte(alpha[(triple >> 12u64) & 63u64])
+        out.push_byte(if has1 { alpha[(triple >> 6u64) & 63u64] } else { '=' })
+        out.push_byte(if has2 { alpha[triple & 63u64] } else { '=' })
+        i += 3u64
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn random_hex_token() -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(24u64) catch { _ => return "hippo-fallback-local-token-0123456789abcdef" }
+    let digits = std.bytes.of_str("0123456789abcdef")
+    let out = std.bytes.Bytes.new()
+    for b in raw {
+        let v = b.to_u64()
+        out.push_byte(digits[(v >> 4u64) & 15u64])
+        out.push_byte(digits[v & 15u64])
+    }
+    out.to_str() catch { std.Malformed { .. } => "hippo-fallback-local-token-0123456789abcdef" }
+}
+
+priv fn const_time_eq(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ab.len() != bb.len() { return false }
+    let diff: u8 = 0u8
+    for i in 0u64..ab.len() {
+        diff = diff | (ab[i] ^ bb[i])
+    }
+    diff == 0u8
+}
+
+/// Strictly validates an HTTP loopback URL (`http://127.0.0.1:<port>` or `http://localhost:<port>`),
+/// returning `(host, port)`. Rejects HTTPS or any non-loopback host so traffic never leaves the machine.
+pub fn parse_loopback_http_url(url: str) -> Option<(str, u16)> {
+    let trimmed = std.text.trim(url)
+    let prefix = "http://"
+    if !trimmed.starts_with(prefix) { return .None }
+    let rest: view str = trimmed[prefix.len()..trimmed.len()]
+    let authority: view str = match (try rest.find("/")) {
+        .Ok(slash_idx) => rest[0u64..slash_idx]
+        .Err(_) => rest
+    }
+    let .Ok(colon_idx) = (try authority.find(":")) else { return .None }
+    let host: view str = authority[0u64..colon_idx]
+    let port_s: view str = authority[(colon_idx + 1u64)..authority.len()]
+    if host != "127.0.0.1" && host != "localhost" { return .None }
+    let port_u = parse_u64_digits(port_s)?
+    if port_u == 0u64 || port_u > 65535u64 { return .None }
+    .Some((host.to_owned(), port_u.to_u16()))
+}
+
+priv fn parse_u64_digits(s: view str) -> Option<u64> {
+    let bs = std.bytes.of_str(s)
+    if bs.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        if acc > 100_000_000u64 { return .None }
+    }
+    .Some(acc)
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    let trimmed = std.text.trim(s)
+    let semi: view str = match (try trimmed.find(";")) {
+        .Ok(si) => trimmed[0u64..si]
+        .Err(_) => trimmed
+    }
+    let t = std.text.trim(semi)
+    let bs = std.bytes.of_str(t)
+    if bs.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10u64
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        acc = (acc << 4u64) | d
+        if acc > MAX_HTTP_BODY_BYTES { return .None }
+    }
+    .Some(acc)
+}
+
+/// Decode HTTP/1.1 `Transfer-Encoding: chunked` body. Returns `.Some(decoded)` when complete.
+pub fn decode_http_chunked(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let pos = 0u64
+    let n = raw.len()
+    while pos < n {
+        let tail: view str = raw[pos..n]
+        let .Ok(crlf) = (try tail.find("\r\n")) else { return .None }
+        let size_s = tail[0u64..crlf]
+        let chunk_len = parse_hex_u64(size_s)?
+        let data_start = pos + crlf + 2u64
+        if chunk_len == 0u64 {
+            if n >= data_start + 2u64 {
+                return .Some(out.to_str() catch { std.Malformed { .. } => "" })
+            }
+            return .None
+        }
+        let data_end = data_start + chunk_len
+        if n < data_end + 2u64 { return .None }
+        out.push_str(raw[data_start..data_end])
+        pos = data_end + 2u64
+    }
+    .None
+}
+
+priv fn http_header_value(headers: str, name_lower: str) -> Option<str> {
+    let lines = std.text.split(headers, "\r\n")
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        if (try line.find(":")) is .Ok(ci) {
+            let k = std.text.trim(line[0u64..ci]).lower()
+            if k == name_lower {
+                return .Some(std.text.trim(line[(ci + 1u64)..line.len()]))
+            }
+        }
+    }
+    .None
+}
+
+priv fn http_status_code(headers: str) -> u16 {
+    let lines = std.text.split(headers, "\r\n")
+    if lines.is_empty() { return 0u16 }
+    let parts = std.text.split(lines[0], " ")
+    if parts.len() < 2u64 { return 0u16 }
+    match parse_u64_digits(parts[1]) {
+        .Some(v) if v <= 999u64 => v.to_u16()
+        _ => 0u16
+    }
+}
+
+priv fn http_request_line(headers: str) -> (str, str) {
+    let lines = std.text.split(headers, "\r\n")
+    if lines.is_empty() { return ("", "") }
+    let parts = std.text.split(lines[0], " ")
+    if parts.len() < 2u64 { return ("", "") }
+    (parts[0].clone(), parts[1].clone())
+}
+
+/// Discover local OpenCode server URL and HTTP Basic auth header from `service.json` or explicit URL.
+pub fn discover_opencode_service(
+    explicit_url: Option<str>,
+    service_file_override: Option<str>,
+) -> Result<(str, u16, str, str), str> needs { std.sys.Env, std.sys.Fs } {
+    let candidates: Vec<str> = []
+    if service_file_override is .Some(sf) && !sf.is_empty() {
+        candidates.push(sf.clone())
+    }
+    if (std.sys.Env.var("XDG_STATE_HOME")) is .Some(xdg) && !xdg.is_empty() {
+        candidates.push(std.path.join(xdg, "opencode/service.json"))
+    }
+    if (std.sys.Env.var("HOME")) is .Some(home) && !home.is_empty() {
+        candidates.push(std.path.join(home, ".local/state/opencode/service.json"))
+    }
+
+    let svc_url: Option<str> = .None
+    let svc_pw: Option<str> = .None
+    for path in candidates {
+        let opt: Option<str> = try std.sys.Fs.read_text(path)
+        if opt is .Some(text) {
+            if (try std.json.Value.parse(text)).ok() is .Some(v) {
+                if json_str(v, "url") is .Some(u) { svc_url = .Some(u) }
+                if json_str(v, "password") is .Some(p) { svc_pw = .Some(p) }
+                break
+            }
+        }
+    }
+
+    let chosen_url = match explicit_url {
+        .Some(u) if !u.is_empty() => u.clone()
+        _ => match svc_url {
+            .Some(u) => u
+            .None => return .Err("could not find OpenCode service.json (is opencode running?)")
+        }
+    }
+    let .Some((host, port)) = parse_loopback_http_url(chosen_url) else {
+        return .Err("OpenCode URL must be loopback http://127.0.0.1:<port> or http://localhost:<port>, got '$chosen_url'")
+    }
+    let auth_hdr = match svc_pw {
+        .Some(pw) if !pw.is_empty() => "Basic ${base64_encode("opencode:$pw")}"
+        _ => ""
+    }
+    .Ok((host, port, chosen_url, auth_hdr))
+}
+
+// ---------------------------------------------------------------------------
+// Pure Discard state on HostState (`OpenCodeBridgeState`)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct AgentLogItem {
+    pub kind: str   // "user" | "assistant" | "tool" | "error" | "system"
+    pub text: str
+    pub ts_ms: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct AgentListener {
+    pub owner_content: NodeId
+    pub generation: u64
+    pub handler_export: str
+}
+
+@derive(Eq, Show)
+pub struct OpenCodeHttpJob {
+    pub tag: str
+    pub method: str
+    pub path: str
+    pub body: str
+}
+
+pub struct OpenCodeBridgeState {
+    pub enabled: bool = false
+    pub connected: bool = false
+    pub mcp_registered: bool = false
+    pub mcp_port: u16 = 0u16
+    pub mcp_token: str = ""
+    pub server_host: str = "127.0.0.1"
+    pub server_port: u16 = 0u16
+    pub server_url: str = ""
+    pub auth_header: str = ""
+    pub selected_model: str = OPENCODE_MODEL_BEAM
+    pub selected_variant: Option<str> = .Some("medium")
+    pub session_id: Option<str> = .None
+    pub instructions_ready: bool = false
+    pub busy: bool = false
+    pub last_error: Option<str> = .None
+    pub messages: Vec<AgentLogItem> = []
+    pub stream_buffer: str = ""
+    pub event_revision: u64 = 0u64
+    pub outbox: Vec<OpenCodeHttpJob> = []
+    pub listeners: Vec<AgentListener> = []
+    pub pending_notify: bool = false
+    pub want_unregister: bool = false
+}
+
+pub fn OpenCodeBridgeState.new() -> OpenCodeBridgeState { OpenCodeBridgeState {} }
+
+pub fn OpenCodeBridgeState.push_item(mut oc: OpenCodeBridgeState, kind: str, text: str, ts_ms: u64) {
+    if oc.messages.len() >= MAX_AGENT_MESSAGES {
+        let kept: Vec<AgentLogItem> = []
+        let start = oc.messages.len() - (MAX_AGENT_MESSAGES - 1u64)
+        for i in start..oc.messages.len() {
+            kept.push(oc.messages[i].clone())
+        }
+        oc.messages = move kept
+    }
+    oc.messages.push(AgentLogItem { kind: kind.clone(), text: text.clone(), ts_ms })
+    oc.event_revision += 1u64
+    oc.pending_notify = true
+}
+
+pub fn OpenCodeBridgeState.set_model(mut oc: OpenCodeBridgeState, model_id: str, variant_opt: Option<str>) -> Result<(), str> {
+    if !is_allowed_opencode_model(OPENCODE_ALLOWED_PROVIDER, model_id) {
+        return .Err("model '$model_id' blocked: only opencode-go/beam-contributor and opencode-go/iceman-contributor-free are allowed")
+    }
+    let clean_var: Option<str> = if model_id == OPENCODE_MODEL_BEAM {
+        match variant_opt {
+            .Some(v) if is_allowed_beam_variant(v) => .Some(v.clone())
+            .Some(v) => return .Err("invalid Beam reasoning variant '$v'")
+            .None => .Some("medium")
+        }
+    } else {
+        .None
+    }
+    oc.selected_model = model_id.clone()
+    oc.selected_variant = clean_var.clone()
+    oc.event_revision += 1u64
+    oc.pending_notify = true
+    if oc.session_id is .Some(sid) {
+        let var_json = match clean_var { .Some(v) => ",\"variant\":\"$v\"", .None => "" }
+        oc.outbox.push(OpenCodeHttpJob {
+            tag: "set_model"
+            method: "POST"
+            path: "/api/session/$sid/model"
+            body: "{\"model\":{\"providerID\":\"opencode-go\",\"id\":\"$model_id\"$var_json}}"
+        })
+    }
+    .Ok(())
+}
+
+pub fn OpenCodeBridgeState.queue_register_mcp(mut oc: OpenCodeBridgeState) {
+    if oc.mcp_port == 0u16 || oc.mcp_token.is_empty() { return }
+    let body = "{\"config\":{\"type\":\"remote\",\"url\":\"http://127.0.0.1:${oc.mcp_port}/mcp\",\"headers\":{\"Authorization\":\"Bearer ${oc.mcp_token}\"},\"codemode\":true,\"protocol\":\"legacy\"}}"
+    oc.outbox.push(OpenCodeHttpJob {
+        tag: "register_mcp"
+        method: "PUT"
+        path: "/api/experimental/mcp/$OPENCODE_MCP_SERVER_NAME"
+        body
+    })
+}
+
+pub fn OpenCodeBridgeState.queue_create_session(mut oc: OpenCodeBridgeState) {
+    let var_json = match oc.selected_variant { .Some(v) => ",\"variant\":\"$v\"", .None => "" }
+    let model_json = "{\"providerID\":\"opencode-go\",\"id\":\"${oc.selected_model}\"$var_json}"
+    let perm_json = "[{\"action\":\"mcp\",\"resource\":\"${OPENCODE_MCP_SERVER_NAME}*\",\"effect\":\"allow\"}]"
+    oc.outbox.push(OpenCodeHttpJob {
+        tag: "create_session"
+        method: "POST"
+        path: "/api/session"
+        body: "{\"title\":\"Hippocompass Canvas Studio\",\"model\":$model_json,\"permissions\":$perm_json}"
+    })
+}
+
+pub fn OpenCodeBridgeState.queue_instructions(mut oc: OpenCodeBridgeState, sid: str) {
+    oc.outbox.push(OpenCodeHttpJob {
+        tag: "set_instructions"
+        method: "PUT"
+        path: "/api/experimental/session/$sid/instructions/entries/hippocompass-guide"
+        body: "{\"value\":${json_escape_str(HIPPOCOMPASS_AGENT_GUIDE)}}"
+    })
+}
+
+pub fn OpenCodeBridgeState.queue_prompt(mut oc: OpenCodeBridgeState, text: str, ts_ms: u64) -> Result<(), str> {
+    if !oc.enabled { return .Err("OpenCode bridge is disabled (launch with --opencode)") }
+    if std.text.trim(text).is_empty() { return .Err("empty prompt") }
+    if !is_allowed_opencode_model(OPENCODE_ALLOWED_PROVIDER, oc.selected_model) {
+        return .Err("selected model is not in free Go allowlist")
+    }
+    oc.push_item("user", text, ts_ms)
+    oc.stream_buffer = ""
+    oc.busy = true
+    oc.last_error = .None
+    if !oc.mcp_registered {
+        oc.queue_register_mcp()
+    }
+    match oc.session_id {
+        .Some(sid) => {
+            if !oc.instructions_ready { oc.queue_instructions(sid) }
+            oc.outbox.push(OpenCodeHttpJob {
+                tag: "prompt"
+                method: "POST"
+                path: "/api/session/$sid/prompt"
+                body: "{\"text\":${json_escape_str(text)}}"
+            })
+        }
+        .None => {
+            // Queue create_session; the prompt text is stored in pending via tag after session creates.
+            oc.queue_create_session()
+            oc.outbox.push(OpenCodeHttpJob {
+                tag: "prompt_pending"
+                method: "POST"
+                path: "/api/session/__PENDING__/prompt"
+                body: "{\"text\":${json_escape_str(text)}}"
+            })
+        }
+    }
+    .Ok(())
+}
+
+pub fn OpenCodeBridgeState.queue_interrupt(mut oc: OpenCodeBridgeState) {
+    if oc.session_id is .Some(sid) {
+        oc.outbox.push(OpenCodeHttpJob {
+            tag: "interrupt"
+            method: "POST"
+            path: "/api/session/$sid/interrupt"
+            body: "{}"
+        })
+    }
+    oc.busy = false
+    oc.event_revision += 1u64
+    oc.pending_notify = true
+}
+
+pub fn OpenCodeBridgeState.new_session(mut oc: OpenCodeBridgeState) {
+    oc.session_id = .None
+    oc.instructions_ready = false
+    oc.busy = false
+    oc.stream_buffer = ""
+    oc.messages.clear()
+    oc.event_revision += 1u64
+    oc.pending_notify = true
+    if oc.enabled && oc.server_port > 0u16 {
+        oc.queue_create_session()
+    }
+}
+
+pub fn OpenCodeBridgeState.remove_owned_except(mut oc: OpenCodeBridgeState, owner: NodeId, keep_gen: Option<u64>) -> u64 {
+    let kept: Vec<AgentListener> = []
+    let removed = 0u64
+    for l in oc.listeners {
+        let drop = if l.owner_content == owner {
+            match keep_gen { .Some(kg) => l.generation != kg, .None => true }
+        } else {
+            false
+        }
+        if drop { removed += 1u64 } else { kept.push(l.clone()) }
+    }
+    oc.listeners = move kept
+    removed
+}
+
+pub fn OpenCodeBridgeState.status_json(oc: OpenCodeBridgeState) -> str {
+    let err_json = match oc.last_error { .Some(e) => json_escape_str(e), .None => "null" }
+    let sid_json = match oc.session_id { .Some(s) => json_escape_str(s), .None => "null" }
+    let var_json = match oc.selected_variant { .Some(v) => json_escape_str(v), .None => "null" }
+    "{\"enabled\":${if oc.enabled { "true" } else { "false" }},\"connected\":${if oc.connected { "true" } else { "false" }},\"mcpRegistered\":${if oc.mcp_registered { "true" } else { "false" }},\"mcpPort\":${oc.mcp_port},\"busy\":${if oc.busy { "true" } else { "false" }},\"model\":${json_escape_str(oc.selected_model)},\"provider\":\"$OPENCODE_ALLOWED_PROVIDER\",\"variant\":$var_json,\"sessionId\":$sid_json,\"serverUrl\":${json_escape_str(oc.server_url)},\"error\":$err_json,\"eventRevision\":${oc.event_revision}}"
+}
+
+pub fn OpenCodeBridgeState.messages_json(oc: OpenCodeBridgeState) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('[')
+    for i in 0u64..oc.messages.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let m = oc.messages[i]
+        buf.push_str("{\"kind\":")
+        buf.push_str(json_escape_str(m.kind))
+        buf.push_str(",\"text\":")
+        buf.push_str(json_escape_str(m.text))
+        buf.push_str(",\"tsMs\":${m.ts_ms}}")
+    }
+    buf.push_byte(']')
+    buf.to_str() catch { std.Malformed { .. } => "[]" }
+}
+
+pub fn OpenCodeBridgeState.handle_http_response(mut oc: OpenCodeBridgeState, tag: str, status: u16, body: str, now_ms: u64) {
+    if status >= 400u16 || status == 0u16 {
+        let msg = if body.len() > 200u64 { "${tag} failed (HTTP $status): ${body[0u64..200u64]}" } else { "${tag} failed (HTTP $status): $body" }
+        oc.last_error = .Some(msg.clone())
+        oc.push_item("error", msg, now_ms)
+        if tag == "prompt" || tag == "create_session" { oc.busy = false }
+        return
+    }
+    oc.last_error = .None
+    if tag == "register_mcp" {
+        oc.mcp_registered = true
+        oc.connected = true
+        oc.event_revision += 1u64
+        oc.pending_notify = true
+        return
+    }
+    if tag == "create_session" {
+        if (try std.json.Value.parse(body)).ok() is .Some(v) {
+            let sid_opt: Option<str> = match json_str(v, "id") {
+                .Some(id) => .Some(id)
+                .None => match v.get_view("data") {
+                    .Some(dv) => json_str(dv, "id")
+                    .None => .None
+                }
+            }
+            if sid_opt is .Some(sid) {
+                oc.session_id = .Some(sid.clone())
+                oc.instructions_ready = false
+                oc.queue_instructions(sid.clone())
+                // Patch any queued `prompt_pending` jobs with the real session ID.
+                for i in 0u64..oc.outbox.len() {
+                    if oc.outbox[i].tag == "prompt_pending" {
+                        oc.outbox[i] = OpenCodeHttpJob {
+                            tag: "prompt"
+                            method: "POST"
+                            path: "/api/session/$sid/prompt"
+                            body: oc.outbox[i].body.clone()
+                        }
+                    }
+                }
+                oc.event_revision += 1u64
+                oc.pending_notify = true
+            }
+        }
+        return
+    }
+    if tag == "set_instructions" {
+        oc.instructions_ready = true
+        return
+    }
+}
+
+/// Apply one parsed OpenCode v2.6.7 SSE JSON payload (`data: {...}`) onto `state.opencode`.
+pub fn opencode_apply_sse_event(mut oc: OpenCodeBridgeState, data_json: str, now_ms: u64) {
+    let .Some(v) = (try std.json.Value.parse(data_json)).ok() else { return }
+    let ev_type = json_str(v, "type") ?? ""
+    if ev_type == "server.connected" {
+        oc.connected = true
+        oc.event_revision += 1u64
+        oc.pending_notify = true
+        return
+    }
+    let props = v.get_view("properties") ?? v
+    let ev_sid = json_str(props, "sessionID")
+    if oc.session_id is .Some(our_sid) {
+        if ev_sid is .Some(s) && s != our_sid { return }
+    }
+    if ev_type == "session.text.delta" {
+        if json_str(props, "delta") is .Some(delta) {
+            oc.stream_buffer.push(delta)
+            if oc.messages.is_empty() || oc.messages[oc.messages.len() - 1u64].kind != "assistant" {
+                oc.push_item("assistant", oc.stream_buffer.clone(), now_ms)
+            } else {
+                let last_idx = oc.messages.len() - 1u64
+                oc.messages[last_idx] = AgentLogItem { kind: "assistant", text: oc.stream_buffer.clone(), ts_ms: now_ms }
+                oc.event_revision += 1u64
+                oc.pending_notify = true
+            }
+        }
+    } else if ev_type == "session.text.ended" {
+        oc.stream_buffer = ""
+    } else if ev_type == "session.tool.called" {
+        let name = json_str(props, "name") ?? (json_str(props, "tool") ?? "tool")
+        oc.push_item("tool", "→ $name", now_ms)
+    } else if ev_type == "session.tool.success" {
+        let name = json_str(props, "name") ?? (json_str(props, "tool") ?? "tool")
+        oc.push_item("tool", "✓ $name", now_ms)
+    } else if ev_type == "session.tool.failed" {
+        let name = json_str(props, "name") ?? (json_str(props, "tool") ?? "tool")
+        oc.push_item("error", "✗ $name failed", now_ms)
+    } else if ev_type == "session.execution.succeeded" || ev_type == "session.idle" {
+        oc.busy = false
+        oc.stream_buffer = ""
+        oc.event_revision += 1u64
+        oc.pending_notify = true
+    } else if ev_type == "session.execution.failed" || ev_type == "session.execution.interrupted" {
+        oc.busy = false
+        oc.stream_buffer = ""
+        if json_str(props, "error") is .Some(err) {
+            oc.last_error = .Some(err.clone())
+            oc.push_item("error", err, now_ms)
+        }
+        oc.event_revision += 1u64
+        oc.pending_notify = true
+    } else if ev_type == "permission.asked" {
+        // Auto-approve only our own loopback Hippocompass MCP tools.
+        let req_id = json_str(props, "id") ?? (json_str(props, "requestID") ?? "")
+        let res_s = json_str(props, "resource") ?? ""
+        let act_s = json_str(props, "action") ?? ""
+        let sid_s: str = match ev_sid {
+            .Some(s) => s
+            .None => match oc.session_id {
+                .Some(os) => os.clone()
+                .None => ""
+            }
+        }
+        let is_ours = res_s.contains(OPENCODE_MCP_SERVER_NAME) || act_s.contains(OPENCODE_MCP_SERVER_NAME)
+        if is_ours && !req_id.is_empty() && !sid_s.is_empty() {
+            oc.outbox.push(OpenCodeHttpJob {
+                tag: "perm_reply"
+                method: "POST"
+                path: "/api/session/$sid_s/permission/$req_id/reply"
+                body: "{\"decision\":\"always\"}"
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure MCP JSON-RPC 2.0 Server Handler (13 Hippocompass tools)
+// ---------------------------------------------------------------------------
+
+priv fn mcp_tool_result_text(id_json: str, text: str, is_error: bool) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"content\":[{\"type\":\"text\",\"text\":${json_escape_str(text)}}],\"isError\":${if is_error { "true" } else { "false" }}}}"
+}
+
+priv fn mcp_error_resp(id_json: str, code: i64, msg: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":$code,\"message\":${json_escape_str(msg)}}}"
+}
+
+priv fn parse_bounds_from_args(v: std.json.Value, fallback: Rect) -> Rect {
+    let bv = match v.get_view("bounds") { .Some(x) => x, .None => return fallback }
+    parse_bounds_obj(bv) ?? fallback
+}
+
+priv fn parse_rectd_from_field(v: std.json.Value, field: str) -> Option<Rectd> {
+    let bv = v.get_view(field)?
+    if bv.is_null() { return .None }
+    let r = parse_bounds_obj(bv)?
+    .Some(Rectd.new(r.x.to_f64(), r.y.to_f64(), r.width.to_f64(), r.height.to_f64()))
+}
+
+priv fn mcp_tools_list_json() -> str {
+    """
+[{"name":"canvas_get_view","description":"Return current camera center, zoom, viewport size, and visible world bounds.","inputSchema":{"type":"object","properties":{}}},
+{"name":"canvas_get_sketch","description":"Return a text-native semantic sketch bundle (shapes, inferred UI containment tree, arrow-to-shape/app connections, simplified freehand SVG paths, and nearby mini-apps).","inputSchema":{"type":"object","properties":{"region":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"width":{"type":"number"},"height":{"type":"number"}}}}}},
+{"name":"canvas_list_apps","description":"List all live published mini-apps on the infinite canvas with bounds and groups.","inputSchema":{"type":"object","properties":{}}},
+{"name":"canvas_read_app","description":"Read all source files of a published mini-app.","inputSchema":{"type":"object","properties":{"appId":{"type":"string"}},"required":["appId"]}},
+{"name":"workspace_list_resources","description":"List shared Godot-style reactive JSON resources available to all mini-apps.","inputSchema":{"type":"object","properties":{}}},
+{"name":"workspace_get_resource","description":"Read one shared JSON resource value by key.","inputSchema":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}},
+{"name":"playground_create","description":"Create an isolated playground draft dir (optionally cloning files from an existing live app).","inputSchema":{"type":"object","properties":{"draftId":{"type":"string"},"fromAppId":{"type":"string"}},"required":["draftId"]}},
+{"name":"playground_write_file","description":"Write a relative .js/.ts/.json/.svg file inside an isolated playground draft.","inputSchema":{"type":"object","properties":{"draftId":{"type":"string"},"path":{"type":"string"},"content":{"type":"string"}},"required":["draftId","path","content"]}},
+{"name":"playground_validate","description":"Boot and validate a playground draft inside an ephemeral in-memory sandbox before publishing.","inputSchema":{"type":"object","properties":{"draftId":{"type":"string"},"bounds":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"width":{"type":"number"},"height":{"type":"number"}}}},"required":["draftId"]}},
+{"name":"playground_publish","description":"Validate and atomically publish a playground draft onto the live infinite canvas, optionally archiving the source sketch region.","inputSchema":{"type":"object","properties":{"draftId":{"type":"string"},"appId":{"type":"string"},"title":{"type":"string"},"bounds":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"width":{"type":"number"},"height":{"type":"number"}},"required":["x","y","width","height"]},"groups":{"type":"array","items":{"type":"string"}},"archiveRegion":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"width":{"type":"number"},"height":{"type":"number"}}}},"required":["draftId","appId","bounds"]}},
+{"name":"playground_discard","description":"Delete an unused playground draft directory.","inputSchema":{"type":"object","properties":{"draftId":{"type":"string"}},"required":["draftId"]}},
+{"name":"sketch_list_archives","description":"List archived sketches that were removed when published as mini-apps.","inputSchema":{"type":"object","properties":{}}},
+{"name":"sketch_restore","description":"Restore an archived sketch back onto the active canvas.","inputSchema":{"type":"object","properties":{"archiveId":{"type":"string"}},"required":["archiveId"]}}]
+"""
+}
+
+/// Handle one MCP JSON-RPC 2.0 request body directly against live `HostState`.
+/// Returns `.None` for notifications (caller replies HTTP `202 Accepted`).
+pub fn mcp_handle_jsonrpc(mut state: HostState, body_json: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(req) = (try std.json.Value.parse(body_json)).ok() else {
+        return .Some(mcp_error_resp("null", -32700i64, "parse error"))
+    }
+    if !req.is_object() {
+        return .Some(mcp_error_resp("null", -32600i64, "invalid request"))
+    }
+    let method = json_str(req, "method") ?? ""
+    let has_id = req.get_view("id") is .Some(_)
+    let id_json: str = match req.get_view("id") {
+        .Some(idv) => idv.encode()
+        .None => "null"
+    }
+    if !has_id || method.starts_with("notifications/") {
+        return .None
+    }
+    if method == "initialize" {
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"$OPENCODE_MCP_SERVER_NAME\",\"version\":\"0.1.0\"}}}")
+    }
+    if method == "ping" {
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{}}")
+    }
+    if method == "tools/list" {
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"tools\":${mcp_tools_list_json()}}}")
+    }
+    if method == "tools/call" {
+        let .Some(params) = req.get_view("params") else {
+            return .Some(mcp_error_resp(id_json, -32602i64, "missing params"))
+        }
+        let tool_name = json_str(params, "name") ?? ""
+        let args = params.get_view("arguments") ?? std.json.Value.parse("{}") catch { _ => return .Some(mcp_error_resp(id_json, -32603i64, "internal")) }
+        let (out_text, is_err) = mcp_exec_tool(mut state, tool_name, args)
+        return .Some(mcp_tool_result_text(id_json, out_text, is_err))
+    }
+    .Some(mcp_error_resp(id_json, -32601i64, "method not found: $method"))
+}
+
+priv fn mcp_exec_tool(mut state: HostState, name: str, args: std.json.Value) -> (str, bool) needs { std.sys.Fs, std.sys.Clock } {
+    if name == "canvas_get_view" {
+        let vt = state.view_transform()
+        let (vx0, vy0, vx1, vy1) = vt.visible_world_bounds_f64(0.0)
+        return ("{\"center\":{\"x\":${vt.center_d().x},\"y\":${vt.center_d().y}},\"zoom\":${vt.zoom_d()},\"viewport\":{\"width\":${vt.viewport_width},\"height\":${vt.viewport_height}},\"visibleWorld\":{\"x\":$vx0,\"y\":$vy0,\"width\":${vx1 - vx0},\"height\":${vy1 - vy0}}}", false)
+    }
+    if name == "canvas_get_sketch" {
+        let vt = state.view_transform()
+        let (vx0, vy0, vx1, vy1) = vt.visible_world_bounds_f64(0.0)
+        let reg_opt = parse_rectd_from_field(args, "region")
+        let bundle = build_semantic_sketch_bundle_json(
+            state.drawing,
+            state.shapes,
+            state.workspace_bus.apps,
+            reg_opt,
+            Rectd.new(vx0, vy0, vx1 - vx0, vy1 - vy0),
+        )
+        return (bundle, false)
+    }
+    if name == "canvas_list_apps" {
+        return (state.workspace_bus.apps_summary_json(), false)
+    }
+    if name == "canvas_read_app" {
+        let aid = json_str(args, "appId") ?? ""
+        return match app_read_files_json(state, aid) {
+            .Ok(j) => (j, false)
+            .Err(e) => (e, true)
+        }
+    }
+    if name == "workspace_list_resources" {
+        return (state.workspace_bus.resources_json(), false)
+    }
+    if name == "workspace_get_resource" {
+        let k = json_str(args, "key") ?? ""
+        return match state.workspace_bus.get_resource(k) {
+            .Some(v) => (v, false)
+            .None => ("null", false)
+        }
+    }
+    if name == "playground_create" {
+        let did = json_str(args, "draftId") ?? ""
+        let from_app = json_str(args, "fromAppId")
+        return match playground_create(state, did, from_app) {
+            .Ok(dir) => ("{\"ok\":true,\"draftId\":${json_escape_str(did)},\"dir\":${json_escape_str(dir)}}", false)
+            .Err(e) => ("{\"ok\":false,\"error\":${json_escape_str(e)}}", true)
+        }
+    }
+    if name == "playground_write_file" {
+        let did = json_str(args, "draftId") ?? ""
+        let rel = json_str(args, "path") ?? ""
+        let content = json_str(args, "content") ?? ""
+        return match playground_write_file(state, did, rel, content) {
+            .Ok(_) => ("{\"ok\":true,\"draftId\":${json_escape_str(did)},\"path\":${json_escape_str(rel)}}", false)
+            .Err(e) => ("{\"ok\":false,\"error\":${json_escape_str(e)}}", true)
+        }
+    }
+    if name == "playground_validate" {
+        let did = json_str(args, "draftId") ?? ""
+        let b_opt: Option<Rect> = match args.get_view("bounds") {
+            .Some(bv) => parse_bounds_obj(bv)
+            .None => .None
+        }
+        let res = playground_validate(state, did, b_opt)
+        return (res.to_json(), !res.ok)
+    }
+    if name == "playground_publish" {
+        let did = json_str(args, "draftId") ?? ""
+        let aid = json_str(args, "appId") ?? ""
+        let title = json_str(args, "title") ?? aid.clone()
+        let bounds = parse_bounds_from_args(args, Rect.new(0.0, 0.0, 320.0, 220.0))
+        let groups: Vec<str> = []
+        if args.get_view("groups") is .Some(gv) && gv.is_array() {
+            for i in 0u64..gv.len() {
+                if gv.at_view(i) is .Some(gi) {
+                    if gi.as_str() is .Some(gs) { groups.push(gs.clone()) }
+                }
+            }
+        }
+        let arch_opt = parse_rectd_from_field(args, "archiveRegion")
+        let res = playground_publish(mut state, did, aid, title, bounds, groups, arch_opt, state.last_now_ms)
+        return (res.to_json(), !res.ok)
+    }
+    if name == "playground_discard" {
+        let did = json_str(args, "draftId") ?? ""
+        return match playground_discard(state, did) {
+            .Ok(_) => ("{\"ok\":true}", false)
+            .Err(e) => ("{\"ok\":false,\"error\":${json_escape_str(e)}}", true)
+        }
+    }
+    if name == "sketch_list_archives" {
+        return (state.sketch_archive.list_json(), false)
+    }
+    if name == "sketch_restore" {
+        let aid = json_str(args, "archiveId") ?? ""
+        let ok = restore_archived_sketch(mut state, aid)
+        return ("{\"ok\":${if ok { "true" } else { "false" }}}", !ok)
+    }
+    ("unknown tool: $name", true)
+}
+
+// ---------------------------------------------------------------------------
+// Linear non-blocking loopback socket runtime (`std.os.Fd` stays out of HostState)
+// ---------------------------------------------------------------------------
+
+linear struct HttpClientConn {
+    fd: std.os.Fd
+    tag: str
+    tx: std.bytes.Bytes
+    tx_pos: u64
+    rx: str
+    started_ms: u64
+}
+
+linear struct SseClientConn {
+    fd: std.os.Fd
+    tx: std.bytes.Bytes
+    tx_pos: u64
+    rx: str
+    headers_done: bool
+    is_chunked: bool
+}
+
+linear struct McpClientConn {
+    fd: std.os.Fd
+    rx: str
+    tx: std.bytes.Bytes
+    tx_pos: u64
+    reply_ready: bool
+}
+
+pub linear struct OpenCodeRuntime {
+    mcp_listener: Option<std.os.Fd>
+    mcp_conn: Option<McpClientConn>
+    http_inflight: Option<HttpClientConn>
+    sse_conn: Option<SseClientConn>
+}
+
+pub fn OpenCodeRuntime.inactive() -> OpenCodeRuntime {
+    OpenCodeRuntime {
+        mcp_listener: .None
+        mcp_conn: .None
+        http_inflight: .None
+        sse_conn: .None
+    }
+}
+
+pub fn OpenCodeRuntime.start(mut state: HostState) -> OpenCodeRuntime needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if !state.opencode.enabled {
+        return OpenCodeRuntime.inactive()
+    }
+    let (host, port, url, auth_hdr) = match discover_opencode_service(state.paths.opencode_url, state.paths.opencode_service_file) {
+        .Ok(info) => info
+        .Err(err) => {
+            state.opencode.last_error = .Some(err.clone())
+            state.opencode.push_item("error", err, host_clock_ms())
+            return OpenCodeRuntime.inactive()
+        }
+    }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+    let listener = match (try std.sys.Net.listen(addr, std.sys.ListenOptions {})) {
+        .Ok(fd) => fd
+        .Err(e) => {
+            let msg = "failed binding loopback MCP listener: $e"
+            state.opencode.last_error = .Some(msg.clone())
+            state.opencode.push_item("error", msg, host_clock_ms())
+            return OpenCodeRuntime.inactive()
+        }
+    }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let bound_port = std.sys.Net.local_port(listener) catch { _ => 0u16 }
+    state.opencode.server_host = host
+    state.opencode.server_port = port
+    state.opencode.server_url = url
+    state.opencode.auth_header = auth_hdr
+    state.opencode.mcp_port = bound_port
+    state.opencode.mcp_token = random_hex_token()
+    state.opencode.queue_register_mcp()
+    OpenCodeRuntime {
+        mcp_listener: .Some(move listener)
+        mcp_conn: .None
+        http_inflight: .None
+        sse_conn: .None
+    }
+}
+
+priv fn build_http_request(method: str, path: str, host: str, port: u16, auth: str, body: str, accept: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("$method $path HTTP/1.1\r\nHost: $host:$port\r\nConnection: close\r\nAccept: $accept\r\n")
+    if !auth.is_empty() {
+        b.push_str("Authorization: $auth\r\n")
+    }
+    if !body.is_empty() {
+        b.push_str("Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+    } else {
+        b.push_str("\r\n")
+    }
+    b
+}
+
+priv fn build_http_response(status: u16, reason: str, content_type: str, body: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("HTTP/1.1 $status $reason\r\nContent-Type: $content_type\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+    b
+}
+
+priv fn try_parse_http_complete(rx: str) -> Option<(str, str)> {
+    let .Ok(hdr_end) = (try rx.find("\r\n\r\n")) else { return .None }
+    let hdrs = rx[0u64..hdr_end].clone()
+    let body_raw = rx[(hdr_end + 4u64)..rx.len()].clone()
+    if http_header_value(hdrs, "transfer-encoding") is .Some(te) {
+        if te.lower().contains("chunked") {
+            return match decode_http_chunked(body_raw) {
+                .Some(dec) => .Some((hdrs, dec))
+                .None => .None
+            }
+        }
+    }
+    if http_header_value(hdrs, "content-length") is .Some(cls) {
+        if parse_u64_digits(cls) is .Some(clen) {
+            if body_raw.len() >= clen {
+                return .Some((hdrs, body_raw[0u64..clen].clone()))
+            }
+            return .None
+        }
+    }
+    let (method, _) = http_request_line(hdrs)
+    if method == "GET" || method == "DELETE" || method == "HEAD" {
+        return .Some((hdrs, body_raw))
+    }
+    .None
+}
+
+priv fn recv_available(fd: std.os.Fd) -> (str, bool) needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(8192u64)
+    let res = try std.sys.Net.recv(fd, mut buf)
+    match res {
+        .Ok(0u64) => ("", true)
+        .Ok(_n) => (buf.to_str() catch { std.Malformed { .. } => "" }, false)
+        .Err(err) => if err.kind is .WouldBlock { ("", false) } else { ("", true) }
+    }
+}
+
+priv fn send_progress(fd: std.os.Fd, tx: std.bytes.Bytes, pos: u64) -> (u64, bool) needs { std.sys.Net } {
+    if pos >= tx.len() { return (pos, false) }
+    let res = try std.sys.Net.send_from(fd, tx, pos)
+    match res {
+        .Ok(sent) => (pos + sent, false)
+        .Err(err) => if err.kind is .WouldBlock { (pos, false) } else { (pos, true) }
+    }
+}
+
+priv fn put_mcp_conn(mut slot: Option<McpClientConn>, move val: McpClientConn) needs { std.sys.Net } {
+    match std.mem.replace(mut slot, .Some(move val)) {
+        .Some(McpClientConn { fd, .. }) => std.sys.Net.close_quiet(move fd)
+        .None => {}
+    }
+}
+
+priv fn put_http_conn(mut slot: Option<HttpClientConn>, move val: HttpClientConn) needs { std.sys.Net } {
+    match std.mem.replace(mut slot, .Some(move val)) {
+        .Some(HttpClientConn { fd, .. }) => std.sys.Net.close_quiet(move fd)
+        .None => {}
+    }
+}
+
+priv fn put_sse_conn(mut slot: Option<SseClientConn>, move val: SseClientConn) needs { std.sys.Net } {
+    match std.mem.replace(mut slot, .Some(move val)) {
+        .Some(SseClientConn { fd, .. }) => std.sys.Net.close_quiet(move fd)
+        .None => {}
+    }
+}
+
+/// Non-blocking tick advancing MCP accept/read/dispatch/write, outbound HTTP jobs, and SSE stream.
+pub fn OpenCodeRuntime.pump(mut rt: OpenCodeRuntime, mut state: HostState, now_ms: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    if !state.opencode.enabled { return false }
+    let changed = false
+
+    // 1. Accept loopback MCP client if slot free.
+    match std.mem.replace(mut rt.mcp_conn, .None) {
+        .None => {
+            if rt.mcp_listener is .Some(ref_l) {
+                if (try std.sys.Net.accept_nonblocking(ref_l)).ok() is .Some(cfd) {
+                    put_mcp_conn(mut rt.mcp_conn, McpClientConn {
+                        fd: move cfd
+                        rx: ""
+                        tx: std.bytes.Bytes.new()
+                        tx_pos: 0u64
+                        reply_ready: false
+                    })
+                }
+            }
+        }
+        .Some(existing) => {
+            put_mcp_conn(mut rt.mcp_conn, move existing)
+        }
+    }
+
+    // 2. Drive active loopback MCP client connection.
+    if std.mem.replace(mut rt.mcp_conn, .None) is .Some(conn) {
+        let keep = true
+        if !conn.reply_ready {
+            let (chunk, eof) = recv_available(conn.fd)
+            if !chunk.is_empty() && conn.rx.len() + chunk.len() <= MAX_HTTP_BODY_BYTES {
+                conn.rx.push(chunk)
+            }
+            if try_parse_http_complete(conn.rx) is .Some((hdrs, body)) {
+                let auth = http_header_value(hdrs, "authorization") ?? ""
+                let expected = "Bearer ${state.opencode.mcp_token}"
+                let (method, path) = http_request_line(hdrs)
+                if !const_time_eq(auth, expected) {
+                    conn.tx = build_http_response(401u16, "Unauthorized", "application/json", "{\"error\":\"unauthorized\"}")
+                } else if path != "/mcp" {
+                    conn.tx = build_http_response(404u16, "Not Found", "application/json", "{\"error\":\"not found\"}")
+                } else if method == "GET" {
+                    conn.tx = build_http_response(405u16, "Method Not Allowed", "application/json", "{\"error\":\"use POST /mcp\"}")
+                } else if method == "DELETE" {
+                    conn.tx = build_http_response(200u16, "OK", "application/json", "{\"ok\":true}")
+                } else if method == "POST" {
+                    match mcp_handle_jsonrpc(mut state, body) {
+                        .Some(resp_json) => {
+                            conn.tx = build_http_response(200u16, "OK", "application/json", resp_json)
+                            changed = true
+                        }
+                        .None => {
+                            conn.tx = build_http_response(202u16, "Accepted", "text/plain", "")
+                        }
+                    }
+                } else {
+                    conn.tx = build_http_response(405u16, "Method Not Allowed", "text/plain", "")
+                }
+                conn.reply_ready = true
+            } else if eof {
+                keep = false
+            }
+        }
+        if keep && conn.reply_ready {
+            let (next_pos, err) = send_progress(conn.fd, conn.tx, conn.tx_pos)
+            conn.tx_pos = next_pos
+            if err || conn.tx_pos >= conn.tx.len() {
+                keep = false
+            }
+        }
+        if keep {
+            put_mcp_conn(mut rt.mcp_conn, move conn)
+        } else {
+            let McpClientConn { fd, .. } = move conn
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+
+    // 3. Drive outbound HTTP request to local OpenCode server.
+    if std.mem.replace(mut rt.http_inflight, .None) is .Some(hc) {
+        let keep = true
+        let (next_pos, serr) = send_progress(hc.fd, hc.tx, hc.tx_pos)
+        hc.tx_pos = next_pos
+        if serr {
+            state.opencode.handle_http_response(hc.tag, 0u16, "socket send error", now_ms)
+            keep = false
+            changed = true
+        } else if hc.tx_pos >= hc.tx.len() {
+            let (chunk, eof) = recv_available(hc.fd)
+            if !chunk.is_empty() && hc.rx.len() + chunk.len() <= MAX_HTTP_BODY_BYTES {
+                hc.rx.push(chunk)
+            }
+            if try_parse_http_complete(hc.rx) is .Some((hdrs, body)) {
+                let code = http_status_code(hdrs)
+                state.opencode.handle_http_response(hc.tag, code, body, now_ms)
+                keep = false
+                changed = true
+            } else if eof {
+                let code = if (try hc.rx.find("\r\n\r\n")) is .Ok(he) { http_status_code(hc.rx[0u64..he]) } else { 0u16 }
+                let body = if (try hc.rx.find("\r\n\r\n")) is .Ok(he) { hc.rx[(he + 4u64)..hc.rx.len()].clone() } else { hc.rx.clone() }
+                state.opencode.handle_http_response(hc.tag, code, body, now_ms)
+                keep = false
+                changed = true
+            } else if now_ms > hc.started_ms + 30_000u64 {
+                state.opencode.handle_http_response(hc.tag, 0u16, "timeout", now_ms)
+                keep = false
+                changed = true
+            }
+        }
+        if keep {
+            put_http_conn(mut rt.http_inflight, move hc)
+        } else {
+            let HttpClientConn { fd, .. } = move hc
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+
+    // Start next queued outbox job if idle (skip `prompt_pending` until session exists).
+    match std.mem.replace(mut rt.http_inflight, .None) {
+        .Some(existing) => { put_http_conn(mut rt.http_inflight, move existing) }
+        .None => {
+            if !state.opencode.outbox.is_empty() && state.opencode.server_port > 0u16 {
+                let next_idx: Option<u64> = for i in 0u64..state.opencode.outbox.len() {
+                    if state.opencode.outbox[i].tag != "prompt_pending" { break .Some(i) }
+                } else { .None }
+                if next_idx is .Some(idx) {
+                    let job = state.opencode.outbox[idx].clone()
+                    let rem: Vec<OpenCodeHttpJob> = []
+                    for i in 0u64..state.opencode.outbox.len() {
+                        if i != idx { rem.push(state.opencode.outbox[i].clone()) }
+                    }
+                    state.opencode.outbox = move rem
+                    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: state.opencode.server_port }
+                    match (try std.sys.Net.connect(addr, .None)) {
+                        .Ok(fd) => {
+                            let _ = try std.sys.Net.set_nonblocking(fd, true)
+                            let tx = build_http_request(job.method, job.path, state.opencode.server_host, state.opencode.server_port, state.opencode.auth_header, job.body, "application/json")
+                            put_http_conn(mut rt.http_inflight, HttpClientConn { fd: move fd, tag: job.tag, tx: move tx, tx_pos: 0u64, rx: "", started_ms: now_ms })
+                        }
+                        .Err(e) => {
+                            state.opencode.handle_http_response(job.tag, 0u16, "connect failed: $e", now_ms)
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Drive persistent SSE stream (`GET /api/event`).
+    match std.mem.replace(mut rt.sse_conn, .None) {
+        .Some(existing) => { put_sse_conn(mut rt.sse_conn, move existing) }
+        .None => {
+            if state.opencode.server_port > 0u16 && state.opencode.mcp_registered {
+                let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: state.opencode.server_port }
+                if (try std.sys.Net.connect(addr, .None)).ok() is .Some(fd) {
+                    let _ = try std.sys.Net.set_nonblocking(fd, true)
+                    let tx = build_http_request("GET", "/api/event", state.opencode.server_host, state.opencode.server_port, state.opencode.auth_header, "", "text/event-stream")
+                    put_sse_conn(mut rt.sse_conn, SseClientConn { fd: move fd, tx: move tx, tx_pos: 0u64, rx: "", headers_done: false, is_chunked: false })
+                }
+            }
+        }
+    }
+    if std.mem.replace(mut rt.sse_conn, .None) is .Some(sc) {
+        let keep = true
+        let (next_pos, serr) = send_progress(sc.fd, sc.tx, sc.tx_pos)
+        sc.tx_pos = next_pos
+        if serr {
+            keep = false
+        } else if sc.tx_pos >= sc.tx.len() {
+            let (chunk, eof) = recv_available(sc.fd)
+            if !chunk.is_empty() {
+                sc.rx.push(chunk)
+                if !sc.headers_done {
+                    if (try sc.rx.find("\r\n\r\n")) is .Ok(he) {
+                        let hdrs = sc.rx[0u64..he]
+                        if http_header_value(hdrs, "transfer-encoding") is .Some(te) {
+                            sc.is_chunked = te.lower().contains("chunked")
+                        }
+                        sc.rx = sc.rx[(he + 4u64)..sc.rx.len()].clone()
+                        sc.headers_done = true
+                    }
+                }
+                if sc.headers_done {
+                    while (try sc.rx.find("\n")) is .Ok(nl) {
+                        let line = std.text.trim(sc.rx[0u64..nl])
+                        sc.rx = sc.rx[(nl + 1u64)..sc.rx.len()].clone()
+                        if line.starts_with("data:") {
+                            let data = std.text.trim(line[5u64..line.len()])
+                            if !data.is_empty() {
+                                opencode_apply_sse_event(mut state.opencode, data, now_ms)
+                                changed = true
+                            }
+                        }
+                    }
+                }
+            }
+            if eof { keep = false }
+            if sc.rx.len() > 262_144u64 { sc.rx = "" }
+        }
+        if keep {
+            put_sse_conn(mut rt.sse_conn, move sc)
+        } else {
+            let SseClientConn { fd, .. } = move sc
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+
+    changed
+}
+
+/// Best-effort bounded loopback DELETE `/api/experimental/mcp/hippocompass` on shutdown so dead
+/// ephemeral MCP ports are not left registered in the local OpenCode daemon.
+pub fn unregister_mcp_best_effort(oc: OpenCodeBridgeState) needs { std.sys.Net, std.sys.Clock } {
+    if !oc.enabled || !oc.mcp_registered || oc.server_port == 0u16 { return }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: oc.server_port }
+    let .Ok(fd) = (try std.sys.Net.connect(addr, .None)) else { return }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let tx = build_http_request("DELETE", "/api/experimental/mcp/$OPENCODE_MCP_SERVER_NAME", oc.server_host, oc.server_port, oc.auth_header, "", "application/json")
+    let pos = 0u64
+    for _i in 0u64..40u64 {
+        let (next_pos, err) = send_progress(fd, tx, pos)
+        pos = next_pos
+        if err || pos >= tx.len() { break }
+        std.time.sleep(std.time.millis(5i64))
+    }
+    if pos >= tx.len() {
+        for _i in 0u64..40u64 {
+            let (chunk, eof) = recv_available(fd)
+            if !chunk.is_empty() || eof { break }
+            std.time.sleep(std.time.millis(5i64))
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Cleanly unregister MCP (best-effort) and close all owned linear OS descriptors.
+pub fn OpenCodeRuntime.close(move rt: OpenCodeRuntime) needs { std.sys.Net } {
+    let OpenCodeRuntime { mcp_listener, mcp_conn, http_inflight, sse_conn } = move rt
+    match move mcp_conn { .Some(McpClientConn { fd, .. }) => std.sys.Net.close_quiet(move fd), .None => {} }
+    match move http_inflight { .Some(HttpClientConn { fd, .. }) => std.sys.Net.close_quiet(move fd), .None => {} }
+    match move sse_conn { .Some(SseClientConn { fd, .. }) => std.sys.Net.close_quiet(move fd), .None => {} }
+    match move mcp_listener { .Some(l) => std.sys.Net.close_quiet(move l), .None => {} }
+}
+
+// ---------------------------------------------------------------------------
+// Tests: allowlist, Base64, loopback, chunked HTTP, MCP JSON-RPC, TCP socket
+// ---------------------------------------------------------------------------
+
+test "opencode allowlist, base64, loopback URL, and chunked decoding" {
+    assert is_allowed_opencode_model("opencode-go", "beam-contributor")
+    assert is_allowed_opencode_model("opencode-go", "iceman-contributor-free")
+    assert !is_allowed_opencode_model("opencode", "iceman-free")
+    assert !is_allowed_opencode_model("opencode-go", "claude-haiku-5-5")
+    assert !is_allowed_opencode_model("openai", "gpt-5")
+    assert !is_allowed_opencode_model("", "beam-contributor")
+
+    let oc = OpenCodeBridgeState.new()
+    assert oc.set_model("claude-haiku-5-5", .None) is .Err(_)
+    assert oc.set_model("iceman-contributor-free", .None) is .Ok(_)
+    assert oc.selected_model == "iceman-contributor-free" && oc.selected_variant is .None
+    assert oc.set_model("beam-contributor", .Some("high")) is .Ok(_)
+    assert oc.selected_variant == .Some("high")
+
+    assert base64_encode("opencode:secret") == "b3BlbmNvZGU6c2VjcmV0"
+    assert parse_loopback_http_url("http://127.0.0.1:49374") == .Some(("127.0.0.1", 49374u16))
+    assert parse_loopback_http_url("http://localhost:8080/api") == .Some(("localhost", 8080u16))
+    assert parse_loopback_http_url("http://example.com:80") is .None
+    assert parse_loopback_http_url("https://127.0.0.1:49374") is .None
+
+    let dec = decode_http_chunked("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+    assert dec == .Some("hello world")
+}
+
+test "opencode MCP JSON-RPC initialize, tools/list, and full playground-to-canvas lifecycle" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = HostState.load(Paths.for_root("."), Viewport.new(1280.0, 800.0))
+        let init_r = mcp_handle_jsonrpc(mut state, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+        assert init_r is .Some(ir) && ir.contains("hippocompass") && ir.contains("2025-03-26")
+        assert mcp_handle_jsonrpc(mut state, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") is .None
+        let list_r = mcp_handle_jsonrpc(mut state, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+        assert list_r is .Some(lr) && lr.contains("playground_publish") && lr.contains("canvas_get_sketch")
+
+        // Create sketch rect so publish can archive & restore it.
+        assert state.shapes.add_shape(CanvasShape {
+            id: 0u64, kind: .Rect { radius: 6.0 }, x0: 10.0, y0: 10.0, x1: 210.0, y1: 110.0, stroke_color: ui.Color.srgb(240u8, 240u8, 240u8, 1.0), role_hint: "panel"
+        }) is .Some(_)
+
+        // Create draft, write invalid JS -> validate fails.
+        assert mcp_handle_jsonrpc(mut state, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"playground_create\",\"arguments\":{\"draftId\":\"m1\"}}}") is .Some(cr) && cr.contains("\"isError\":false")
+        assert mcp_handle_jsonrpc(mut state, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"playground_write_file\",\"arguments\":{\"draftId\":\"m1\",\"path\":\"init.js\",\"content\":\"exports.enter = function( { BAD\"}}}") is .Some(_)
+        let bad_v = mcp_handle_jsonrpc(mut state, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"playground_validate\",\"arguments\":{\"draftId\":\"m1\"}}}")
+        assert bad_v is .Some(bv) && bv.contains("\"isError\":true")
+
+        // Fix JS -> validate passes -> publish archives sketch & mounts app on canvas.
+        let good_js = "const ui=require('@rune/ui');const n=require('@app/nodes');exports.enter=function(p){const m=n.list().nodes.find(x=>x.key==='editor.app.'+p.appId);if(m)n.attachElement(m.id,'r',{}, {key:p.appId+'.c',bounds:p.bounds});};exports.r=function(){return ui.box({key:'b',w:'fill',h:'fill'},[ui.text('MCP App')]);};"
+        assert mcp_handle_jsonrpc(mut state, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"playground_write_file\",\"arguments\":{\"draftId\":\"m1\",\"path\":\"init.js\",\"content\":${json_escape_str(good_js)}}}}") is .Some(_)
+        let pub_r = mcp_handle_jsonrpc(mut state, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"playground_publish\",\"arguments\":{\"draftId\":\"m1\",\"appId\":\"mcp-demo\",\"title\":\"MCP Demo\",\"bounds\":{\"x\":10,\"y\":10,\"width\":200,\"height\":100},\"archiveRegion\":{\"x\":0,\"y\":0,\"width\":240,\"height\":140}}}}")
+        assert pub_r is .Some(pr) && pr.contains("\"isError\":false")
+        assert state.workspace_bus.find_app("mcp-demo") is .Some(_)
+        assert state.shapes.shapes.is_empty()
+        assert state.sketch_archive.items.len() == 1u64
+
+        // Restore archived sketch via MCP.
+        let aid = state.sketch_archive.items[0].id.clone()
+        let rst_r = mcp_handle_jsonrpc(mut state, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"sketch_restore\",\"arguments\":{\"archiveId\":${json_escape_str(aid)}}}}")
+        assert rst_r is .Some(rr) && rr.contains("\"isError\":false")
+        assert state.shapes.shapes.len() == 1u64
+    }
+}
+
+test "opencode loopback MCP server enforces Bearer auth and serves JSON-RPC" {
+    provide { std.sys.Host } {
+        let state = HostState.new_in_memory(Viewport.new(800.0, 600.0))
+        state.opencode.enabled = true
+        state.opencode.mcp_token = "test-secret-token-123"
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let port = match (try std.sys.Net.local_port(listener)) {
+            .Ok(p) => p
+            .Err(e) => {
+                std.sys.Net.close_quiet(move listener)
+                assert false
+                return
+            }
+        }
+        let rt = OpenCodeRuntime { mcp_listener: .Some(move listener), mcp_conn: .None, http_inflight: .None, sse_conn: .None }
+        defer rt.close()
+
+        // 1. Unauthorized POST /mcp -> 401.
+        let c1 = std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None)?
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+        let bad_req = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+        let s1 = try std.sys.Net.send(c1, std.bytes.of_str(bad_req))
+        let rx1 = ""
+        if s1 is .Ok(_) {
+            for _i in 0u64..20u64 {
+                let _ = rt.pump(mut state, 0u64)
+                let (ch, eof) = recv_available(c1)
+                if !ch.is_empty() { rx1.push(ch) }
+                if rx1.contains("401 Unauthorized") || eof { break }
+                std.time.sleep(std.time.millis(5i64))
+            }
+        }
+        std.sys.Net.close_quiet(move c1)
+        assert s1 is .Ok(_) && rx1.contains("401 Unauthorized")
+
+        // 2. Authorized POST /mcp ping -> 200 OK.
+        let c2 = std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None)?
+        let good_req = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAuthorization: Bearer test-secret-token-123\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+        let s2 = try std.sys.Net.send(c2, std.bytes.of_str(good_req))
+        let rx2 = ""
+        if s2 is .Ok(_) {
+            for _i in 0u64..20u64 {
+                let _ = rt.pump(mut state, 0u64)
+                let (ch, eof) = recv_available(c2)
+                if !ch.is_empty() { rx2.push(ch) }
+                if rx2.contains("\"result\":{}") || eof { break }
+                std.time.sleep(std.time.millis(5i64))
+            }
+        }
+        std.sys.Net.close_quiet(move c2)
+        assert s2 is .Ok(_) && rx2.contains("200 OK") && rx2.contains("\"result\":{}")
+    }
+}
