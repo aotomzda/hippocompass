@@ -671,9 +671,8 @@ test "scene.nodes mounts help-button, coexists with --extensions, hot-reloads pr
         assert btn0.w == 40.0 && btn0.h == 40.0 && btn0.radius == 20.0 && btn0.role_button
         let btn0_aid = btn0.action_id ?? 0u64
         assert btn0_aid > 0u64
-        let logs_before_click = state.logs.len()
         assert invoke_overlay_action_with_payload(mut state, help_owner, btn0_aid, .None)
-        assert state.logs.len() > logs_before_click
+        assert find_test_overlay_surface(state, "scene.help-button.panel") is .Some(_)
 
         // 3. Hot-reload props keeps content_id stable and updates the overlay surface.
         std.sys.write_text("config.json", """
@@ -2785,5 +2784,31 @@ exports.enter = function() {
         let state = HostState.load(move p, Viewport.new(960.0, 640.0))
         assert state.shapes.shapes.len() == 1u64
         assert state.sketch_archive.items.len() == 1u64
+    }
+}
+
+test "help-button toggles concise Quick Help panel and preserves open hot state on reload" {
+    let help_src = provide { std.sys.Host } {
+        std.sys.Fs.read_text("scripts/nodes/help-button/init.js")?
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("scripts/nodes/help-button")?
+        std.sys.write_text("scripts/nodes/help-button/init.js", help_src)?
+        std.sys.write_text("config.json", """
+{"scene":{"nodes":[{"id":"help-button","script":"scripts/nodes/help-button","enabled":true}]}}
+""")?
+        let state = HostState.load(Paths.for_root("."), Viewport.new(960.0, 640.0))
+        assert find_test_overlay_surface(state, "scene.help-button.panel") is .None
+        assert state.execute_command("help.toggle", CommandCtx {})
+        assert find_test_overlay_surface(state, "scene.help-button.panel") is .Some(_)
+
+        // Reload preserves open state via saveHotState/loadHotState.
+        std.sys.write_text("scripts/nodes/help-button/init.js", "${help_src}\n// touch\n")?
+        assert state.poll_watch_at(250u64)
+        assert find_test_overlay_surface(state, "scene.help-button.panel") is .Some(_)
+
+        // Second toggle closes cleanly.
+        assert state.execute_command("help.toggle", CommandCtx {})
+        assert find_test_overlay_surface(state, "scene.help-button.panel") is .None
     }
 }
