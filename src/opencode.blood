@@ -59,7 +59,8 @@ PSYCHO-SCRIPT MINI-APP CONTRACT (`init.js`):
   exports.saveHotState = function() { return { count }; };
   exports.loadHotState = function(s) { if (s && typeof s.count === "number") count = s.count; };
   ```
-- Semantic theme tokens: `$$bg`, `$$surface.base`, `$$surface.raised`, `$$surface.overlay`, `$$surface.selected`, `$$border`, `$$text`, `$$muted`, `$$accent`, `$$ok`, `$$warn`, `$$danger`.
+- Visual polish: prefer calm studio blue (`#2563eb` / `#3b82f6` primary buttons, `$$surface.overlay` panels, `$$border` hairlines, `$$text`/`$$muted` typography) rather than harsh red for non-destructive primary actions. Size layouts cleanly to fit `props.bounds`.
+- Semantic theme tokens: `$$bg`, `$$surface.base`, `$$surface.raised`, `$$surface.overlay`, `$$surface.selected`, `$$border`, `$$text`, `$$muted`, `$$accent`, `$$link`, `$$ok`, `$$warn`, `$$danger`.
 - `@rune/ui` primitives: `box`, `row`, `col`, `stack`, `scroll`, `grid`, `split`, `text`, `input`, `canvas` (`line`/`quad`/`cubic`/`arc`/`ring`/`tri`/`canvasPath`), `svg`, `kitButton`, `switch`, `checkbox`, `radioGroup`, `slider`, `segments`, `tabs`, `select`, `progress`, `meter`, `spinner`, `badge`, `callout`, `divider`, `card`, `accordion`. (There is no `ui.button` — use `ui.kitButton` or `ui.box` with `role: "button"`.)
 - Inter-app communication (Godot-inspired, decoupled across off-screen hibernation):
   - Event Bus: `ws.publish(topic, payload)`, `ws.subscribe(topic, "exportFnName", { wakeOnEvent: true })`, `ws.unsubscribe(topic)`.
@@ -603,6 +604,53 @@ pub fn OpenCodeBridgeState.handle_http_response(mut oc: OpenCodeBridgeState, tag
     }
 }
 
+priv fn extract_sse_tool_name(props: std.json.Value) -> str {
+    if props.get_view("metadata") is .Some(meta) {
+        if meta.get_view("toolCalls") is .Some(tcs) {
+            if tcs.is_array() && tcs.len() > 0u64 {
+                if tcs.at_view(0u64) is .Some(tc) {
+                    if json_str(tc, "tool") is .Some(tn) {
+                        if !tn.is_empty() { return tn }
+                    }
+                }
+            }
+        }
+    }
+    if props.get_view("state") is .Some(st) {
+        if st.get_view("metadata") is .Some(meta) {
+            if meta.get_view("toolCalls") is .Some(tcs) {
+                if tcs.is_array() && tcs.len() > 0u64 {
+                    if tcs.at_view(0u64) is .Some(tc) {
+                        if json_str(tc, "tool") is .Some(tn) {
+                            if !tn.is_empty() { return tn }
+                        }
+                    }
+                }
+            }
+        }
+        if st.get_view("input") is .Some(inp) {
+            if json_str(inp, "code") is .Some(code) {
+                let marker = "tools.hippocompass."
+                if (try code.find(marker)) is .Ok(idx) {
+                    let tail = code[(idx + marker.len())..code.len()]
+                    if (try tail.find("(")) is .Ok(end_i) {
+                        if end_i > 0u64 && end_i <= 48u64 {
+                            return tail[0u64..end_i].clone()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if json_str(props, "name") is .Some(n) {
+        if !n.is_empty() && n != "execute" { return n }
+    }
+    if json_str(props, "tool") is .Some(t) {
+        if !t.is_empty() && t != "execute" { return t }
+    }
+    json_str(props, "name") ?? (json_str(props, "tool") ?? "tool")
+}
+
 /// Apply one parsed OpenCode v2.6.7 SSE JSON payload (`data: {...}`) onto `state.opencode`.
 pub fn opencode_apply_sse_event(mut oc: OpenCodeBridgeState, data_json: str, now_ms: u64) {
     let .Some(v) = (try std.json.Value.parse(data_json)).ok() else { return }
@@ -632,15 +680,15 @@ pub fn opencode_apply_sse_event(mut oc: OpenCodeBridgeState, data_json: str, now
         }
     } else if ev_type == "session.text.ended" {
         oc.stream_buffer = ""
-    } else if ev_type == "session.tool.called" {
-        let name = json_str(props, "name") ?? (json_str(props, "tool") ?? "tool")
-        oc.push_item("tool", "→ $name", now_ms)
-    } else if ev_type == "session.tool.success" {
-        let name = json_str(props, "name") ?? (json_str(props, "tool") ?? "tool")
-        oc.push_item("tool", "✓ $name", now_ms)
-    } else if ev_type == "session.tool.failed" {
-        let name = json_str(props, "name") ?? (json_str(props, "tool") ?? "tool")
-        oc.push_item("error", "✗ $name failed", now_ms)
+    } else if ev_type == "session.tool.called" || ev_type == "session.tool.success" || ev_type == "session.tool.failed" {
+        let name = extract_sse_tool_name(props)
+        if ev_type == "session.tool.called" {
+            oc.push_item("tool", "→ $name", now_ms)
+        } else if ev_type == "session.tool.success" {
+            oc.push_item("tool", "✓ $name", now_ms)
+        } else {
+            oc.push_item("error", "✗ $name failed", now_ms)
+        }
     } else if ev_type == "session.execution.succeeded" || ev_type == "session.idle" {
         oc.busy = false
         oc.stream_buffer = ""

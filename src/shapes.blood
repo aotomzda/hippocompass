@@ -130,7 +130,9 @@ priv fn point_to_rectd_dist(px: f64, py: f64, r: Rectd) -> f64 {
 /// Active interactive drawing/sketch tool mode (read by host commands & psychoScript toolbar).
 @derive(Copy, Eq, Show)
 pub enum ActiveSketchTool {
+    Select
     Pen
+    Eraser
     Rect
     Panel
     Button
@@ -143,7 +145,9 @@ pub enum ActiveSketchTool {
 
 pub fn ActiveSketchTool.as_str(t: ActiveSketchTool) -> str {
     match t {
+        .Select => "select"
         .Pen => "pen"
+        .Eraser => "eraser"
         .Rect => "rect"
         .Panel => "panel"
         .Button => "button"
@@ -156,7 +160,9 @@ pub fn ActiveSketchTool.as_str(t: ActiveSketchTool) -> str {
 }
 
 pub fn ActiveSketchTool.parse(name: str) -> Option<ActiveSketchTool> {
-    if name == "pen" { .Some(.Pen) }
+    if name == "select" { .Some(.Select) }
+    else if name == "pen" { .Some(.Pen) }
+    else if name == "eraser" { .Some(.Eraser) }
     else if name == "rect" { .Some(.Rect) }
     else if name == "panel" { .Some(.Panel) }
     else if name == "button" { .Some(.Button) }
@@ -368,7 +374,7 @@ pub fn ShapeDocument.restore_persisted(mut doc: ShapeDocument, move shapes: Vec<
     doc.revision += 1u64
 }
 
-priv fn ShapeDocument.hit_test_d(doc: ShapeDocument, wx: f64, wy: f64, tol: f64) -> Option<u64> {
+pub fn ShapeDocument.hit_test_d(doc: ShapeDocument, wx: f64, wy: f64, tol: f64) -> Option<u64> {
     if !is_finite_f64(wx) || !is_finite_f64(wy) || !is_finite_f64(tol) { return .None }
     let r = if tol > 0.0 { tol } else { 0.0 }
     let cands = doc.spatial.query_rect_d(Rectd.new(wx - r, wy - r, r * 2.0, r * 2.0), 0.0)
@@ -849,4 +855,42 @@ test "sketch archive, restore, history undo/redo, and persistence round-trip" {
         assert state2.shapes.shapes.len() == 1u64
         assert state2.drawing.strokes.len() == 1u64
     }
+}
+
+test "drawing board select, move, eraser, and shape delete undo/redo" {
+    assert ActiveSketchTool.parse("select") == .Some(.Select)
+    assert ActiveSketchTool.parse("eraser") == .Some(.Eraser)
+    assert ActiveSketchTool.Select.as_str() == "select"
+    assert ActiveSketchTool.Eraser.as_str() == "eraser"
+
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    let col = ui.Color.srgb(96u8, 165u8, 250u8, 1.0)
+    let .Some(sh) = state.shapes.add_shape(CanvasShape {
+        id: 0u64, kind: .Rect { radius: 8.0 }, x0: -100.0, y0: -50.0, x1: 60.0, y1: 50.0,
+        stroke_color: col, role_hint: "panel", label: "Card"
+    }) else {
+        std.test.fail_msg("expected shape")
+        return
+    }
+    // select_at hits shape, clicking empty canvas clears it.
+    assert state.select_at(Vec2.new(-20.0, 0.0))
+    assert state.shapes.selected_shape == .Some(sh.id)
+    assert state.select_at(Vec2.new(300.0, 200.0))
+    assert state.shapes.selected_shape is .None
+
+    // TranslateShape undo/redo via HistorySession.
+    assert state.shapes.translate_shape(sh.id, 40.0, 20.0)
+    let _ = state.history.record_op("Move Shape", 10u64, .None, .Shape { op: .TranslateShape { id: sh.id, dx: 40.0, dy: 20.0 } })
+    assert state.shapes.get(sh.id) is .Some(moved) && moved.x0 == -60.0 && moved.y0 == -30.0
+    assert state.execute_command(CMD_HISTORY_UNDO, CommandCtx {})
+    assert state.shapes.get(sh.id) is .Some(undone) && undone.x0 == -100.0 && undone.y0 == -50.0
+    assert state.execute_command(CMD_HISTORY_REDO, CommandCtx {})
+    assert state.shapes.get(sh.id) is .Some(redone) && redone.x0 == -60.0 && redone.y0 == -30.0
+
+    // CMD_INK_DELETE removes selected shape cleanly and supports undo.
+    state.shapes.selected_shape = .Some(sh.id)
+    assert state.execute_command(CMD_INK_DELETE, CommandCtx {})
+    assert state.shapes.shapes.is_empty()
+    assert state.execute_command(CMD_HISTORY_UNDO, CommandCtx {})
+    assert state.shapes.shapes.len() == 1u64
 }

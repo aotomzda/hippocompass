@@ -2301,6 +2301,52 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         if op == "shapes.listArchives" {
             return .Value { value: ps.str(b.sketch_archive.list_json()) }
         }
+        if op == "shapes.getSelected" {
+            return .Value { value: ps.str(match b.shapes.selected_shape { .Some(id) => "$id", .None => "null" }) }
+        }
+        if op == "shapes.archiveRegion" {
+            let .Some(area) = b.shapes.selected_region else { return .Value { value: ps.str("null") } }
+            let shape_ids = b.shapes.query_region_d(area)
+            let stroke_ids = b.drawing.spatial.query_rect_d(area, 0.0)
+            if shape_ids.is_empty() && stroke_ids.is_empty() { return .Value { value: ps.str("null") } }
+            let saved_shapes: Vec<CanvasShape> = []
+            let saved_strokes: Vec<Stroke> = []
+            b.history.begin_tx("Archive Sketch", .None)
+            for sid in shape_ids {
+                if b.shapes.get(sid) is .Some(sh) { saved_shapes.push(clone_shape(sh)) }
+                if b.shapes.remove_shape_op(sid) is .Some(sop) {
+                    let _ = b.history.record_op("Archive Shape", b.now_ms, .None, .Shape { op: move sop })
+                }
+            }
+            for stid in stroke_ids {
+                for st in b.drawing.strokes {
+                    if st.id == stid {
+                        saved_strokes.push(clone_stroke(st))
+                        break
+                    }
+                }
+                if b.drawing.remove_stroke_op(stid) is .Some(iop) {
+                    let _ = b.history.record_op("Archive Stroke", b.now_ms, .None, .Ink { op: move iop })
+                }
+            }
+            let _ = b.history.commit_tx(b.now_ms)
+            let aid = "sketch-${b.sketch_archive.next_seq}"
+            b.sketch_archive.next_seq += 1u64
+            let lbl = json_str(payload, "label") ?? "Archived sketch"
+            b.sketch_archive.push(ArchivedSketch {
+                id: aid.clone()
+                created_ms: b.now_ms
+                app_id: .None
+                label: lbl
+                bounds: area
+                strokes: move saved_strokes
+                shapes: move saved_shapes
+            })
+            b.shapes.selected_region = .None
+            b.shapes.selected_shape = .None
+            b.workspace_dirty = true
+            return .Value { value: ps.str(json_escape_str(aid)) }
+        }
         if op == "shapes.restoreArchive" {
             let .Some(aid) = json_str(payload, "id") else { return .Value { value: ps.str("false") } }
             let ok = restore_archived_sketch_core(mut b.shapes, mut b.drawing, b.sketch_archive, mut b.history, aid, b.now_ms)
@@ -2751,6 +2797,8 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     remove(id) { return __hc("shapes.remove", { id }); },
     list() { return __hc("shapes.list"); },
     select(id) { return __hc("shapes.select", { id: id === undefined ? null : id }); },
+    getSelected() { return __hc("shapes.getSelected"); },
+    archiveRegion(label) { return __hc("shapes.archiveRegion", { label: label === undefined ? null : label }); },
     setRegion(rect) { return __hc("shapes.setRegion", { rect: rect === undefined ? null : rect }); },
     getRegion() { return __hc("shapes.getRegion"); },
     setTool(name) { return __hc("shapes.setTool", { name }); },

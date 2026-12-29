@@ -34,9 +34,9 @@ Explicit CLI flags (`--tool DIR`, `--tool=DIR`, `--extensions DIR`, `--extension
 - `HIPPOCOMPASS_WORKSPACE`: path to durable schema-v1 workspace store JSON (default: `./state/workspace.json`, gitignored, atomic writes; ink strokes + pen defaults, host-owned `Element` nodes, and `ScriptUnit` bounds/lifecycle/hot-state snapshots; Day-0 blank invariant).
 - `HIPPOCOMPASS_TOOL` / `--tool DIR`: optional mounted PsychoScript content directory (default: none).
 - `HIPPOCOMPASS_EXTENSIONS` / `--extensions DIR`: optional multi-extension directory loading immediate subdirectories in sorted order (default: none).
-- `HIPPOCOMPASS_OPENCODE` / `--opencode`: opt-in loopback bridge to a running local OpenCode v2.6.7 server (`service.json` Basic auth, restricted strictly to free Go-subscription models `opencode-go/beam-contributor` and `opencode-go/iceman-contributor-free`). Pair with `--extensions scripts/extensions` to mount the floating Sketch & Shape toolbar and collapsible Agent Studio dock:
+- `HIPPOCOMPASS_OPENCODE` / `--opencode`: opt-in loopback bridge to a running local OpenCode v2.6.7 server (`service.json` Basic auth, restricted strictly to free Go-subscription models `opencode-go/beam-contributor` and `opencode-go/iceman-contributor-free`). Launch cleanly with just the Drawing Board toolbar & Agent Studio dock (or use `--extensions scripts/extensions` to mount all reference extensions):
   ```bash
-  blood run --release -- --opencode --extensions scripts/extensions
+  blood run --release -- --opencode --tool scripts/extensions/agent-studio
   ```
 - `HIPPOCOMPASS_OPENCODE_URL` / `--opencode-url URL`: optional explicit loopback OpenCode URL override (non-loopback URLs are rejected).
 - `HIPPOCOMPASS_OPENCODE_SERVICE` / `--opencode-service PATH`: optional override for OpenCode `service.json`.
