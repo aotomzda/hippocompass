@@ -1660,3 +1660,59 @@ test "scale-octave pyramid culls sub-pixel octaves in O(1), super-zoom clips wit
     assert ink_cache_total_tile_count(state.ink_prim_cache) <= 8u64
     assert !state.ink_prim_cache.superzoom_prims.is_empty()
 }
+
+test "super-zoom tile occupancy mask, chunk AABBs, empty safe-box, and opaque cover occlusion stay exact and bounded" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    state.drawing.set_width_mode(.Screen)
+    state.drawing.set_style(.Some(4.0), .None, false)
+    let tau: f64 = 6.283185307179586
+
+    // 1. Hollow concentric circles across 1e-6..1e3 centered at origin: center (0, 0) @ 1e6 is empty.
+    for z in [1.0e-6f64, 1.0e-4, 1.0e-2, 1.0, 1.0e2, 1.0e3] {
+        state.camera.camera.set_center_d(Vec2d.zero())
+        state.camera.camera.set_zoom_d(z)
+        state.sync_caches()
+        let r_w = 120.0 / z
+        assert state.drawing.begin_at_zoom_d(Vec2d.new(r_w, 0.0), state.drawing.effective_style_at_zoom(true, z.to_f32()), z.to_f32())
+        for k in 1u64..64u64 {
+            let ang = tau * k.to_f64() / 64.0
+            let _ = state.drawing.extend_d(Vec2d.new(r_w * std.f64.cos(ang), r_w * std.f64.sin(ang)))
+        }
+        assert state.drawing.finish() is .Some(_)
+    }
+
+    // Center @ 1e5 seeds the empty safe-box; zooming in to 1e6 stays empty and reuses it.
+    state.camera.camera.set_center_d(Vec2d.zero())
+    state.camera.camera.set_zoom_d(1.0e5)
+    state.sync_caches()
+    assert state.ink_prim_cache.superzoom_prims.is_empty()
+    let rev_before = state.ink_prim_cache.superzoom_rev
+    state.camera.camera.set_zoom_d(1.0e6)
+    state.sync_caches()
+    assert state.ink_prim_cache.superzoom_prims.is_empty()
+    assert state.ink_prim_cache.superzoom_rev == rev_before
+
+    // Panning directly onto the right edge of the 1e-6 circle (120,000,000, 0) @ 1e6 emits the edge.
+    state.camera.camera.set_center_d(Vec2d.new(120_000_000.0, 0.0))
+    state.camera.camera.set_zoom_d(1.0e6)
+    state.sync_caches()
+    assert !state.ink_prim_cache.superzoom_prims.is_empty()
+
+    // 2. 20 overlapping thick opaque strokes covering (0, 0) @ 1e6 collapse to 1 cover primitive.
+    let cstate = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    cstate.drawing.set_width_mode(.World)
+    cstate.drawing.set_style(.Some(4.0), .Some(ui.Color.srgb(240u8, 240u8, 240u8, 1.0)), false)
+    let world_style = cstate.drawing.effective_style_at_zoom(true, 1.0)
+    for _ in 0u64..20u64 {
+        assert cstate.drawing.begin_at_zoom_d(Vec2d.new(-5.0, 0.0), world_style, 1.0)
+        let _ = cstate.drawing.extend_d(Vec2d.new(5.0, 0.0))
+        assert cstate.drawing.finish() is .Some(_)
+    }
+    cstate.camera.camera.set_center_d(Vec2d.zero())
+    cstate.camera.camera.set_zoom_d(1.0e6)
+    cstate.sync_caches()
+    std.test.assert_msg(
+        cstate.ink_prim_cache.superzoom_prims.len() == 1u64,
+        "expected 1 occluded cover prim for 20 opaque covering strokes, got ${cstate.ink_prim_cache.superzoom_prims.len()}",
+    )
+}
