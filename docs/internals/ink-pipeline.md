@@ -1,18 +1,18 @@
 # Ink pipeline internals
 
-Detailed implementation reference for Hippocompass freehand ink capture, double-precision storage, three-stage smoothing and LOD simplification, per-LOD tile-local caching, O(1) camera-relative rendering, hit-testing, undo/redo, persistence, SVG export, and script/command APIs. For system-level contracts see [Architecture](../specs/architecture.md); for rendering frame order see [Rendering and caching](render-caching.md); for gesture disambiguation see [Input pipeline](input-pipeline.md). Design rationale and trade-offs live in the linked decision notes under `.agents/notes/`.
+Detailed implementation reference for Hippocompass freehand ink capture, double-precision storage, adaptive three-stage smoothing and scale-relative simplification, intrinsic scale-octave caching, super-zoom `f64` clipping, O(1) camera-relative rendering, `f64` hit-testing, undo/redo, persistence, SVG export, and script/command APIs. For system-level contracts see [Architecture](../specs/architecture.md); for rendering frame order see [Rendering and caching](render-caching.md); for gesture disambiguation see [Input pipeline](input-pipeline.md). Design rationale and trade-offs live in the linked decision notes under `.agents/notes/`.
 
 ## Overview & module map
 
-End-to-end flow: raw pointer events enter Layer-1 `PointerGestureRecognizer`, resolve to `PointerAction`s, drive Layer-2 `HostState` `ActiveDrag` mutations on `DrawingDocument` in `f64` world space, pass through a shared three-stage `f64` geometry pipeline (incrementally via `ActiveStrokeFilter` while drawing, once via `InkPrimCache.base_entries` on commit), populate per-LOD tile-local `InkTile` caches, and emit chunked `canvas_static` primitives under camera-relative `Style.scale` transforms.
+End-to-end flow: raw pointer events enter Layer-1 `PointerGestureRecognizer`, resolve to `PointerAction`s, drive Layer-2 `HostState` `ActiveDrag` mutations on `DrawingDocument` in `f64` world space, pass through a shared `f64` geometry pipeline (O(1) incrementally via `ActiveStrokeFilter` at native octave `Full` LOD while drawing, once via `InkPrimCache.base_entries` on commit), populate intrinsic scale-octave hash-keyed `[0, 256]` `ScaleTile` maps (with lazy `Mid`/`Low` tiers, O(1) `< 1.5 px` sub-pixel culling, and a viewport-clipped `f64` super-zoom fast path for `rel_zoom > 16.0`), and emit chunked `canvas_static` primitives under camera-relative `Style.scale` transforms.
 
 | Module | Ink responsibility |
 | --- | --- |
-| `src/drawing.blood` | `DrawingDocument`, `Stroke`, `StrokeStyle`, `StrokeVariability`, `PenWidthMode`, 3-stage `f64` smoothing and LOD pipeline, `ActiveStrokeFilter`, `InkOp`, `hit_test`, `to_svg`, `list_json`, `parse_seed_strokes` / `seed_probe_strokes` |
-| `src/view.blood` | `InkPrimCache`, `BaseStrokeCache`, `InkLodLayer`, `InkTile`, `ink_tile_world_size`, `world_ink_transform_at`, `draw_ink_overlay`, `emit_world_ink_tiles`, `emit_world_ink_layer`, `emit_chunked_canvas` |
-| `src/host.blood` | Layer-2 `ActiveDrag` (`Draw`/`MoveStroke`/`Erase`), `sync_active_ink_if_unmonitored`, `CMD_INK_*` dispatch, `active_stroke_diag_geom`, `apply_history_op_core` / `reapply_history_op_core` |
-| `src/world.blood`, `src/viewport.blood`, `src/camera.blood` | `Vec2d` (`f64`), optional `center_f64: Option<Vec2d>`, `viewport_to_world_d`, `world_to_viewport_d`, `visible_world_bounds_f64`, `zoom` clamped to `[0.001, 1000.0]` |
-| `src/spatial.blood` | 9-level power-of-4 `SpatialIndex` backing `DrawingDocument.spatial` for fast hit-test candidate lookup |
+| `src/drawing.blood` | `DrawingDocument`, `Stroke`, `StrokeStyle`, `StrokeVariability`, `PenWidthMode`, adaptive Stage-1/2/3 `f64` pipeline, `InkRelLod`, `ink_scale_octave`/`ink_octave_scale`/`ink_octave_tile_world_size`, `ActiveStrokeFilter`, `InkOp`, `hit_test_d` / `hit_test`, `to_svg`, `list_json`, `parse_seed_strokes` / `seed_probe_strokes` |
+| `src/view.blood` | `InkPrimCache`, `BaseStrokeCache`, `ScaleOctave`, `OctaveLodTier`, `ScaleTile`, `superzoom_clip_line`/`superzoom_clip_quad`/`sync_superzoom`, `world_ink_transform_scaled`, `draw_ink_overlay`, `emit_world_ink_octaves`, `emit_octave_tier`, `emit_world_ink_layer`, `emit_chunked_canvas` |
+| `src/host.blood` | Layer-2 `ActiveDrag` (`Draw`/`MoveStroke`/`Erase`), `sync_active_ink_if_unmonitored`, `CMD_INK_*` dispatch (wired through `viewport_to_world_d` + `hit_test_d`), `active_stroke_diag_geom`, `apply_history_op_core` / `reapply_history_op_core` |
+| `src/world.blood`, `src/viewport.blood`, `src/camera.blood` | `Vec2d` (`f64`), `Rectd` (`f64`), `center_f64: Option<Vec2d>`, `log_zoom_f64: Option<f64>`, `viewport_to_world_d`, `world_to_viewport_d`, `visible_world_bounds_f64`, `zoom` clamped to `[1e-6, 1e6]` |
+| `src/spatial.blood` | Unbounded dynamic `f64` power-of-4 `SpatialIndex` (`Map<i32, SpatialLevel>`, levels `-20..=20`, `upsert_d`/`query_point_d`/`query_rect_d`) backing `DrawingDocument.spatial` |
 | `src/history.blood` | Unified `UndoTree<HistoryBatch>` (`MAX_HISTORY_NODES = 1024`) owning reversible `HistoryOp.Ink` entries |
 | `src/workspace_store.blood` | Schema-v1 atomic JSON store (`state/workspace.json`, `PersistedInk`) persisting pen defaults and `f64` stroke points |
 | `src/tools.blood`, `src/script_bridge.blood` | Built-in `CMD_INK_*` command declarations and `@app/ink` JS bridge |
@@ -22,7 +22,7 @@ End-to-end flow: raw pointer events enter Layer-1 `PointerGestureRecognizer`, re
 
 ### Dual `f32`/`f64` precision
 
-Camera center (`Camera.center_f64`, `ViewTransform.center_f64`), viewport-to-world conversion (`viewport_to_world_d`), raw stroke samples (`Stroke.points_f64`), Stage-1/2/3 geometry (`SmoothedCenterline`, `CenterlineSegment`, `ActiveStrokeFilter`), tile bounds (`InkTile`), and transform offsets (`world_ink_transform_at`) all operate in `f64`. This keeps strokes sub-pixel accurate across `zoom ∈ [0.001, 1000.0]` even far from the world origin. `Stroke.points` mirrors the rounded `f32` coordinates for compatibility; `stroke_points_d(stroke)` returns `points_f64` when populated and matching length, or promotes `points` to `Vec2d` as a fallback.
+Camera center (`Camera.center_f64`, `ViewTransform.center_f64`), zoom (`Camera.log_zoom_f64`, `ViewTransform.zoom_f64`, `zoom_d()`), viewport-to-world conversion (`viewport_to_world_d`), raw stroke samples (`Stroke.points_f64`), Stage-1/2/3 geometry (`SmoothedCenterline`, `CenterlineSegment`, `ActiveStrokeFilter`), spatial bounds (`Rectd`, `ScaleTile`, `stroke_padded_bounds_d`), and transform offsets (`world_ink_transform_scaled`) all operate in `f64`. This keeps strokes sub-pixel accurate across `zoom ∈ [1e-6, 1e6]` even far from the world origin. `Stroke.points` mirrors the rounded `f32` coordinates for compatibility; `stroke_points_d(stroke)` returns `points_f64` when populated and matching length, or promotes `points` to `Vec2d` as a fallback.
 
 ### `Stroke`
 
@@ -62,7 +62,7 @@ Raw samples are never mutated by smoothing or LOD simplification.
 
 `restore_persisted` replaces completed strokes and pen defaults, clears `active` and `selected_stroke`, sets `next_id = max_id + 1`, rebuilds `spatial`, and bumps all three revisions.
 
-`stroke_padded_bounds(stroke)` computes the finite raw-point bounding box expanded on every side by `style.width * 0.5 + INK_BOUNDS_EXTRA_MARGIN` (`INK_BOUNDS_EXTRA_MARGIN = 1.25`) and keeps `doc.spatial` synchronized on commit, insert, translate, restyle, remove, undo/redo, clear, and restore.
+`stroke_padded_bounds_d(stroke)` computes the finite `f64` raw-point bounding box expanded on every side by `style.width * 0.5 + INK_BOUNDS_EXTRA_MARGIN / normalize_capture_zoom(capture_zoom)` (`INK_BOUNDS_EXTRA_MARGIN = 1.25`) so deep-zoom strokes stay tightly bounded without defeating O(1) sub-pixel culling. `sync_stroke_spatial` stores `Rectd` bounds in `doc.spatial` on commit, insert, translate, restyle, remove, undo/redo, clear, and restore; `stroke_padded_bounds` is a thin `Rect` wrapper.
 
 ## Input capture & gesture lifecycle (`src/input.blood`, `src/host.blood`)
 
@@ -75,11 +75,11 @@ Layer-1 `PointerGestureRecognizer` emits resolved `PointerAction`s (`Raw` lane a
   4. Each `DragMove` converts `current_screen` via `viewport_to_world_d`, calls `extend_d` (ignoring exact `Vec2d` duplicates), and calls `sync_active_ink_if_unmonitored()`.
   5. On `DragEnd`: if `cancelled`, calls `cancel()` (recording cancel diagnostics when enabled); otherwise appends the final `current_screen` sample, commits via `finish_op()`, records `HistoryOp.Ink { op: CommitStroke }` in `HistorySession`, drains history effects, and syncs caches.
 - **`ActiveDrag.MoveStroke` (`ink.move`):**
-  1. Hit-tests `start_world` with radius `DEFAULT_ERASE_RADIUS / vt.zoom` (`DEFAULT_ERASE_RADIUS = 10.0`), falling back to `drawing.selected_stroke`.
+  1. Hit-tests `start_world_d` via `hit_test_d` with radius `DEFAULT_ERASE_RADIUS / vt.zoom_d()` (`DEFAULT_ERASE_RADIUS = 10.0`), falling back to `drawing.selected_stroke`.
   2. Selects the stroke (clearing node selection) and translates in place via `translate_stroke_raw` in `f64` (updating both `points_f64`, `points`, and `spatial`) without pushing per-move history entries.
   3. On `DragEnd`: records one coalesced `InkOp.TranslateStroke { id, dx: total_dx, dy: total_dy }` (or reverses with `-total_dx, -total_dy` on cancel).
 - **`ActiveDrag.Erase` (`ink.erase`):**
-  1. Hit-tests along drag start and every `DragMove` with radius `DEFAULT_ERASE_RADIUS / vt.zoom`.
+  1. Hit-tests along drag start and every `DragMove` via `viewport_to_world_d` and `hit_test_d` with radius `DEFAULT_ERASE_RADIUS / vt.zoom_d()`.
   2. Calls `remove_stroke_op(sid)` for each hit stroke, recording one `InkOp.RemoveStroke` entry per removal and draining history effects immediately.
 
 ## Three-stage render-time geometry pipeline (`src/drawing.blood`)
@@ -92,7 +92,9 @@ Implemented by `filter_centerline_at_zoom_d`, `filter_step_point`, and increment
 
 | Constant | Value | Purpose |
 | --- | --- | --- |
-| `STREAMLINE_ALPHA` | `0.45` | Exponential low-pass blend weight (`prev + (target - prev) * alpha`) |
+| `STREAMLINE_ALPHA` | `0.45` | Base exponential low-pass blend weight for quantized `<= 2 px` steps |
+| `STREAMLINE_ALPHA_FAST` | `0.95` | Upper blend weight reached at `>= 10` capture px steps (adaptive ramp) |
+| `STREAMLINE_RAMP_MIN_PX` / `STREAMLINE_RAMP_MAX_PX` | `2.0` / `10.0` | Capture-pixel step-length ramp bounds for adaptive alpha |
 | `CORNER_DEFLECT_COS` | `0.5` | Cosine deflection threshold (`60°`) for sharp-corner preservation |
 | `CORNER_LAG_PX` | `2.5` | Minimum incoming leg length in capture pixels before triggering corner lock |
 | `CORNER_OUT_PX` | `2.5` | Minimum outgoing leg length in capture pixels before triggering corner lock |
@@ -106,7 +108,7 @@ Implemented by `filter_centerline_at_zoom_d`, `filter_step_point`, and increment
 2. **Per-sample filter step** (`px_world = 1.0 / normalize_capture_zoom(capture_zoom)`):
    Given filtered `prev`, current raw `cur`, and next raw `next_raw`, let `u = cur - prev` and `v = next_raw - cur`.
    - If `|u| >= 2.5 * px_world && |v| >= max(threshold, 2.5 * px_world) && dot(u, v) < 0.5 * |u| * |v|`, keep exact apex `cur` (sharp corner guard).
-   - Otherwise, let `target = (cur + next_raw) * 0.5` when `|v| <= 2.0 * px_world` (smoothing 1–2 px screen-quantized staircases across all capture zooms) or `cur` otherwise, and emit `prev + (target - prev) * 0.45`.
+   - Otherwise, let `target = (cur + next_raw) * 0.5` when `|v| <= 2.0 * px_world` (smoothing 1–2 px screen-quantized staircases across all capture zooms) or `cur` otherwise, linearly ramp `alpha` from `0.45` (`|u| / px_world <= 2.0`) to `0.95` (`>= 10.0`), and emit `prev + (target - prev) * alpha`.
    - Points closer than `threshold` to `prev` (or non-finite / equal to `prev`) are skipped.
 3. **Exact endpoints:** the first finite raw sample is always `filtered[0]`, and the final finite raw sample is always exact (appended if `dist(prev, last) >= threshold`; otherwise overwrites the final filtered point and truncates if equal to `filtered[len - 2]`).
 4. **Incremental `ActiveStrokeFilter`:** caches `(stroke_id, width, capture_zoom, threshold, scanned_raw, prefix: Vec<Vec2d>, pending_last: Option<Vec2d>)`, resetting if `id`, `width`, or `capture_zoom` changes or if raw length shrinks. Each newly finalized interior sample runs in O(1); to render the live stroke, it temporarily applies the exact tail rule to `prefix` (tracking `restore_kind` `0/1/2/3`), calls `centerline_from_filtered_d(prefix)` directly, and restores `prefix` afterward—guaranteeing bit-exact parity with `stroke_centerline_stats_for_stroke`.
@@ -122,54 +124,53 @@ Converts filtered `Vec2d` points into `SmoothedCenterline { start: Vec2d, segmen
   2. For each interior point `pts[i]`: if `is_sharp_corner(prev, control, next)` (`|u| <= 1e-9 || |v| <= 1e-9 || dot(u, v) < 0.5 * |u| * |v|`), emits `.Line { to: control }` followed by `.Line { to: mid(control, next) }`; otherwise emits `.Quad { control, to: mid(control, next) }`.
   3. Final `.Line { to: pts[last] }`.
 
-### Stage 3 — Prefix-stable C1-smooth LOD simplification (`simplify_centerline_lod_at_zoom`)
+### Stage 3 — Intrinsic scale-octave relative-LOD simplification (`simplify_centerline_with_tol`)
 
-Four discrete zoom buckets govern both simplification tolerance and spatial tile size:
+Instead of four fixed global world-space LOD buckets, each stroke belongs permanently to its intrinsic scale octave `k = -floor(log2(capture_zoom))` (`octave_scale = 2^k`, `tile_world_size = 256.0 * 2^k`). At render time, each octave selects a relative LOD tier from `rel_zoom = view_zoom_d * octave_scale`:
 
-| `InkLod` | Zoom range (`InkLod.for_zoom`) | Tag | World tolerance (`InkLod.tolerance`) | Tile world size (`ink_tile_world_size`) |
-| --- | --- | --- | --- | --- |
-| `Detail` | `>= 1.5` | `"detail"` | `0.0` | `256` |
-| `Fine` | `[0.75, 1.5)` (and non-finite) | `"fine"` | `0.18` | `1024` (`INK_TILE_WORLD_SIZE`) |
-| `Medium` | `[0.25, 0.75)` | `"med"` | `0.45` | `4096` |
-| `Coarse` | `< 0.25` | `"coarse"` | `1.20` | `131072` |
+| `InkRelLod` | `rel_zoom` range | Tag | World tolerance (`InkRelLod.tolerance`) |
+| --- | --- | --- | --- |
+| `Full` | `>= 0.5` (and non-finite) | `"full"` | `0.0` (exact Stage-2 centerline) |
+| `Mid` | `[0.125, 0.5)` | `"mid"` | `0.35 * octave_scale` |
+| `Low` | `< 0.125` | `"low"` | `2.0 * octave_scale` |
 
-`InkLod.tolerance` is independent of stroke width so tolerance stays bounded in screen space.
-
-- **Bypass:** when `tol <= 0.0`, `base.segments.len() <= 1`, or `tol < 0.15 / capture_zoom`, returns a copy of the unsimplified Stage-2 centerline directly (avoiding unnecessary flattening on strokes captured while zoomed out).
-- **Simplify & reconstruct:**
+- **Sub-pixel cull & super-zoom handoff:** octaves whose `max_extent_w * view_zoom_d < 1.5` (`INK_SUBPIXEL_CULL_PX`) skip in O(1); octaves with `rel_zoom > 16.0` (`INK_SUPERZOOM_REL_THRESHOLD`) route through the viewport-clipped `f64` super-zoom fast path instead of subdividing into fine tiles.
+- **Simplify & reconstruct (`simplify_centerline_with_tol`):**
   1. `flatten_centerline(base, tol * 0.15)` iteratively subdivides quadratic segments (`flatten_quad_into`, stopping when sagitta `0.5 * |c - mid(a, b)| <= flat_tol` or recursion `depth >= 6`).
-  2. `simplify_centerline_streaming_d(flat, tol * 0.65)` scans left-to-right from `anchor`, committing `end - 1` whenever an interior point's chord distance squared exceeds `(0.65 * tol)^2` **or** the span hits `MAX_STREAM_SIMPLIFY_SPAN = 32` (guaranteeing strictly O(N) worst-case time). Because committed vertices depend only on points to their left, already-drawn segments past the active tail remain bit-for-bit frozen (zero wobble while drawing at `Coarse`).
-  3. `smooth_polyline_centerline(simp, tol * 0.65)` reconstructs C1-continuous midpoint quadratic Béziers: sharp corners emit exact `.Line` joins, and smooth corners clamp quad endpoints toward `ctrl` by `r = max_dev / dev` when true perpendicular deviation `dev = 0.25 * |cross(u, v)| / sqrt(|u| * |v|)` exceeds `max_dev = 0.65 * tol` (with `u = m_prev - ctrl`, `v = m_next - ctrl`).
+  2. `simplify_centerline_streaming_d(flat, tol * 0.65)` scans left-to-right from `anchor`, committing `end - 1` whenever an interior point's chord distance squared exceeds `(0.65 * tol)^2` **or** the span hits `MAX_STREAM_SIMPLIFY_SPAN = 32` (strictly O(N) worst-case time and prefix-stable).
+  3. `smooth_polyline_centerline(simp, tol * 0.65)` reconstructs C1-continuous midpoint quadratic Béziers: sharp corners emit exact `.Line` joins, and smooth corners clamp quad endpoints toward `ctrl` by `r = max_dev / dev` when true perpendicular deviation exceeds `max_dev = 0.65 * tol`.
 
-Because active (`sync_active_layer`) and completed (`sync_lod_layer`) strokes both call `simplify_centerline_lod_at_zoom` at the active `InkLod`, active and completed geometry match bit-for-bit on button release across all 4 LODs.
+Active strokes (`sync_active_layer`) always render at their own native octave (`rel_zoom ≈ 1.0` → `Full` LOD) with zero per-move Stage-3 flattening or simplification, keeping active drawing O(1) and matching committed `Full` primitives on release.
 
-## Caching, spatial tiling & O(1) camera-relative rendering (`src/view.blood`)
+## Caching, scale-octave tiling & O(1) camera-relative rendering (`src/view.blood`)
 
 ### `InkPrimCache` layers
 
 | Cache component | Key / invalidation | Update strategy |
 | --- | --- | --- |
-| `base_entries: Vec<BaseStrokeCache>` | `base_completed_rev`, `base_mutated_rev`, prefix `stroke_id` match | `sync_base`: smooths each completed stroke once into `(stroke_id, filtered_len, centerline)` and reuses it across all 4 LOD layers and `DrawDiag` |
-| `detail` / `fine` / `medium` / `coarse` (`InkLodLayer`) | `completed_rev`, `mutated_rev`, prefix `stroke_ids` match | Lazy per-LOD `sync_lod_layer`: prefix-appends newly committed strokes (bumping `tile.rev` only on touched tiles); clears and rebuilds on mutation or ID mismatch |
-| `active_prims` / `active_origin` | `(doc.revision, InkLod)` → monotonic `active_prims_rev` | Rebuilt via `sync_active_layer`; during `ActiveDrag.Draw`, `HostState.sync_active_ink_if_unmonitored` calls `sync_active_only`, skipping `RenderPlanCache`, `GridCache`, `GridPrimCache`, `base_entries`, and completed LOD layers |
+| `base_entries: Vec<BaseStrokeCache>` | `base_completed_rev`, `base_mutated_rev`, prefix `stroke_id` match | `sync_base`: smooths each completed stroke once into `(stroke_id, filtered_len, octave, style, bounds_f64, centerline)` and reuses it across relative LODs, super-zoom clipping, and `DrawDiag` |
+| `octaves: Map<i32, ScaleOctave>` (`octave_keys`) | `completed_rev`, `mutated_rev`, prefix `stroke_ids` match | Each octave keeps `full`, `mid`, `low` (`OctaveLodTier` maps keyed by packed `(tx, ty)`). `full` appends on commit; `mid`/`low` build lazily only for visible non-culled octaves |
+| `superzoom_prims` | `(TransformKey, base_mutated_rev)`, `superzoom_seen_strokes` | Viewport-clipped `f64 → f32` screen-space fast path for `rel_zoom > 16.0` strokes; incremental suffix check on commit without cloning `Stroke` or `CenterlineSegment`s |
+| `active_prims` / `active_origin` / `active_octave` | `doc.revision` → monotonic `active_prims_rev` | Rebuilt at native octave `Full` LOD via `sync_active_layer`; during `ActiveDrag.Draw`, `HostState.sync_active_ink_if_unmonitored` calls `sync_active_only`, skipping `RenderPlanCache`, `GridCache`, `GridPrimCache`, `base_entries`, and completed octaves |
 
-### Per-LOD tile-local `InkTile` layout
+### Scale-normalized `ScaleTile` layout & super-zoom thick-stroke guards
 
-- **Single-tile ownership:** `append_centerline_to_tiles` assigns each `.Line` or `.Quad` segment to exactly one tile by its midpoint (`ink_tile_coord_f64(m, tile_size) = floor(m / tile_size)` in `f64`), eliminating duplicate segments across tile boundaries.
-- **Per-LOD sizing:** `Detail` uses `256` so tile-local `f32` coordinates stay sub-pixel accurate at `zoom = 1000.0`; `Coarse` uses `131072` so extreme zoom-out (`0.001`) does not fragment strokes into hundreds of tiles.
-- **Sorted storage & local origin:** `InkLodLayer.tiles` stays sorted by `(ty, tx)` via binary search (`find_or_insert_tile`). Each `InkTile` stores `f64` `origin_x = tx * tile_size`, `origin_y = ty * tile_size`, `f64` padded bounds `(min_x, min_y, max_x, max_y)`, monotonic `rev`, and tile-local `prims: Vec<CanvasPrim>` (coordinates subtracted from `(origin_x, origin_y)` in `f64` before casting to `f32`, rendered with `ui.CAP_ROUND`).
-- **Active stroke origin parity:** `sync_active_layer` derives `active_origin` from `ink_tile_coord_f64(render_cl.start.{x,y}, tile_size) * tile_size`, matching completed tile origin quantization.
+- **Single-tile ownership:** `append_centerline_to_octave_tier` assigns each `.Line` or `.Quad` segment to exactly one tile by its midpoint (`ink_tile_coord_f64(m, tile_size) = floor(m / tile_size)` in `f64`), eliminating duplicate segments across tile boundaries.
+- **Octave-normalized `[0, 256]` storage:** tile coordinates `(pt - origin) / octave_scale` and stroke widths `width / octave_scale` are computed in `f64` before casting to `f32`, keeping `pkg/ui` coordinates and `Style.scale = (zoom_d * octave_scale) * 0.5` well-conditioned across `1e-6..1e6`.
+- **Hash probing vs. deterministic fallback:** `emit_octave_tier` probes `(tx0..tx1, ty0..ty1)` directly in O(visible) when `nx * ny <= min(256, tiles.len() * 2)`; otherwise it collects visible `(ty, tx)` keys and insertion-sorts them for deterministic Z-order.
+- **Explosion-proof super-zoom clipping (`superzoom_clip_line`, `superzoom_clip_quad`):** uses exact Euclidean distance-to-viewport culling, emits a single viewport-covering round-capped line (`superzoom_emit_cover`) when a thick stroke engulfs the entire viewport, emits a single `f32`-safe tangent boundary line (`superzoom_emit_tangent_edge`, `INK_SUPERZOOM_SAFE_HW_PX = 65536.0`) for grazing huge-width strokes, and adapts `max_span = max(4096.0, hw_px * 0.5)` so subdivision never explodes at extreme zoom.
+- **Active stroke origin parity:** `sync_active_layer` derives `active_origin` from `ink_tile_coord_f64(cl.start.{x,y}, tile_size) * tile_size`, matching completed tile origin quantization.
 
 ### Camera-relative transform & chunked emission
 
-- `draw_ink_overlay` returns immediately when `!s.drawing.has_ink()`. Otherwise it culls completed tiles in `f64` via `vt.visible_world_bounds_f64(0.0)` and `InkTile.intersects_bounds_f64`.
-- `world_ink_transform_at(vt, origin_x, origin_y)` computes `tx = vw * 0.5 + (origin_x - cx) * zoom` and `ty = vh * 0.5 + (origin_y - cy) * zoom` in `f64`, splitting each axis into non-negative `pad` (`pos_x`, `pos_y`) and negative offset (`neg_x`, `neg_y`) realized with `scale: 2.0, anchor: (1.0, 1.0)` on `shift` and `scale: zoom * 0.5, anchor: (0.0, 0.0)` on `zoom` (both `transition: .Snap`).
-- Completed tiles emit under `editor.ink.completed` → `t_${lod_tag}_${tile.tx}_${tile.ty}` → `shift` → `zoom` → `v.begin_memo("m", tile.rev)`; the active stroke emits under `editor.ink.active` → `shift` → `zoom` → `v.begin_memo("world", active_prims_rev)`.
+- `draw_ink_overlay` returns immediately when `!s.drawing.has_ink()`. Otherwise it culls completed octaves in `f64` via `vt.visible_world_bounds_f64(0.0)`, `oct.max_extent_w * z >= 1.5`, and `ScaleOctave.intersects_bounds_f64`.
+- `world_ink_transform_scaled(vt, origin_x, origin_y, octave_scale)` computes `tx = vw * 0.5 + (origin_x - cx) * zoom` and `ty = vh * 0.5 + (origin_y - cy) * zoom` in `f64`, splitting each axis into non-negative `pad` (`pos_x`, `pos_y`) and negative offset (`neg_x`, `neg_y`) realized with `scale: 2.0, anchor: (1.0, 1.0)` on `shift` and `scale: (zoom * octave_scale) * 0.5, anchor: (0.0, 0.0)` on `zoom` (both `transition: .Snap`).
+- Completed tiles emit under `editor.ink.completed` → `t_${oct}_${lod_tag}_${tile.tx}_${tile.ty}` → `shift` → `zoom` → `v.begin_memo("m", tile.rev)`; super-zoom segments emit under `editor.ink.superzoom` → `v.begin_memo("sz", superzoom_rev)`; the active stroke emits under `editor.ink.active` → `shift` → `zoom` → `v.begin_memo("world", active_prims_rev)`.
 - `emit_chunked_canvas` emits primitives in stacked `canvas_static` boxes of at most `ui.canvas.CTX_STROKES` (256) primitives each so zero segments are dropped.
 
 ## Hit-testing, selection, editing & unified undo tree (`src/drawing.blood`, `src/history.blood`)
 
-- **Hit-testing (`DrawingDocument.hit_test`):** queries `doc.spatial.query_rect` for `(world_x ± r, world_y ± r)`, then scans matching strokes in reverse draw order (topmost first), testing exact point-to-segment distance (`point_segment_dist_sq`) against `r + style.width * 0.5` (or point distance for 1-point dots).
+- **Hit-testing (`DrawingDocument.hit_test_d` / `hit_test`):** queries `doc.spatial.query_rect_d` with `Rectd` `(world_x ± r, world_y ± r)`, then scans matching strokes in reverse draw order (topmost first), testing exact `f64` point-to-segment distance (`point_segment_dist_sq_d`) against `stroke_points_d(s)` and `r + style.width * 0.5` (or point distance for 1-point dots). `hit_test` is a thin `f32` wrapper.
 - **Selection:** `select_stroke` validates stroke existence; in `HostState`, stroke selection and `Element` selection are mutually exclusive. Selection drives the built-in `inkSelection` input context and renders a 2 px non-interactive accent outline in `editor.selection` (`selected_stroke_bounds`).
 - **Editing & reversible `InkOp`s:** mutations (`CommitStroke`, `RemoveStroke`, `TranslateStroke`, `RestyleStroke`, `ClearStrokes`) are stored as `HistoryOp.Ink` inside the unified `UndoTree<HistoryBatch>` (`MAX_HISTORY_NODES = 1024`):
   - `apply_ink_op_forward` / `apply_ink_op_backward` perform symmetric redo/undo along existing branches.
@@ -209,7 +210,7 @@ Granted only to Content, Extension, and `scene.nodes` VMs (denied in per-Element
 
 - **`HIPPOCOMPASS_DRAW_LOG`** (`src/draw_diag.blood`): opt-in observational monitor with zero clock reads, allocations, or I/O when disabled. Reports per-stroke commit/cancel summaries and ~1 s rolling timings/cache hit-miss counts.
 - **`HIPPOCOMPASS_PERF_PROBE`** (`src/perf_tests.blood`): opt-in headless CPU scaling benchmark (`PERF_PROBE`, `LOD_SWEEP`, `TILED_4X4`).
-- **`HIPPOCOMPASS_INK_CIRCLE_SWEEP`** (`src/ink_zoom_sweep_tests.blood`): opt-in scroll-wheel zoom-sweep circle roundness and performance suite (`1` | `all` | `<scenario>`) across both `PenWidthMode`s, accumulated canvases, and all 117 discrete `dy = ±24.0` wheel levels (`0.001..1000.0`).
+- **`HIPPOCOMPASS_INK_CIRCLE_SWEEP`** (`src/ink_zoom_sweep_tests.blood`): opt-in scroll-wheel zoom-sweep circle roundness and performance suite (`1` | `all` | `<scenario>`) across both `PenWidthMode`s, accumulated canvases, and all 232 discrete `dy = ±24.0` wheel levels (`1e-6..1e6`).
 - **`HIPPOCOMPASS_SEED_STROKES`** (`parse_seed_strokes` / `seed_probe_strokes`): seeds deterministic 64-pt sinusoidal strokes (`<N>`, `<N>:dense`, `<N>:tiled`, capped at `MAX_SEED_STROKES = 10_000`) at startup while bypassing both `state/workspace-view.json` and `state/workspace.json`.
 
 See [Development, diagnostics, and profiling](../guides/development.md) for usage commands.
@@ -228,3 +229,4 @@ See [Development, diagnostics, and profiling](../guides/development.md) for usag
 - [Living persistent workspace and off-screen VM hibernation](../../.agents/notes/implemented/architecture/2026-12-28-living-workspace-persistence-and-hibernation.md)
 - [Native SVG rendering, GPU vector paths, ink export, and headless SVG test suite](../../.agents/notes/implemented/architecture/2026-12-28-native-svg-rendering-and-export.md)
 - [Opt-in thorough scroll-wheel zoom-sweep circle ink test](../../.agents/notes/implemented/testing/2026-12-29-zoom-sweep-circle-ink-test.md)
+- [Multi-scale ink pyramid, `f64` `log_zoom` camera, adaptive smoothing, and `f64` spatial index](../../.agents/notes/implemented/architecture/2026-12-29-multiscale-ink-pyramid-and-log-zoom.md)

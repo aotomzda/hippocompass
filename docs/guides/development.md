@@ -71,7 +71,7 @@ It runs unmodified `scripts/proof/{init,card}.js` (2 isolated node VMs, 16 Eleme
 
 `src/ink_zoom_sweep_tests.blood` includes an opt-in circle roundness and performance test (`ink zoom-sweep circle roundness and performance`) that returns immediately during default `blood test` runs unless `HIPPOCOMPASS_INK_CIRCLE_SWEEP` is set to a non-empty value other than `0`:
 
-- `1` or `all`: runs all 7 scenarios in both `PenWidthMode.Screen` (`4.0 px`) and `PenWidthMode.World` (`2.0 wu`) on accumulated canvases across all 117 discrete `dy = ±24.0` wheel-click zoom levels (`0.001..1000.0`).
+- `1` or `all`: runs all 7 scenarios in both `PenWidthMode.Screen` (`4.0 px`) and `PenWidthMode.World` (`2.0 wu`) on accumulated canvases across all 232 discrete `dy = ±24.0` wheel-click zoom levels (`1e-6..1e6`).
 - `<scenario>`: runs one scenario (`concentric-out-in`, `concentric-in-out`, `tangent`, `moving-areas`, `mid-stroke-move`, `capture-variants`, or `reinspection`).
 
 ```bash
