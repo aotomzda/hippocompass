@@ -3313,6 +3313,28 @@ priv fn draw_element_node(
     for u in s.units {
         if u.live {
             if u.surfaces.get_view(node_id.raw) is .Some(surf) {
+                if !surf.has_pin {
+                    if bounds is .Some(b) {
+                        if b.is_valid() && b.width > 0.0 && b.height > 0.0 {
+                            let r = vt.world_rect_to_viewport(b)
+                            let zero_lt = LayerTransform { offset: Vec2.zero(), scale: lt.scale }
+                            let pad = ui.Insets {
+                                left: if r.x > 0.0 { r.x } else { 0.0 }
+                                top: if r.y > 0.0 { r.y } else { 0.0 }
+                                right: 0.0
+                                bottom: 0.0
+                                specified: true
+                            }
+                            let clip_st = v.style(ui.Style { clip_children: true })
+                            v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
+                                v.stack("bounds", ui.Box { w: .Fixed(r.width), h: .Fixed(r.height), style: clip_st }) { mut v =>
+                                    draw_surface_node_flow(mut v, node_id.raw, u.content_id.raw, false, surf, zero_lt, 0u64, s.focused_widget.clone(), theme, true, s.svg_cache)
+                                }
+                            }
+                            return
+                        }
+                    }
+                }
                 v.stack(key, ui.Box.fill()) { mut v =>
                     draw_surface_node(mut v, node_id.raw, u.content_id.raw, surf, lt, 0u64, s.focused_widget.clone(), theme, s.svg_cache)
                 }
@@ -3554,7 +3576,30 @@ priv fn draw_ink_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransfor
     }
 }
 
+priv fn draw_selection_handles(mut v: ui.View<HostMsg>, key_prefix: str, min_x: f32, min_y: f32, max_x: f32, max_y: f32) {
+    let hs: f32 = 7.0
+    let half: f32 = hs * 0.5
+    let hst = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0))
+        border: .Some(ui.Color.srgb(59u8, 130u8, 246u8, 1.0))
+        border_w: 1.5
+        radius: 1.5
+    })
+    let xs: [f32; 4] = [min_x - half, max_x - half, min_x - half, max_x - half]
+    let ys: [f32; 4] = [min_y - half, min_y - half, max_y - half, max_y - half]
+    for i in 0u64..4u64 {
+        let hx = if xs[i] > 0.0 { xs[i] } else { 0.0 }
+        let hy = if ys[i] > 0.0 { ys[i] } else { 0.0 }
+        let hpad = ui.Insets { left: hx, top: hy, right: 0.0, bottom: 0.0, specified: true }
+        v.stack("${key_prefix}.h$i.pos", ui.Box { w: .Fill, h: .Fill, pad: hpad }) { mut v =>
+            v.stack("${key_prefix}.h$i", ui.Box { w: .Fixed(hs), h: .Fixed(hs), style: hst }) { _v => {} }
+            v.decorative()
+        }
+    }
+}
+
 priv fn draw_one_shape_screen(mut v: ui.View<HostMsg>, key_prefix: str, s: CanvasShape, vt: ViewTransform, size: ui.Size, selected: bool) {
+    let is_preview = key_prefix == "sh.preview"
     let p0 = vt.world_to_viewport(Vec2.new(s.x0.to_f32(), s.y0.to_f32()))
     let p1 = vt.world_to_viewport(Vec2.new(s.x1.to_f32(), s.y1.to_f32()))
     let raw_min_x = if p0.x <= p1.x { p0.x } else { p1.x }
@@ -3600,6 +3645,9 @@ priv fn draw_one_shape_screen(mut v: ui.View<HostMsg>, key_prefix: str, s: Canva
                     }
                     v.decorative()
                 }
+                if selected && !is_preview {
+                    draw_selection_handles(mut v, key_prefix, min_x, min_y, max_x, max_y)
+                }
             }
         }
         .Ellipse => {
@@ -3628,6 +3676,9 @@ priv fn draw_one_shape_screen(mut v: ui.View<HostMsg>, key_prefix: str, s: Canva
                     v.stack(key_prefix, ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }) { _v => {} }
                     v.decorative()
                 }
+                if selected && !is_preview {
+                    draw_selection_handles(mut v, key_prefix, min_x, min_y, max_x, max_y)
+                }
             }
         }
         .Line | .Arrow => {
@@ -3652,6 +3703,30 @@ priv fn draw_one_shape_screen(mut v: ui.View<HostMsg>, key_prefix: str, s: Canva
                     prims.push(.Line { a: ui.canvas.Pt.new(p1.x, p1.y), b: ui.canvas.Pt.new(bx - nx, by - ny), style: st_line })
                 }
                 emit_chunked_canvas(mut v, key_prefix, size, prims)
+                if !s.label.is_empty() && len >= 36.0 {
+                    let mx = (p0.x + p1.x) * 0.5
+                    let my = (p0.y + p1.y) * 0.5 - 14.0
+                    let approx_w = (s.label.len().to_f32() * 6.5) + 12.0
+                    let lx = clamp_f32(mx - approx_w * 0.5, 4.0, size.w - 4.0)
+                    let ly = clamp_f32(my - 9.0, 4.0, size.h - 4.0)
+                    let pill_st = v.style(ui.Style {
+                        bg: .Some(ui.Color.srgb(15u8, 23u8, 42u8, 0.90))
+                        border: .Some(stroke_col)
+                        border_w: 1.0
+                        radius: 6.0
+                    })
+                    let lbl_st = v.style(ui.Style {
+                        font: ui.Font { size_pt: 11.0, face: ui.FACE_MEDIUM }
+                        color: .Some(ui.Color.srgb(241u8, 245u8, 249u8, 1.0))
+                    })
+                    let lpad = ui.Insets { left: lx, top: ly, right: 0.0, bottom: 0.0, specified: true }
+                    v.stack("${key_prefix}.pill.pos", ui.Box { w: .Fill, h: .Fill, pad: lpad }) { mut v =>
+                        v.stack("${key_prefix}.pill", ui.Box { w: .Hug, h: .Hug, style: pill_st, pad: ui.Insets { left: 7.0, right: 7.0, top: 2.0, bottom: 2.0, specified: true } }) { mut v =>
+                            v.text("${key_prefix}.lbl", s.label, lbl_st)
+                        }
+                        v.decorative()
+                    }
+                }
             }
         }
         .Text { text, size: txt_sz } => {
@@ -3692,6 +3767,14 @@ priv fn draw_shapes_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTrans
         if s.active_drag is .Some(drag) {
             match drag {
                 .DrawShape { kind, start_world_d, cur_world_d, role_hint } => {
+                    let pcol = s.drawing.default_color ?? StrokeStyle.theme_default(s.system_dark).color
+                    let pfill: Option<ui.Color> = if role_hint == "panel" {
+                        .Some(ui.Color { r: pcol.r, g: pcol.g, b: pcol.b, a: 0.09 })
+                    } else if role_hint == "button" {
+                        .Some(ui.Color { r: pcol.r, g: pcol.g, b: pcol.b, a: 0.16 })
+                    } else {
+                        .None
+                    }
                     let preview = CanvasShape {
                         id: 0u64
                         kind: kind.clone_kind()
@@ -3699,7 +3782,9 @@ priv fn draw_shapes_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTrans
                         y0: start_world_d.y
                         x1: cur_world_d.x
                         y1: cur_world_d.y
-                        stroke_color: ui.Color.srgb(96u8, 165u8, 250u8, 0.9)
+                        stroke_color: pcol
+                        fill_color: pfill
+                        stroke_width: clamp_f32(s.drawing.default_width * 0.65, 1.5, 8.0)
                         role_hint: role_hint.clone()
                     }
                     draw_one_shape_screen(mut v, "sh.preview", preview, vt, size, true)
@@ -3742,13 +3827,47 @@ priv fn draw_shapes_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTrans
             if rw >= 2.0 && rh >= 2.0 {
                 let st = v.style(ui.Style {
                     bg: .Some(ui.Color.srgb(59u8, 130u8, 246u8, 0.08))
-                    border: .Some(ui.Color.srgb(96u8, 165u8, 250u8, 1.0))
-                    border_w: 2.0
                     radius: 4.0
                 })
                 let pos_pad = ui.Insets { left: rx, top: ry, right: 0.0, bottom: 0.0, specified: true }
                 v.stack("sh.selected_region.pos", ui.Box { w: .Fill, h: .Fill, pad: pos_pad }) { mut v =>
                     v.stack("sh.selected_region", ui.Box { w: .Fixed(rw), h: .Fixed(rh), style: st }) { _v => {} }
+                    v.decorative()
+                }
+                let dash = ui.canvas.StrokeStyle { width: 1.5, ink: ui.Color.srgb(96u8, 165u8, 250u8, 0.95), caps: ui.CAP_ROUND }
+                let dprims: Vec<CanvasPrim> = []
+                let seg_on: f32 = 7.0
+                let seg_step: f32 = 12.0
+                let cx = rx
+                while cx < rx1 {
+                    let nx = if cx + seg_on < rx1 { cx + seg_on } else { rx1 }
+                    dprims.push(.Line { a: ui.canvas.Pt.new(cx, ry), b: ui.canvas.Pt.new(nx, ry), style: dash })
+                    dprims.push(.Line { a: ui.canvas.Pt.new(cx, ry1), b: ui.canvas.Pt.new(nx, ry1), style: dash })
+                    cx += seg_step
+                }
+                let cy = ry
+                while cy < ry1 {
+                    let ny = if cy + seg_on < ry1 { cy + seg_on } else { ry1 }
+                    dprims.push(.Line { a: ui.canvas.Pt.new(rx, cy), b: ui.canvas.Pt.new(rx, ny), style: dash })
+                    dprims.push(.Line { a: ui.canvas.Pt.new(rx1, cy), b: ui.canvas.Pt.new(rx1, ny), style: dash })
+                    cy += seg_step
+                }
+                emit_chunked_canvas(mut v, "sh.selected_region.dash", size, dprims)
+                let badge_txt = "${sr.width.round().to_i64()}×${sr.height.round().to_i64()}"
+                let bst = v.style(ui.Style {
+                    bg: .Some(ui.Color.srgb(37u8, 99u8, 235u8, 0.95))
+                    radius: 4.0
+                })
+                let btst = v.style(ui.Style {
+                    font: ui.Font { size_pt: 10.0, face: ui.FACE_MEDIUM }
+                    color: .Some(ui.Color.srgb(248u8, 250u8, 252u8, 1.0))
+                })
+                let by = if ry >= 22.0 { ry - 20.0 } else { ry + 4.0 }
+                let bpad = ui.Insets { left: rx, top: by, right: 0.0, bottom: 0.0, specified: true }
+                v.stack("sh.selected_region.tag.pos", ui.Box { w: .Fill, h: .Fill, pad: bpad }) { mut v =>
+                    v.stack("sh.selected_region.tag", ui.Box { w: .Hug, h: .Hug, style: bst, pad: ui.Insets { left: 6.0, right: 6.0, top: 2.0, bottom: 2.0, specified: true } }) { mut v =>
+                        v.text("sh.selected_region.tag.t", badge_txt, btst)
+                    }
                     v.decorative()
                 }
             }

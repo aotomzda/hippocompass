@@ -2739,5 +2739,51 @@ exports.enter = function() {
         assert playground_write_file(state, "d-evil", "init.js", evil_js) is .Ok(_)
         assert playground_validate(state, "d-evil", .Some(Rect.new(0.0, 0.0, 100.0, 100.0))).ok
         assert playground_publish(mut state, "d-evil", "cap-check", "Cap Check", Rect.new(0.0, 0.0, 100.0, 100.0), [], .None, 60u64).ok
+
+        // Verify agent-studio viewport clamping at 960x640, getSelected/archiveRegion, and SSE tool-name extraction.
+        state.viewport = Viewport.new(960.0, 640.0)
+        assert state.execute_command("agentStudio.toggle", CommandCtx {}) // close
+        assert state.execute_command("agentStudio.toggle", CommandCtx {}) // reopen at 960x640
+        let .Some(tb_960) = find_test_overlay_surface(state, "ext.agent-studio.toolbar") else {
+            std.test.fail_msg("toolbar missing at 960x640")
+            return
+        }
+        assert tb_960.pin_left >= 58.0 && tb_960.pin_left + tb_960.w <= 640.0
+        let .Some(dk_960) = find_test_overlay_surface(state, "ext.agent-studio.dock") else {
+            std.test.fail_msg("dock missing at 960x640")
+            return
+        }
+        assert dk_960.pin_left + dk_960.w <= 960.0 && dk_960.pin_top + dk_960.h <= 600.0
+
+        // SSE Code Mode tool-name extraction parses `tools.hippocompass.<fn>`.
+        let sse_ev = "{\"type\":\"session.tool.called\",\"properties\":{\"name\":\"execute\",\"state\":{\"input\":{\"code\":\"await tools.hippocompass.playground_publish({ draftId: 'x' });\"}}}}"
+        opencode_apply_sse_event(mut state.opencode, sse_ev, 99u64)
+        assert state.opencode.messages_json().contains("→ playground_publish")
+    }
+}
+
+test "studio shapes.getSelected and shapes.archiveRegion bridge ops" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let script = """
+const shapes = require("@app/shapes");
+exports.enter = function() {
+  const created = shapes.add({ kind: "rect", x: 10, y: 10, width: 120, height: 80, role: "panel" });
+  shapes.select(created.id);
+  if (shapes.getSelected() !== created.id) throw new Error("getSelected mismatch");
+  shapes.setRegion({ x: 0, y: 0, width: 160, height: 120 });
+  const aid = shapes.archiveRegion("Bridge Archive");
+  if (!aid) throw new Error("archiveRegion returned null");
+  if (shapes.list().length !== 0) throw new Error("expected shape archived");
+  if (!shapes.restoreArchive(aid)) throw new Error("restoreArchive failed");
+  if (shapes.list().length !== 1) throw new Error("expected shape restored");
+};
+"""
+        std.sys.Fs.make_dir_all("scripts/test-shapes-bridge")?
+        std.sys.write_text("scripts/test-shapes-bridge/init.js", script)?
+        let p = Paths.for_root(".")
+        p.tool = .Some("scripts/test-shapes-bridge")
+        let state = HostState.load(move p, Viewport.new(960.0, 640.0))
+        assert state.shapes.shapes.len() == 1u64
+        assert state.sketch_archive.items.len() == 1u64
     }
 }
