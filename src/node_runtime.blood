@@ -1565,7 +1565,7 @@ priv fn collect_filtered_element_metas(
         if !needed.contains(m.id.raw) { continue }
         let remapped_parent: Option<u64> = match m.parent_idx {
             .Some(pi) => match idx_map.get_view(full[pi].id.raw) {
-                .Some(nv) => .Some(nv.to_owned())
+                .Some(nv) => .Some(nv)
                 .None => .None
             }
             .None => .None
@@ -1803,7 +1803,7 @@ priv fn resolve_unit_element_runtimes(mut state: HostState, content_id: NodeId, 
             if c.content_id == content_id {
                 if hb && !on_screen_full {
                     let since: u64 = match c.offscreen_since.get_view(id.raw) {
-                        .Some(s) => s.to_owned()
+                        .Some(s) => s
                         .None => {
                             c.offscreen_since.insert(id.raw, now_ms)
                             now_ms
@@ -1843,7 +1843,7 @@ priv fn resolve_unit_element_runtimes(mut state: HostState, content_id: NodeId, 
             let has_timer = false
             for c in state.units {
                 if c.content_id == content_id {
-                    wake_since_opt = match c.bg_wakes.get_view(id.raw) { .Some(ws) => .Some(ws.to_owned()), .None => .None }
+                    wake_since_opt = match c.bg_wakes.get_view(id.raw) { .Some(ws) => .Some(ws), .None => .None }
                     if wake_since_opt is .Some(_) {
                         has_queued = c.signals.has_queued_for_subtree(id, state.root_scene)
                         has_timer = match c.node_vms.get_view(id.raw) {
@@ -2280,7 +2280,7 @@ pub fn refresh_element_surfaces(mut state: HostState, now_ms: u64) needs { std.s
                 if c.content_id == content_id {
                     up_to_date = c.surfaces.contains(id.raw)
                         && match c.surface_versions.get_view(id.raw) {
-                            .Some(ver) => ver.to_owned() == meta.render_version
+                            .Some(ver) => ver == meta.render_version
                             .None => false
                         }
                     break

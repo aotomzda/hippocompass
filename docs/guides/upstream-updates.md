@@ -4,7 +4,7 @@ Guide for checking, upgrading, and verifying the two fast-moving upstream depend
 
 ## Current upstream pins
 
-- **Blood (`anomalyco/blood`):** compiler `v0.0.25` (`blood 0.0.25`, store vintage `#e480e909`, tag commit `427981f4d5a53da52eaa1f70b75170bd23c2de46`). All Blood packages (`ui`, `ui.app`, `ui.tokens`, and `svg` in [`package.blood`](../../package.blood), `regex` in [`vendor/psychoscript/package.blood`](../../vendor/psychoscript/package.blood), and their transitive `ui.*`/`abi`/`color`/`gpu`/`motion`/`xml` siblings in [`package.lock`](../../package.lock)) resolve cleanly via `source: .Blood` (`refs/tags/v0.0.25`).
+- **Blood (`anomalyco/blood`):** compiler `v0.0.26` (`blood 0.0.26`, `#9278c48e`, store vintage `#33f2e756`, tag commit `5e39bf1df33b6f948a10ad29dc8060682bf0233d`). All Blood packages (`ui`, `ui.app`, `ui.tokens`, `motion`, and `svg` in [`package.blood`](../../package.blood), `regex` in [`vendor/psychoscript/package.blood`](../../vendor/psychoscript/package.blood), and their transitive `ui.*`/`abi`/`color`/`gpu`/`xml` siblings in [`package.lock`](../../package.lock)) resolve cleanly via `source: .Blood` (`refs/tags/v0.0.26`).
 - **PsychoScript (`anomalyco/psychoscript`):** `vendor/psychoscript/` is vendored from `blood/psychoscript` plus `LICENSE` at tag `v0.22.0` (commit `aebf7d674d4c1467d543d125d1b00e3827797ac8`; zero diff under `blood/psychoscript/` and `LICENSE` vs. `0b43902d`, MIT, `caps: []`, zero FFI) and wired into the root [`workspace.blood`](../../workspace.blood) (`members: [".", "vendor/psychoscript"]`).
 
 ## Checking for updates
@@ -70,7 +70,7 @@ All `.Blood` dependencies (`ui`, `ui.app`, `ui.tokens`, `svg`, and `regex`, plus
    ```
 
 4. Keep the upgrade in its own commit (separate from feature work and, when possible, separate from PsychoScript bumps).
-5. Watch for version skew: upstream [`vendor/psychoscript/deps.sh`](../../vendor/psychoscript/deps.sh) can pin an older Blood release (for example `v0.0.23` while this repo locks `v0.0.25`). If a new Blood release breaks `vendor/psychoscript/`, either bump PsychoScript in tandem or roll back quickly (`blood toolchain default <prev> && git checkout package.lock`) until upstream catches up.
+5. Watch for version skew: upstream [`vendor/psychoscript/deps.sh`](../../vendor/psychoscript/deps.sh) can pin an older Blood release (for example `v0.0.23` while this repo locks `v0.0.26`). If a new Blood release breaks `vendor/psychoscript/`, either bump PsychoScript in tandem or roll back quickly (`blood toolchain default <prev> && git checkout package.lock`) until upstream catches up.
 
 ## Upgrading vendored `vendor/psychoscript/`
 
