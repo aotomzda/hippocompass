@@ -110,13 +110,18 @@ pub struct ViewTransform {
     pub center: Vec2
     pub center_f64: Option<Vec2d> = .None
     pub zoom: f32
+    pub zoom_f64: Option<f64> = .None
 }
 
 pub fn ViewTransform.center_d(vt: ViewTransform) -> Vec2d {
     vt.center_f64 ?? Vec2d.from_vec2(vt.center)
 }
 
-pub fn ViewTransform.new_f64(viewport: Viewport, center: Vec2d, zoom: f32) -> ViewTransform {
+pub fn ViewTransform.zoom_d(vt: ViewTransform) -> f64 {
+    sanitize_zoom_d(vt.zoom_f64 ?? vt.zoom.to_f64())
+}
+
+pub fn ViewTransform.new_f64_zoom(viewport: Viewport, center: Vec2d, zoom: f64) -> ViewTransform {
     let cx = finite_or_f64(center.x, DEFAULT_CENTER.x.to_f64())
     let cy = finite_or_f64(center.y, DEFAULT_CENTER.y.to_f64())
     let c32 = Vec2 { x: cx.to_f32(), y: cy.to_f32() }
@@ -125,13 +130,21 @@ pub fn ViewTransform.new_f64(viewport: Viewport, center: Vec2d, zoom: f32) -> Vi
     } else {
         .Some(Vec2d.new(cx, cy))
     }
+    let z64 = sanitize_zoom_d(zoom)
+    let z32 = z64.to_f32()
+    let zf64: Option<f64> = if z64 == z32.to_f64() { .None } else { .Some(z64) }
     ViewTransform {
         viewport_width: sanitize_length(viewport.width)
         viewport_height: sanitize_length(viewport.height)
         center: c32
         center_f64: cf64
-        zoom: sanitize_zoom(zoom)
+        zoom: z32
+        zoom_f64: zf64
     }
+}
+
+pub fn ViewTransform.new_f64(viewport: Viewport, center: Vec2d, zoom: f32) -> ViewTransform {
+    ViewTransform.new_f64_zoom(viewport, center, zoom.to_f64())
 }
 
 pub fn ViewTransform.new(viewport: Viewport, center: Vec2, zoom: f32) -> ViewTransform {
@@ -139,7 +152,7 @@ pub fn ViewTransform.new(viewport: Viewport, center: Vec2, zoom: f32) -> ViewTra
 }
 
 priv fn world_to_viewport_f64(vt: ViewTransform, wx: f64, wy: f64) -> (f64, f64) {
-    let zoom = vt.zoom.to_f64()
+    let zoom = vt.zoom_d()
     let c = vt.center_d()
     let sx = (wx - c.x) * zoom + vt.viewport_width.to_f64() * 0.5
     let sy = (wy - c.y) * zoom + vt.viewport_height.to_f64() * 0.5
@@ -147,7 +160,7 @@ priv fn world_to_viewport_f64(vt: ViewTransform, wx: f64, wy: f64) -> (f64, f64)
 }
 
 priv fn viewport_to_world_f64(vt: ViewTransform, sx: f64, sy: f64) -> (f64, f64) {
-    let zoom = vt.zoom.to_f64()
+    let zoom = vt.zoom_d()
     let c = vt.center_d()
     let wx = (sx - vt.viewport_width.to_f64() * 0.5) / zoom + c.x
     let wy = (sy - vt.viewport_height.to_f64() * 0.5) / zoom + c.y
@@ -190,7 +203,7 @@ pub fn ViewTransform.viewport_to_world(vt: ViewTransform, screen: Vec2) -> Vec2 
 /// Convert a viewport-space delta to a world-space delta by inverse zoom.
 pub fn ViewTransform.viewport_delta_to_world_delta(vt: ViewTransform, delta: Vec2) -> Vec2 {
     if !delta.is_finite() { return Vec2.zero() }
-    let zoom = vt.zoom.to_f64()
+    let zoom = vt.zoom_d()
     Vec2 {
         x: (delta.x.to_f64() / zoom).to_f32()
         y: (delta.y.to_f64() / zoom).to_f32()
@@ -222,7 +235,7 @@ pub fn ViewTransform.visible_world_rect(vt: ViewTransform, padding: f32) -> Rect
 
 /// Project a world-space rect into viewport coordinates using `f64` camera-relative math.
 pub fn ViewTransform.world_rect_to_viewport(vt: ViewTransform, r: Rect) -> Rect {
-    let zoom = vt.zoom.to_f64()
+    let zoom = vt.zoom_d()
     let (sx, sy) = world_to_viewport_f64(vt, r.x.to_f64(), r.y.to_f64())
     Rect {
         x: sx.to_f32()
@@ -234,7 +247,7 @@ pub fn ViewTransform.world_rect_to_viewport(vt: ViewTransform, r: Rect) -> Rect 
 
 /// Affine placement matching `world_to_viewport` with `f64` camera-relative precision.
 pub fn ViewTransform.layer_transform(vt: ViewTransform) -> LayerTransform {
-    let zoom = vt.zoom.to_f64()
+    let zoom = vt.zoom_d()
     let half_w = vt.viewport_width.to_f64() * 0.5
     let half_h = vt.viewport_height.to_f64() * 0.5
     let c = vt.center_d()

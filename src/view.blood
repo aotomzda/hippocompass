@@ -86,7 +86,7 @@ pub struct TransformKey {
     pub vh: u32
     pub cx: u64
     pub cy: u64
-    pub zoom: u32
+    pub zoom: u64
 }
 
 pub fn TransformKey.from_vt(vt: ViewTransform) -> TransformKey {
@@ -96,7 +96,7 @@ pub fn TransformKey.from_vt(vt: ViewTransform) -> TransformKey {
         vh: vt.viewport_height.to_bits()
         cx: c.x.to_bits()
         cy: c.y.to_bits()
-        zoom: vt.zoom.to_bits()
+        zoom: vt.zoom_d().to_bits()
     }
 }
 
@@ -2449,7 +2449,7 @@ priv struct WorldInkTransform {
 
 priv fn world_ink_transform_at(vt: ViewTransform, origin_x: f64, origin_y: f64) -> WorldInkTransform {
     let c = vt.center_d()
-    let z = vt.zoom.to_f64()
+    let z = vt.zoom_d()
     let tx_f64 = vt.viewport_width.to_f64() * 0.5 + (origin_x - c.x) * z
     let ty_f64 = vt.viewport_height.to_f64() * 0.5 + (origin_y - c.y) * z
     let pos_x = (if tx_f64 >= 0.0 { tx_f64 } else { 0.0 }).to_f32()

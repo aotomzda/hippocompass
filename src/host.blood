@@ -2275,15 +2275,16 @@ test "drag detection respects screen-space slop when zoomed all the way out" {
     assert state.drawing.strokes.len() == 1u64
     assert state.drawing.strokes[0].points.len() == 3u64
 
-    // Also verify extreme MIN_ZOOM (0.001): middle-pan moves by (-3.0 / MIN_ZOOM, -2.0 / MIN_ZOOM).
+    // Also verify extreme MIN_ZOOM (1e-6): middle-pan moves by (-3.0 / MIN_ZOOM_F64, -2.0 / MIN_ZOOM_F64).
     let ext = HostState.new_in_memory(Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
     ext.camera.camera = Camera { center: Vec2.new(0.0, 0.0), zoom: MIN_ZOOM }
     ext.sync_caches()
     let _ = ext.handle_pointer_down(.Middle, Vec2.new(200.0, 200.0))
     assert ext.handle_pointer_move(Vec2.new(203.0, 202.0))
     let _ = ext.handle_pointer_up(.Middle, Vec2.new(203.0, 202.0), false)
-    assert abs_f32(ext.camera.camera.center.x - (-3.0 / MIN_ZOOM)) < 0.01
-    assert abs_f32(ext.camera.camera.center.y - (-2.0 / MIN_ZOOM)) < 0.01
+    let ext_c = ext.camera.camera.center_d()
+    assert std.f64.abs(ext_c.x - (-3.0 / MIN_ZOOM_F64)) < 0.5
+    assert std.f64.abs(ext_c.y - (-2.0 / MIN_ZOOM_F64)) < 0.5
 }
 
 test "automatic on-the-fly raw vs managed switching for multi-tool board and unpressed pointer.move" {

@@ -1,22 +1,60 @@
 /// Native, host-owned camera service/controller for the infinite 2D canvas.
 ///
-/// `Camera` is low-level pose only: world center and zoom (clamped to `0.001..=1000.0`).
+/// `Camera` is low-level pose only: world center and `f64` log-zoom (clamped to `1e-6..=1e6`).
 /// `CameraController` implements editor policy commands (pan, zoom-at-cursor, fit, focus, reset),
 /// incremental middle-button drag panning, and atomic JSON persistence (`ViewState` / `ViewStore`).
 namespace hippocompass
 
-pub const MIN_ZOOM: f32 = 0.001
-pub const MAX_ZOOM: f32 = 1000.0
+pub const MIN_ZOOM_F64: f64 = 1.0e-6
+pub const MAX_ZOOM_F64: f64 = 1.0e6
+pub const MIN_LOG_ZOOM: f64 = -13.815510557964274
+pub const MAX_LOG_ZOOM: f64 = 13.815510557964274
+pub const MIN_ZOOM: f32 = 0.000001
+pub const MAX_ZOOM: f32 = 1000000.0
 pub const DEFAULT_ZOOM: f32 = 1.0
 pub const DEFAULT_CENTER: Vec2 = Vec2 { x: 0.0, y: 0.0 }
 pub const VIEW_STATE_SCHEMA_VERSION: u64 = 1u64
 
+/// Clamp zoom (`f64`) to `[MIN_ZOOM_F64, MAX_ZOOM_F64]`; non-finite or non-positive values fall back to `1.0`.
+pub fn sanitize_zoom_d(zoom: f64) -> f64 {
+    if is_finite_f64(zoom) && zoom > 0.0 {
+        clamp_f64(zoom, MIN_ZOOM_F64, MAX_ZOOM_F64)
+    } else {
+        1.0
+    }
+}
+
+/// Clamp log-zoom (`f64`) to `[MIN_LOG_ZOOM, MAX_LOG_ZOOM]`; non-finite values fall back to `0.0`.
+pub fn sanitize_log_zoom(lz: f64) -> f64 {
+    if is_finite_f64(lz) {
+        clamp_f64(lz, MIN_LOG_ZOOM, MAX_LOG_ZOOM)
+    } else {
+        0.0
+    }
+}
+
 /// Clamp zoom to `[MIN_ZOOM, MAX_ZOOM]`; non-finite values fall back to `DEFAULT_ZOOM`.
 pub fn sanitize_zoom(zoom: f32) -> f32 {
-    if is_finite_f32(zoom) {
+    if is_finite_f32(zoom) && zoom > 0.0 {
         clamp_f32(zoom, MIN_ZOOM, MAX_ZOOM)
     } else {
         DEFAULT_ZOOM
+    }
+}
+
+priv fn opt_zoom_f64(z: f64) -> Option<f64> {
+    if z == z.to_f32().to_f64() {
+        .None
+    } else {
+        .Some(z)
+    }
+}
+
+priv fn opt_log_zoom_f64(lz: f64) -> Option<f64> {
+    if lz == 0.0 {
+        .None
+    } else {
+        .Some(lz)
     }
 }
 
@@ -35,10 +73,15 @@ pub struct ViewState {
     pub center: Vec2 = DEFAULT_CENTER
     pub center_f64: Option<Vec2d> = .None
     pub zoom: f32 = DEFAULT_ZOOM
+    pub zoom_f64: Option<f64> = .None
 }
 
 pub fn ViewState.center_d(state: ViewState) -> Vec2d {
     state.center_f64 ?? Vec2d.from_vec2(state.center)
+}
+
+pub fn ViewState.zoom_d(state: ViewState) -> f64 {
+    sanitize_zoom_d(state.zoom_f64 ?? state.zoom.to_f64())
 }
 
 /// Error decoding a `ViewState` JSON document.
@@ -52,7 +95,7 @@ pub fn ViewState.encode(state: ViewState) -> str {
     let c = state.center_d()
     let cx = finite_or_f64(c.x, DEFAULT_CENTER.x.to_f64())
     let cy = finite_or_f64(c.y, DEFAULT_CENTER.y.to_f64())
-    let z = sanitize_zoom(state.zoom)
+    let z = state.zoom_d()
     let raw = "{\"schema_version\":${state.schema_version},\"center\":[$cx,$cy],\"zoom\":$z}"
     let pretty = std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
     let out = pretty
@@ -99,14 +142,14 @@ pub fn ViewState.decode(text: str) -> ViewState fails { ViewStateDecodeError } {
         }
         .None => fail ViewStateDecodeError { message: "center[1] must be a number" }
     }
-    let zoom = match root.get_view("zoom") {
+    let zoom64 = match root.get_view("zoom") {
         .Some(v) => match v.as_f64() {
-            .Some(n) => n.to_f32()
+            .Some(n) => n
             .None => fail ViewStateDecodeError { message: "missing numeric zoom" }
         }
         .None => fail ViewStateDecodeError { message: "missing numeric zoom" }
     }
-    if !is_finite_f64(cx64) || !is_finite_f64(cy64) || !is_finite_f32(zoom) || zoom <= 0.0 {
+    if !is_finite_f64(cx64) || !is_finite_f64(cy64) || !is_finite_f64(zoom64) || zoom64 <= 0.0 {
         fail ViewStateDecodeError {
             message: "view state values must be finite with a positive zoom"
         }
@@ -118,11 +161,13 @@ pub fn ViewState.decode(text: str) -> ViewState fails { ViewStateDecodeError } {
             message: "view state values must be finite with a positive zoom"
         }
     }
+    let z64 = sanitize_zoom_d(zoom64)
     ViewState {
         schema_version: VIEW_STATE_SCHEMA_VERSION
         center: Vec2 { x: cx, y: cy }
         center_f64: opt_center_f64(cx64, cy64)
-        zoom: sanitize_zoom(zoom)
+        zoom: z64.to_f32()
+        zoom_f64: opt_zoom_f64(z64)
     }
 }
 
@@ -175,6 +220,7 @@ pub struct Camera {
     pub center: Vec2 = DEFAULT_CENTER
     pub center_f64: Option<Vec2d> = .None
     pub zoom: f32 = DEFAULT_ZOOM
+    pub log_zoom_f64: Option<f64> = .None
 }
 
 pub fn Camera.center_d(cam: Camera) -> Vec2d {
@@ -186,25 +232,60 @@ pub fn Camera.set_center_d(mut cam: Camera, p: Vec2d) {
     cam.center_f64 = opt_center_f64(p.x, p.y)
 }
 
+pub fn Camera.log_zoom_d(cam: Camera) -> f64 {
+    match cam.log_zoom_f64 {
+        .Some(lz) => sanitize_log_zoom(lz)
+        .None => {
+            let z = sanitize_zoom_d(cam.zoom.to_f64())
+            if z == 1.0 { 0.0 } else { sanitize_log_zoom(std.f64.ln(z)) }
+        }
+    }
+}
+
+pub fn Camera.zoom_d(cam: Camera) -> f64 {
+    match cam.log_zoom_f64 {
+        .Some(lz) => sanitize_zoom_d(std.f64.exp(sanitize_log_zoom(lz)))
+        .None => sanitize_zoom_d(cam.zoom.to_f64())
+    }
+}
+
+pub fn Camera.set_log_zoom_d(mut cam: Camera, lz: f64) {
+    let clamped = sanitize_log_zoom(lz)
+    let z = sanitize_zoom_d(std.f64.exp(clamped))
+    cam.zoom = z.to_f32()
+    cam.log_zoom_f64 = opt_log_zoom_f64(clamped)
+}
+
+pub fn Camera.set_zoom_d(mut cam: Camera, z: f64) {
+    let clamped = sanitize_zoom_d(z)
+    cam.zoom = clamped.to_f32()
+    cam.log_zoom_f64 = if clamped == 1.0 { .None } else { opt_log_zoom_f64(sanitize_log_zoom(std.f64.ln(clamped))) }
+}
+
 pub fn Camera.new() -> Camera { Camera {} }
 
 pub fn Camera.from_view_state(state: ViewState) -> Camera {
     let c = state.center_d()
     let cx = finite_or_f64(c.x, DEFAULT_CENTER.x.to_f64())
     let cy = finite_or_f64(c.y, DEFAULT_CENTER.y.to_f64())
-    Camera {
+    let z64 = state.zoom_d()
+    let cam = Camera {
         center: Vec2 { x: cx.to_f32(), y: cy.to_f32() }
         center_f64: opt_center_f64(cx, cy)
-        zoom: sanitize_zoom(state.zoom)
+        zoom: z64.to_f32()
     }
+    cam.set_zoom_d(z64)
+    cam
 }
 
 pub fn Camera.to_view_state(cam: Camera) -> ViewState {
+    let z64 = cam.zoom_d()
     ViewState {
         schema_version: VIEW_STATE_SCHEMA_VERSION
         center: cam.center
         center_f64: cam.center_f64
-        zoom: cam.zoom
+        zoom: z64.to_f32()
+        zoom_f64: opt_zoom_f64(z64)
     }
 }
 
@@ -234,9 +315,10 @@ pub fn CameraController.from_store(store: Option<ViewStore>, mut logs: Vec<str>)
 
 /// Canonical `ViewTransform` combining this camera pose with the current runtime viewport.
 pub fn CameraController.view_transform(ctrl: CameraController, viewport: Viewport) -> ViewTransform {
-    match ctrl.camera.center_f64 {
-        .Some(cd) => ViewTransform.new_f64(viewport, cd, ctrl.camera.zoom)
-        .None => ViewTransform.new(viewport, ctrl.camera.center, ctrl.camera.zoom)
+    if ctrl.camera.center_f64 is .None && ctrl.camera.log_zoom_f64 is .None {
+        ViewTransform.new(viewport, ctrl.camera.center, ctrl.camera.zoom)
+    } else {
+        ViewTransform.new_f64_zoom(viewport, ctrl.camera.center_d(), ctrl.camera.zoom_d())
     }
 }
 
@@ -276,7 +358,7 @@ pub fn CameraController.flush(mut ctrl: CameraController, force: bool, mut logs:
 pub fn CameraController.pan_by_screen_delta(mut ctrl: CameraController, viewport: Viewport, dx: f32, dy: f32) -> bool {
     if !is_finite_f32(dx) || !is_finite_f32(dy) { return false }
     let vt = ctrl.view_transform(viewport)
-    let zoom = vt.zoom.to_f64()
+    let zoom = vt.zoom_d()
     let cur = ctrl.camera.center_d()
     let next_x = cur.x - dx.to_f64() / zoom
     let next_y = cur.y - dy.to_f64() / zoom
@@ -288,26 +370,39 @@ pub fn CameraController.pan_by_screen_delta(mut ctrl: CameraController, viewport
     true
 }
 
-/// Zoom by `factor` while keeping the world point under `anchor` (viewport-local) fixed.
-pub fn CameraController.zoom_at_screen(mut ctrl: CameraController, viewport: Viewport, anchor: Vec2, factor: f32) -> bool {
-    if !is_finite_f32(factor) || factor <= 0.0 { return false }
+/// Zoom by an additive `log_zoom` delta `d_log` (`zoom *= exp(d_log)`) while keeping the world
+/// point under `anchor` (viewport-local) fixed in `f64`.
+pub fn CameraController.zoom_by_log_delta_at_screen(
+    mut ctrl: CameraController,
+    viewport: Viewport,
+    anchor: Vec2,
+    d_log: f64,
+) -> bool {
+    if !is_finite_f64(d_log) || d_log == 0.0 { return false }
+    let cur_lz = ctrl.camera.log_zoom_d()
+    let next_lz = sanitize_log_zoom(cur_lz + d_log)
+    if next_lz == cur_lz { return false }
     let vt = ctrl.view_transform(viewport)
-    let clamped_zoom = sanitize_zoom((ctrl.camera.zoom.to_f64() * factor.to_f64()).to_f32())
-    if clamped_zoom == ctrl.camera.zoom { return false }
+    let next_zoom = sanitize_zoom_d(std.f64.exp(next_lz))
     let safe_anchor = Vec2 {
         x: finite_or_f32(anchor.x, vt.viewport_width * 0.5)
         y: finite_or_f32(anchor.y, vt.viewport_height * 0.5)
     }
     let world_anchor = vt.viewport_to_world_d(safe_anchor)
-    let next_zoom = clamped_zoom.to_f64()
     let next_cx = world_anchor.x - (safe_anchor.x.to_f64() - vt.viewport_width.to_f64() * 0.5) / next_zoom
     let next_cy = world_anchor.y - (safe_anchor.y.to_f64() - vt.viewport_height.to_f64() * 0.5) / next_zoom
     if !is_finite_f64(next_cx) || !is_finite_f64(next_cy) { return false }
     if !is_finite_f32(next_cx.to_f32()) || !is_finite_f32(next_cy.to_f32()) { return false }
     ctrl.camera.set_center_d(Vec2d.new(next_cx, next_cy))
-    ctrl.camera.zoom = clamped_zoom
+    ctrl.camera.set_log_zoom_d(next_lz)
     ctrl.mark_changed(false)
     true
+}
+
+/// Zoom by `factor` while keeping the world point under `anchor` (viewport-local) fixed.
+pub fn CameraController.zoom_at_screen(mut ctrl: CameraController, viewport: Viewport, anchor: Vec2, factor: f32) -> bool {
+    if !is_finite_f32(factor) || factor <= 0.0 { return false }
+    ctrl.zoom_by_log_delta_at_screen(viewport, anchor, std.f64.ln(factor.to_f64()))
 }
 
 /// Center on `bounds` and fit them within `viewport` leaving `padding` screen points per side.
@@ -328,7 +423,7 @@ pub fn CameraController.fit_bounds(mut ctrl: CameraController, viewport: Viewpor
     }
     if center == ctrl.camera.center && ctrl.camera.center_f64 is .None && next_zoom == ctrl.camera.zoom { return false }
     ctrl.camera.set_center_d(Vec2d.from_vec2(center))
-    ctrl.camera.zoom = next_zoom
+    ctrl.camera.set_zoom_d(next_zoom.to_f64())
     ctrl.mark_changed(false)
     true
 }
@@ -342,7 +437,7 @@ pub fn CameraController.focus_point(mut ctrl: CameraController, point: Vec2, zoo
     }
     if point == ctrl.camera.center && ctrl.camera.center_f64 is .None && next_zoom == ctrl.camera.zoom { return false }
     ctrl.camera.set_center_d(Vec2d.from_vec2(point))
-    ctrl.camera.zoom = next_zoom
+    ctrl.camera.set_zoom_d(next_zoom.to_f64())
     ctrl.mark_changed(false)
     true
 }
@@ -373,7 +468,7 @@ pub fn CameraController.drag_to(mut ctrl: CameraController, viewport: Viewport, 
     ctrl.last_drag_delta = Vec2 { x: dx, y: dy }
     if step_x == 0.0 && step_y == 0.0 { return false }
     let vt = ctrl.view_transform(viewport)
-    let zoom = vt.zoom.to_f64()
+    let zoom = vt.zoom_d()
     let cur = ctrl.camera.center_d()
     let next_x = cur.x - step_x.to_f64() / zoom
     let next_y = cur.y - step_y.to_f64() / zoom
@@ -467,19 +562,31 @@ test "view state json encode decode and memfs persistence" {
     }
 }
 
-test "wide zoom range clamps to 0.001..1000.0, preserves anchor at 500x, and persists" {
+test "wide zoom range clamps to 1e-6..1e6, preserves anchor at 500x, cancels 1000 wheel pairs, and persists" {
     let vp = Viewport.new(960.0, 640.0)
-    assert sanitize_zoom(0.00001) == MIN_ZOOM
-    assert sanitize_zoom(50000.0) == MAX_ZOOM
+    assert sanitize_zoom(0.000000001) == MIN_ZOOM
+    assert sanitize_zoom(1000000000.0) == MAX_ZOOM
+    assert sanitize_zoom_d(1.0e-9) == MIN_ZOOM_F64
+    assert sanitize_zoom_d(1.0e9) == MAX_ZOOM_F64
 
     let ctrl = CameraController.new(Camera { center: Vec2.new(25.0, -10.0), zoom: 250.0 }, .None)
     let anchor = Vec2.new(310.0, 215.0)
     let before = ctrl.view_transform(vp).viewport_to_world(anchor)
     assert ctrl.zoom_at_screen(vp, anchor, 2.0)
-    assert ctrl.camera.zoom == 500.0
+    assert abs_f32(ctrl.camera.zoom - 500.0) < 0.01
     let after = ctrl.view_transform(vp).viewport_to_world(anchor)
     assert abs_f32(after.x - before.x) < 0.001
     assert abs_f32(after.y - before.y) < 0.001
+
+    // Additive log_zoom guarantees zero drift across 1,000 equal opposite wheel steps.
+    let drift_ctrl = CameraController.new(Camera.new(), .None)
+    let d_up = 24.0 / 200.0
+    for _ in 0u64..1000u64 {
+        assert drift_ctrl.zoom_by_log_delta_at_screen(vp, anchor, d_up)
+        assert drift_ctrl.zoom_by_log_delta_at_screen(vp, anchor, -d_up)
+    }
+    assert std.f64.abs(drift_ctrl.camera.log_zoom_d()) < 1.0e-11
+    assert std.f64.abs(drift_ctrl.camera.zoom_d() - 1.0) < 1.0e-11
 
     provide { std.sys.MemFs } {
         let logs: Vec<str> = []
@@ -491,11 +598,11 @@ test "wide zoom range clamps to 0.001..1000.0, preserves anchor at 500x, and per
         assert r_min.camera.zoom == MIN_ZOOM
 
         let store_hi = ViewStore.new("state/hi.json")
-        let c_hi = CameraController.new(Camera { center: Vec2.new(-42.0, 17.5), zoom: 500.0 }, .Some(store_hi.clone()))
+        let c_hi = CameraController.new(Camera { center: Vec2.new(-42.0, 17.5), zoom: MAX_ZOOM }, .Some(store_hi.clone()))
         c_hi.dirty = true
         c_hi.flush(false, mut logs)
         let r_hi = CameraController.from_store(.Some(move store_hi), mut logs)
-        assert r_hi.camera.zoom == 500.0
+        assert r_hi.camera.zoom == MAX_ZOOM
         assert logs.is_empty()
     }
 }

@@ -23,13 +23,23 @@ pub struct WheelInput {
     pub ended: bool = false
 }
 
+/// Convert a vertical wheel delta into an additive log-zoom delta:
+/// `clamp(dy / 200, ln(0.05), ln(20))`.
+pub fn wheel_zoom_log_delta(dy: f32) -> f64 {
+    if !is_finite_f32(dy) { return 0.0 }
+    clamp_f64(
+        dy.to_f64() / WHEEL_ZOOM_POINTS_PER_UNIT.to_f64(),
+        std.f64.ln(WHEEL_ZOOM_FACTOR_MIN.to_f64()),
+        std.f64.ln(WHEEL_ZOOM_FACTOR_MAX.to_f64()),
+    )
+}
+
 /// Convert a vertical wheel delta into a symmetric reciprocal zoom multiplier:
 /// `exp(dy / 200).clamp(0.05, 20)`.
-pub fn wheel_zoom_factor(dy: f32) -> f32 {
+priv fn wheel_zoom_factor(dy: f32) -> f32 {
     if !is_finite_f32(dy) { return 1.0 }
-    let exponent = dy.to_f64() / WHEEL_ZOOM_POINTS_PER_UNIT.to_f64()
     clamp_f64(
-        std.f64.exp(exponent),
+        std.f64.exp(wheel_zoom_log_delta(dy)),
         WHEEL_ZOOM_FACTOR_MIN.to_f64(),
         WHEEL_ZOOM_FACTOR_MAX.to_f64(),
     ).to_f32()
@@ -47,13 +57,13 @@ pub fn apply_wheel_default(mut ctrl: CameraController, viewport: Viewport, event
     if pan {
         ctrl.pan_by_screen_delta(viewport, dx, dy)
     } else {
-        let factor = wheel_zoom_factor(dy)
-        if factor == 1.0 { return false }
+        let d_log = wheel_zoom_log_delta(dy)
+        if d_log == 0.0 { return false }
         let anchor = Vec2 {
             x: finite_or_f32(event.x, viewport.width * 0.5)
             y: finite_or_f32(event.y, viewport.height * 0.5)
         }
-        ctrl.zoom_at_screen(viewport, anchor, factor)
+        ctrl.zoom_by_log_delta_at_screen(viewport, anchor, d_log)
     }
 }
 

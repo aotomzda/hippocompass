@@ -34,25 +34,19 @@ pub fn GridGeometry.line_count(g: GridGeometry) -> u64 {
     g.vertical.len() + g.horizontal.len()
 }
 
+/// O(1) logarithmic adaptive world step for `zoom` (`f64`), choosing `BASE_WORLD_STEP * 2^k`
+/// so `step * zoom` stays in `[MIN_SCREEN_SPACING, MAX_SCREEN_SPACING]`.
+pub fn grid_world_step_d(zoom: f64) -> f64 {
+    let z = sanitize_zoom_d(zoom)
+    let k = std.f64.ceil(std.f64.log2(MIN_SCREEN_SPACING.to_f64() / (BASE_WORLD_STEP.to_f64() * z)))
+    let step = BASE_WORLD_STEP.to_f64() * std.f64.exp2(k)
+    if step * z > MAX_SCREEN_SPACING.to_f64() { step * 0.5 } else { step }
+}
+
 /// Adaptive world step for `zoom`, choosing `BASE_WORLD_STEP * 2^k` so `step * zoom`
 /// stays in `[MIN_SCREEN_SPACING, MAX_SCREEN_SPACING]`.
-pub fn grid_world_step(zoom: f32) -> f32 {
-    let z = sanitize_zoom(zoom)
-    let step = BASE_WORLD_STEP
-    let guard: u32 = 0u32
-    while step * z < MIN_SCREEN_SPACING && guard < 64u32 {
-        step *= 2.0
-        guard += 1u32
-    }
-    while step * 0.5 * z >= MIN_SCREEN_SPACING && guard < 128u32 {
-        step *= 0.5
-        guard += 1u32
-    }
-    while step * z > MAX_SCREEN_SPACING && guard < 256u32 {
-        step *= 0.5
-        guard += 1u32
-    }
-    step
+priv fn grid_world_step(zoom: f32) -> f32 {
+    grid_world_step_d(zoom.to_f64()).to_f32()
 }
 
 priv fn collect_grid_axis(
@@ -74,10 +68,11 @@ priv fn collect_grid_axis(
         let world_f32 = world_f64.to_f32()
         if !is_finite_f32(world_f32) { continue }
         let c = vt.center_d()
+        let z = vt.zoom_d()
         let screen_f64 = if vertical {
-            (world_f64 - c.x) * vt.zoom.to_f64() + vt.viewport_width.to_f64() * 0.5
+            (world_f64 - c.x) * z + vt.viewport_width.to_f64() * 0.5
         } else {
-            (world_f64 - c.y) * vt.zoom.to_f64() + vt.viewport_height.to_f64() * 0.5
+            (world_f64 - c.y) * z + vt.viewport_height.to_f64() * 0.5
         }
         let screen = screen_f64.to_f32()
         if !is_finite_f32(screen) { continue }
@@ -88,32 +83,18 @@ priv fn collect_grid_axis(
 
 /// Compute world-aligned grid lines for `vt`, clipped to the visible world rect.
 pub fn grid_geometry(vt: ViewTransform) -> GridGeometry {
-    let step = grid_world_step(vt.zoom)
+    let z = vt.zoom_d()
+    let step_f64 = grid_world_step_d(z)
     let vertical: Vec<GridLine> = []
     let horizontal: Vec<GridLine> = []
     if vt.viewport_width > 0.0 && vt.viewport_height > 0.0 {
-        let visible = vt.visible_world_rect(0.0)
-        let step_f64 = step.to_f64()
-        collect_grid_axis(
-            vt,
-            visible.x.to_f64(),
-            visible.x.to_f64() + visible.width.to_f64(),
-            step_f64,
-            true,
-            mut vertical,
-        )
-        collect_grid_axis(
-            vt,
-            visible.y.to_f64(),
-            visible.y.to_f64() + visible.height.to_f64(),
-            step_f64,
-            false,
-            mut horizontal,
-        )
+        let (left, top, right, bottom) = vt.visible_world_bounds_f64(0.0)
+        collect_grid_axis(vt, left, right, step_f64, true, mut vertical)
+        collect_grid_axis(vt, top, bottom, step_f64, false, mut horizontal)
     }
     GridGeometry {
-        world_step: step
-        screen_spacing: step * vt.zoom
+        world_step: step_f64.to_f32()
+        screen_spacing: (step_f64 * z).to_f32()
         line_width: GRID_LINE_WIDTH
         vertical: move vertical
         horizontal: move horizontal
@@ -124,8 +105,8 @@ pub fn grid_geometry(vt: ViewTransform) -> GridGeometry {
 priv struct GridCacheKey {
     viewport_width: f32
     viewport_height: f32
-    center: Vec2
-    zoom: f32
+    center: Vec2d
+    zoom: u64
 }
 
 /// Single-entry cache of computed `GridGeometry` keyed by exact `ViewTransform`.
@@ -142,8 +123,8 @@ pub fn GridCache.sync(mut cache: GridCache, vt: ViewTransform) {
     let next_key = GridCacheKey {
         viewport_width: vt.viewport_width
         viewport_height: vt.viewport_height
-        center: vt.center
-        zoom: vt.zoom
+        center: vt.center_d()
+        zoom: vt.zoom_d().to_bits()
     }
     if cache.key == .Some(next_key) && cache.cached is .Some(_) {
         return
