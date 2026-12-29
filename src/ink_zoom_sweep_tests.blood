@@ -1225,13 +1225,22 @@ priv fn sweep_scenario_reinspection(mode: PenWidthMode, mut global: SweepSummary
         )
     }
     let far_id = state.drawing.strokes[6u64].id
+    let far_hw = state.drawing.strokes[6u64].style.width.to_f64() * 0.5
+    let far_r = SWEEP_RADIUS_PX / 1000.0
+    let far_hit_r = 10.0 / 1000.0
     std.test.assert_msg(
-        state.drawing.hit_test_d(far_c.x + SWEEP_RADIUS_PX / 1000.0, far_c.y, 10.0 / 1000.0) == .Some(far_id),
+        state.drawing.hit_test_d(far_c.x + far_r, far_c.y, far_hit_r) == .Some(far_id),
         "$sname: hit_test_d missed far off-origin 1000x circle",
     )
+    if far_hw + far_hit_r < far_r {
+        std.test.assert_msg(
+            state.drawing.hit_test_d(far_c.x, far_c.y, far_hit_r) is .None,
+            "$sname: hit_test_d falsely hit center of far off-origin 1000x circle",
+        )
+    }
     std.test.assert_msg(
-        state.drawing.hit_test_d(far_c.x, far_c.y, 10.0 / 1000.0) is .None,
-        "$sname: hit_test_d falsely hit center of far off-origin 1000x circle",
+        state.drawing.hit_test_d(far_c.x + far_r + far_hw + far_hit_r + 1.0, far_c.y, far_hit_r) is .None,
+        "$sname: hit_test_d falsely hit outside far off-origin 1000x circle",
     )
 
     // WorkspaceSnapshot encode/decode round-trip precision check on far off-origin 1000x circle.
