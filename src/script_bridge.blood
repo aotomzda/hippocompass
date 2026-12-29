@@ -16,6 +16,9 @@ pub const MAX_TAG_LEN: u64 = 64u64
 pub const MAX_EXPORT_LEN: u64 = 128u64
 pub const MAX_PENDING_COMMAND_RUNS: u64 = 64u64
 pub const MAX_CLIPBOARD_WRITE_BYTES: u64 = 65_536u64
+pub const MAX_SIGNAL_DECLS: u64 = 512u64
+pub const MAX_SIGNAL_CONNS: u64 = 1024u64
+pub const MAX_SIGNAL_PAYLOAD_BYTES: u64 = 65_536u64
 pub const SCRIPT_HOST_FN: str = "__hippo_call"
 
 /// Capability scope bound to a single PsychoScript VM execution.
@@ -187,12 +190,18 @@ pub fn SignalGraph.clear(mut g: SignalGraph) {
 /// Safe default execution limits for every sandboxed PsychoScript VM.
 pub fn default_vm_limits() -> ps.VmLimits {
     let lim = ps.diag_limits_default()
+    lim.has_timeout_ms = true
     lim.timeout_ms = 250u64
+    lim.has_slice_ms = true
     lim.slice_ms = 250u64
     lim.has_max_steps = true
     lim.max_steps = 5_000_000u64
     lim.has_max_heap_bytes = true
     lim.max_heap_bytes = 67_108_864u64
+    lim.has_max_result_bytes = true
+    lim.max_result_bytes = 4_194_304u64
+    lim.has_max_output_bytes = true
+    lim.max_output_bytes = 262_144u64
     lim.max_source_bytes = 2_097_152u64
     lim
 }
@@ -1835,6 +1844,9 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         let .Some(wy) = json_num(payload, "worldY") else { return .Value { value: ps.str("null") } }
         match hit_test_element(b.scene, Vec2.new(wx, wy)) {
             .Some(hit) => {
+                if !b.scene.is_node_visible_to(hit, content_id, cand_gen, .None) {
+                    return .Value { value: ps.str("null") }
+                }
                 let _ = b.tools.select_node(b.scene, .Some(hit))
                 return .Value { value: ps.str("${hit.raw}") }
             }
@@ -1859,6 +1871,10 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         }
         for d in b.signals.decls {
             if d.node_id == nid && d.name == name { return .Value { value: ps.str("false") } }
+        }
+        if b.signals.decls.len() >= MAX_SIGNAL_DECLS {
+            bridge_push_log(mut b, "hippocompass: signal declaration cap ($MAX_SIGNAL_DECLS) exceeded")
+            return .Value { value: ps.str("false") }
         }
         b.signals.decls.push(SignalDecl { node_id: nid, name, generation })
         return .Value { value: ps.str("true") }
@@ -1889,6 +1905,10 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
                 return .Value { value: ps.str("null") }
             }
         }
+        if b.signals.conns.len() >= MAX_SIGNAL_CONNS {
+            bridge_push_log(mut b, "hippocompass: signal connection cap ($MAX_SIGNAL_CONNS) exceeded")
+            return .Value { value: ps.str("null") }
+        }
         let cid = b.signals.next_conn_id
         b.signals.next_conn_id += 1u64
         b.signals.conns.push(SignalConn { id: cid, src, signal, dst, handler, generation })
@@ -1915,6 +1935,10 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         let payload_s = match payload.get_view("payload") {
             .Some(pv) => pv.encode()
             .None => "null"
+        }
+        if payload_s.len() > MAX_SIGNAL_PAYLOAD_BYTES {
+            bridge_push_log(mut b, "hippocompass: signal payload exceeded $MAX_SIGNAL_PAYLOAD_BYTES bytes")
+            return .Value { value: ps.str("false") }
         }
         let overflowed = for c in b.signals.conns {
             if c.src == src && c.signal == signal {

@@ -58,15 +58,21 @@ priv fn parse_dir_arg(args: [str], flag: str) -> Option<str> {
     let n = args.len()
     while i < n {
         let arg = args[i]
+        if arg == "--" { break }
         if arg.starts_with(prefix) {
             let val: view str = arg[prefix.len()..arg.len()]
-            if !val.is_empty() {
+            if val.is_empty() {
+                out = .None
+            } else {
                 out = .Some(val.to_owned())
             }
         } else if arg == flag {
             if i + 1u64 < n {
                 let next = args[i + 1u64]
-                if !next.is_empty() {
+                if next.is_empty() {
+                    out = .None
+                    i += 1u64
+                } else if !next.starts_with("--") {
                     out = .Some(next.clone())
                     i += 1u64
                 }
@@ -99,10 +105,11 @@ priv fn non_empty_env(name: str) -> Option<str> needs { std.sys.Env } {
 pub fn Paths.from_env_at_and_args(root: str, args: [str]) -> Paths needs { std.sys.Env } {
     let base = Paths.for_root(root)
     let config = non_empty_env(ENV_CONFIG) ?? base.config
-    let state = non_empty_env(ENV_STATE) ?? base.state
+    let env_state = non_empty_env(ENV_STATE)
+    let state = env_state.clone() ?? base.state
     let workspace: Option<str> = match non_empty_env(ENV_WORKSPACE_STATE) {
         .Some(v) => .Some(v)
-        .None => base.workspace
+        .None => if env_state is .Some(_) { .None } else { base.workspace }
     }
     let tool: Option<str> = match parse_tool_arg(args) {
         .Some(v) => .Some(v)
@@ -119,7 +126,13 @@ pub fn Paths.from_env_at_and_args(root: str, args: [str]) -> Paths needs { std.s
 
 /// Resolve paths relative to the current working directory using env and process args.
 pub fn Paths.from_env() -> Paths needs { std.sys.Env } {
-    let args = std.os.args()
+    let raw_args = std.os.args()
+    let args: Vec<str> = []
+    if raw_args.len() > 1u64 {
+        for i in 1u64..raw_args.len() {
+            args.push(raw_args[i].clone())
+        }
+    }
     Paths.from_env_at_and_args(".", args)
 }
 
@@ -137,4 +150,26 @@ test "paths defaults and CLI parsing" {
     assert parse_extensions_arg(["--extensions", "ext/root"]) == .Some("ext/root")
     assert parse_extensions_arg(["--extensions=ext/alt"]) == .Some("ext/alt")
     assert parse_extensions_arg(["--extensions="]) is .None
+    // Adjacent flags do not swallow the next flag; -- stops parsing; empty override clears.
+    assert parse_tool_arg(["--tool", "--extensions", "ext/root"]) is .None
+    assert parse_extensions_arg(["--tool", "--extensions", "ext/root"]) == .Some("ext/root")
+    assert parse_tool_arg(["--", "--tool", "ignored"]) is .None
+    assert parse_tool_arg(["--tool", "a", "--tool="]) is .None
+    // Setting HIPPOCOMPASS_STATE without HIPPOCOMPASS_WORKSPACE derives sibling workspace.json.
+    provide { TestStateEnv } {
+        let iso = Paths.from_env_at_and_args("/work/hippo", [])
+        assert iso.state == "/tmp/iso/view.json"
+        assert iso.resolved_workspace_path() == "/tmp/iso/workspace.json"
+    }
+}
+
+priv layer TestStateEnv: std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == ENV_STATE { .Some("/tmp/iso/view.json") } else { .None }
+    }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { Vec.new() }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.Invalid, "") }
 }

@@ -13,12 +13,19 @@ pub enum ConfigChange {
     Invalid
 }
 
-/// Generic JSON config store with last-attempted text tracking and cached encoded JSON.
+/// Generic JSON config store with last-attempted state tracking and cached encoded JSON.
+@derive(Eq)
+priv enum ConfigReadAttempt {
+    Ok { text: str }
+    Unreadable
+    InvalidUtf8
+}
+
 pub struct ConfigStore {
     pub path: str
     pub value: std.json.Value
     pub encoded: str = "{}"
-    priv last_text: Option<str> = .None
+    priv last_attempt: Option<ConfigReadAttempt> = .None
 }
 
 priv fn empty_json_object() -> std.json.Value {
@@ -31,50 +38,79 @@ pub fn ConfigStore.load(path: str, mut logs: Vec<str>) -> ConfigStore needs { st
     let store = ConfigStore {
         path: path.clone()
         value: empty_json_object()
-        last_text: .None
+        last_attempt: .None
     }
     let text = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => {
+            store.last_attempt = .Some(.Unreadable)
             logs.push("hippocompass: config missing or unreadable at $path; using empty config")
             return store
         }
         std.Malformed { .. } => {
+            store.last_attempt = .Some(.InvalidUtf8)
             logs.push("hippocompass: invalid UTF-8 config at $path; using empty config")
             return store
         }
     }
-    store.last_text = .Some(text.clone())
+    store.last_attempt = .Some(.Ok { text: text.clone() })
     let parsed = std.json.Value.parse(text) catch {
         err => {
             logs.push("hippocompass: invalid config at $path: ${err.format()}; using empty config")
             return store
         }
     }
+    if !parsed.is_object() {
+        logs.push("hippocompass: config root at $path must be a JSON object; using empty config")
+        return store
+    }
     store.encoded = parsed.encode()
     store.value = move parsed
     store
 }
 
-/// Scan the config file on disk. Returns `.Valid` only when a new valid JSON document loaded.
-/// Invalid/unreadable snapshots log once per distinct text and keep the previous good snapshot.
+/// Scan the config file on disk. Returns `.Valid` only when a new valid JSON object loaded.
+/// Invalid/unreadable snapshots log once per distinct attempt and keep the previous good snapshot.
 pub fn ConfigStore.scan(mut store: ConfigStore, mut logs: Vec<str>) -> ConfigChange needs { std.sys.Fs } {
-    let attempted: Option<str> = try { .Some(std.sys.Fs.read_text(store.path)?) } catch {
-        std.sys.IoError { .. } => .None
-        std.Malformed { .. } => .None
+    let attempted: ConfigReadAttempt = match (std.sys.Fs.read_text(store.path) catch {
+        std.sys.IoError { .. } => {
+            if store.last_attempt == .Some(.Unreadable) { return .Unchanged }
+            store.last_attempt = .Some(.Unreadable)
+            logs.push("hippocompass: config unreadable at ${store.path}; keeping previous config")
+            return .Invalid
+        }
+        std.Malformed { .. } => {
+            if store.last_attempt == .Some(.InvalidUtf8) { return .Unchanged }
+            store.last_attempt = .Some(.InvalidUtf8)
+            logs.push("hippocompass: invalid UTF-8 config at ${store.path}; keeping previous config")
+            return .Invalid
+        }
+    }) {
+        text => ConfigReadAttempt.Ok { text }
     }
-    if store.last_text == attempted {
+    if store.last_attempt == .Some(attempted.clone()) {
         return .Unchanged
     }
-    store.last_text = attempted.clone()
-    let .Some(text) = attempted else {
-        logs.push("hippocompass: config unreadable at ${store.path}; keeping previous config")
-        return .Invalid
+    store.last_attempt = .Some(attempted.clone())
+    let text = match attempted {
+        .Ok { text } => text
+        .Unreadable => {
+            logs.push("hippocompass: config unreadable at ${store.path}; keeping previous config")
+            return .Invalid
+        }
+        .InvalidUtf8 => {
+            logs.push("hippocompass: invalid UTF-8 config at ${store.path}; keeping previous config")
+            return .Invalid
+        }
     }
     let parsed = std.json.Value.parse(text) catch {
         err => {
             logs.push("hippocompass: invalid config at ${store.path}: ${err.format()}")
             return .Invalid
         }
+    }
+    if !parsed.is_object() {
+        logs.push("hippocompass: config root at ${store.path} must be a JSON object; keeping previous config")
+        return .Invalid
     }
     store.encoded = parsed.encode()
     store.value = parsed.clone()
@@ -104,5 +140,11 @@ test "config store tolerant load and live reload" {
         assert store.value.get_view("a") is .Some(_)
         assert store.scan(mut logs) is .Unchanged
         assert logs.len() == before_logs + 1u64
+
+        // Non-object JSON roots are rejected and keep previous valid object.
+        std.sys.write_text("config.json", "[1,2,3]")?
+        assert store.scan(mut logs) is .Invalid
+        assert store.value.is_object()
+        assert store.value.get_view("a") is .Some(_)
     }
 }

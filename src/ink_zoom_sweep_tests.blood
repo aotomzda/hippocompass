@@ -1257,7 +1257,10 @@ priv fn sweep_scenario_reinspection(mode: PenWidthMode, mut global: SweepSummary
             strokes: move saved_strokes
         }
     }
-    let encoded = snap.encode()
+    let .Some(encoded) = snap.encode() else {
+        std.test.fail_msg("$sname: WorkspaceSnapshot encode failed")
+        return
+    }
     let decoded = WorkspaceSnapshot.decode(encoded) catch {
         e => {
             std.test.fail_msg("$sname: WorkspaceSnapshot decode failed: ${e.message}")

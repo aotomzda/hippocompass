@@ -386,6 +386,8 @@ pub fn classify_element_screen_lod(
     }
 }
 
+pub const MAX_SCENE_TRACE: u64 = 256u64
+
 pub fn rect_union(a: Rect, b: Rect) -> Rect {
     let min_x = if a.x < b.x { a.x } else { b.x }
     let min_y = if a.y < b.y { a.y } else { b.y }
@@ -395,7 +397,20 @@ pub fn rect_union(a: Rect, b: Rect) -> Rect {
     let b_max_y = b.y + b.height
     let max_x = if a_max_x > b_max_x { a_max_x } else { b_max_x }
     let max_y = if a_max_y > b_max_y { a_max_y } else { b_max_y }
-    Rect.new(min_x, min_y, max_x - min_x, max_y - min_y)
+    let out = Rect.new(min_x, min_y, max_x - min_x, max_y - min_y)
+    out
+}
+
+priv fn RootScene.push_trace(mut scene: RootScene, entry: LifecycleEntry) {
+    if scene.trace.len() >= MAX_SCENE_TRACE {
+        let kept: Vec<LifecycleEntry> = []
+        let start = scene.trace.len() - (MAX_SCENE_TRACE - 1u64)
+        for i in start..scene.trace.len() {
+            kept.push(scene.trace[i])
+        }
+        scene.trace = move kept
+    }
+    scene.trace.push(entry)
 }
 
 @derive(Eq)
@@ -436,6 +451,7 @@ pub struct RootScene {
     priv next_id: u64 = 1u64
     priv nodes: Map<u64, SceneNode> = Map.new()
     priv keys: Set<str> = Set.new()
+    priv key_to_id: Map<str, NodeId> = Map.new()
     pub trace: Vec<LifecycleEntry> = []
     pub pending_events: Vec<NodeEvent> = []
     pub spatial: SpatialIndex = SpatialIndex.new()
@@ -497,6 +513,9 @@ pub fn RootScene.is_after_in_preorder(scene: RootScene, a: NodeId, b: NodeId) ->
     }
     if ia == 0u64 {
         return false
+    }
+    if ia >= path_a.len() || ib >= path_b.len() {
+        return a.raw > b.raw
     }
     let lca = path_a[ia]
     let ca = path_a[ia - 1u64]
@@ -571,6 +590,10 @@ pub fn RootScene.new(world: WorldId) -> RootScene {
     scene.keys.insert(CAMERA_NODE_KEY.clone())
     scene.keys.insert(BACKGROUND_NODE_KEY.clone())
     scene.keys.insert(GRID_NODE_KEY.clone())
+    scene.key_to_id.insert(ROOT_NODE_KEY.clone(), NodeId.new(1u64))
+    scene.key_to_id.insert(CAMERA_NODE_KEY.clone(), NodeId.new(2u64))
+    scene.key_to_id.insert(BACKGROUND_NODE_KEY.clone(), NodeId.new(3u64))
+    scene.key_to_id.insert(GRID_NODE_KEY.clone(), NodeId.new(4u64))
     scene.nodes.insert(1u64, move root_node)
     scene.nodes.insert(2u64, move cam_node)
     scene.nodes.insert(3u64, move bg_node)
@@ -605,7 +628,8 @@ pub fn RootScene.clone_scene(src: RootScene) -> RootScene {
         next_id: src.next_id
         nodes: Map.new()
         keys: Set.new()
-        trace: src.trace.clone()
+        key_to_id: Map.new()
+        trace: []
         pending_events: src.pending_events.clone()
         spatial: src.spatial.clone_index()
         unbounded_elements: src.unbounded_elements.clone()
@@ -624,6 +648,7 @@ pub fn RootScene.clone_scene(src: RootScene) -> RootScene {
             state: v.state.clone()
         }
         out.keys.insert(copied.key.clone())
+        out.key_to_id.insert(copied.key.clone(), copied.id)
         out.nodes.insert(raw_id, move copied)
         if raw_id >= out.next_id {
             out.next_id = raw_id + 1u64
@@ -647,13 +672,10 @@ pub fn RootScene.node_key(scene: RootScene, id: NodeId) -> Option<str> {
 }
 
 pub fn RootScene.node_id_by_key(scene: RootScene, key: str) -> Option<NodeId> {
-    let found: Option<NodeId> = .None
-    scene.nodes.for_each { _k, nv =>
-        if found is .None && nv.key == key {
-            found = .Some(nv.id)
-        }
+    match scene.key_to_id.get_view(key) {
+        .Some(id) => .Some(id)
+        .None => .None
     }
-    found
 }
 
 pub fn RootScene.collect_host_element_records(scene: RootScene) -> Vec<(str, str, ElementState, Option<Rect>)> {
@@ -891,7 +913,7 @@ priv fn RootScene.run_enter_ready(mut scene: RootScene, subtree_root: NodeId) {
             let updated = node
             if !updated.entered {
                 updated.entered = true
-                scene.trace.push(LifecycleEntry { node: id, phase: .Enter })
+                scene.push_trace(LifecycleEntry { node: id, phase: .Enter })
                 emit_enter = true
             }
             scene.nodes.insert(id.raw, move updated)
@@ -910,7 +932,7 @@ priv fn RootScene.run_enter_ready(mut scene: RootScene, subtree_root: NodeId) {
             let updated = node
             if !updated.ready {
                 updated.ready = true
-                scene.trace.push(LifecycleEntry { node: id, phase: .Ready })
+                scene.push_trace(LifecycleEntry { node: id, phase: .Ready })
                 emit_ready = true
             }
             scene.nodes.insert(id.raw, move updated)
@@ -936,7 +958,7 @@ priv fn RootScene.run_exit(mut scene: RootScene, subtree_root: NodeId) {
             if updated.entered {
                 updated.entered = false
                 updated.ready = false
-                scene.trace.push(LifecycleEntry { node: id, phase: .Exit })
+                scene.push_trace(LifecycleEntry { node: id, phase: .Exit })
                 emit_exit = true
             }
             scene.nodes.insert(id.raw, move updated)
@@ -968,17 +990,15 @@ pub fn RootScene.attach_node(mut scene: RootScene, parent: NodeId, move spec: No
     let pkind = pnode.kind
     let pready = pnode.ready
     let kind = kind_of_state(spec.state)
-    if kind is .RootScene {
+    if kind is .RootScene || kind is .Camera || kind is .Background || kind is .Grid {
         fail .RootImmutable
     }
     if kind is .Controller {
         if !(pkind is .Background || pkind is .Grid) {
             fail .InvalidParent { id: parent }
         }
-    } else if kind is .Element {
-        if pkind is .Controller {
-            fail .InvalidParent { id: parent }
-        }
+    } else if pkind is .Controller {
+        fail .InvalidParent { id: parent }
     }
     if spec.bounds is .Some(b) {
         if !b.is_valid() { fail .InvalidBounds }
@@ -990,10 +1010,19 @@ pub fn RootScene.attach_node(mut scene: RootScene, parent: NodeId, move spec: No
             if scene.keys.contains(k) { fail .DuplicateKey { key: k.clone() } }
             k.clone()
         }
-        .None => "${GENERATED_NODE_KEY_PREFIX}${id.raw}"
+        .None => {
+            let candidate_id = id.raw
+            let gen_key = "${GENERATED_NODE_KEY_PREFIX}${candidate_id}"
+            while scene.keys.contains(gen_key) {
+                candidate_id += 1u64
+                gen_key = "${GENERATED_NODE_KEY_PREFIX}${candidate_id}"
+            }
+            gen_key
+        }
     }
     scene.next_id += 1u64
     scene.keys.insert(key.clone())
+    scene.key_to_id.insert(key.clone(), id)
     let new_node = SceneNode {
         id
         kind
@@ -1018,7 +1047,9 @@ pub fn RootScene.attach_node(mut scene: RootScene, parent: NodeId, move spec: No
 
 /// Detach `id` and its entire subtree, running bottom-up exit.
 pub fn RootScene.detach_node(mut scene: RootScene, id: NodeId) fails { SceneError } {
-    if id == scene.root { fail .RootImmutable }
+    if id == scene.root || id == scene.camera_node || id == scene.background_node || id == scene.grid_node {
+        fail .RootImmutable
+    }
     let .Some(node) = scene.nodes.get_view(id.raw) else {
         fail .MissingNode { id }
     }
@@ -1041,6 +1072,7 @@ pub fn RootScene.detach_node(mut scene: RootScene, id: NodeId) fails { SceneErro
         scene.remove_element_spatial(rem_id)
         if scene.nodes.remove(rem_id.raw) is .Some(removed) {
             scene.keys.remove(removed.key)
+            scene.key_to_id.remove(removed.key)
         }
     }
     scene.revision += 1u64
@@ -1207,8 +1239,10 @@ pub fn RootScene.patch_element(mut scene: RootScene, id: NodeId, move patch: Ele
 }
 
 /// Reparent `id` under `new_parent`. Same-parent reparent is a no-op returning `false`.
-pub fn RootScene.reparent(mut scene: RootScene, id: NodeId, new_parent: NodeId) -> bool fails { SceneError } {
-    if id == scene.root { fail .RootImmutable }
+priv fn RootScene.reparent(mut scene: RootScene, id: NodeId, new_parent: NodeId) -> bool fails { SceneError } {
+    if id == scene.root || id == scene.camera_node || id == scene.background_node || id == scene.grid_node {
+        fail .RootImmutable
+    }
     let .Some(node) = scene.nodes.get_view(id.raw) else { fail .MissingNode { id } }
     let old_parent = node.parent
     let kind = node.kind
@@ -1222,7 +1256,7 @@ pub fn RootScene.reparent(mut scene: RootScene, id: NodeId, new_parent: NodeId) 
     if kind is .Controller && !(np_kind is .Background || np_kind is .Grid) {
         fail .InvalidParent { id: new_parent }
     }
-    if kind is .Element && np_kind is .Controller {
+    if !(kind is .Controller) && np_kind is .Controller {
         fail .InvalidParent { id: new_parent }
     }
     scene.run_exit(id)
@@ -1610,12 +1644,31 @@ pub fn RootScene.restore_subtree(
 ) -> bool {
     if subtree.is_empty() { return false }
     let .Some(pview) = scene.nodes.get_view(parent.raw) else { return false }
+    let p_kind = pview.kind
     let p_ready = pview.ready
     let root_id = subtree[0u64].id
+    let seen_ids: Set<u64> = Set.new()
+    let seen_keys: Set<str> = Set.new()
     for i in 0u64..subtree.len() {
         let s = subtree[i]
+        if s.key.is_empty() { return false }
+        if !seen_ids.insert(s.id.raw) || !seen_keys.insert(s.key.clone()) { return false }
         if scene.nodes.contains(s.id.raw) || scene.keys.contains(s.key) {
             return false
+        }
+        if s.bounds is .Some(b) {
+            if !b.is_valid() { return false }
+        }
+        if s.kind is .RootScene || s.kind is .Camera || s.kind is .Background || s.kind is .Grid {
+            return false
+        }
+        if i == 0u64 {
+            if s.kind is .Controller && !(p_kind is .Background || p_kind is .Grid) {
+                return false
+            }
+            if !(s.kind is .Controller) && p_kind is .Controller {
+                return false
+            }
         }
     }
     for i in 0u64..subtree.len() {
@@ -1632,6 +1685,7 @@ pub fn RootScene.restore_subtree(
             state: s.state.clone()
         }
         scene.keys.insert(s.key.clone())
+        scene.key_to_id.insert(s.key.clone(), s.id)
         scene.nodes.insert(s.id.raw, move node)
         scene.sync_element_spatial(s.id, s.kind, s.bounds)
         if s.id.raw >= scene.next_id {
@@ -1792,6 +1846,10 @@ pub fn RootScene.nodes_in_group_scoped(
 
 pub fn json_quote(s: str) -> str { json_escape_str(s) }
 
+priv fn hex_nibble_u8(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
 priv fn json_escape_str(s: str) -> str {
     let out = std.bytes.Bytes.new()
     out.push_byte('"')
@@ -1807,7 +1865,15 @@ priv fn json_escape_str(s: str) -> str {
             out.push_str("\\r")
         } else if b == '\t' {
             out.push_str("\\t")
-        } else if b >= 32u8 {
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_nibble_u8(b >> 4u8))
+            out.push_byte(hex_nibble_u8(b & 15u8))
+        } else {
             out.push_byte(b)
         }
     }
@@ -1867,7 +1933,13 @@ pub fn RootScene.node_snapshot_json_filtered(
         .Camera => buf.push_str("{}")
         .Background { state } => {
             match state.color {
-                .Some(c) => buf.push_str("{\"color\":[${c.r},${c.g},${c.b},${c.a}]}")
+                .Some(c) => {
+                    let cr = finite_or_f32(c.r, 0.0)
+                    let cg = finite_or_f32(c.g, 0.0)
+                    let cb = finite_or_f32(c.b, 0.0)
+                    let ca = finite_or_f32(c.a, 1.0)
+                    buf.push_str("{\"color\":[$cr,$cg,$cb,$ca]}")
+                }
                 .None => buf.push_str("{\"color\":null}")
             }
         }
@@ -1907,13 +1979,16 @@ pub fn RootScene.node_snapshot_json_filtered(
             buf.push_str(",\"export\":")
             buf.push_str(json_escape_str(state.export_name))
             buf.push_str(",\"props\":")
-            buf.push_str(state.props_json)
+            let pjson = std.text.trim(state.props_json)
+            buf.push_str(if pjson.is_empty() { "{}" } else { pjson })
             buf.push_str(",\"pause\":{\"mode\":")
             let ka_s = if state.pause.keep_alive { "true" } else { "false" }
+            let tmo = if is_finite_f64(state.pause.timeout_ms) && state.pause.timeout_ms >= 0.0 { state.pause.timeout_ms } else { 0.0 }
+            let hmo = if is_finite_f64(state.pause.hibernate_ms) && state.pause.hibernate_ms >= 0.0 { state.pause.hibernate_ms } else { DEFAULT_HIBERNATE_MS }
             buf.push_str(json_escape_str(state.pause.mode.as_str()))
-            buf.push_str(",\"timeoutMs\":${state.pause.timeout_ms},\"manual\":")
+            buf.push_str(",\"timeoutMs\":$tmo,\"manual\":")
             buf.push_str(json_escape_str(state.pause.manual.as_str()))
-            buf.push_str(",\"keepAlive\":$ka_s,\"hibernateMs\":${state.pause.hibernate_ms}},\"groups\":[")
+            buf.push_str(",\"keepAlive\":$ka_s,\"hibernateMs\":$hmo},\"groups\":[")
             for i in 0..state.groups.len() {
                 if i > 0u64 { buf.push_byte(',') }
                 buf.push_str(json_escape_str(state.groups[i]))
@@ -2065,7 +2140,15 @@ priv fn RootScene.collect_render_nodes(scene: RootScene, id: NodeId, mut out: Ve
             } else if all_bounded {
                 if child_b is .Some(cb) {
                     union_bounds = match union_bounds {
-                        .Some(ub) => .Some(rect_union(ub, cb))
+                        .Some(ub) => {
+                            let u = rect_union(ub, cb)
+                            if u.is_valid() {
+                                .Some(u)
+                            } else {
+                                all_bounded = false
+                                .None
+                            }
+                        }
                         .None => .Some(cb)
                     }
                 }
@@ -2115,40 +2198,6 @@ pub fn RootScene.selection_probe(scene: RootScene, id: NodeId) -> Option<Selecti
             render_culled: state.runtime.render_culled
         })
         _ => .None
-    }
-}
-
-/// Pre-order Element selection probes skipping render-culled Element subtrees.
-pub fn RootScene.selection_probes(scene: RootScene) -> Vec<SelectionProbe> {
-    let out: Vec<SelectionProbe> = []
-    scene.collect_selection_probes(scene.root, mut out)
-    out
-}
-
-priv fn RootScene.collect_selection_probes(scene: RootScene, id: NodeId, mut out: Vec<SelectionProbe>) {
-    let .Some(node) = scene.nodes.get_view(id.raw) else { return }
-    let recurse = match node.state {
-        .Element { state } => {
-            if state.runtime.render_culled {
-                false
-            } else {
-                out.push(SelectionProbe {
-                    id
-                    bounds: node.bounds
-                    visible: state.runtime.visible
-                    render_culled: state.runtime.render_culled
-                })
-                true
-            }
-        }
-        .Controller { .. } => false
-        _ => true
-    }
-    if recurse {
-        let kids = node.children.clone()
-        for cid in kids {
-            scene.collect_selection_probes(cid, mut out)
-        }
     }
 }
 
@@ -2219,4 +2268,37 @@ test "render_nodes computes enclosing subtree_bounds, subtree_end, and screen-si
     assert classify_element_screen_lod(b, vis, 0.38, .Some(.Summary)) == .Summary
     assert classify_element_screen_lod(b, vis, 0.31, .Some(.Full)) == .Summary
     assert classify_element_screen_lod(b, vis, 0.41, .Some(.Summary)) == .Full
+}
+
+test "root scene invariants: missing preorder, key collision, singleton protection, control escaping" {
+    let scene = RootScene.new(FIRST_WORLD_ID)
+    // is_after_in_preorder does not panic on missing nodes.
+    let _ = scene.is_after_in_preorder(NodeId.new(999u64), NodeId.new(998u64))
+
+    // Singleton nodes cannot be detached or reparented or duplicated.
+    assert (try scene.detach_node(scene.camera_node)).is_err()
+    assert (try scene.detach_node(scene.background_node)).is_err()
+    assert (try scene.detach_node(scene.grid_node)).is_err()
+    assert (try scene.reparent(scene.camera_node, scene.background_node)).is_err()
+    assert (try scene.attach_node(scene.root, NodeSpec { key: .Some("dup.cam"), state: .Camera })).is_err()
+
+    // Explicit key matching next generated key does not collide on subsequent keyless attach.
+    let _explicit = scene.attach_node(scene.root, NodeSpec {
+        key: .Some("${GENERATED_NODE_KEY_PREFIX}6")
+        state: .Element { state: ElementState { label: "exp" } }
+    })?
+    let gen_id = scene.attach_node(scene.root, NodeSpec {
+        key: .None
+        state: .Element { state: ElementState { label: "gen" } }
+    })?
+    assert scene.node_key(gen_id) != .Some("${GENERATED_NODE_KEY_PREFIX}6")
+    assert scene.node_id_by_key("${GENERATED_NODE_KEY_PREFIX}6") != .Some(gen_id)
+
+    // Control characters < 0x20 are escaped as \u00XX / \b / \f rather than dropped.
+    let cb = std.bytes.Bytes.new()
+    cb.push_byte(8u8)
+    cb.push_byte(12u8)
+    cb.push_byte(1u8)
+    let ctrl_s = cb.to_str()?
+    assert json_escape_str(ctrl_s) == "\"\\b\\f\\u0001\""
 }

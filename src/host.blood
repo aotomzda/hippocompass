@@ -90,6 +90,7 @@ pub struct HostState {
     pub persisted_scene_hot_states: Map<str, str> = Map.new()
     pub persisted_node_hot_states: Map<str, str> = Map.new()
     pub persisted_extra_scenes: Vec<PersistedSceneRecord> = []
+    pub persisted_deferred_nodes: Vec<PersistedNodeRecord> = []
     pub svg_cache: SvgTextureCache = SvgTextureCache.new()
 }
 
@@ -175,6 +176,11 @@ pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs 
     }
     if !state.persisted_extra_scenes.is_empty() {
         mount_persisted_extra_scenes(mut state, host_clock_ms())
+        let _ = resolve_element_runtimes(mut state, host_clock_ms())
+        refresh_element_surfaces(mut state, host_clock_ms())
+    }
+    if !state.persisted_deferred_nodes.is_empty() {
+        attach_deferred_persisted_nodes(mut state)
         let _ = resolve_element_runtimes(mut state, host_clock_ms())
         refresh_element_surfaces(mut state, host_clock_ms())
     }

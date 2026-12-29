@@ -2277,3 +2277,34 @@ test "menu-button zoom badge updates live on wheel scroll and camera reset" {
         }
     }
 }
+
+test "default VM limits enable timeouts/output caps and selection.selectAt hides stale candidate gen" {
+    let lim = default_vm_limits()
+    assert lim.has_timeout_ms && lim.timeout_ms == 250u64
+    assert lim.has_slice_ms && lim.slice_ms == 250u64
+    assert lim.has_max_steps && lim.max_steps == 5_000_000u64
+    assert lim.has_max_heap_bytes && lim.max_heap_bytes == 67_108_864u64
+    assert lim.has_max_result_bytes && lim.max_result_bytes == 4_194_304u64
+    assert lim.has_max_output_bytes && lim.max_output_bytes == 262_144u64
+
+    // Candidate reload cannot select its own prior-generation element via selection.selectAt.
+    let state = HostState.new_in_memory(Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+    let owner = state.root_scene.attach_node(state.root_scene.root, NodeSpec {
+        key: .Some("editor.ext.seltest")
+        state: .Content { tool_dir: "exts/seltest", live: true, error: .None, lifecycle: .Active }
+    })?
+    let old_el = state.root_scene.attach_node(owner, NodeSpec {
+        key: .Some("seltest.old")
+        bounds: .Some(Rect.new(0.0, 0.0, 100.0, 100.0))
+        state: .Element { state: ElementState { label: "old", owner_content: .Some(owner), generation: 1u64 } }
+    })?
+    let b = bridge_from_state(
+        state,
+        .Content { content_id: owner, generation: 2u64, is_candidate: true },
+        Map.new(),
+    )
+    let ret = bridge_dispatch_call(mut b, "selection.selectAt", "{\"worldX\":50,\"worldY\":50}")
+    assert ret is .Value { value } && value.text() == .Some("null")
+    assert b.tools.session.selected_node is .None
+    let _ = old_el
+}

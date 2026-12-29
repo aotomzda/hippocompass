@@ -57,6 +57,7 @@ priv fn is_valid_scene_node_id(id: str) -> bool {
 priv fn is_safe_scene_script_path(path: str) -> bool {
     let bytes = std.bytes.of_str(path)
     if bytes.len() == 0u64 { return false }
+    if bytes[0u64] == '/' || bytes[0u64] == '\\' { return false }
     let seg_start = 0u64
     let n = bytes.len()
     for i in 0u64..=n {
@@ -183,7 +184,10 @@ pub fn parse_scene_nodes(config: std.json.Value) -> Vec<SceneNodeConfig> fails {
 pub fn SceneNodesPipeline.apply_config(mut p: SceneNodesPipeline, config: std.json.Value, mut logs: Vec<str>) -> bool {
     let next = parse_scene_nodes(config) catch {
         err => {
-            let snap = config.encode()
+            let snap = match config.get_view(SCENE_CONFIG_KEY) {
+                .Some(sv) => sv.encode()
+                .None => "null"
+            }
             if p.logged_invalid.len() < MAX_LOGGED_INVALID_SCENE_NODES && p.logged_invalid.insert(move snap) {
                 logs.push("hippocompass: invalid scene.nodes: ${err.message}; keeping previous scene nodes")
             }
@@ -212,9 +216,6 @@ priv fn scene_node_key(node_id: str) -> str {
 }
 
 priv fn resolve_scene_script_dir(config_path: str, script: str) -> str {
-    if script.starts_with("/") {
-        return script.clone()
-    }
     if (try std.path.parent(config_path)).ok() is .Some(parent) {
         if !parent.is_empty() && parent != "." {
             return std.path.join(parent, script)
@@ -451,6 +452,7 @@ test "scene.nodes parser validates entries, rejects traversal/duplicates, and pr
     let dup = std.json.Value.parse("{\"scene\":{\"nodes\":[{\"id\":\"a\",\"script\":\"s\"},{\"id\":\"a\",\"script\":\"s2\"}]}}")?
     let bad_id = std.json.Value.parse("{\"scene\":{\"nodes\":[{\"id\":\"bad id\",\"script\":\"s\"}]}}")?
     let traversal = std.json.Value.parse("{\"scene\":{\"nodes\":[{\"id\":\"t\",\"script\":\"../escape\"}]}}")?
+    let abs_path = std.json.Value.parse("{\"scene\":{\"nodes\":[{\"id\":\"abs\",\"script\":\"/etc/escape\"}]}}")?
     let bad_enabled = std.json.Value.parse("{\"scene\":{\"nodes\":[{\"id\":\"e\",\"script\":\"s\",\"enabled\":\"yes\"}]}}")?
     let non_array = std.json.Value.parse("{\"scene\":{\"nodes\":{}}}")?
     let logs_before = logs.len()
@@ -458,9 +460,10 @@ test "scene.nodes parser validates entries, rejects traversal/duplicates, and pr
     assert !p.apply_config(dup, mut logs) // same snapshot not logged twice
     assert !p.apply_config(bad_id, mut logs)
     assert !p.apply_config(traversal, mut logs)
+    assert !p.apply_config(abs_path, mut logs)
     assert !p.apply_config(bad_enabled, mut logs)
     assert !p.apply_config(non_array, mut logs)
-    assert logs.len() == logs_before + 5u64
+    assert logs.len() == logs_before + 6u64
     assert p.specs.len() == 2u64
     assert p.specs[0].id == "help-button"
 }

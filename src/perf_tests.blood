@@ -1588,7 +1588,10 @@ test "off-origin Screen-Relative ink stays sub-pixel accurate from zoom 0.001 to
             strokes: [clone_stroke(circ)]
         }
     }
-    let encoded = snap.encode()
+    let .Some(encoded) = snap.encode() else {
+        std.test.fail_msg("encode failed")
+        return
+    }
     let decoded = WorkspaceSnapshot.decode(encoded) catch {
         e => {
             std.test.fail_msg("decode failed: ${e.message}")
