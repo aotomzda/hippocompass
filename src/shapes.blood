@@ -1,0 +1,852 @@
+/// Hex-inspired premade world-space shapes, region selection, reversible sketch archiving,
+/// and text-native semantic sketch bundles (containment tree + arrow topology + simplified SVG)
+/// tailored for text-only OpenCode models (`beam-contributor`, `iceman-contributor-free`).
+namespace hippocompass
+
+pub const MAX_SHAPES: u64 = 10_000u64
+pub const MAX_ARCHIVED_SKETCHES: u64 = 128u64
+pub const DEFAULT_SHAPE_WIDTH: f32 = 2.0
+pub const DEFAULT_SHAPE_RADIUS: f64 = 8.0
+pub const DEFAULT_SHAPE_TEXT_SIZE: f32 = 16.0
+pub const ARROW_LINK_PROXIMITY_PX: f64 = 24.0
+
+/// Supported premade world-space geometric/UI wireframe shape kinds.
+@derive(Eq, Show)
+pub enum ShapeKind {
+    Rect { radius: f64 }
+    Ellipse
+    Line
+    Arrow
+    Text { text: str, size: f32 }
+}
+
+pub fn ShapeKind.tag(k: ShapeKind) -> str {
+    match k {
+        .Rect { .. } => "rect"
+        .Ellipse => "ellipse"
+        .Line => "line"
+        .Arrow => "arrow"
+        .Text { .. } => "text"
+    }
+}
+
+pub fn ShapeKind.clone_kind(k: ShapeKind) -> ShapeKind {
+    match k {
+        .Rect { radius } => .Rect { radius }
+        .Ellipse => .Ellipse
+        .Line => .Line
+        .Arrow => .Arrow
+        .Text { text, size } => .Text { text: text.clone(), size }
+    }
+}
+
+/// First-class world-space premade shape or UI wireframe annotation.
+@derive(Eq)
+pub struct CanvasShape {
+    pub id: u64
+    pub kind: ShapeKind
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+    pub stroke_color: ui.Color
+    pub fill_color: Option<ui.Color> = .None
+    pub stroke_width: f32 = DEFAULT_SHAPE_WIDTH
+    pub label: str = ""
+    pub role_hint: str = ""
+}
+
+pub fn clone_shape(s: CanvasShape) -> CanvasShape {
+    CanvasShape {
+        id: s.id
+        kind: s.kind.clone_kind()
+        x0: s.x0
+        y0: s.y0
+        x1: s.x1
+        y1: s.y1
+        stroke_color: s.stroke_color
+        fill_color: s.fill_color
+        stroke_width: s.stroke_width
+        label: s.label.clone()
+        role_hint: s.role_hint.clone()
+    }
+}
+
+pub fn shape_bounds_d(s: CanvasShape) -> Rectd {
+    let min_x = if s.x0 <= s.x1 { s.x0 } else { s.x1 }
+    let max_x = if s.x0 >= s.x1 { s.x0 } else { s.x1 }
+    let min_y = if s.y0 <= s.y1 { s.y0 } else { s.y1 }
+    let max_y = if s.y0 >= s.y1 { s.y0 } else { s.y1 }
+    let pad = (if is_finite_f32(s.stroke_width) && s.stroke_width > 0.0 { s.stroke_width.to_f64() * 0.5 } else { 1.0 })
+    match s.kind {
+        .Text { text, size } => {
+            let eff_sz = if is_finite_f32(size) && size > 0.0 { size.to_f64() } else { DEFAULT_SHAPE_TEXT_SIZE.to_f64() }
+            let chars = std.bytes.of_str(text).len().to_f64()
+            let est_w = if max_x - min_x > 16.0 { max_x - min_x } else { if chars > 0.0 { chars * eff_sz * 0.58 } else { eff_sz * 2.0 } }
+            let est_h = if max_y - min_y > 8.0 { max_y - min_y } else { eff_sz * 1.4 }
+            Rectd.new(min_x, min_y, est_w, est_h)
+        }
+        _ => Rectd.new(min_x - pad, min_y - pad, (max_x - min_x) + pad * 2.0, (max_y - min_y) + pad * 2.0)
+    }
+}
+
+pub fn shape_core_rect_d(s: CanvasShape) -> Rectd {
+    let min_x = if s.x0 <= s.x1 { s.x0 } else { s.x1 }
+    let max_x = if s.x0 >= s.x1 { s.x0 } else { s.x1 }
+    let min_y = if s.y0 <= s.y1 { s.y0 } else { s.y1 }
+    let max_y = if s.y0 >= s.y1 { s.y0 } else { s.y1 }
+    match s.kind {
+        .Text { .. } => shape_bounds_d(s)
+        _ => Rectd.new(min_x, min_y, max_x - min_x, max_y - min_y)
+    }
+}
+
+priv fn point_in_rectd(px: f64, py: f64, r: Rectd) -> bool {
+    px >= r.x && px <= r.x + r.width && py >= r.y && py <= r.y + r.height
+}
+
+priv fn rectd_area(r: Rectd) -> f64 {
+    if r.width > 0.0 && r.height > 0.0 { r.width * r.height } else { 0.0 }
+}
+
+priv fn rectd_intersection_area(a: Rectd, b: Rectd) -> f64 {
+    let ix0 = if a.x > b.x { a.x } else { b.x }
+    let iy0 = if a.y > b.y { a.y } else { b.y }
+    let ix1 = if a.x + a.width < b.x + b.width { a.x + a.width } else { b.x + b.width }
+    let iy1 = if a.y + a.height < b.y + b.height { a.y + a.height } else { b.y + b.height }
+    if ix1 > ix0 && iy1 > iy0 { (ix1 - ix0) * (iy1 - iy0) } else { 0.0 }
+}
+
+priv fn rects_d_intersect(a: Rectd, b: Rectd) -> bool {
+    !(a.x + a.width < b.x || b.x + b.width < a.x || a.y + a.height < b.y || b.y + b.height < a.y)
+}
+
+priv fn point_to_rectd_dist(px: f64, py: f64, r: Rectd) -> f64 {
+    let cx = if px < r.x { r.x } else if px > r.x + r.width { r.x + r.width } else { px }
+    let cy = if py < r.y { r.y } else if py > r.y + r.height { r.y + r.height } else { py }
+    std.f64.hypot(px - cx, py - cy)
+}
+
+/// Active interactive drawing/sketch tool mode (read by host commands & psychoScript toolbar).
+@derive(Eq, Show)
+pub enum ActiveSketchTool {
+    Pen
+    Rect
+    Panel
+    Button
+    Ellipse
+    Line
+    Arrow
+    Text
+    RegionSelect
+}
+
+pub fn ActiveSketchTool.as_str(t: ActiveSketchTool) -> str {
+    match t {
+        .Pen => "pen"
+        .Rect => "rect"
+        .Panel => "panel"
+        .Button => "button"
+        .Ellipse => "ellipse"
+        .Line => "line"
+        .Arrow => "arrow"
+        .Text => "text"
+        .RegionSelect => "region"
+    }
+}
+
+pub fn ActiveSketchTool.parse(name: str) -> Option<ActiveSketchTool> {
+    if name == "pen" { .Some(.Pen) }
+    else if name == "rect" { .Some(.Rect) }
+    else if name == "panel" { .Some(.Panel) }
+    else if name == "button" { .Some(.Button) }
+    else if name == "ellipse" { .Some(.Ellipse) }
+    else if name == "line" { .Some(.Line) }
+    else if name == "arrow" { .Some(.Arrow) }
+    else if name == "text" { .Some(.Text) }
+    else if name == "region" { .Some(.RegionSelect) }
+    else { .None }
+}
+
+/// Reversible shape operation for the unified `UndoTree`.
+@derive(Eq)
+pub enum ShapeOp {
+    AddShape { shape: CanvasShape }
+    RemoveShape { shape: CanvasShape, index: u64 }
+    TranslateShape { id: u64, dx: f64, dy: f64 }
+    UpdateShape { before: CanvasShape, after: CanvasShape }
+    ClearShapes { shapes: Vec<CanvasShape> }
+}
+
+pub fn clone_shape_op(op: ShapeOp) -> ShapeOp {
+    match op {
+        .AddShape { shape } => .AddShape { shape: clone_shape(shape) }
+        .RemoveShape { shape, index } => .RemoveShape { shape: clone_shape(shape), index }
+        .TranslateShape { id, dx, dy } => .TranslateShape { id, dx, dy }
+        .UpdateShape { before, after } => .UpdateShape { before: clone_shape(before), after: clone_shape(after) }
+        .ClearShapes { shapes } => {
+            let out: Vec<CanvasShape> = []
+            for s in shapes { out.push(clone_shape(s)) }
+            .ClearShapes { shapes: move out }
+        }
+    }
+}
+
+/// Host-owned world-space shape document backed by an unbounded `f64` `SpatialIndex`.
+pub struct ShapeDocument {
+    pub next_id: u64 = 1u64
+    pub shapes: Vec<CanvasShape> = []
+    pub selected_shape: Option<u64> = .None
+    pub selected_region: Option<Rectd> = .None
+    pub active_tool: ActiveSketchTool = .Pen
+    pub spatial: SpatialIndex = SpatialIndex.new()
+    pub revision: u64 = 0u64
+}
+
+pub fn ShapeDocument.new() -> ShapeDocument { ShapeDocument {} }
+
+pub fn ShapeDocument.clone_doc(src: ShapeDocument) -> ShapeDocument {
+    let shapes: Vec<CanvasShape> = []
+    for s in src.shapes { shapes.push(clone_shape(s)) }
+    let out = ShapeDocument {
+        next_id: src.next_id
+        shapes: move shapes
+        selected_shape: src.selected_shape
+        selected_region: src.selected_region
+        active_tool: src.active_tool.clone()
+        spatial: SpatialIndex.new()
+        revision: src.revision
+    }
+    out.rebuild_spatial()
+    out
+}
+
+pub fn ShapeDocument.is_empty(doc: ShapeDocument) -> bool {
+    doc.shapes.is_empty()
+}
+
+pub fn ShapeDocument.has_any_visual(doc: ShapeDocument) -> bool {
+    !doc.shapes.is_empty() || (doc.selected_region is .Some(_))
+}
+
+priv fn sync_shape_spatial(mut doc: ShapeDocument, s: CanvasShape) {
+    doc.spatial.upsert_d(s.id, shape_bounds_d(s))
+}
+
+pub fn ShapeDocument.rebuild_spatial(mut doc: ShapeDocument) {
+    doc.spatial = SpatialIndex.new()
+    for i in 0u64..doc.shapes.len() {
+        sync_shape_spatial(mut doc, doc.shapes[i])
+    }
+}
+
+pub fn ShapeDocument.add_shape_with_id(mut doc: ShapeDocument, shape: CanvasShape) -> CanvasShape {
+    let s = clone_shape(shape)
+    if s.id >= doc.next_id { doc.next_id = s.id + 1u64 }
+    sync_shape_spatial(mut doc, s)
+    doc.shapes.push(clone_shape(s))
+    doc.revision += 1u64
+    s
+}
+
+pub fn ShapeDocument.add_shape(mut doc: ShapeDocument, shape: CanvasShape) -> Option<CanvasShape> {
+    if doc.shapes.len() >= MAX_SHAPES { return .None }
+    if !is_finite_f64(shape.x0) || !is_finite_f64(shape.y0) || !is_finite_f64(shape.x1) || !is_finite_f64(shape.y1) {
+        return .None
+    }
+    let id = doc.next_id
+    doc.next_id += 1u64
+    let created = CanvasShape {
+        id
+        kind: shape.kind.clone_kind()
+        x0: shape.x0
+        y0: shape.y0
+        x1: shape.x1
+        y1: shape.y1
+        stroke_color: shape.stroke_color
+        fill_color: shape.fill_color
+        stroke_width: if is_finite_f32(shape.stroke_width) && shape.stroke_width > 0.0 { shape.stroke_width } else { DEFAULT_SHAPE_WIDTH }
+        label: shape.label.clone()
+        role_hint: shape.role_hint.clone()
+    }
+    sync_shape_spatial(mut doc, created)
+    doc.shapes.push(clone_shape(created))
+    doc.revision += 1u64
+    .Some(created)
+}
+
+pub fn ShapeDocument.find_index(doc: ShapeDocument, id: u64) -> Option<u64> {
+    for i in 0u64..doc.shapes.len() {
+        if doc.shapes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn ShapeDocument.get(doc: ShapeDocument, id: u64) -> Option<CanvasShape> {
+    match doc.find_index(id) {
+        .Some(i) => .Some(clone_shape(doc.shapes[i]))
+        .None => .None
+    }
+}
+
+pub fn ShapeDocument.remove_shape_op(mut doc: ShapeDocument, id: u64) -> Option<ShapeOp> {
+    let .Some(idx) = doc.find_index(id) else { return .None }
+    let removed = clone_shape(doc.shapes[idx])
+    let next: Vec<CanvasShape> = []
+    for i in 0u64..doc.shapes.len() {
+        if i != idx { next.push(clone_shape(doc.shapes[i])) }
+    }
+    doc.shapes = move next
+    doc.spatial.remove(id)
+    if doc.selected_shape == .Some(id) { doc.selected_shape = .None }
+    doc.revision += 1u64
+    .Some(.RemoveShape { shape: removed, index: idx })
+}
+
+pub fn ShapeDocument.insert_shape_at(mut doc: ShapeDocument, shape: CanvasShape, index: u64) {
+    if doc.find_index(shape.id) is .Some(_) { return }
+    let at = if index > doc.shapes.len() { doc.shapes.len() } else { index }
+    let next: Vec<CanvasShape> = []
+    for i in 0u64..doc.shapes.len() {
+        if i == at { next.push(clone_shape(shape)) }
+        next.push(clone_shape(doc.shapes[i]))
+    }
+    if at == doc.shapes.len() { next.push(clone_shape(shape)) }
+    doc.shapes = move next
+    if shape.id >= doc.next_id { doc.next_id = shape.id + 1u64 }
+    sync_shape_spatial(mut doc, shape)
+    doc.revision += 1u64
+}
+
+pub fn ShapeDocument.translate_shape(mut doc: ShapeDocument, id: u64, dx: f64, dy: f64) -> bool {
+    if !is_finite_f64(dx) || !is_finite_f64(dy) { return false }
+    let .Some(idx) = doc.find_index(id) else { return false }
+    let s = clone_shape(doc.shapes[idx])
+    s.x0 += dx
+    s.y0 += dy
+    s.x1 += dx
+    s.y1 += dy
+    doc.shapes[idx] = clone_shape(s)
+    sync_shape_spatial(mut doc, s)
+    doc.revision += 1u64
+    true
+}
+
+pub fn ShapeDocument.update_shape(mut doc: ShapeDocument, updated: CanvasShape) -> Option<ShapeOp> {
+    let .Some(idx) = doc.find_index(updated.id) else { return .None }
+    if !is_finite_f64(updated.x0) || !is_finite_f64(updated.y0) || !is_finite_f64(updated.x1) || !is_finite_f64(updated.y1) {
+        return .None
+    }
+    let before = clone_shape(doc.shapes[idx])
+    let after = clone_shape(updated)
+    doc.shapes[idx] = clone_shape(after)
+    sync_shape_spatial(mut doc, after)
+    doc.revision += 1u64
+    .Some(.UpdateShape { before, after })
+}
+
+pub fn ShapeDocument.clear_op(mut doc: ShapeDocument) -> Option<ShapeOp> {
+    if doc.shapes.is_empty() { return .None }
+    let saved: Vec<CanvasShape> = []
+    for s in doc.shapes { saved.push(clone_shape(s)) }
+    doc.shapes.clear()
+    doc.spatial = SpatialIndex.new()
+    doc.selected_shape = .None
+    doc.revision += 1u64
+    .Some(.ClearShapes { shapes: move saved })
+}
+
+pub fn ShapeDocument.restore_persisted(mut doc: ShapeDocument, move shapes: Vec<CanvasShape>) {
+    doc.shapes = move shapes
+    doc.selected_shape = .None
+    let max_id = 0u64
+    for i in 0u64..doc.shapes.len() {
+        if doc.shapes[i].id > max_id { max_id = doc.shapes[i].id }
+    }
+    doc.next_id = max_id + 1u64
+    doc.rebuild_spatial()
+    doc.revision += 1u64
+}
+
+pub fn ShapeDocument.hit_test_d(doc: ShapeDocument, wx: f64, wy: f64, tol: f64) -> Option<u64> {
+    if !is_finite_f64(wx) || !is_finite_f64(wy) || !is_finite_f64(tol) { return .None }
+    let r = if tol > 0.0 { tol } else { 0.0 }
+    let cands = doc.spatial.query_rect_d(Rectd.new(wx - r, wy - r, r * 2.0, r * 2.0), 0.0)
+    let cand_set: Set<u64> = Set.new()
+    for id in cands { cand_set.insert(id) }
+    let i = doc.shapes.len()
+    while i > 0u64 {
+        i -= 1u64
+        let s = doc.shapes[i]
+        if !cand_set.contains(s.id) { continue }
+        match s.kind {
+            .Line | .Arrow => {
+                let d_sq = point_segment_dist_sq_d(Vec2d.new(wx, wy), Vec2d.new(s.x0, s.y0), Vec2d.new(s.x1, s.y1))
+                let lim = r + s.stroke_width.to_f64() * 0.5
+                if d_sq <= lim * lim { return .Some(s.id) }
+            }
+            _ => {
+                let b = shape_bounds_d(s)
+                if point_to_rectd_dist(wx, wy, b) <= r { return .Some(s.id) }
+            }
+        }
+    }
+    .None
+}
+
+pub fn ShapeDocument.query_region_d(doc: ShapeDocument, area: Rectd) -> Vec<u64> {
+    let cands = doc.spatial.query_rect_d(area, 0.0)
+    let cand_set: Set<u64> = Set.new()
+    for id in cands { cand_set.insert(id) }
+    let out: Vec<u64> = []
+    for s in doc.shapes {
+        if cand_set.contains(s.id) && rects_d_intersect(shape_bounds_d(s), area) {
+            out.push(s.id)
+        }
+    }
+    out
+}
+
+pub fn apply_shape_op_forward(mut doc: ShapeDocument, op: ShapeOp) -> bool {
+    match op {
+        .AddShape { shape } => {
+            if doc.find_index(shape.id) is .Some(_) { return false }
+            let _ = doc.add_shape_with_id(shape)
+            true
+        }
+        .RemoveShape { shape, .. } => doc.remove_shape_op(shape.id) is .Some(_)
+        .TranslateShape { id, dx, dy } => doc.translate_shape(id, dx, dy)
+        .UpdateShape { after, .. } => doc.update_shape(after) is .Some(_)
+        .ClearShapes { .. } => doc.clear_op() is .Some(_)
+    }
+}
+
+pub fn apply_shape_op_backward(mut doc: ShapeDocument, op: ShapeOp) -> bool {
+    match op {
+        .AddShape { shape } => doc.remove_shape_op(shape.id) is .Some(_)
+        .RemoveShape { shape, index } => {
+            doc.insert_shape_at(shape, index)
+            true
+        }
+        .TranslateShape { id, dx, dy } => doc.translate_shape(id, -dx, -dy)
+        .UpdateShape { before, .. } => doc.update_shape(before) is .Some(_)
+        .ClearShapes { shapes } => {
+            for s in shapes {
+                let _ = doc.add_shape_with_id(s)
+            }
+            true
+        }
+    }
+}
+
+pub fn reapply_shape_op(mut doc: ShapeDocument, op: ShapeOp) -> Option<ShapeOp> {
+    match op {
+        .AddShape { shape } => {
+            let _ = doc.add_shape_with_id(shape)
+            .Some(.AddShape { shape: clone_shape(shape) })
+        }
+        .RemoveShape { shape, .. } => doc.remove_shape_op(shape.id)
+        .TranslateShape { id, dx, dy } => {
+            if doc.translate_shape(id, dx, dy) { .Some(.TranslateShape { id, dx, dy }) } else { .None }
+        }
+        .UpdateShape { after, .. } => doc.update_shape(after)
+        .ClearShapes { .. } => doc.clear_op()
+    }
+}
+
+/// Archived snapshot of strokes and shapes removed from the active canvas when turned into a mini-app.
+@derive(Eq)
+pub struct ArchivedSketch {
+    pub id: str
+    pub created_ms: u64
+    pub app_id: Option<str> = .None
+    pub label: str = ""
+    pub bounds: Rectd
+    pub strokes: Vec<Stroke> = []
+    pub shapes: Vec<CanvasShape> = []
+}
+
+pub fn clone_archived_sketch(a: ArchivedSketch) -> ArchivedSketch {
+    let strokes: Vec<Stroke> = []
+    for s in a.strokes { strokes.push(clone_stroke(s)) }
+    let shapes: Vec<CanvasShape> = []
+    for sh in a.shapes { shapes.push(clone_shape(sh)) }
+    ArchivedSketch {
+        id: a.id.clone()
+        created_ms: a.created_ms
+        app_id: a.app_id.clone()
+        label: a.label.clone()
+        bounds: a.bounds
+        strokes: move strokes
+        shapes: move shapes
+    }
+}
+
+/// Bounded FIFO archive preserving source sketches so users can always restore them.
+pub struct SketchArchive {
+    pub next_seq: u64 = 1u64
+    pub items: Vec<ArchivedSketch> = []
+    pub revision: u64 = 0u64
+}
+
+pub fn SketchArchive.new() -> SketchArchive { SketchArchive {} }
+
+pub fn SketchArchive.clone_archive(src: SketchArchive) -> SketchArchive {
+    let items: Vec<ArchivedSketch> = []
+    for a in src.items { items.push(clone_archived_sketch(a)) }
+    SketchArchive {
+        next_seq: src.next_seq
+        items: move items
+        revision: src.revision
+    }
+}
+
+pub fn SketchArchive.push(mut arch: SketchArchive, entry: ArchivedSketch) {
+    if arch.items.len() >= MAX_ARCHIVED_SKETCHES {
+        let kept: Vec<ArchivedSketch> = []
+        let start = arch.items.len() - (MAX_ARCHIVED_SKETCHES - 1u64)
+        for i in start..arch.items.len() {
+            kept.push(clone_archived_sketch(arch.items[i]))
+        }
+        arch.items = move kept
+    }
+    arch.items.push(clone_archived_sketch(entry))
+    arch.revision += 1u64
+}
+
+pub fn SketchArchive.find(arch: SketchArchive, id: str) -> Option<ArchivedSketch> {
+    for a in arch.items {
+        if a.id == id { return .Some(clone_archived_sketch(a)) }
+    }
+    .None
+}
+
+pub fn SketchArchive.list_json(arch: SketchArchive) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('[')
+    for i in 0u64..arch.items.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let a = arch.items[i]
+        buf.push_str("{\"id\":")
+        buf.push_str(json_escape_str(a.id))
+        buf.push_str(",\"createdMs\":${a.created_ms},\"appId\":")
+        match a.app_id {
+            .Some(aid) => buf.push_str(json_escape_str(aid))
+            .None => buf.push_str("null")
+        }
+        buf.push_str(",\"label\":")
+        buf.push_str(json_escape_str(a.label))
+        buf.push_str(",\"bounds\":{\"x\":${a.bounds.x},\"y\":${a.bounds.y},\"width\":${a.bounds.width},\"height\":${a.bounds.height}},\"strokeCount\":${a.strokes.len()},\"shapeCount\":${a.shapes.len()}}")
+    }
+    buf.push_byte(']')
+    buf.to_str() catch { std.Malformed { .. } => "[]" }
+}
+
+priv fn push_shape_json(mut buf: std.bytes.Bytes, s: CanvasShape) {
+    let b = shape_core_rect_d(s)
+    buf.push_str("{\"id\":${s.id},\"kind\":")
+    buf.push_str(json_escape_str(s.kind.tag()))
+    buf.push_str(",\"x0\":${s.x0},\"y0\":${s.y0},\"x1\":${s.x1},\"y1\":${s.y1},\"bounds\":{\"x\":${b.x},\"y\":${b.y},\"width\":${b.width},\"height\":${b.height}},\"strokeWidth\":${s.stroke_width},\"label\":")
+    buf.push_str(json_escape_str(s.label))
+    buf.push_str(",\"roleHint\":")
+    buf.push_str(json_escape_str(s.role_hint))
+    match s.kind {
+        .Rect { radius } => { buf.push_str(",\"radius\":$radius") }
+        .Text { text, size } => {
+            buf.push_str(",\"text\":")
+            buf.push_str(json_escape_str(text))
+            buf.push_str(",\"textSize\":$size")
+        }
+        _ => {}
+    }
+    buf.push_str(",\"strokeColor\":\"${color_to_hex(s.stroke_color)}\"")
+    match s.fill_color {
+        .Some(fc) => { buf.push_str(",\"fillColor\":\"${color_to_hex(fc)}\"") }
+        .None => { buf.push_str(",\"fillColor\":null") }
+    }
+    buf.push_byte('}')
+}
+
+priv fn color_to_hex(c: ui.Color) -> str {
+    let r = clamp_f32(c.r, 0.0, 1.0)
+    let g = clamp_f32(c.g, 0.0, 1.0)
+    let b = clamp_f32(c.b, 0.0, 1.0)
+    let ri = (r * 255.0 + 0.5).to_i64()
+    let gi = (g * 255.0 + 0.5).to_i64()
+    let bi = (b * 255.0 + 0.5).to_i64()
+    "#${hex_byte(ri)}${hex_byte(gi)}${hex_byte(bi)}"
+}
+
+priv fn hex_byte(v: i64) -> str {
+    let digits = "0123456789abcdef"
+    let c = if v < 0i64 { 0i64 } else if v > 255i64 { 255i64 } else { v }
+    let hi = (c / 16i64).to_u64()
+    let lo = (c % 16i64).to_u64()
+    let b = std.bytes.Bytes.new()
+    let db = std.bytes.of_str(digits)
+    b.push_byte(db[hi])
+    b.push_byte(db[lo])
+    b.to_str() catch { std.Malformed { .. } => "00" }
+}
+
+priv fn stroke_to_compact_svg_path(s: Stroke) -> str {
+    let pts = stroke_points_d(s)
+    if pts.is_empty() { return "" }
+    let step: u64 = if pts.len() > 24u64 { pts.len() / 24u64 } else { 1u64 }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("M ${pts[0].x} ${pts[0].y}")
+    let i = step
+    while i < pts.len() {
+        buf.push_str(" L ${pts[i].x} ${pts[i].y}")
+        i += step
+    }
+    let last = pts[pts.len() - 1u64]
+    if pts.len() > 1u64 {
+        buf.push_str(" L ${last.x} ${last.y}")
+    }
+    buf.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn find_arrow_endpoint_target(
+    px: f64,
+    py: f64,
+    arrow_id: u64,
+    shapes: [CanvasShape],
+    apps: [WorkspaceAppRecord],
+) -> Option<str> {
+    let best_dist = ARROW_LINK_PROXIMITY_PX + 1.0
+    let best_area = 1.0e30
+    let best: Option<str> = .None
+    for s in shapes {
+        if s.id == arrow_id { continue }
+        if s.kind is .Arrow || s.kind is .Line { continue }
+        let r = shape_core_rect_d(s)
+        let d = point_to_rectd_dist(px, py, r)
+        let area = r.width * r.height
+        if d <= ARROW_LINK_PROXIMITY_PX && (d + 0.5 < best_dist || (d <= best_dist + 0.5 && area < best_area)) {
+            best_dist = d
+            best_area = area
+            best = .Some("shape:${s.id}")
+        }
+    }
+    for a in apps {
+        let ar = Rectd.new(a.bounds.x.to_f64(), a.bounds.y.to_f64(), a.bounds.width.to_f64(), a.bounds.height.to_f64())
+        let d = point_to_rectd_dist(px, py, ar)
+        let area = ar.width * ar.height
+        if d <= ARROW_LINK_PROXIMITY_PX && (d + 0.5 < best_dist || (d <= best_dist + 0.5 && area < best_area)) {
+            best_dist = d
+            best_area = area
+            best = .Some("app:${a.id}")
+        }
+    }
+    best
+}
+
+/// Build a text-native semantic sketch bundle JSON describing shapes, spatial UI containment,
+/// arrow links (between shapes and existing mini-apps), simplified freehand SVG paths, and nearby apps.
+pub fn build_semantic_sketch_bundle_json(
+    drawing: DrawingDocument,
+    shape_doc: ShapeDocument,
+    apps: [WorkspaceAppRecord],
+    area_opt: Option<Rectd>,
+    fallback_vis: Rectd,
+) -> str {
+    let area: Rectd = match area_opt {
+        .Some(r) => r
+        .None => match shape_doc.selected_region {
+            .Some(sr) => sr
+            .None => fallback_vis
+        }
+    }
+    let hit_shape_ids = shape_doc.query_region_d(area)
+    let matched_shapes: Vec<CanvasShape> = []
+    for sid in hit_shape_ids {
+        if shape_doc.get(sid) is .Some(s) {
+            matched_shapes.push(move s)
+        }
+    }
+    let hit_stroke_ids = drawing.spatial.query_rect_d(area, 0.0)
+    let stroke_set: Set<u64> = Set.new()
+    for id in hit_stroke_ids { stroke_set.insert(id) }
+    let matched_strokes: Vec<Stroke> = []
+    for st in drawing.strokes {
+        if stroke_set.contains(st.id) {
+            matched_strokes.push(clone_stroke(st))
+        }
+    }
+
+    // Infer parent/child spatial containment (inner center + >= 80% area inside smallest outer container).
+    let containment_pairs: Vec<(u64, u64)> = []
+    for inner in matched_shapes {
+        if inner.kind is .Arrow || inner.kind is .Line { continue }
+        let ir = shape_core_rect_d(inner)
+        let iarea = rectd_area(ir)
+        let icx = ir.x + ir.width * 0.5
+        let icy = ir.y + ir.height * 0.5
+        let best_parent: Option<u64> = .None
+        let best_area: f64 = 1.0e300
+        for outer in matched_shapes {
+            if outer.id == inner.id { continue }
+            let is_container = match outer.kind { .Rect { .. } | .Ellipse => true, _ => false }
+            if !is_container { continue }
+            let orr = shape_core_rect_d(outer)
+            let oarea = rectd_area(orr)
+            if oarea <= iarea { continue }
+            if !point_in_rectd(icx, icy, orr) { continue }
+            let ok_inside = if iarea <= 0.0 {
+                true
+            } else {
+                rectd_intersection_area(ir, orr) >= iarea * 0.8
+            }
+            if ok_inside && oarea < best_area {
+                best_area = oarea
+                best_parent = .Some(outer.id)
+            }
+        }
+        if best_parent is .Some(pid) {
+            containment_pairs.push((pid, inner.id))
+        }
+    }
+
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"region\":{\"x\":${area.x},\"y\":${area.y},\"width\":${area.width},\"height\":${area.height}},\"shapes\":[")
+    for i in 0u64..matched_shapes.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        push_shape_json(mut buf, matched_shapes[i])
+    }
+    buf.push_str("],\"containment\":[")
+    for i in 0u64..containment_pairs.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        buf.push_str("{\"parentShapeId\":${containment_pairs[i].0},\"childShapeId\":${containment_pairs[i].1}}")
+    }
+    buf.push_str("],\"connections\":[")
+    let conn_count = 0u64
+    for s in matched_shapes {
+        if s.kind is .Arrow {
+            let from_t = find_arrow_endpoint_target(s.x0, s.y0, s.id, matched_shapes, apps)
+            let to_t = find_arrow_endpoint_target(s.x1, s.y1, s.id, matched_shapes, apps)
+            if conn_count > 0u64 { buf.push_byte(',') }
+            buf.push_str("{\"arrowShapeId\":${s.id},\"from\":")
+            match from_t { .Some(f) => buf.push_str(json_escape_str(f)), .None => buf.push_str("null") }
+            buf.push_str(",\"to\":")
+            match to_t { .Some(t) => buf.push_str(json_escape_str(t)), .None => buf.push_str("null") }
+            buf.push_str(",\"label\":")
+            buf.push_str(json_escape_str(s.label))
+            buf.push_byte('}')
+            conn_count += 1u64
+        }
+    }
+    buf.push_str("],\"strokes\":[")
+    for i in 0u64..matched_strokes.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let st = matched_strokes[i]
+        let (sx0, sy0, sx1, sy1) = stroke_padded_bounds_d(st) ?? (0.0, 0.0, 0.0, 0.0)
+        let d_path = stroke_to_compact_svg_path(st)
+        buf.push_str("{\"id\":${st.id},\"bounds\":{\"x\":$sx0,\"y\":$sy0,\"width\":${sx1 - sx0},\"height\":${sy1 - sy0}},\"color\":\"${color_to_hex(st.style.color)}\",\"svgPath\":")
+        buf.push_str(json_escape_str(d_path))
+        buf.push_byte('}')
+    }
+    buf.push_str("],\"nearbyApps\":[")
+    let nearby_n = 0u64
+    for a in apps {
+        let ar = Rectd.new(a.bounds.x.to_f64() - 120.0, a.bounds.y.to_f64() - 120.0, a.bounds.width.to_f64() + 240.0, a.bounds.height.to_f64() + 240.0)
+        if rects_d_intersect(ar, area) {
+            if nearby_n > 0u64 { buf.push_byte(',') }
+            buf.push_str("{\"id\":")
+            buf.push_str(json_escape_str(a.id))
+            buf.push_str(",\"title\":")
+            buf.push_str(json_escape_str(a.title))
+            buf.push_str(",\"bounds\":{\"x\":${a.bounds.x},\"y\":${a.bounds.y},\"width\":${a.bounds.width},\"height\":${a.bounds.height}}}")
+            nearby_n += 1u64
+        }
+    }
+    buf.push_str("]}")
+    buf.to_str() catch { std.Malformed { .. } => "{\"shapes\":[],\"strokes\":[]}" }
+}
+
+test "shapes containment, arrow-to-app linking, undo/redo, and semantic bundle" {
+    let doc = DrawingDocument.new()
+    let sdoc = ShapeDocument.new()
+    let white = ui.Color.srgb(240u8, 240u8, 240u8, 1.0)
+    let .Some(panel) = sdoc.add_shape(CanvasShape {
+        id: 0u64
+        kind: .Rect { radius: 8.0 }
+        x0: 0.0, y0: 0.0, x1: 300.0, y1: 200.0
+        stroke_color: white
+        role_hint: "panel"
+        label: "Controls"
+    }) else { assert false; return }
+    let .Some(btn) = sdoc.add_shape(CanvasShape {
+        id: 0u64
+        kind: .Rect { radius: 6.0 }
+        x0: 20.0, y0: 40.0, x1: 140.0, y1: 80.0
+        stroke_color: white
+        role_hint: "button"
+    }) else { assert false; return }
+    let .Some(lbl) = sdoc.add_shape(CanvasShape {
+        id: 0u64
+        kind: .Text { text: "Start", size: 16.0 }
+        x0: 36.0, y0: 48.0, x1: 110.0, y1: 72.0
+        stroke_color: white
+    }) else { assert false; return }
+    let .Some(arrow) = sdoc.add_shape(CanvasShape {
+        id: 0u64
+        kind: .Arrow
+        x0: 140.0, y0: 60.0, x1: 345.0, y1: 60.0
+        stroke_color: white
+        label: "triggers"
+    }) else { assert false; return }
+    let apps: Vec<WorkspaceAppRecord> = [
+        WorkspaceAppRecord { id: "timer", title: "Timer", bounds: Rect.new(350.0, 20.0, 200.0, 120.0) },
+    ]
+    let bundle = build_semantic_sketch_bundle_json(doc, sdoc, apps, .Some(Rectd.new(-10.0, -10.0, 420.0, 240.0)), Rectd.new(0.0, 0.0, 800.0, 600.0))
+    assert bundle.contains("\"parentShapeId\":${panel.id},\"childShapeId\":${btn.id}")
+    assert bundle.contains("\"parentShapeId\":${btn.id},\"childShapeId\":${lbl.id}")
+    assert bundle.contains("\"arrowShapeId\":${arrow.id},\"from\":\"shape:${btn.id}\",\"to\":\"app:timer\"")
+    assert bundle.contains("\"title\":\"Timer\"")
+
+    // Hit-test & undo/redo op symmetry.
+    assert sdoc.hit_test_d(80.0, 60.0, 2.0) == .Some(lbl.id) || sdoc.hit_test_d(80.0, 60.0, 2.0) == .Some(btn.id)
+    let .Some(rem) = sdoc.remove_shape_op(btn.id) else { assert false; return }
+    assert sdoc.get(btn.id) is .None
+    assert apply_shape_op_backward(mut sdoc, rem)
+    assert sdoc.get(btn.id) is .Some(_)
+}
+
+test "sketch archive, restore, history undo/redo, and persistence round-trip" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let state = HostState.load(Paths.for_root("."), Viewport.new(1280.0, 800.0))
+        let col = ui.Color.srgb(230u8, 230u8, 230u8, 1.0)
+        assert state.shapes.add_shape(CanvasShape {
+            id: 0u64
+            kind: .Rect { radius: 8.0 }
+            x0: 20.0, y0: 20.0, x1: 220.0, y1: 140.0
+            stroke_color: col
+            role_hint: "panel"
+        }) is .Some(_)
+        assert state.drawing.begin(Vec2.new(40.0, 40.0), StrokeStyle.theme_default(true))
+        assert state.drawing.extend(Vec2.new(180.0, 90.0))
+        assert state.drawing.finish() is .Some(_)
+        assert state.shapes.shapes.len() == 1u64
+        assert state.drawing.strokes.len() == 1u64
+
+        // Archive removes active shapes + strokes into one undoable transaction.
+        let .Some(aid) = archive_sketch_region(mut state, Rectd.new(0.0, 0.0, 260.0, 180.0), .Some("demo"), "Demo Sketch", 50u64) else {
+            std.test.fail_msg("expected archived sketch id")
+            return
+        }
+        assert state.shapes.shapes.is_empty()
+        assert state.drawing.strokes.is_empty()
+        assert state.sketch_archive.items.len() == 1u64
+
+        // Persist and reload restores archive cleanly.
+        state.flush_workspace(true)
+        let state2 = HostState.load(Paths.for_root("."), Viewport.new(1280.0, 800.0))
+        assert state2.sketch_archive.find(aid) is .Some(_)
+
+        // Restore brings shapes & strokes back onto the active canvas.
+        assert restore_archived_sketch(mut state2, aid)
+        assert state2.shapes.shapes.len() == 1u64
+        assert state2.drawing.strokes.len() == 1u64
+    }
+}

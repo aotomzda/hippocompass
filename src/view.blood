@@ -3554,6 +3554,208 @@ priv fn draw_ink_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransfor
     }
 }
 
+priv fn draw_one_shape_screen(mut v: ui.View<HostMsg>, key_prefix: str, s: CanvasShape, vt: ViewTransform, size: ui.Size, selected: bool) {
+    let p0 = vt.world_to_viewport(Vec2.new(s.x0.to_f32(), s.y0.to_f32()))
+    let p1 = vt.world_to_viewport(Vec2.new(s.x1.to_f32(), s.y1.to_f32()))
+    let raw_min_x = if p0.x <= p1.x { p0.x } else { p1.x }
+    let raw_min_y = if p0.y <= p1.y { p0.y } else { p1.y }
+    let raw_max_x = if p0.x >= p1.x { p0.x } else { p1.x }
+    let raw_max_y = if p0.y >= p1.y { p0.y } else { p1.y }
+    let accent = ui.Color.srgb(96u8, 165u8, 250u8, 1.0)
+    let stroke_col = if selected { accent } else { s.stroke_color }
+    let bw = if s.stroke_width > 0.5 { s.stroke_width } else { 1.5 }
+    match s.kind {
+        .Rect { radius } => {
+            let min_x = clamp_f32(raw_min_x, -2.0, size.w + 2.0)
+            let min_y = clamp_f32(raw_min_y, -2.0, size.h + 2.0)
+            let max_x = clamp_f32(raw_max_x, -2.0, size.w + 2.0)
+            let max_y = clamp_f32(raw_max_y, -2.0, size.h + 2.0)
+            let w = max_x - min_x
+            let h = max_y - min_y
+            if w >= 1.0 && h >= 1.0 && max_x > 0.0 && max_y > 0.0 && min_x < size.w && min_y < size.h {
+                let rad = clamp_f32((radius * vt.zoom_d()).to_f32(), 0.0, if w < h { w * 0.5 } else { h * 0.5 })
+                let st = v.style(ui.Style {
+                    bg: s.fill_color
+                    border: .Some(stroke_col)
+                    border_w: bw
+                    radius: rad
+                })
+                let pos_pad = ui.Insets {
+                    left: if min_x > 0.0 { min_x } else { 0.0 }
+                    top: if min_y > 0.0 { min_y } else { 0.0 }
+                    right: 0.0
+                    bottom: 0.0
+                    specified: true
+                }
+                v.stack("${key_prefix}.pos", ui.Box { w: .Fill, h: .Fill, pad: pos_pad }) { mut v =>
+                    v.stack(key_prefix, ui.Box { w: .Fixed(w), h: .Fixed(h), style: st, pad: ui.Insets.all(5.0) }) { mut v =>
+                        if !s.label.is_empty() || !s.role_hint.is_empty() {
+                            let badge = if !s.label.is_empty() { s.label.clone() } else { s.role_hint.clone() }
+                            let tst = v.style(ui.Style {
+                                font: ui.Font { size_pt: 11.0, face: ui.FACE_REGULAR }
+                                color: .Some(stroke_col)
+                            })
+                            v.text("${key_prefix}.lbl", badge, tst)
+                        }
+                    }
+                    v.decorative()
+                }
+            }
+        }
+        .Ellipse => {
+            let min_x = clamp_f32(raw_min_x, -2.0, size.w + 2.0)
+            let min_y = clamp_f32(raw_min_y, -2.0, size.h + 2.0)
+            let max_x = clamp_f32(raw_max_x, -2.0, size.w + 2.0)
+            let max_y = clamp_f32(raw_max_y, -2.0, size.h + 2.0)
+            let w = max_x - min_x
+            let h = max_y - min_y
+            if w >= 1.0 && h >= 1.0 && max_x > 0.0 && max_y > 0.0 && min_x < size.w && min_y < size.h {
+                let rad = if w >= h { w * 0.5 } else { h * 0.5 }
+                let st = v.style(ui.Style {
+                    bg: s.fill_color
+                    border: .Some(stroke_col)
+                    border_w: bw
+                    radius: rad
+                })
+                let pos_pad = ui.Insets {
+                    left: if min_x > 0.0 { min_x } else { 0.0 }
+                    top: if min_y > 0.0 { min_y } else { 0.0 }
+                    right: 0.0
+                    bottom: 0.0
+                    specified: true
+                }
+                v.stack("${key_prefix}.pos", ui.Box { w: .Fill, h: .Fill, pad: pos_pad }) { mut v =>
+                    v.stack(key_prefix, ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }) { _v => {} }
+                    v.decorative()
+                }
+            }
+        }
+        .Line | .Arrow => {
+            let sx = p1.x - p0.x
+            let sy = p1.y - p0.y
+            let len = std.f32.hypot(sx, sy)
+            if len >= 1.0 {
+                let st_line = ui.canvas.StrokeStyle { width: bw, ink: stroke_col, caps: ui.CAP_ROUND }
+                let prims: Vec<CanvasPrim> = [
+                    .Line { a: ui.canvas.Pt.new(p0.x, p0.y), b: ui.canvas.Pt.new(p1.x, p1.y), style: st_line },
+                ]
+                if s.kind is .Arrow {
+                    let ux = sx / len
+                    let uy = sy / len
+                    let head_len = if len * 0.35 < 14.0 { len * 0.35 } else { 14.0 }
+                    let head_w = head_len * 0.45
+                    let bx = p1.x - ux * head_len
+                    let by = p1.y - uy * head_len
+                    let nx = -uy * head_w
+                    let ny = ux * head_w
+                    prims.push(.Line { a: ui.canvas.Pt.new(p1.x, p1.y), b: ui.canvas.Pt.new(bx + nx, by + ny), style: st_line })
+                    prims.push(.Line { a: ui.canvas.Pt.new(p1.x, p1.y), b: ui.canvas.Pt.new(bx - nx, by - ny), style: st_line })
+                }
+                emit_chunked_canvas(mut v, key_prefix, size, prims)
+            }
+        }
+        .Text { text, size: txt_sz } => {
+            if p0.x >= -200.0 && p0.x <= size.w + 20.0 && p0.y >= -60.0 && p0.y <= size.h + 20.0 {
+                let eff_sz = clamp_f32(txt_sz * vt.zoom, 8.0, 96.0)
+                let tst = v.style(ui.Style {
+                    font: ui.Font { size_pt: eff_sz, face: ui.FACE_REGULAR }
+                    color: .Some(stroke_col)
+                })
+                let pos_pad = ui.Insets {
+                    left: if p0.x > 0.0 { p0.x } else { 0.0 }
+                    top: if p0.y > 0.0 { p0.y } else { 0.0 }
+                    right: 0.0
+                    bottom: 0.0
+                    specified: true
+                }
+                v.stack("${key_prefix}.pos", ui.Box { w: .Fill, h: .Fill, pad: pos_pad }) { mut v =>
+                    v.text(key_prefix, text, tst)
+                    v.decorative()
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_shapes_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransform, size: ui.Size) {
+    let dragging_shape = s.active_drag is .Some(.DrawShape { .. }) || s.active_drag is .Some(.SelectRegion { .. })
+    if !s.shapes.has_any_visual() && !dragging_shape { return }
+    let (vx0, vy0, vx1, vy1) = vt.visible_world_bounds_f64(24.0)
+    let hit_ids = s.shapes.query_region_d(Rectd.new(vx0, vy0, vx1 - vx0, vy1 - vy0))
+    v.stack("editor.shapes", ui.Box.fill()) { mut v =>
+        for sid in hit_ids {
+            if s.shapes.get(sid) is .Some(sh) {
+                let sel = s.shapes.selected_shape == .Some(sid)
+                draw_one_shape_screen(mut v, "sh.${sid}", sh, vt, size, sel)
+            }
+        }
+        if s.active_drag is .Some(drag) {
+            match drag {
+                .DrawShape { kind, start_world_d, cur_world_d, role_hint } => {
+                    let preview = CanvasShape {
+                        id: 0u64
+                        kind: kind.clone_kind()
+                        x0: start_world_d.x
+                        y0: start_world_d.y
+                        x1: cur_world_d.x
+                        y1: cur_world_d.y
+                        stroke_color: ui.Color.srgb(96u8, 165u8, 250u8, 0.9)
+                        role_hint: role_hint.clone()
+                    }
+                    draw_one_shape_screen(mut v, "sh.preview", preview, vt, size, true)
+                }
+                .SelectRegion { start_world_d, cur_world_d } => {
+                    let p0 = vt.world_to_viewport(Vec2.new(start_world_d.x.to_f32(), start_world_d.y.to_f32()))
+                    let p1 = vt.world_to_viewport(Vec2.new(cur_world_d.x.to_f32(), cur_world_d.y.to_f32()))
+                    let rx = clamp_f32(if p0.x <= p1.x { p0.x } else { p1.x }, 0.0, size.w)
+                    let ry = clamp_f32(if p0.y <= p1.y { p0.y } else { p1.y }, 0.0, size.h)
+                    let rx1 = clamp_f32(if p0.x >= p1.x { p0.x } else { p1.x }, 0.0, size.w)
+                    let ry1 = clamp_f32(if p0.y >= p1.y { p0.y } else { p1.y }, 0.0, size.h)
+                    let rw = rx1 - rx
+                    let rh = ry1 - ry
+                    if rw >= 2.0 && rh >= 2.0 {
+                        let st = v.style(ui.Style {
+                            bg: .Some(ui.Color.srgb(59u8, 130u8, 246u8, 0.12))
+                            border: .Some(ui.Color.srgb(96u8, 165u8, 250u8, 0.9))
+                            border_w: 1.5
+                            radius: 4.0
+                        })
+                        let pos_pad = ui.Insets { left: rx, top: ry, right: 0.0, bottom: 0.0, specified: true }
+                        v.stack("sh.sel_preview.pos", ui.Box { w: .Fill, h: .Fill, pad: pos_pad }) { mut v =>
+                            v.stack("sh.sel_preview", ui.Box { w: .Fixed(rw), h: .Fixed(rh), style: st }) { _v => {} }
+                            v.decorative()
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if s.shapes.selected_region is .Some(sr) {
+            let p0 = vt.world_to_viewport(Vec2.new(sr.x.to_f32(), sr.y.to_f32()))
+            let p1 = vt.world_to_viewport(Vec2.new((sr.x + sr.width).to_f32(), (sr.y + sr.height).to_f32()))
+            let rx = clamp_f32(p0.x, 0.0, size.w)
+            let ry = clamp_f32(p0.y, 0.0, size.h)
+            let rx1 = clamp_f32(p1.x, 0.0, size.w)
+            let ry1 = clamp_f32(p1.y, 0.0, size.h)
+            let rw = rx1 - rx
+            let rh = ry1 - ry
+            if rw >= 2.0 && rh >= 2.0 {
+                let st = v.style(ui.Style {
+                    bg: .Some(ui.Color.srgb(59u8, 130u8, 246u8, 0.08))
+                    border: .Some(ui.Color.srgb(96u8, 165u8, 250u8, 1.0))
+                    border_w: 2.0
+                    radius: 4.0
+                })
+                let pos_pad = ui.Insets { left: rx, top: ry, right: 0.0, bottom: 0.0, specified: true }
+                v.stack("sh.selected_region.pos", ui.Box { w: .Fill, h: .Fill, pad: pos_pad }) { mut v =>
+                    v.stack("sh.selected_region", ui.Box { w: .Fixed(rw), h: .Fixed(rh), style: st }) { _v => {} }
+                    v.decorative()
+                }
+            }
+        }
+    }
+}
+
 priv fn draw_selection_outline(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransform, size: ui.Size) {
     let world_opt: Option<Rect> = match selection_outline_bounds(s.root_scene, s.tools.session.selected_node) {
         .Some(b) => .Some(b)
@@ -3783,6 +3985,7 @@ pub fn host_draw(s: HostState, mut v: ui.View<HostMsg>) {
             }
         }
         draw_ink_overlay(mut v, s, vt, size)
+        draw_shapes_overlay(mut v, s, vt, size)
         draw_selection_outline(mut v, s, vt, size)
         draw_overlays(mut v, s)
         draw_host_menu(mut v, s, vt)

@@ -15,6 +15,7 @@ pub enum UnitOrigin {
     Tool
     Extension
     SceneNode
+    WorkspaceApp
 }
 
 /// Desired declarative specification reconciled against `state.units`.
@@ -793,6 +794,8 @@ pub fn mount_or_reload_unit(
     let _ = final_b.overlays.remove_owned_except(content_id, .Some(cand_gen))
     let _ = final_b.input_state.remove_owned_except(content_id, .Some(cand_gen))
     state.history.remove_owned_except(content_id, .Some(cand_gen))
+    let _ = state.workspace_bus.remove_owned_except(content_id, .Some(cand_gen))
+    let _ = state.opencode.remove_owned_except(content_id, .Some(cand_gen))
     for i in 0u64..final_b.history.listeners.len() {
         let l = final_b.history.listeners[i]
         let _ = state.history.add_listener(l.owner_content, l.generation, l.handler_export)
@@ -920,6 +923,8 @@ pub fn unmount_unit(mut state: HostState, content_id: NodeId) needs { std.sys.Cl
     let _ = state.overlays.remove_owned_except(content_id, .None)
     let _ = state.input_state.remove_owned_except(content_id, .None)
     state.history.remove_owned_except(content_id, .None)
+    let _ = state.workspace_bus.remove_owned_except(content_id, .None)
+    let _ = state.opencode.remove_owned_except(content_id, .None)
     if state.root_scene.contains(content_id) {
         match (try state.root_scene.detach_node(content_id)) {
             .Ok(_) => {}
@@ -1016,6 +1021,8 @@ pub fn hibernate_script_unit(mut state: HostState, content_id: NodeId) needs { s
     let _ = state.overlays.remove_owned_except(content_id, .None)
     let _ = state.input_state.remove_owned_except(content_id, .None)
     state.history.remove_owned_except(content_id, .None)
+    let _ = state.workspace_bus.remove_owned_except(content_id, .None)
+    let _ = state.opencode.remove_owned_except(content_id, .None)
 
     let list = std.mem.take(mut state.units)
     let out: Vec<ScriptUnit> = []
@@ -1870,6 +1877,66 @@ pub fn dispatch_leader_change_listeners_at_depth(mut state: HostState, depth: u6
 
 pub fn dispatch_leader_change_listeners(mut state: HostState) {
     dispatch_leader_change_listeners_at_depth(mut state, 0u64)
+}
+
+/// Drain queued `@app/workspace` Event Bus & Shared Resource deliveries at the host boundary.
+/// Wakes hibernated units when a matching topic subscription opted into `wake_on_event`.
+pub fn drain_workspace_bus_deliveries(mut state: HostState, now_ms: u64, depth: u64) -> bool needs { std.sys.Clock } {
+    if depth >= MAX_COMMAND_RUN_DEPTH {
+        state.push_log("hippocompass: workspace bus re-entrancy depth limit ($MAX_COMMAND_RUN_DEPTH) exceeded")
+        return false
+    }
+    if state.workspace_bus.pending_deliveries.is_empty() { return false }
+    let batch = std.mem.take(mut state.workspace_bus.pending_deliveries)
+    let dispatched = false
+    for d in move batch {
+        let mut_wake = false
+        for u in state.units {
+            if u.content_id == d.target_owner {
+                if !u.live && d.wake_if_hibernated && u.lifecycle == .Suspended {
+                    mut_wake = true
+                }
+                break
+            }
+        }
+        if mut_wake {
+            let _ = rehydrate_script_unit(mut state, d.target_owner, now_ms)
+        }
+        match unit_meta(state, d.target_owner) {
+            .Some((gen, live)) if live && (gen == d.target_generation || mut_wake) => {
+                let ev_json = match d.kind {
+                    .Topic { topic } => {
+                        "{\"topic\":${json_escape_str(topic)},\"payload\":${d.payload_json}}"
+                    }
+                    .ResourceChanged { key } => {
+                        "{\"key\":${json_escape_str(key)},\"value\":${d.payload_json}}"
+                    }
+                }
+                let _ = dispatch_script_command(mut state, d.target_owner, d.handler_export, ev_json, depth + 1u64)
+                dispatched = true
+            }
+            _ => {}
+        }
+    }
+    dispatched
+}
+
+/// Notify `@app/agent.onEvent` subscribers whenever OpenCode status/messages change.
+pub fn dispatch_agent_event_listeners(mut state: HostState) {
+    if state.opencode.listeners.is_empty() { return }
+    let snapshot_json = state.opencode.status_json()
+    let copy: Vec<AgentListener> = []
+    for l in state.opencode.listeners {
+        copy.push(l.clone())
+    }
+    for l in copy {
+        match unit_meta(state, l.owner_content) {
+            .Some((gen, live)) if live && gen == l.generation => {
+                let _ = dispatch_script_command(mut state, l.owner_content, l.handler_export, snapshot_json, 0u64)
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Scan `--tool` directory on disk and hot-reload only when fingerprint changes.

@@ -57,6 +57,10 @@ pub struct WorkspaceSnapshot {
     pub ink: PersistedInk = PersistedInk {}
     pub scenes: Vec<PersistedSceneRecord> = []
     pub nodes: Vec<PersistedNodeRecord> = []
+    pub workspace_apps: Vec<WorkspaceAppRecord> = []
+    pub shared_resources: Map<str, str> = Map.new()
+    pub shapes: Vec<CanvasShape> = []
+    pub archived_sketches: Vec<ArchivedSketch> = []
 }
 
 @derive(Eq, Show)
@@ -235,7 +239,75 @@ pub fn WorkspaceSnapshot.encode(snap: WorkspaceSnapshot) -> Option<str> {
         push_json_opt_str(mut buf, nd.hot_state_json)
         buf.push_byte('}')
     }
-    buf.push_str("]}")
+    buf.push_str("]")
+    if !snap.workspace_apps.is_empty() {
+        buf.push_str(",\"workspaceApps\":[")
+        for i in 0u64..snap.workspace_apps.len() {
+            if i > 0u64 { buf.push_byte(',') }
+            let a = snap.workspace_apps[i]
+            let ahm = if is_finite_f64(a.hibernate_ms) && a.hibernate_ms >= 0.0 { a.hibernate_ms } else { DEFAULT_HIBERNATE_MS }
+            buf.push_str("{\"id\":")
+            buf.push_str(json_escape_str(a.id))
+            buf.push_str(",\"title\":")
+            buf.push_str(json_escape_str(a.title))
+            buf.push_str(",\"bounds\":")
+            push_json_opt_rect(mut buf, .Some(a.bounds))
+            buf.push_str(",\"groups\":[")
+            for g in 0u64..a.groups.len() {
+                if g > 0u64 { buf.push_byte(',') }
+                buf.push_str(json_escape_str(a.groups[g]))
+            }
+            buf.push_str("],\"keepAlive\":${if a.keep_alive { "true" } else { "false" }},\"hidden\":${if a.hidden { "true" } else { "false" }},\"suspended\":${if a.suspended { "true" } else { "false" }},\"hibernateMs\":$ahm,\"createdMs\":${a.created_ms}}")
+        }
+        buf.push_byte(']')
+    }
+    if !snap.shared_resources.is_empty() {
+        let rkeys: Vec<str> = []
+        snap.shared_resources.for_each { k, _v => rkeys.push(k.clone()) }
+        rkeys.sort()
+        buf.push_str(",\"sharedResources\":{")
+        for i in 0u64..rkeys.len() {
+            if i > 0u64 { buf.push_byte(',') }
+            buf.push_str(json_escape_str(rkeys[i]))
+            buf.push_byte(':')
+            buf.push_str(valid_props_json_or_empty(snap.shared_resources.get_view(rkeys[i]) ?? "null"))
+        }
+        buf.push_byte('}')
+    }
+    if !snap.shapes.is_empty() {
+        buf.push_str(",\"shapes\":[")
+        for i in 0u64..snap.shapes.len() {
+            if i > 0u64 { buf.push_byte(',') }
+            push_persisted_shape(mut buf, snap.shapes[i])
+        }
+        buf.push_byte(']')
+    }
+    if !snap.archived_sketches.is_empty() {
+        buf.push_str(",\"archivedSketches\":[")
+        for i in 0u64..snap.archived_sketches.len() {
+            if i > 0u64 { buf.push_byte(',') }
+            let a = snap.archived_sketches[i]
+            buf.push_str("{\"id\":")
+            buf.push_str(json_escape_str(a.id))
+            buf.push_str(",\"createdMs\":${a.created_ms},\"appId\":")
+            push_json_opt_str(mut buf, a.app_id)
+            buf.push_str(",\"label\":")
+            buf.push_str(json_escape_str(a.label))
+            buf.push_str(",\"bounds\":{\"x\":${a.bounds.x},\"y\":${a.bounds.y},\"width\":${a.bounds.width},\"height\":${a.bounds.height}},\"strokes\":[")
+            for j in 0u64..a.strokes.len() {
+                if j > 0u64 { buf.push_byte(',') }
+                push_json_stroke(mut buf, a.strokes[j])
+            }
+            buf.push_str("],\"shapes\":[")
+            for j in 0u64..a.shapes.len() {
+                if j > 0u64 { buf.push_byte(',') }
+                push_persisted_shape(mut buf, a.shapes[j])
+            }
+            buf.push_str("]}")
+        }
+        buf.push_byte(']')
+    }
+    buf.push_byte('}')
     let raw = buf.to_str() catch { std.Malformed { .. } => return .None }
     let pretty = std.json.format_pretty(raw) catch { std.json.Bad { .. } => return .None }
     let out = pretty
@@ -614,7 +686,125 @@ pub fn WorkspaceSnapshot.decode(text: str) -> WorkspaceSnapshot fails { Workspac
         }
     }
 
-    WorkspaceSnapshot { schema_version: WORKSPACE_SCHEMA_VERSION, ink, scenes, nodes }
+    let workspace_apps: Vec<WorkspaceAppRecord> = []
+    if root.get_view("workspaceApps") is .Some(wav) {
+        if !wav.is_array() { fail WorkspaceDecodeError { message: "workspaceApps must be array" } }
+        let seen_app_ids: Set<str> = Set.new()
+        for i in 0u64..wav.len() {
+            let .Some(item) = wav.at_view(i) else { fail WorkspaceDecodeError { message: "invalid workspaceApp entry" } }
+            if !item.is_object() { fail WorkspaceDecodeError { message: "workspaceApp entry must be object" } }
+            let .Some(id) = decode_opt_str_field(item, "id")? else { fail WorkspaceDecodeError { message: "workspaceApp missing id" } }
+            if !is_valid_app_id(id) { fail WorkspaceDecodeError { message: "invalid workspaceApp id '$id'" } }
+            if !seen_app_ids.insert(id.clone()) { fail WorkspaceDecodeError { message: "duplicate workspaceApp id '$id'" } }
+            let title = decode_opt_str_field(item, "title")? ?? id.clone()
+            let .Some(bounds) = decode_opt_rect(item, "bounds")? else { fail WorkspaceDecodeError { message: "workspaceApp '$id' missing bounds" } }
+            let groups: Vec<str> = []
+            if item.get_view("groups") is .Some(gv) && gv.is_array() {
+                for j in 0u64..gv.len() {
+                    if gv.at_view(j) is .Some(gi) {
+                        if gi.as_str() is .Some(gs) { groups.push(gs.clone()) }
+                    }
+                }
+            }
+            let keep_alive = match item.get_view("keepAlive") { .Some(v) => v.as_bool() ?? false, .None => false }
+            let hidden = match item.get_view("hidden") { .Some(v) => v.as_bool() ?? false, .None => false }
+            let suspended = match item.get_view("suspended") { .Some(v) => v.as_bool() ?? false, .None => false }
+            let hibernate_ms: f64 = match item.get_view("hibernateMs") {
+                .Some(v) => {
+                    let h = v.as_f64() ?? DEFAULT_HIBERNATE_MS
+                    if is_finite_f64(h) && h >= 0.0 { h } else { DEFAULT_HIBERNATE_MS }
+                }
+                .None => DEFAULT_HIBERNATE_MS
+            }
+            let created_ms: u64 = match item.get_view("createdMs") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+            workspace_apps.push(WorkspaceAppRecord {
+                id
+                title
+                bounds
+                groups
+                keep_alive
+                hidden
+                suspended
+                hibernate_ms
+                created_ms
+            })
+        }
+    }
+
+    let shared_resources: Map<str, str> = Map.new()
+    if root.get_view("sharedResources") is .Some(srv) {
+        if !srv.is_object() { fail WorkspaceDecodeError { message: "sharedResources must be object" } }
+        let std.json.Value.Object { keys, values } = srv else {
+            fail WorkspaceDecodeError { message: "sharedResources must be object" }
+        }
+        for i in 0u64..keys.len() {
+            if shared_resources.len() >= MAX_BUS_RESOURCES { break }
+            let rk = keys[i]
+            if is_valid_bus_name(rk) {
+                let enc = values[i].encode()
+                if enc.len() <= MAX_BUS_RESOURCE_BYTES {
+                    shared_resources.insert(rk.clone(), move enc)
+                }
+            }
+        }
+    }
+
+    let shapes: Vec<CanvasShape> = []
+    if root.get_view("shapes") is .Some(shv) && shv.is_array() {
+        for i in 0u64..shv.len() {
+            if shv.at_view(i) is .Some(item) {
+                if decode_persisted_shape(item) is .Some(sh) {
+                    shapes.push(move sh)
+                }
+            }
+        }
+    }
+    let archived_sketches: Vec<ArchivedSketch> = []
+    if root.get_view("archivedSketches") is .Some(asv) && asv.is_array() {
+        for i in 0u64..asv.len() {
+            if asv.at_view(i) is .Some(item) && item.is_object() {
+                if decode_opt_str_field(item, "id")? is .Some(aid) {
+                    let created_ms: u64 = match item.get_view("createdMs") { .Some(v) => v.as_u64() ?? 0u64, .None => 0u64 }
+                    let app_id = decode_opt_str_field(item, "appId")?
+                    let label = decode_opt_str_field(item, "label")? ?? ""
+                    let bounds: Rectd = match item.get_view("bounds") {
+                        .Some(bv) => match parse_bounds_obj(bv) {
+                            .Some(r) => Rectd.new(r.x.to_f64(), r.y.to_f64(), r.width.to_f64(), r.height.to_f64())
+                            .None => Rectd.new(0.0, 0.0, 0.0, 0.0)
+                        }
+                        .None => Rectd.new(0.0, 0.0, 0.0, 0.0)
+                    }
+                    let asts: Vec<Stroke> = []
+                    if item.get_view("strokes") is .Some(stv) && stv.is_array() {
+                        for j in 0u64..stv.len() {
+                            if stv.at_view(j) is .Some(si) {
+                                if (try decode_stroke(si)).ok() is .Some(st) { asts.push(move st) }
+                            }
+                        }
+                    }
+                    let ashs: Vec<CanvasShape> = []
+                    if item.get_view("shapes") is .Some(shav) && shav.is_array() {
+                        for j in 0u64..shav.len() {
+                            if shav.at_view(j) is .Some(si) {
+                                if decode_persisted_shape(si) is .Some(sh) { ashs.push(move sh) }
+                            }
+                        }
+                    }
+                    archived_sketches.push(ArchivedSketch {
+                        id: aid
+                        created_ms
+                        app_id
+                        label
+                        bounds
+                        strokes: move asts
+                        shapes: move ashs
+                    })
+                }
+            }
+        }
+    }
+
+    WorkspaceSnapshot { schema_version: WORKSPACE_SCHEMA_VERSION, ink, scenes, nodes, workspace_apps, shared_resources, shapes, archived_sketches }
 }
 
 priv fn preserve_corrupt_workspace(path: str, raw: str, mut logs: Vec<str>) needs { std.sys.Fs } {
@@ -775,7 +965,7 @@ pub fn capture_workspace_snapshot(mut state: HostState) -> WorkspaceSnapshot nee
 
     let unit_entries: Vec<(NodeId, str, str, Option<Rect>, str, bool, bool, bool, f64)> = []
     for u in state.units {
-        if u.origin is .SceneNode || u.origin is .Tool {
+        if u.origin is .SceneNode || u.origin is .Tool || u.origin is .WorkspaceApp {
             unit_entries.push((
                 u.content_id,
                 u.id.clone(),
@@ -806,7 +996,20 @@ pub fn capture_workspace_snapshot(mut state: HostState) -> WorkspaceSnapshot nee
         })
     }
 
-    WorkspaceSnapshot { schema_version: WORKSPACE_SCHEMA_VERSION, ink, scenes, nodes }
+    let workspace_apps: Vec<WorkspaceAppRecord> = []
+    for a in state.workspace_bus.apps {
+        workspace_apps.push(a.clone_rec())
+    }
+    let shared_resources: Map<str, str> = Map.new()
+    state.workspace_bus.resources.for_each { k, v =>
+        shared_resources.insert(k.clone(), v.clone())
+    }
+    let shapes: Vec<CanvasShape> = []
+    for sh in state.shapes.shapes { shapes.push(clone_shape(sh)) }
+    let archived_sketches: Vec<ArchivedSketch> = []
+    for a in state.sketch_archive.items { archived_sketches.push(clone_archived_sketch(a)) }
+
+    WorkspaceSnapshot { schema_version: WORKSPACE_SCHEMA_VERSION, ink, scenes, nodes, workspace_apps, shared_resources, shapes, archived_sketches }
 }
 
 /// Apply persisted ink, host-owned placed nodes, and hot-state maps onto `state`.
@@ -854,6 +1057,119 @@ pub fn apply_workspace_snapshot_base(mut state: HostState, move snap: WorkspaceS
             state.persisted_node_hot_states.insert("${sc.id}::$nk", sv.clone())
         }
         state.persisted_extra_scenes.push(move sc)
+    }
+    for app in move snap.workspace_apps {
+        state.workspace_bus.upsert_app(app)
+    }
+    snap.shared_resources.for_each { k, v =>
+        state.workspace_bus.resources.insert(k.clone(), v.clone())
+    }
+    state.shapes.restore_persisted(move snap.shapes)
+    state.sketch_archive.items = move snap.archived_sketches
+    state.sketch_archive.next_seq = state.sketch_archive.items.len() + 1u64
+}
+
+priv fn push_persisted_shape(mut buf: std.bytes.Bytes, s: CanvasShape) {
+    buf.push_str("{\"id\":${s.id},\"kind\":")
+    buf.push_str(json_escape_str(s.kind.tag()))
+    buf.push_str(",\"x0\":${s.x0},\"y0\":${s.y0},\"x1\":${s.x1},\"y1\":${s.y1},\"strokeColor\":")
+    push_json_color(mut buf, s.stroke_color)
+    buf.push_str(",\"fillColor\":")
+    push_json_opt_color(mut buf, s.fill_color)
+    buf.push_str(",\"strokeWidth\":${s.stroke_width},\"label\":")
+    buf.push_str(json_escape_str(s.label))
+    buf.push_str(",\"roleHint\":")
+    buf.push_str(json_escape_str(s.role_hint))
+    match s.kind {
+        .Rect { radius } => { buf.push_str(",\"radius\":$radius") }
+        .Text { text, size } => {
+            buf.push_str(",\"text\":")
+            buf.push_str(json_escape_str(text))
+            buf.push_str(",\"textSize\":$size")
+        }
+        _ => {}
+    }
+    buf.push_byte('}')
+}
+
+priv fn decode_persisted_shape(v: std.json.Value) -> Option<CanvasShape> {
+    if !v.is_object() { return .None }
+    let .Some(idv) = v.get_view("id") else { return .None }
+    let .Some(id) = idv.as_u64() else { return .None }
+    let .Some(kv) = v.get_view("kind") else { return .None }
+    let .Some(ks) = kv.as_str() else { return .None }
+    let .Some(x0) = v.get_view("x0")?.as_f64() else { return .None }
+    let .Some(y0) = v.get_view("y0")?.as_f64() else { return .None }
+    let .Some(x1) = v.get_view("x1")?.as_f64() else { return .None }
+    let .Some(y1) = v.get_view("y1")?.as_f64() else { return .None }
+    if !is_finite_f64(x0) || !is_finite_f64(y0) || !is_finite_f64(x1) || !is_finite_f64(y1) { return .None }
+    let kind: ShapeKind = if ks == "rect" {
+        let rad = match v.get_view("radius") { .Some(rv) => rv.as_f64() ?? DEFAULT_SHAPE_RADIUS, .None => DEFAULT_SHAPE_RADIUS }
+        .Rect { radius: if is_finite_f64(rad) && rad >= 0.0 { rad } else { DEFAULT_SHAPE_RADIUS } }
+    } else if ks == "ellipse" {
+        .Ellipse
+    } else if ks == "line" {
+        .Line
+    } else if ks == "arrow" {
+        .Arrow
+    } else if ks == "text" {
+        let t = match v.get_view("text") { .Some(tv) => tv.as_str() ?? "", .None => "" }
+        let sz = match v.get_view("textSize") { .Some(sv) => (sv.as_f64() ?? DEFAULT_SHAPE_TEXT_SIZE.to_f64()).to_f32(), .None => DEFAULT_SHAPE_TEXT_SIZE }
+        .Text { text: t.clone(), size: if is_finite_f32(sz) && sz > 0.0 { sz } else { DEFAULT_SHAPE_TEXT_SIZE } }
+    } else {
+        return .None
+    }
+    let stroke_color = match v.get_view("strokeColor") {
+        .Some(cv) => decode_color_obj(cv) ?? ui.Color.srgb(235u8, 238u8, 244u8, 1.0)
+        .None => ui.Color.srgb(235u8, 238u8, 244u8, 1.0)
+    }
+    let fill_color: Option<ui.Color> = match v.get_view("fillColor") {
+        .Some(cv) if !cv.is_null() => decode_color_obj(cv)
+        _ => .None
+    }
+    let stroke_width: f32 = match v.get_view("strokeWidth") {
+        .Some(wv) => (wv.as_f64() ?? DEFAULT_SHAPE_WIDTH.to_f64()).to_f32()
+        .None => DEFAULT_SHAPE_WIDTH
+    }
+    let label = match v.get_view("label") { .Some(lv) => (lv.as_str() ?? "").clone(), .None => "" }
+    let role_hint = match v.get_view("roleHint") { .Some(rv) => (rv.as_str() ?? "").clone(), .None => "" }
+    .Some(CanvasShape { id, kind, x0, y0, x1, y1, stroke_color, fill_color, stroke_width, label, role_hint })
+}
+
+/// Mount all persisted living `WorkspaceApp` mini-apps from `state/apps/<id>/`.
+pub fn mount_persisted_workspace_apps(mut state: HostState, now_ms: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let apps_dir = state.paths.resolved_apps_dir()
+    let list: Vec<WorkspaceAppRecord> = []
+    for a in state.workspace_bus.apps {
+        list.push(a.clone_rec())
+    }
+    for rec in list {
+        let dir = std.path.join(apps_dir, rec.id)
+        let (sources, fp) = scan_source_dir(dir)
+        if find_entry_source(sources) is .None {
+            state.push_log("hippocompass: workspace app '${rec.id}' missing init.js in $dir")
+            continue
+        }
+        let _ = mount_or_reload_unit(
+            mut state,
+            UnitSpec {
+                origin: .WorkspaceApp
+                id: rec.id.clone()
+                node_key: rec.node_key()
+                dir
+                props_json: "{\"appId\":${json_escape_str(rec.id)},\"title\":${json_escape_str(rec.title)},\"bounds\":{\"x\":${rec.bounds.x},\"y\":${rec.bounds.y},\"width\":${rec.bounds.width},\"height\":${rec.bounds.height}}}"
+                pass_props_to_enter: true
+                sources: move sources
+                fingerprint: fp
+                bounds: .Some(rec.bounds)
+                keep_alive: rec.keep_alive
+                hidden: rec.hidden
+                suspended: rec.suspended
+                hibernate_ms: rec.hibernate_ms
+            },
+            false,
+            now_ms,
+        )
     }
 }
 

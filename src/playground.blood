@@ -1,0 +1,585 @@
+/// Isolated playground staging, ephemeral validation, and atomic publish pipeline for
+/// agent-authored PsychoScript mini-apps living on the infinite canvas (`state/apps/<id>/`).
+///
+/// Agents never edit live `state/apps/` directories directly: drafts live under
+/// `state/playground/<draft-id>/`, are validated inside a throwaway in-memory `HostState`,
+/// and are atomically promoted only when validation succeeds cleanly.
+namespace hippocompass
+
+pub const MAX_APP_ID_LEN: u64 = 64u64
+pub const MAX_PLAYGROUND_FILES: u64 = 16u64
+pub const MAX_PLAYGROUND_FILE_BYTES: u64 = 262_144u64
+
+/// Strict identifier check for app IDs and playground draft IDs: `[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}`, no `..`.
+pub fn is_valid_app_id(id: str) -> bool {
+    let bs = std.bytes.of_str(id)
+    if bs.len() == 0u64 || bs.len() > MAX_APP_ID_LEN { return false }
+    if bs[0u64] == '.' || bs[0u64] == '-' { return false }
+    let prev_dot = false
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        if !ok { return false }
+        if b == '.' && prev_dot { return false }
+        prev_dot = b == '.'
+    }
+    true
+}
+
+/// Strict relative file path check inside a draft/app directory.
+pub fn is_valid_playground_rel_path(rel: str) -> bool {
+    let bs = std.bytes.of_str(rel)
+    if bs.len() == 0u64 || bs.len() > 128u64 { return false }
+    if bs[0u64] == '/' || bs[0u64] == '\\' || bs[0u64] == '.' { return false }
+    let seg_start = 0u64
+    let n = bs.len()
+    for i in 0u64..=n {
+        let is_end = i == n
+        let b: u8 = if is_end { '/' } else { bs[i] }
+        if !is_end {
+            if b == 0u8 || b == '\\' { return false }
+            let ok = (b >= 'a' && b <= 'z')
+                || (b >= 'A' && b <= 'Z')
+                || (b >= '0' && b <= '9')
+                || b == '.'
+                || b == '_'
+                || b == '-'
+                || b == '/'
+            if !ok { return false }
+        }
+        if b == '/' {
+            let seg_len = i - seg_start
+            if seg_len == 0u64 { return false }
+            if bs[seg_start] == '.' { return false }
+            seg_start = i + 1u64
+        }
+    }
+    if rel.ends_with(".d.ts") { return false }
+    rel.ends_with(".js")
+        || rel.ends_with(".ts")
+        || rel.ends_with(".jsx")
+        || rel.ends_with(".tsx")
+        || rel.ends_with(".json")
+        || rel.ends_with(".svg")
+}
+
+/// Result of validating a playground draft in an isolated in-memory `HostState`.
+pub struct PlaygroundValidationResult {
+    pub ok: bool
+    pub errors: Vec<str> = []
+    pub element_count: u64 = 0u64
+    pub overlay_count: u64 = 0u64
+    pub logs: Vec<str> = []
+}
+
+pub fn PlaygroundValidationResult.to_json(r: PlaygroundValidationResult) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"ok\":${if r.ok { "true" } else { "false" }},\"elementCount\":${r.element_count},\"overlayCount\":${r.overlay_count},\"errors\":[")
+    for i in 0u64..r.errors.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        buf.push_str(json_escape_str(r.errors[i]))
+    }
+    buf.push_str("],\"logs\":[")
+    for i in 0u64..r.logs.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        buf.push_str(json_escape_str(r.logs[i]))
+    }
+    buf.push_str("]}")
+    buf.to_str() catch { std.Malformed { .. } => "{\"ok\":false,\"errors\":[\"json encode error\"]}" }
+}
+
+/// Result of atomically publishing a validated playground draft onto the live canvas.
+pub struct PlaygroundPublishResult {
+    pub ok: bool
+    pub app_id: str
+    pub archived_sketch_id: Option<str> = .None
+    pub errors: Vec<str> = []
+    pub validation: PlaygroundValidationResult
+}
+
+pub fn PlaygroundPublishResult.to_json(r: PlaygroundPublishResult) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"ok\":${if r.ok { "true" } else { "false" }},\"appId\":")
+    buf.push_str(json_escape_str(r.app_id))
+    buf.push_str(",\"archivedSketchId\":")
+    match r.archived_sketch_id {
+        .Some(sid) => buf.push_str(json_escape_str(sid))
+        .None => buf.push_str("null")
+    }
+    buf.push_str(",\"errors\":[")
+    for i in 0u64..r.errors.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        buf.push_str(json_escape_str(r.errors[i]))
+    }
+    buf.push_str("],\"validation\":")
+    buf.push_str(r.validation.to_json())
+    buf.push_byte('}')
+    buf.to_str() catch { std.Malformed { .. } => "{\"ok\":false,\"errors\":[\"json encode error\"]}" }
+}
+
+priv fn remove_dir_recursive(path: str) needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return }
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        let child = std.path.join(path, entry.name)
+        if entry.kind is std.sys.FileKind.Dir {
+            remove_dir_recursive(child)
+        } else {
+            let _ = try std.sys.Fs.remove(child)
+        }
+    }
+    let _ = try std.sys.Fs.remove(path)
+}
+
+priv fn write_file_atomic_in_dir(base_dir: str, rel_path: str, content: str) -> Result<(), str> needs { std.sys.Fs } {
+    let full = std.path.join(base_dir, rel_path)
+    if (try std.path.parent(full)).ok() is .Some(parent) {
+        if !parent.is_empty() {
+            match (try std.sys.Fs.make_dir_all(parent)) {
+                .Ok(_) => {}
+                .Err(e) => return .Err("mkdir failed: $e")
+            }
+        }
+    }
+    let tmp = "$full.tmp"
+    match (try std.sys.write_text(tmp, content)) {
+        .Ok(_) => {}
+        .Err(e) => return .Err("write temp failed: $e")
+    }
+    match (try std.sys.Fs.rename(tmp, full)) {
+        .Ok(_) => .Ok(())
+        .Err(e) => {
+            let _ = try std.sys.Fs.remove(tmp)
+            .Err("rename failed: $e")
+        }
+    }
+}
+
+/// Create a playground draft directory, optionally cloning files from an existing live app.
+pub fn playground_create(
+    state: HostState,
+    draft_id: str,
+    from_app_id: Option<str>,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if !is_valid_app_id(draft_id) {
+        return .Err("invalid draftId '$draft_id'")
+    }
+    let pg_root = state.paths.resolved_playground_dir()
+    let draft_dir = std.path.join(pg_root, draft_id)
+    match (try std.sys.Fs.make_dir_all(draft_dir)) {
+        .Ok(_) => {}
+        .Err(e) => return .Err("could not create playground dir: $e")
+    }
+    if from_app_id is .Some(app_id) {
+        if !is_valid_app_id(app_id) {
+            return .Err("invalid fromAppId '$app_id'")
+        }
+        let app_dir = std.path.join(state.paths.resolved_apps_dir(), app_id)
+        let exists = std.sys.Fs.exists(app_dir) catch { std.sys.IoError { .. } => false }
+        if !exists {
+            return .Err("live app '$app_id' not found")
+        }
+        let (sources, _) = scan_source_dir(app_dir)
+        let keys: Vec<str> = []
+        sources.for_each { k, _v => keys.push(k.clone()) }
+        keys.sort()
+        for k in keys {
+            if is_valid_playground_rel_path(k) {
+                if sources.get_view(k) is .Some(content) {
+                    match write_file_atomic_in_dir(draft_dir, k, content.to_owned()) {
+                        .Ok(_) => {}
+                        .Err(err) => return .Err(err)
+                    }
+                }
+            }
+        }
+    }
+    .Ok(draft_dir)
+}
+
+/// Write a single validated source file inside `state/playground/<draft_id>/`.
+pub fn playground_write_file(
+    state: HostState,
+    draft_id: str,
+    rel_path: str,
+    content: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if !is_valid_app_id(draft_id) {
+        return .Err("invalid draftId '$draft_id'")
+    }
+    if !is_valid_playground_rel_path(rel_path) {
+        return .Err("invalid file path '$rel_path' (allowed: relative .js/.ts/.jsx/.tsx/.json/.svg)")
+    }
+    if content.len() > MAX_PLAYGROUND_FILE_BYTES {
+        return .Err("file exceeds max size ($MAX_PLAYGROUND_FILE_BYTES bytes)")
+    }
+    let draft_dir = std.path.join(state.paths.resolved_playground_dir(), draft_id)
+    let (existing, _) = scan_source_dir(draft_dir)
+    if existing.get_view(rel_path) is .None && existing.len() >= MAX_PLAYGROUND_FILES {
+        return .Err("draft exceeds max file count ($MAX_PLAYGROUND_FILES)")
+    }
+    write_file_atomic_in_dir(draft_dir, rel_path, content)
+}
+
+/// Read a single source file from `state/playground/<draft_id>/`.
+pub fn playground_read_file(
+    state: HostState,
+    draft_id: str,
+    rel_path: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if !is_valid_app_id(draft_id) { return .Err("invalid draftId '$draft_id'") }
+    if !is_valid_playground_rel_path(rel_path) { return .Err("invalid file path '$rel_path'") }
+    let full = std.path.join(std.path.join(state.paths.resolved_playground_dir(), draft_id), rel_path)
+    let opt: Option<str> = try std.sys.Fs.read_text(full)
+    match opt {
+        .Some(text) => .Ok(text)
+        .None => .Err("could not read '$rel_path'")
+    }
+}
+
+/// Read all files of a live published mini-app from `state/apps/<app_id>/`.
+pub fn app_read_files_json(state: HostState, app_id: str) -> Result<str, str> needs { std.sys.Fs } {
+    if !is_valid_app_id(app_id) { return .Err("invalid appId '$app_id'") }
+    let app_dir = std.path.join(state.paths.resolved_apps_dir(), app_id)
+    let exists = std.sys.Fs.exists(app_dir) catch { std.sys.IoError { .. } => false }
+    if !exists { return .Err("app '$app_id' not found") }
+    let (sources, _) = scan_source_dir(app_dir)
+    let keys: Vec<str> = []
+    sources.for_each { k, _v => keys.push(k.clone()) }
+    keys.sort()
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"appId\":")
+    buf.push_str(json_escape_str(app_id))
+    buf.push_str(",\"files\":{")
+    for i in 0u64..keys.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        buf.push_str(json_escape_str(keys[i]))
+        buf.push_byte(':')
+        buf.push_str(json_escape_str((sources.get_view(keys[i]) ?? "").to_owned()))
+    }
+    buf.push_str("}}")
+    .Ok(buf.to_str() catch { std.Malformed { .. } => "{\"files\":{}}" })
+}
+
+/// Remove a playground draft directory cleanly.
+pub fn playground_discard(state: HostState, draft_id: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !is_valid_app_id(draft_id) { return .Err("invalid draftId '$draft_id'") }
+    let draft_dir = std.path.join(state.paths.resolved_playground_dir(), draft_id)
+    remove_dir_recursive(draft_dir)
+    .Ok(())
+}
+
+/// Validate a playground draft inside an ephemeral in-memory `HostState` with zero live side effects.
+pub fn playground_validate(
+    state: HostState,
+    draft_id: str,
+    bounds_opt: Option<Rect>,
+) -> PlaygroundValidationResult needs { std.sys.Fs, std.sys.Clock } {
+    let errors: Vec<str> = []
+    if !is_valid_app_id(draft_id) {
+        errors.push("invalid draftId '$draft_id'")
+        return PlaygroundValidationResult { ok: false, errors }
+    }
+    let draft_dir = std.path.join(state.paths.resolved_playground_dir(), draft_id)
+    let exists = std.sys.Fs.exists(draft_dir) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        errors.push("draft '$draft_id' does not exist")
+        return PlaygroundValidationResult { ok: false, errors }
+    }
+    let (sources, fp) = scan_source_dir(draft_dir)
+    if find_entry_source(sources) is .None {
+        errors.push("draft '$draft_id' is missing init.js or init.ts")
+        return PlaygroundValidationResult { ok: false, errors }
+    }
+    let bounds = bounds_opt ?? Rect.new(0.0, 0.0, 320.0, 220.0)
+    let sandbox = HostState.new_in_memory(state.viewport)
+    sandbox.camera.camera = Camera { center: bounds.center(), zoom: 1.0 }
+    let mounted = mount_or_reload_unit(
+        mut sandbox,
+        UnitSpec {
+            origin: .WorkspaceApp
+            id: draft_id.clone()
+            node_key: "${WORKSPACE_APP_KEY_PREFIX}${draft_id}"
+            dir: draft_dir
+            props_json: "{\"appId\":${json_escape_str(draft_id)},\"title\":${json_escape_str(draft_id)},\"bounds\":{\"x\":${bounds.x},\"y\":${bounds.y},\"width\":${bounds.width},\"height\":${bounds.height}}}"
+            pass_props_to_enter: true
+            sources: move sources
+            fingerprint: fp
+            bounds: .Some(bounds)
+            keep_alive: true
+        },
+        false,
+        0u64,
+    )
+    let _ = mounted
+    let _ = resolve_element_runtimes(mut sandbox, 0u64)
+    refresh_element_surfaces(mut sandbox, 0u64)
+
+    let ok = false
+    let elem_count = 0u64
+    let overlay_count = sandbox.overlays.entries.len()
+    for u in sandbox.units {
+        if u.origin == .WorkspaceApp && u.id == draft_id {
+            ok = u.live
+            if u.last_error is .Some(err) {
+                errors.push(err.clone())
+            }
+            elem_count = scene_element_ids_preorder(sandbox.root_scene, u.content_id).len()
+            break
+        }
+    }
+    if !ok && errors.is_empty() {
+        errors.push("draft failed to mount cleanly")
+    }
+    for line in sandbox.logs {
+        if line.contains("error") || line.contains("failed") || line.contains("Error") {
+            let dup = false
+            for e in errors {
+                if e == line { dup = true; break }
+            }
+            if !dup && !ok {
+                errors.push(line.clone())
+            }
+        }
+    }
+    let logs: Vec<str> = []
+    let start_log = if sandbox.logs.len() > 20u64 { sandbox.logs.len() - 20u64 } else { 0u64 }
+    for i in start_log..sandbox.logs.len() {
+        logs.push(sandbox.logs[i].clone())
+    }
+    PlaygroundValidationResult {
+        ok
+        errors
+        element_count: elem_count
+        overlay_count
+        logs
+    }
+}
+
+/// Validate a draft and, only if clean, promote it atomically to `state/apps/<app_id>/`
+/// and mount/reload it on the live infinite canvas.
+pub fn playground_publish(
+    mut state: HostState,
+    draft_id: str,
+    app_id: str,
+    title: str,
+    bounds: Rect,
+    groups: Vec<str>,
+    archive_area: Option<Rectd>,
+    now_ms: u64,
+) -> PlaygroundPublishResult needs { std.sys.Fs, std.sys.Clock } {
+    if !is_valid_app_id(app_id) {
+        let errs: Vec<str> = ["invalid appId '$app_id'"]
+        return PlaygroundPublishResult {
+            ok: false
+            app_id: app_id.clone()
+            errors: move errs
+            validation: PlaygroundValidationResult { ok: false, errors: ["invalid appId"] }
+        }
+    }
+    if !bounds.is_valid() || bounds.width <= 0.0 || bounds.height <= 0.0 {
+        let errs: Vec<str> = ["invalid bounds (width and height must be positive finite numbers)"]
+        return PlaygroundPublishResult {
+            ok: false
+            app_id: app_id.clone()
+            errors: move errs
+            validation: PlaygroundValidationResult { ok: false, errors: ["invalid bounds"] }
+        }
+    }
+    let val = playground_validate(state, draft_id, .Some(bounds))
+    if !val.ok {
+        let errs: Vec<str> = []
+        for e in val.errors { errs.push(e.clone()) }
+        return PlaygroundPublishResult {
+            ok: false
+            app_id: app_id.clone()
+            errors: move errs
+            validation: move val
+        }
+    }
+    let draft_dir = std.path.join(state.paths.resolved_playground_dir(), draft_id)
+    let (sources, _) = scan_source_dir(draft_dir)
+    let app_dir = std.path.join(state.paths.resolved_apps_dir(), app_id)
+    let stage_dir = "${app_dir}.stage"
+    remove_dir_recursive(stage_dir)
+    match (try std.sys.Fs.make_dir_all(stage_dir)) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let errs: Vec<str> = ["failed creating stage dir: $e"]
+            return PlaygroundPublishResult { ok: false, app_id: app_id.clone(), errors: move errs, validation: move val }
+        }
+    }
+    let keys: Vec<str> = []
+    sources.for_each { k, _v => keys.push(k.clone()) }
+    keys.sort()
+    for k in keys {
+        if is_valid_playground_rel_path(k) {
+            if sources.get_view(k) is .Some(content) {
+                match write_file_atomic_in_dir(stage_dir, k, content.to_owned()) {
+                    .Ok(_) => {}
+                    .Err(err) => {
+                        remove_dir_recursive(stage_dir)
+                        let errs: Vec<str> = [err]
+                        return PlaygroundPublishResult { ok: false, app_id: app_id.clone(), errors: move errs, validation: move val }
+                    }
+                }
+            }
+        }
+    }
+    // Swap old app dir out cleanly via backup dir so live files are never half-written.
+    let backup_dir = "${app_dir}.bak"
+    remove_dir_recursive(backup_dir)
+    let app_existed = std.sys.Fs.exists(app_dir) catch { std.sys.IoError { .. } => false }
+    if app_existed {
+        let _ = try std.sys.Fs.rename(app_dir, backup_dir)
+    }
+    match (try std.sys.Fs.rename(stage_dir, app_dir)) {
+        .Ok(_) => {
+            if app_existed { remove_dir_recursive(backup_dir) }
+        }
+        .Err(e) => {
+            if app_existed {
+                let _ = try std.sys.Fs.rename(backup_dir, app_dir)
+            }
+            remove_dir_recursive(stage_dir)
+            let errs: Vec<str> = ["failed promoting app dir: $e"]
+            return PlaygroundPublishResult { ok: false, app_id: app_id.clone(), errors: move errs, validation: move val }
+        }
+    }
+
+    let (live_sources, live_fp) = scan_source_dir(app_dir)
+    let existed_unit = find_unit_content_id(state, .WorkspaceApp, app_id) is .Some(_)
+    let eff_title = if std.text.trim(title).is_empty() { app_id.clone() } else { title.clone() }
+    let created_ms = match state.workspace_bus.find_app(app_id) {
+        .Some(prev) => prev.created_ms
+        .None => now_ms
+    }
+    let rec = WorkspaceAppRecord {
+        id: app_id.clone()
+        title: eff_title.clone()
+        bounds
+        groups: groups.clone()
+        created_ms
+    }
+    state.workspace_bus.upsert_app(rec.clone_rec())
+    let _ = mount_or_reload_unit(
+        mut state,
+        UnitSpec {
+            origin: .WorkspaceApp
+            id: app_id.clone()
+            node_key: rec.node_key()
+            dir: app_dir
+            props_json: "{\"appId\":${json_escape_str(app_id)},\"title\":${json_escape_str(eff_title)},\"bounds\":{\"x\":${bounds.x},\"y\":${bounds.y},\"width\":${bounds.width},\"height\":${bounds.height}}}"
+            pass_props_to_enter: true
+            sources: move live_sources
+            fingerprint: live_fp
+            bounds: .Some(bounds)
+        },
+        existed_unit,
+        now_ms,
+    )
+    let archived_id: Option<str> = match archive_area {
+        .Some(area) => archive_sketch_region(mut state, area, .Some(app_id.clone()), eff_title.clone(), now_ms)
+        .None => .None
+    }
+    let _ = resolve_element_runtimes(mut state, now_ms)
+    refresh_element_surfaces(mut state, now_ms)
+    state.pending_workspace_save = true
+    state.sync_caches()
+
+    PlaygroundPublishResult {
+        ok: true
+        app_id: app_id.clone()
+        archived_sketch_id: archived_id
+        validation: move val
+    }
+}
+
+/// Remove a published living mini-app from both the live canvas and `state/apps/<app_id>/`.
+pub fn remove_workspace_app(mut state: HostState, app_id: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !is_valid_app_id(app_id) { return false }
+    let removed_meta = state.workspace_bus.remove_app(app_id)
+    if find_unit_content_id(state, .WorkspaceApp, app_id) is .Some(cid) {
+        unmount_unit(mut state, cid)
+    }
+    let app_dir = std.path.join(state.paths.resolved_apps_dir(), app_id)
+    remove_dir_recursive(app_dir)
+    if removed_meta {
+        state.pending_workspace_save = true
+    }
+    removed_meta
+}
+
+test "playground validates in isolation, rejects broken drafts, and publishes atomically" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let paths = Paths.for_root(".")
+        let state = HostState.load(move paths, Viewport.new(1280.0, 800.0))
+
+        // Path traversal and invalid IDs rejected.
+        assert !is_valid_app_id("../evil")
+        assert !is_valid_app_id(".hidden")
+        assert is_valid_app_id("todo-card_v1")
+        assert !is_valid_playground_rel_path("../secret.js")
+        assert !is_valid_playground_rel_path("/abs.js")
+        assert !is_valid_playground_rel_path("notes.txt")
+        assert is_valid_playground_rel_path("ui/card.js")
+
+        // Broken syntax fails validation and refuses to publish onto live canvas.
+        assert playground_create(state, "d1", .None) is .Ok(_)
+        assert playground_write_file(state, "d1", "init.js", "exports.enter = function( { BROKEN") is .Ok(_)
+        let bad = playground_validate(state, "d1", .None)
+        assert !bad.ok && !bad.errors.is_empty()
+        let pub_bad = playground_publish(mut state, "d1", "counter", "Counter", Rect.new(100.0, 100.0, 240.0, 160.0), [], .None, 10u64)
+        assert !pub_bad.ok
+        assert state.workspace_bus.find_app("counter") is .None
+        assert find_unit_content_id(state, .WorkspaceApp, "counter") is .None
+
+        // Valid mini-app passes validation and publishes onto live infinite canvas.
+        let good_src = """
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+exports.enter = function(props) {
+  const sc = nodes.list();
+  const me = sc.nodes.find((n) => n.key === "editor.app." + props.appId);
+  if (me) {
+    nodes.attachElement(me.id, "render", {}, { key: props.appId + ".card", bounds: props.bounds });
+  }
+};
+exports.render = function() {
+  return ui.box({ key: "root", w: "fill", h: "fill", fill: "$$surface.raised" }, [ui.text("Hello Canvas")]);
+};
+"""
+        assert playground_write_file(state, "d1", "init.js", good_src) is .Ok(_)
+        let ok_val = playground_validate(state, "d1", .Some(Rect.new(100.0, 100.0, 240.0, 160.0)))
+        std.test.assert_msg(ok_val.ok, "validate errors: ${std.text.join(ok_val.errors, " | ")}")
+        assert ok_val.element_count >= 1u64
+        let pub_ok = playground_publish(mut state, "d1", "counter", "Counter", Rect.new(100.0, 100.0, 240.0, 160.0), ["tools"], .None, 20u64)
+        assert pub_ok.ok
+        assert state.workspace_bus.find_app("counter") is .Some(_)
+        assert find_unit_content_id(state, .WorkspaceApp, "counter") is .Some(_)
+
+        // Cloning live app into new draft and introducing runtime error preserves live app.
+        assert playground_create(state, "d2", .Some("counter")) is .Ok(_)
+        assert playground_write_file(state, "d2", "init.js", "exports.enter = function() { throw new Error('boom'); };") is .Ok(_)
+        let pub_bad2 = playground_publish(mut state, "d2", "counter", "Counter", Rect.new(100.0, 100.0, 240.0, 160.0), ["tools"], .None, 30u64)
+        assert !pub_bad2.ok
+        assert find_unit_content_id(state, .WorkspaceApp, "counter") is .Some(cid) && unit_meta(state, cid) is .Some((_, true))
+
+        // Persist and reload restores the published mini-app + shared resource.
+        assert state.workspace_bus.set_resource("shared.greeting", "\"hi\"")
+        state.flush_workspace(true)
+        let state2 = HostState.load(Paths.for_root("."), Viewport.new(1280.0, 800.0))
+        assert state2.workspace_bus.find_app("counter") is .Some(_)
+        assert state2.workspace_bus.get_resource("shared.greeting") == .Some("\"hi\"")
+        assert find_unit_content_id(state2, .WorkspaceApp, "counter") is .Some(_)
+
+        assert remove_workspace_app(mut state2, "counter")
+        assert state2.workspace_bus.find_app("counter") is .None
+    }
+}

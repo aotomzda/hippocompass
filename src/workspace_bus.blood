@@ -1,0 +1,497 @@
+/// Godot-inspired decoupled inter-mini-app communication for the infinite canvas:
+/// - Event Bus (pub/sub topics with optional `wake_on_event` for hibernated units)
+/// - Shared Resources (durable reactive JSON data containers persisted in `state/workspace.json`)
+/// - WorkspaceApp metadata registry (world bounds, title, groups, lifecycle flags)
+namespace hippocompass
+
+pub const MAX_BUS_RESOURCES: u64 = 256u64
+pub const MAX_BUS_RESOURCE_BYTES: u64 = 65_536u64
+pub const MAX_BUS_SUBSCRIPTIONS: u64 = 512u64
+pub const MAX_BUS_QUEUE: u64 = 256u64
+pub const MAX_BUS_KEY_LEN: u64 = 96u64
+pub const WORKSPACE_APP_KEY_PREFIX: str = "editor.app."
+
+/// Metadata for a published living mini-app living on the infinite canvas under `state/apps/<id>/`.
+@derive(Eq, Show)
+pub struct WorkspaceAppRecord {
+    pub id: str
+    pub title: str
+    pub bounds: Rect
+    pub groups: Vec<str> = []
+    pub keep_alive: bool = false
+    pub hidden: bool = false
+    pub suspended: bool = false
+    pub hibernate_ms: f64 = DEFAULT_HIBERNATE_MS
+    pub created_ms: u64 = 0u64
+}
+
+pub fn WorkspaceAppRecord.clone_rec(r: WorkspaceAppRecord) -> WorkspaceAppRecord {
+    let groups: Vec<str> = []
+    for g in r.groups { groups.push(g.clone()) }
+    WorkspaceAppRecord {
+        id: r.id.clone()
+        title: r.title.clone()
+        bounds: r.bounds
+        groups: move groups
+        keep_alive: r.keep_alive
+        hidden: r.hidden
+        suspended: r.suspended
+        hibernate_ms: r.hibernate_ms
+        created_ms: r.created_ms
+    }
+}
+
+pub fn WorkspaceAppRecord.node_key(r: WorkspaceAppRecord) -> str {
+    "${WORKSPACE_APP_KEY_PREFIX}${r.id}"
+}
+
+@derive(Eq, Show)
+pub struct TopicSubscription {
+    pub owner_content: NodeId
+    pub generation: u64
+    pub topic: str
+    pub handler_export: str
+    pub wake_on_event: bool = false
+}
+
+pub fn TopicSubscription.clone_sub(s: TopicSubscription) -> TopicSubscription {
+    TopicSubscription {
+        owner_content: s.owner_content
+        generation: s.generation
+        topic: s.topic.clone()
+        handler_export: s.handler_export.clone()
+        wake_on_event: s.wake_on_event
+    }
+}
+
+@derive(Eq, Show)
+pub struct ResourceWatcher {
+    pub owner_content: NodeId
+    pub generation: u64
+    pub key: str
+    pub handler_export: str
+}
+
+pub fn ResourceWatcher.clone_watch(w: ResourceWatcher) -> ResourceWatcher {
+    ResourceWatcher {
+        owner_content: w.owner_content
+        generation: w.generation
+        key: w.key.clone()
+        handler_export: w.handler_export.clone()
+    }
+}
+
+@derive(Eq, Show)
+pub enum BusDeliveryKind {
+    Topic { topic: str }
+    ResourceChanged { key: str }
+}
+
+@derive(Eq, Show)
+pub struct BusDelivery {
+    pub target_owner: NodeId
+    pub target_generation: u64
+    pub handler_export: str
+    pub kind: BusDeliveryKind
+    pub payload_json: str
+    pub wake_if_hibernated: bool = false
+}
+
+/// Host-owned Event Bus + Shared Resource store + WorkspaceApp registry.
+pub struct WorkspaceBus {
+    pub resources: Map<str, str> = Map.new()
+    pub resource_revision: u64 = 0u64
+    pub topic_subs: Vec<TopicSubscription> = []
+    pub resource_watchers: Vec<ResourceWatcher> = []
+    pub pending_deliveries: Vec<BusDelivery> = []
+    pub apps: Vec<WorkspaceAppRecord> = []
+    pub apps_revision: u64 = 0u64
+}
+
+pub fn WorkspaceBus.new() -> WorkspaceBus { WorkspaceBus {} }
+
+pub fn WorkspaceBus.clone_bus(src: WorkspaceBus) -> WorkspaceBus {
+    let resources: Map<str, str> = Map.new()
+    src.resources.for_each { k, v => resources.insert(k.clone(), v.clone()) }
+    let topic_subs: Vec<TopicSubscription> = []
+    for s in src.topic_subs { topic_subs.push(s.clone_sub()) }
+    let resource_watchers: Vec<ResourceWatcher> = []
+    for w in src.resource_watchers { resource_watchers.push(w.clone_watch()) }
+    let pending_deliveries: Vec<BusDelivery> = []
+    for d in src.pending_deliveries {
+        let kind = match d.kind {
+            .Topic { topic } => BusDeliveryKind.Topic { topic: topic.clone() }
+            .ResourceChanged { key } => BusDeliveryKind.ResourceChanged { key: key.clone() }
+        }
+        pending_deliveries.push(BusDelivery {
+            target_owner: d.target_owner
+            target_generation: d.target_generation
+            handler_export: d.handler_export.clone()
+            kind
+            payload_json: d.payload_json.clone()
+            wake_if_hibernated: d.wake_if_hibernated
+        })
+    }
+    let apps: Vec<WorkspaceAppRecord> = []
+    for a in src.apps { apps.push(a.clone_rec()) }
+    WorkspaceBus {
+        resources: move resources
+        resource_revision: src.resource_revision
+        topic_subs: move topic_subs
+        resource_watchers: move resource_watchers
+        pending_deliveries: move pending_deliveries
+        apps: move apps
+        apps_revision: src.apps_revision
+    }
+}
+
+pub fn is_valid_bus_name(name: str) -> bool {
+    let bs = std.bytes.of_str(name)
+    if bs.len() == 0u64 || bs.len() > MAX_BUS_KEY_LEN { return false }
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+            || b == ':'
+            || b == '/'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn validate_bus_json(raw: str) -> Option<str> {
+    if raw.len() > MAX_BUS_RESOURCE_BYTES { return .None }
+    let trimmed = std.text.trim(raw)
+    if trimmed.is_empty() { return .None }
+    let ok = try {
+        let _ = std.json.Value.parse(trimmed)?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if ok { .Some(trimmed.clone()) } else { .None }
+}
+
+/// Subscribe `owner` to an Event Bus topic (replacing any existing subscription for `(owner, topic)`).
+pub fn WorkspaceBus.subscribe(
+    mut bus: WorkspaceBus,
+    owner: NodeId,
+    generation: u64,
+    topic: str,
+    handler_export: str,
+    wake_on_event: bool,
+) -> bool {
+    if !is_valid_bus_name(topic) || handler_export.is_empty() { return false }
+    let kept: Vec<TopicSubscription> = []
+    for s in bus.topic_subs {
+        if !(s.owner_content == owner && s.topic == topic && s.generation == generation) {
+            kept.push(s.clone_sub())
+        }
+    }
+    if kept.len() >= MAX_BUS_SUBSCRIPTIONS { return false }
+    kept.push(TopicSubscription {
+        owner_content: owner
+        generation
+        topic: topic.clone()
+        handler_export: handler_export.clone()
+        wake_on_event
+    })
+    bus.topic_subs = move kept
+    true
+}
+
+pub fn WorkspaceBus.unsubscribe(mut bus: WorkspaceBus, owner: NodeId, topic: str) -> bool {
+    let found = false
+    let kept: Vec<TopicSubscription> = []
+    for s in bus.topic_subs {
+        if s.owner_content == owner && s.topic == topic {
+            found = true
+        } else {
+            kept.push(s.clone_sub())
+        }
+    }
+    if found { bus.topic_subs = move kept }
+    found
+}
+
+/// Enqueue a topic event to all matching subscribers (returns count enqueued).
+pub fn WorkspaceBus.publish(mut bus: WorkspaceBus, topic: str, payload_json: str) -> u64 {
+    if !is_valid_bus_name(topic) { return 0u64 }
+    let valid_payload = validate_bus_json(payload_json) ?? "null"
+    let sent = 0u64
+    for s in bus.topic_subs {
+        if s.topic == topic {
+            if bus.pending_deliveries.len() >= MAX_BUS_QUEUE { break }
+            bus.pending_deliveries.push(BusDelivery {
+                target_owner: s.owner_content
+                target_generation: s.generation
+                handler_export: s.handler_export.clone()
+                kind: .Topic { topic: topic.clone() }
+                payload_json: valid_payload.clone()
+                wake_if_hibernated: s.wake_on_event
+            })
+            sent += 1u64
+        }
+    }
+    sent
+}
+
+/// Read a shared JSON resource by key.
+pub fn WorkspaceBus.get_resource(bus: WorkspaceBus, key: str) -> Option<str> {
+    match bus.resources.get_view(key) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+/// Write or replace a shared JSON resource and notify watchers (returns false on invalid key/JSON/cap).
+pub fn WorkspaceBus.set_resource(mut bus: WorkspaceBus, key: str, value_json: str) -> bool {
+    if !is_valid_bus_name(key) { return false }
+    let .Some(valid_val) = validate_bus_json(value_json) else { return false }
+    let already = bus.resources.get_view(key) is .Some(_)
+    if !already && bus.resources.len() >= MAX_BUS_RESOURCES { return false }
+    let changed = match bus.resources.get_view(key) {
+        .Some(prev) => prev != valid_val
+        .None => true
+    }
+    bus.resources.insert(key.clone(), valid_val.clone())
+    if changed {
+        bus.resource_revision += 1u64
+        for w in bus.resource_watchers {
+            if w.key == key {
+                if bus.pending_deliveries.len() >= MAX_BUS_QUEUE { break }
+                bus.pending_deliveries.push(BusDelivery {
+                    target_owner: w.owner_content
+                    target_generation: w.generation
+                    handler_export: w.handler_export.clone()
+                    kind: .ResourceChanged { key: key.clone() }
+                    payload_json: valid_val.clone()
+                    wake_if_hibernated: false
+                })
+            }
+        }
+    }
+    true
+}
+
+/// Register a watcher callback invoked when shared resource `key` changes.
+pub fn WorkspaceBus.watch_resource(
+    mut bus: WorkspaceBus,
+    owner: NodeId,
+    generation: u64,
+    key: str,
+    handler_export: str,
+) -> bool {
+    if !is_valid_bus_name(key) || handler_export.is_empty() { return false }
+    let kept: Vec<ResourceWatcher> = []
+    for w in bus.resource_watchers {
+        if !(w.owner_content == owner && w.key == key && w.generation == generation) {
+            kept.push(w.clone_watch())
+        }
+    }
+    if kept.len() >= MAX_BUS_SUBSCRIPTIONS { return false }
+    kept.push(ResourceWatcher {
+        owner_content: owner
+        generation
+        key: key.clone()
+        handler_export: handler_export.clone()
+    })
+    bus.resource_watchers = move kept
+    true
+}
+
+/// Prune subscriptions/watchers/deliveries owned by `owner` not matching `keep_gen`.
+pub fn WorkspaceBus.remove_owned_except(mut bus: WorkspaceBus, owner: NodeId, keep_gen: Option<u64>) -> u64 {
+    let removed = 0u64
+    let kept_subs: Vec<TopicSubscription> = []
+    for s in bus.topic_subs {
+        let drop = if s.owner_content == owner {
+            match keep_gen { .Some(kg) => s.generation != kg, .None => true }
+        } else {
+            false
+        }
+        if drop { removed += 1u64 } else { kept_subs.push(s.clone_sub()) }
+    }
+    bus.topic_subs = move kept_subs
+
+    let kept_w: Vec<ResourceWatcher> = []
+    for w in bus.resource_watchers {
+        let drop = if w.owner_content == owner {
+            match keep_gen { .Some(kg) => w.generation != kg, .None => true }
+        } else {
+            false
+        }
+        if drop { removed += 1u64 } else { kept_w.push(w.clone_watch()) }
+    }
+    bus.resource_watchers = move kept_w
+
+    let kept_q: Vec<BusDelivery> = []
+    for d in bus.pending_deliveries {
+        let drop = if d.target_owner == owner {
+            match keep_gen { .Some(kg) => d.target_generation != kg, .None => true }
+        } else {
+            false
+        }
+        if drop {
+            removed += 1u64
+        } else {
+            let kind = match d.kind {
+                .Topic { topic } => BusDeliveryKind.Topic { topic: topic.clone() }
+                .ResourceChanged { key } => BusDeliveryKind.ResourceChanged { key: key.clone() }
+            }
+            kept_q.push(BusDelivery {
+                target_owner: d.target_owner
+                target_generation: d.target_generation
+                handler_export: d.handler_export.clone()
+                kind
+                payload_json: d.payload_json.clone()
+                wake_if_hibernated: d.wake_if_hibernated
+            })
+        }
+    }
+    bus.pending_deliveries = move kept_q
+    removed
+}
+
+pub fn WorkspaceBus.upsert_app(mut bus: WorkspaceBus, rec: WorkspaceAppRecord) {
+    let found = false
+    for i in 0u64..bus.apps.len() {
+        if bus.apps[i].id == rec.id {
+            bus.apps[i] = rec.clone_rec()
+            found = true
+            break
+        }
+    }
+    if !found {
+        bus.apps.push(rec.clone_rec())
+    }
+    bus.apps_revision += 1u64
+}
+
+pub fn WorkspaceBus.remove_app(mut bus: WorkspaceBus, id: str) -> bool {
+    let found = false
+    let kept: Vec<WorkspaceAppRecord> = []
+    for a in bus.apps {
+        if a.id == id { found = true } else { kept.push(a.clone_rec()) }
+    }
+    if found {
+        bus.apps = move kept
+        bus.apps_revision += 1u64
+    }
+    found
+}
+
+pub fn WorkspaceBus.find_app(bus: WorkspaceBus, id: str) -> Option<WorkspaceAppRecord> {
+    for a in bus.apps {
+        if a.id == id { return .Some(a.clone_rec()) }
+    }
+    .None
+}
+
+pub fn WorkspaceBus.topics_json(bus: WorkspaceBus) -> str {
+    let seen: Set<str> = Set.new()
+    let sorted: Vec<str> = []
+    for s in bus.topic_subs {
+        if !seen.contains(s.topic) {
+            seen.insert(s.topic.clone())
+            sorted.push(s.topic.clone())
+        }
+    }
+    sorted.sort()
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('[')
+    for i in 0u64..sorted.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        buf.push_str(json_escape_str(sorted[i]))
+    }
+    buf.push_byte(']')
+    buf.to_str() catch { std.Malformed { .. } => "[]" }
+}
+
+pub fn WorkspaceBus.resources_json(bus: WorkspaceBus) -> str {
+    let keys: Vec<str> = []
+    bus.resources.for_each { k, _v => keys.push(k.clone()) }
+    keys.sort()
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('{')
+    for i in 0u64..keys.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        buf.push_str(json_escape_str(keys[i]))
+        buf.push_byte(':')
+        buf.push_str(bus.resources.get_view(keys[i]) ?? "null")
+    }
+    buf.push_byte('}')
+    buf.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn WorkspaceBus.apps_summary_json(bus: WorkspaceBus) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('[')
+    for i in 0u64..bus.apps.len() {
+        if i > 0u64 { buf.push_byte(',') }
+        let a = bus.apps[i]
+        buf.push_str("{\"id\":")
+        buf.push_str(json_escape_str(a.id))
+        buf.push_str(",\"title\":")
+        buf.push_str(json_escape_str(a.title))
+        buf.push_str(",\"bounds\":{\"x\":${a.bounds.x},\"y\":${a.bounds.y},\"width\":${a.bounds.width},\"height\":${a.bounds.height}},\"groups\":[")
+        for g in 0u64..a.groups.len() {
+            if g > 0u64 { buf.push_byte(',') }
+            buf.push_str(json_escape_str(a.groups[g]))
+        }
+        buf.push_str("],\"keepAlive\":${if a.keep_alive { "true" } else { "false" }},\"hidden\":${if a.hidden { "true" } else { "false" }},\"suspended\":${if a.suspended { "true" } else { "false" }}}")
+    }
+    buf.push_byte(']')
+    buf.to_str() catch { std.Malformed { .. } => "[]" }
+}
+
+test "workspace bus pub/sub, shared resources, validation, and generation cleanup" {
+    let bus = WorkspaceBus.new()
+    let o1 = NodeId.new(10u64)
+    let o2 = NodeId.new(20u64)
+
+    assert !is_valid_bus_name("")
+    assert !is_valid_bus_name("bad space")
+    assert is_valid_bus_name("timer.tick")
+
+    assert bus.subscribe(o1, 1u64, "app.ping", "onPing", true)
+    assert bus.subscribe(o2, 2u64, "app.ping", "onPing", false)
+    assert bus.publish("app.ping", "{\"n\":7}") == 2u64
+    assert bus.pending_deliveries.len() == 2u64
+    assert bus.pending_deliveries[0].wake_if_hibernated
+    assert !bus.pending_deliveries[1].wake_if_hibernated
+
+    // Shared resources reject invalid JSON and notify watchers only on value change.
+    assert !bus.set_resource("bad key", "1")
+    assert !bus.set_resource("theme.mode", "{not-json")
+    assert bus.watch_resource(o1, 1u64, "counter", "onCounter")
+    assert bus.set_resource("counter", "{\"v\":1}")
+    assert bus.resource_revision == 1u64
+    assert bus.get_resource("counter") == .Some("{\"v\":1}")
+    assert bus.pending_deliveries.len() == 3u64
+    assert bus.set_resource("counter", "{\"v\":1}")
+    assert bus.resource_revision == 1u64
+    assert bus.pending_deliveries.len() == 3u64
+
+    // Generation cleanup drops stale owner entries cleanly.
+    let removed = bus.remove_owned_except(o1, .Some(2u64))
+    assert removed >= 3u64
+    assert bus.topic_subs.len() == 1u64 && bus.topic_subs[0].owner_content == o2
+    assert bus.resource_watchers.is_empty()
+    assert bus.pending_deliveries.len() == 1u64 && bus.pending_deliveries[0].target_owner == o2
+
+    // WorkspaceApp metadata upsert/find/remove.
+    bus.upsert_app(WorkspaceAppRecord {
+        id: "timer"
+        title: "Timer"
+        bounds: Rect.new(100.0, 200.0, 240.0, 140.0)
+        groups: ["widgets"]
+    })
+    assert bus.find_app("timer") is .Some(a) && a.node_key() == "editor.app.timer"
+    assert bus.remove_app("timer")
+    assert bus.find_app("timer") is .None
+}

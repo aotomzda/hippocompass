@@ -475,6 +475,13 @@ pub const CMD_INK_UNDO: str = "ink.undo"
 pub const CMD_INK_REDO: str = "ink.redo"
 pub const CMD_INK_CLEAR: str = "ink.clear"
 pub const CMD_INK_TOGGLE_WIDTH_MODE: str = "ink.toggleWidthMode"
+pub const CMD_SHAPE_DRAW: str = "shape.draw"
+pub const CMD_SHAPE_DELETE: str = "shape.delete"
+pub const CMD_SHAPE_SELECT: str = "shape.select"
+pub const CMD_SHAPE_SELECT_REGION: str = "shape.selectRegion"
+pub const CMD_SHAPE_CLEAR_REGION: str = "shape.clearRegion"
+pub const CMD_SKETCH_ARCHIVE: str = "sketch.archive"
+pub const CMD_SKETCH_RESTORE: str = "sketch.restore"
 pub const CMD_WORKSPACE_SAVE: str = "workspace.save"
 pub const CMD_HISTORY_UNDO: str = "history.undo"
 pub const CMD_HISTORY_REDO: str = "history.redo"
@@ -578,6 +585,13 @@ priv fn command_registry_initial() -> Vec<CommandEntry> {
         CommandEntry { id: CMD_INK_REDO, shape: .Instant },
         CommandEntry { id: CMD_INK_CLEAR, shape: .Instant },
         CommandEntry { id: CMD_INK_TOGGLE_WIDTH_MODE, shape: .Instant },
+        CommandEntry { id: CMD_SHAPE_DRAW, shape: .Gesture },
+        CommandEntry { id: CMD_SHAPE_DELETE, shape: .Instant },
+        CommandEntry { id: CMD_SHAPE_SELECT, shape: .Instant },
+        CommandEntry { id: CMD_SHAPE_SELECT_REGION, shape: .Gesture },
+        CommandEntry { id: CMD_SHAPE_CLEAR_REGION, shape: .Instant },
+        CommandEntry { id: CMD_SKETCH_ARCHIVE, shape: .Instant },
+        CommandEntry { id: CMD_SKETCH_RESTORE, shape: .Instant },
         CommandEntry { id: CMD_WORKSPACE_SAVE, shape: .Instant },
         CommandEntry { id: CMD_HISTORY_UNDO, shape: .Instant },
         CommandEntry { id: CMD_HISTORY_REDO, shape: .Instant },
