@@ -302,6 +302,7 @@ pub struct UiSurfaceNode {
     pub options: Vec<str> = []
     pub prims: Vec<UiCanvasPrim> = []
     pub svg_markup: str = ""
+    pub svg_markup_hash: u64 = 0u64
     pub svg_asset: str = ""
     pub children: Vec<UiSurfaceNode> = []
 }
@@ -1005,6 +1006,10 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32, mut remaining: u64) 
             let raw_svg = json_str(v, "markup") ?? ""
             if raw_svg.len() <= MAX_SVG_SOURCE_BYTES { raw_svg } else { "" }
         }
+        svg_markup_hash: {
+            let raw_svg = json_str(v, "markup") ?? ""
+            if !raw_svg.is_empty() && raw_svg.len() <= MAX_SVG_SOURCE_BYTES { svg_markup_hash(raw_svg) } else { 0u64 }
+        }
         svg_asset: json_str(v, "asset") ?? ""
         children: move children
     })
@@ -1017,7 +1022,9 @@ pub fn resolve_surface_svg_assets(mut surf: UiSurfaceNode, sources: Map<str, str
             if norm.ends_with(".svg") {
                 if sources.get_view(norm) is .Some(code) {
                     if code.len() <= MAX_SVG_SOURCE_BYTES {
-                        surf.svg_markup = code.to_owned()
+                        let m = code.to_owned()
+                        surf.svg_markup_hash = svg_markup_hash(m)
+                        surf.svg_markup = move m
                     }
                 }
             }

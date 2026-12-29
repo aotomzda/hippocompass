@@ -14,7 +14,7 @@ pub const INK_ACTIVE_KEY: str = "editor.ink.active"
 pub const SELECTION_KEY: str = "editor.selection"
 
 /// Messages emitted by the `pkg/ui` view into the host update loop.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum HostMsg {
     PointerDown { button: ui.Button, x: f32, y: f32, vw: f32, vh: f32 }
     PointerMove { x: f32, y: f32, vw: f32, vh: f32 }
@@ -22,6 +22,7 @@ pub enum HostMsg {
     PointerCancel
     Wheel { x: f32, y: f32, dx: f32, dy: f32, precise: bool, shift: bool, alt: bool, vw: f32, vh: f32 }
     KeyDown { key: ui.KeyIn, ctrl: bool, shift: bool, alt: bool, time_ms: u64, vw: f32, vh: f32 }
+    TextInput { text: str, time_ms: u64, vw: f32, vh: f32 }
     KeyUp { key: ui.KeyIn, ctrl: bool, shift: bool, alt: bool, vw: f32, vh: f32 }
     Focus { vw: f32, vh: f32 }
     Blur
@@ -30,7 +31,7 @@ pub enum HostMsg {
     MenuPadding
     ElementAction { node_id: u64, action_id: u64, payload: ActionPayload }
     OverlayAction { owner_id: u64, action_id: u64, payload: ActionPayload }
-    SurfaceInputFocus { owner_or_node_id: u64, is_overlay: bool, change_action_id: u64, submit_action_id: u64, multiline: bool }
+    SurfaceInputFocus { owner_or_node_id: u64, is_overlay: bool, input_key: str, change_action_id: u64, submit_action_id: u64, multiline: bool }
     ViewportChanged { w: f32, h: f32 }
     FrameTick
     PollTick
@@ -100,7 +101,6 @@ pub fn TransformKey.from_vt(vt: ViewTransform) -> TransformKey {
     }
 }
 
-pub const INK_TILE_WORLD_SIZE: f32 = 1024.0
 priv const INK_TILE_MAX_COORD: i64 = 4_000_000_000_000_000i64
 priv const INK_TILE_MAX_PROBE_CELLS: u64 = 256u64
 priv const INK_SUPERZOOM_MAX_SCREEN_SPAN: f64 = 4096.0
@@ -153,19 +153,15 @@ priv fn insert_sorted_i32(mut keys: Vec<i32>, k: i32) {
     let _ = (try keys.insert(lo, k)).ok()
 }
 
-priv fn clamp_i64_range(v: i64, lo: i64, hi: i64) -> i64 {
-    if v < lo { lo } else if v > hi { hi } else { v }
-}
-
 priv fn tile_subcell_mask(ox: f64, oy: f64, tile_size: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> u64 {
     if tile_size <= 0.0 || x1 < ox || x0 > ox + tile_size || y1 < oy || y0 > oy + tile_size {
         return 0u64
     }
     let inv_cell = 8.0 / tile_size
-    let bx0 = clamp_i64_range(std.f64.floor((x0 - ox) * inv_cell).to_i64(), 0i64, 7i64).to_u64()
-    let bx1 = clamp_i64_range(std.f64.floor((x1 - ox) * inv_cell).to_i64(), 0i64, 7i64).to_u64()
-    let by0 = clamp_i64_range(std.f64.floor((y0 - oy) * inv_cell).to_i64(), 0i64, 7i64).to_u64()
-    let by1 = clamp_i64_range(std.f64.floor((y1 - oy) * inv_cell).to_i64(), 0i64, 7i64).to_u64()
+    let bx0 = clamp_f64(std.f64.floor((x0 - ox) * inv_cell), 0.0, 7.0).to_i64().to_u64()
+    let bx1 = clamp_f64(std.f64.floor((x1 - ox) * inv_cell), 0.0, 7.0).to_i64().to_u64()
+    let by0 = clamp_f64(std.f64.floor((y0 - oy) * inv_cell), 0.0, 7.0).to_i64().to_u64()
+    let by1 = clamp_f64(std.f64.floor((y1 - oy) * inv_cell), 0.0, 7.0).to_i64().to_u64()
     let row_bits: u64 = ((1u64 << (bx1 - bx0 + 1u64)) - 1u64) << bx0
     let mask: u64 = 0u64
     let by = by0
@@ -174,13 +170,6 @@ priv fn tile_subcell_mask(ox: f64, oy: f64, tile_size: f64, x0: f64, y0: f64, x1
         by += 1u64
     }
     mask
-}
-
-priv fn min_super_k(z: f64) -> i32 {
-    if !is_finite_f64(z) || z <= 0.0 {
-        return 1_000_000i32
-    }
-    std.f64.floor(std.f64.log2(INK_SUPERZOOM_REL_THRESHOLD / z)).to_i64().to_i32() + 1i32
 }
 
 /// One octave-normalized completed-ink tile holding primitives in `[0, 256]` local space
@@ -592,7 +581,6 @@ pub struct InkPrimCache {
     priv superzoom_empty_x1: f64 = 0.0
     priv superzoom_empty_y1: f64 = 0.0
     priv superzoom_empty_min_z: f64 = 0.0
-    priv superzoom_empty_min_k: i32 = 0i32
     pub superzoom_rev: u64 = 0u64
     pub superzoom_prims: Vec<CanvasPrim> = []
 }
@@ -944,6 +932,20 @@ priv fn superzoom_clip_quad(
         return superzoom_clip_quad(m012, m12, p1, cx, cy, half_w, half_h, vp_rad, z, hw_px, reject_r_w_sq, cover_lim_w_sq, max_span, vis_x0, vis_y0, vis_x1, vis_y1, st, depth + 1u32, mut out)
     }
     if hw_px > INK_SUPERZOOM_SAFE_HW_PX * 2.0 {
+        let mid_cx = (sx0 + sx1) * 0.5
+        let mid_cy = (sy0 + sy1) * 0.5
+        let qmx = 0.25 * sx0 + 0.5 * scx + 0.25 * sx1
+        let qmy = 0.25 * sy0 + 0.5 * scy + 0.25 * sy1
+        let sag_sq = (qmx - mid_cx) * (qmx - mid_cx) + (qmy - mid_cy) * (qmy - mid_cy)
+        if sag_sq > 0.25 && depth < INK_SUPERZOOM_MAX_DEPTH {
+            let m01 = Vec2d.new((p0.x + ctrl.x) * 0.5, (p0.y + ctrl.y) * 0.5)
+            let m12 = Vec2d.new((ctrl.x + p1.x) * 0.5, (ctrl.y + p1.y) * 0.5)
+            let m012 = Vec2d.new((m01.x + m12.x) * 0.5, (m01.y + m12.y) * 0.5)
+            if superzoom_clip_quad(p0, m01, m012, cx, cy, half_w, half_h, vp_rad, z, hw_px, reject_r_w_sq, cover_lim_w_sq, max_span, vis_x0, vis_y0, vis_x1, vis_y1, st, depth + 1u32, mut out) is .Some(cov) {
+                return .Some(cov)
+            }
+            return superzoom_clip_quad(m012, m12, p1, cx, cy, half_w, half_h, vp_rad, z, hw_px, reject_r_w_sq, cover_lim_w_sq, max_span, vis_x0, vis_y0, vis_x1, vis_y1, st, depth + 1u32, mut out)
+        }
         return superzoom_clip_line(p0, p1, cx, cy, half_w, half_h, vp_rad, z, hw_px, reject_r_w_sq, cover_lim_w_sq, max_span, vis_x0, vis_y0, vis_x1, vis_y1, st, depth, mut out)
     }
     out.push(.Quad {
@@ -1020,8 +1022,8 @@ priv fn append_superzoom_stroke(
                 }
             }
             if cov is .Some(cp) {
+                out.truncate(start_len)
                 if is_opaque {
-                    out.truncate(start_len)
                     return .Some(cp)
                 }
                 out.push(cp)
@@ -1046,7 +1048,7 @@ priv fn scan_superzoom_octave(
     v0y: f64,
     v1x: f64,
     v1y: f64,
-    mut detail_out: Vec<CanvasPrim>,
+    mut rev_groups: Vec<Vec<CanvasPrim>>,
 ) -> Option<CanvasPrim> {
     if !oct.intersects_bounds_f64(v0x, v0y, v1x, v1y) { return .None }
     let n_base = base_entries.len()
@@ -1090,15 +1092,30 @@ priv fn scan_superzoom_octave(
         }
         if cands.is_empty() { return .None }
         if matched_tiles > 1u64 {
-            let seen: Set<u64> = Set.new()
+            // Sort ascending before reverse scan so newest-to-oldest order is exact across tiles.
+            let si_sort: u64 = 1u64
+            while si_sort < cands.len() {
+                let key_v = cands[si_sort]
+                let j = si_sort
+                while j > 0u64 && cands[j - 1u64] > key_v {
+                    cands[j] = cands[j - 1u64]
+                    j -= 1u64
+                }
+                cands[j] = key_v
+                si_sort += 1u64
+            }
+            let prev_si: Option<u64> = .None
             let i = cands.len()
             while i > 0u64 {
                 i -= 1u64
                 let si = cands[i]
-                if si < n_base && seen.insert(si) {
-                    if append_superzoom_stroke(base_entries[si], cx, cy, half_w, half_h, vp_rad, z, v0x, v0y, v1x, v1y, mut detail_out) is .Some(cov) {
-                        return .Some(cov)
-                    }
+                if prev_si == .Some(si) { continue }
+                prev_si = .Some(si)
+                if si < n_base {
+                    let sg: Vec<CanvasPrim> = []
+                    let cov = append_superzoom_stroke(base_entries[si], cx, cy, half_w, half_h, vp_rad, z, v0x, v0y, v1x, v1y, mut sg)
+                    if !sg.is_empty() { rev_groups.push(move sg) }
+                    if cov is .Some(cp) { return .Some(cp) }
                 }
             }
         } else {
@@ -1107,9 +1124,10 @@ priv fn scan_superzoom_octave(
                 i -= 1u64
                 let si = cands[i]
                 if si < n_base {
-                    if append_superzoom_stroke(base_entries[si], cx, cy, half_w, half_h, vp_rad, z, v0x, v0y, v1x, v1y, mut detail_out) is .Some(cov) {
-                        return .Some(cov)
-                    }
+                    let sg: Vec<CanvasPrim> = []
+                    let cov = append_superzoom_stroke(base_entries[si], cx, cy, half_w, half_h, vp_rad, z, v0x, v0y, v1x, v1y, mut sg)
+                    if !sg.is_empty() { rev_groups.push(move sg) }
+                    if cov is .Some(cp) { return .Some(cp) }
                 }
             }
         }
@@ -1120,12 +1138,23 @@ priv fn scan_superzoom_octave(
         i -= 1u64
         let si = oct.stroke_indices[i]
         if si < n_base {
-            if append_superzoom_stroke(base_entries[si], cx, cy, half_w, half_h, vp_rad, z, v0x, v0y, v1x, v1y, mut detail_out) is .Some(cov) {
-                return .Some(cov)
-            }
+            let sg: Vec<CanvasPrim> = []
+            let cov = append_superzoom_stroke(base_entries[si], cx, cy, half_w, half_h, vp_rad, z, v0x, v0y, v1x, v1y, mut sg)
+            if !sg.is_empty() { rev_groups.push(move sg) }
+            if cov is .Some(cp) { return .Some(cp) }
         }
     }
     .None
+}
+
+priv fn flush_rev_groups(rev_groups: [Vec<CanvasPrim>], mut out: Vec<CanvasPrim>) {
+    let i = rev_groups.len()
+    while i > 0u64 {
+        i -= 1u64
+        for p in rev_groups[i] {
+            out.push(p)
+        }
+    }
 }
 
 priv fn InkPrimCache.sync_superzoom(mut cache: InkPrimCache, vt: ViewTransform) {
@@ -1147,7 +1176,7 @@ priv fn InkPrimCache.sync_superzoom(mut cache: InkPrimCache, vt: ViewTransform) 
         while si < n_base {
             let ok = cache.base_entries[si].octave
             if z * ink_octave_scale(ok) > INK_SUPERZOOM_REL_THRESHOLD {
-                if cache.superzoom_empty_valid && ok >= cache.superzoom_empty_min_k {
+                if cache.superzoom_empty_valid {
                     cache.superzoom_empty_valid = false
                 }
                 if append_superzoom_stroke(cache.base_entries[si], c.x, c.y, half_w, half_h, vp_rad, z, v0x, v0y, v1x, v1y, mut cache.superzoom_prims) is .Some(cp) {
@@ -1174,28 +1203,27 @@ priv fn InkPrimCache.sync_superzoom(mut cache: InkPrimCache, vt: ViewTransform) 
         && v1y <= cache.superzoom_empty_y1
         && z >= cache.superzoom_empty_min_z
     {
-        let new_min_k = min_super_k(z)
-        if new_min_k >= cache.superzoom_empty_min_k {
-            cache.superzoom_key = .Some(key)
-            return
-        }
-        let detail_out: Vec<CanvasPrim> = []
+        let rev_groups: Vec<Vec<CanvasPrim>> = []
         let cover: Option<CanvasPrim> = .None
-        for k in cache.octave_keys {
-            if k < new_min_k || k >= cache.superzoom_empty_min_k { continue }
+        let oi = cache.octave_keys.len()
+        while oi > 0u64 {
+            oi -= 1u64
+            let k = cache.octave_keys[oi]
+            let scale = ink_octave_scale(k)
+            if z * scale <= INK_SUPERZOOM_REL_THRESHOLD { continue }
+            if cache.superzoom_empty_min_z * scale > INK_SUPERZOOM_REL_THRESHOLD { continue }
             let .Some(oct) = cache.octaves.get_view(k) else { continue }
-            if scan_superzoom_octave(oct, cache.base_entries, c.x, c.y, half_w, half_h, vp_rad, z, v0x, v0y, v1x, v1y, mut detail_out) is .Some(cov) {
+            if scan_superzoom_octave(oct, cache.base_entries, c.x, c.y, half_w, half_h, vp_rad, z, v0x, v0y, v1x, v1y, mut rev_groups) is .Some(cov) {
                 cover = .Some(cov)
                 break
             }
         }
-        if cover is .None && detail_out.is_empty() {
+        if cover is .None && rev_groups.is_empty() {
             cache.superzoom_empty_x0 = v0x
             cache.superzoom_empty_y0 = v0y
             cache.superzoom_empty_x1 = v1x
             cache.superzoom_empty_y1 = v1y
             cache.superzoom_empty_min_z = z
-            cache.superzoom_empty_min_k = new_min_k
             cache.superzoom_key = .Some(key)
             return
         }
@@ -1204,9 +1232,7 @@ priv fn InkPrimCache.sync_superzoom(mut cache: InkPrimCache, vt: ViewTransform) 
         if cover is .Some(cp) {
             cache.superzoom_prims.push(cp)
         }
-        for p in detail_out {
-            cache.superzoom_prims.push(p)
-        }
+        flush_rev_groups(rev_groups, mut cache.superzoom_prims)
         cache.superzoom_key = .Some(key)
         cache.superzoom_rev += 1u64
         return
@@ -1214,13 +1240,15 @@ priv fn InkPrimCache.sync_superzoom(mut cache: InkPrimCache, vt: ViewTransform) 
 
     let had_prims = !cache.superzoom_prims.is_empty()
     cache.superzoom_prims.clear()
-    let detail_out: Vec<CanvasPrim> = []
+    let rev_groups: Vec<Vec<CanvasPrim>> = []
     let cover: Option<CanvasPrim> = .None
-    let cur_min_k = min_super_k(z)
-    for k in cache.octave_keys {
-        if k < cur_min_k { continue }
+    let oi = cache.octave_keys.len()
+    while oi > 0u64 {
+        oi -= 1u64
+        let k = cache.octave_keys[oi]
+        if z * ink_octave_scale(k) <= INK_SUPERZOOM_REL_THRESHOLD { continue }
         let .Some(oct) = cache.octaves.get_view(k) else { continue }
-        if scan_superzoom_octave(oct, cache.base_entries, c.x, c.y, half_w, half_h, vp_rad, z, v0x, v0y, v1x, v1y, mut detail_out) is .Some(cov) {
+        if scan_superzoom_octave(oct, cache.base_entries, c.x, c.y, half_w, half_h, vp_rad, z, v0x, v0y, v1x, v1y, mut rev_groups) is .Some(cov) {
             cover = .Some(cov)
             break
         }
@@ -1228,9 +1256,7 @@ priv fn InkPrimCache.sync_superzoom(mut cache: InkPrimCache, vt: ViewTransform) 
     if cover is .Some(cp) {
         cache.superzoom_prims.push(cp)
     }
-    for p in detail_out {
-        cache.superzoom_prims.push(p)
-    }
+    flush_rev_groups(rev_groups, mut cache.superzoom_prims)
     if cache.superzoom_prims.is_empty() {
         cache.superzoom_empty_valid = true
         cache.superzoom_empty_mut_rev = cache.base_mutated_rev
@@ -1239,7 +1265,6 @@ priv fn InkPrimCache.sync_superzoom(mut cache: InkPrimCache, vt: ViewTransform) 
         cache.superzoom_empty_x1 = v1x
         cache.superzoom_empty_y1 = v1y
         cache.superzoom_empty_min_z = z
-        cache.superzoom_empty_min_k = cur_min_k
     } else {
         cache.superzoom_empty_valid = false
     }
@@ -1432,9 +1457,7 @@ pub fn GridPrimCache.sync(
     }
     cache.prims.clear()
     let needed = geom.line_count()
-    if cache.prims.len() < needed {
-        cache.prims.reserve(needed)
-    }
+    cache.prims.reserve(needed)
     for line in geom.vertical {
         let ink = if line.major { major } else { minor }
         let st = ui.canvas.StrokeStyle { width: geom.line_width, ink }
@@ -1574,7 +1597,7 @@ priv fn draw_grid_node(
     let minor = grid_state.minor_color ?? theme_grid_minor(s.system_dark)
     let major = grid_state.major_color ?? theme_grid_major(s.system_dark)
     let tk = TransformKey.from_vt(vt)
-    if s.grid_prim_cache.key == .Some((tk, minor, major)) && !s.grid_prim_cache.prims.is_empty() {
+    if s.grid_prim_cache.key == .Some((tk, minor, major)) {
         v.stack(key, ui.Box.fill()) { mut v =>
             if v.begin_memo("grid", s.grid_prim_cache.rev) is .Some(m) {
                 emit_chunked_canvas(mut v, "chunk", size, s.grid_prim_cache.prims)
@@ -1727,6 +1750,7 @@ priv fn draw_script_canvas_body(
 priv fn draw_script_svg_body(
     mut v: ui.View<HostMsg>,
     key: str,
+    svg_owner_id: u64,
     surf: UiSurfaceNode,
     sc: f32,
     theme: ui.tokens.Theme,
@@ -1735,7 +1759,11 @@ priv fn draw_script_svg_body(
     let w = surf.w * sc
     let h = surf.h * sc
     let bg_opt: Option<ui.Color> = resolve_color_spec(surf.fill, theme)
-    let hash = svg_source_hash(surf.svg_markup, bg_opt)
+    let hash = if surf.svg_markup_hash != 0u64 {
+        svg_hash_with_bg(surf.svg_markup_hash, bg_opt)
+    } else {
+        svg_source_hash(surf.svg_markup, bg_opt)
+    }
     let border_col: Option<ui.Color> = resolve_color_spec(surf.border, theme)
     let st = v.style(ui.Style {
         radius: surf.radius * sc
@@ -1743,14 +1771,15 @@ priv fn draw_script_svg_body(
         border: border_col
         border_w: surf.border_w * sc
     })
-    match svg_cache.lookup_full(hash) {
-        .Some((img_id, crop_opt, vb_opt, text_spans)) => {
-            if crop_opt is .None && text_spans.is_empty() {
-                v.image_styled(key, ui.Size { w, h }, img_id, st)
+    match svg_cache.lookup_entry(svg_owner_id, hash) {
+        .Some(ev) => {
+            if ev.crop is .None && ev.text_spans.is_empty() {
+                v.image_styled(key, ui.Size { w, h }, ev.image_id, st)
                 apply_surface_mouse_filter(mut v, surf.mouse_filter)
             } else {
-                v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
-                    match crop_opt {
+                let clip_st = v.style(ui.Style { clip_children: true })
+                v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: clip_st }) { mut v =>
+                    match ev.crop {
                         .Some(cr) => {
                             let ox = (w.to_f64() * cr.x).to_f32()
                             let oy = (h.to_f64() * cr.y).to_f32()
@@ -1758,24 +1787,40 @@ priv fn draw_script_svg_body(
                             let ch = (h.to_f64() * cr.h).to_f32()
                             let cpad = ui.Insets { left: ox, top: oy, right: 0.0, bottom: 0.0, specified: true }
                             v.stack("crop", ui.Box { w: .Fill, h: .Fill, pad: cpad }) { mut v =>
-                                v.image_styled("img", ui.Size { w: cw, h: ch }, img_id, st)
+                                v.image_styled("img", ui.Size { w: cw, h: ch }, ev.image_id, st)
                             }
                         }
                         .None => {
-                            v.image_styled("img", ui.Size { w, h }, img_id, st)
+                            v.image_styled("img", ui.Size { w, h }, ev.image_id, st)
                         }
                     }
-                    if vb_opt is .Some(vb) {
+                    if ev.viewbox is .Some(vb) {
                         if vb.width > 0.0 && vb.height > 0.0 {
-                            let sx = w / vb.width
-                            let sy = h / vb.height
-                            for ti in 0u64..text_spans.len() {
-                                let sp = text_spans[ti]
-                                let tx = (sp.x - vb.x) * sx
-                                let ty = (sp.y - vb.y - sp.size * 0.8) * sy
+                            // Match pkg/svg default preserveAspectRatio="xMidYMid meet".
+                            let sx0 = w / vb.width
+                            let sy0 = h / vb.height
+                            let u_sc = if sx0 < sy0 { sx0 } else { sy0 }
+                            let lb_x = (w - vb.width * u_sc) * 0.5
+                            let lb_y = (h - vb.height * u_sc) * 0.5
+                            let (cr_x0, cr_y0, cr_x1, cr_y1): (f32, f32, f32, f32) = match ev.crop {
+                                .Some(cr) => (
+                                    (w.to_f64() * cr.x).to_f32(),
+                                    (h.to_f64() * cr.y).to_f32(),
+                                    (w.to_f64() * (cr.x + cr.w)).to_f32(),
+                                    (h.to_f64() * (cr.y + cr.h)).to_f32(),
+                                )
+                                .None => (0.0, 0.0, w, h)
+                            }
+                            for ti in 0u64..ev.text_spans.len() {
+                                let sp = ev.text_spans[ti]
+                                let tx = lb_x + (sp.x - vb.x) * u_sc
+                                let ty = lb_y + (sp.y - vb.y - sp.size * 0.8) * u_sc
+                                let tsz = sp.size * u_sc
+                                if tx > cr_x1 || ty > cr_y1 || ty + tsz < cr_y0 || tx + tsz * sp.text.len().to_f32() < cr_x0 {
+                                    continue
+                                }
                                 let tpad = ui.Insets { left: tx, top: ty, right: 0.0, bottom: 0.0, specified: true }
                                 let tcol = sp.color ?? resolve_color_token(.Text, theme)
-                                let tsz = sp.size * sy
                                 let tfont = ui.Font { size_pt: if tsz > 1.0 { tsz } else { 1.0 }, face: ui.FACE_REGULAR }
                                 let tst = v.style(ui.Style { font: tfont, color: .Some(tcol), opacity: surf.opacity })
                                 v.stack("txt$ti", ui.Box { w: .Fill, h: .Fill, pad: tpad }) { mut v =>
@@ -1806,6 +1851,7 @@ priv fn draw_script_svg_body(
 priv fn draw_script_svg(
     mut v: ui.View<HostMsg>,
     key: str,
+    svg_owner_id: u64,
     surf: UiSurfaceNode,
     lt: LayerTransform,
     theme: ui.tokens.Theme,
@@ -1814,12 +1860,12 @@ priv fn draw_script_svg(
 ) {
     if surf.w <= 0.0 || surf.h <= 0.0 { return }
     if in_flow && !surf.has_pin {
-        draw_script_svg_body(mut v, key, surf, lt.scale, theme, svg_cache)
+        draw_script_svg_body(mut v, key, svg_owner_id, surf, lt.scale, theme, svg_cache)
     } else {
         let tl = if surf.has_pin { lt.apply(Vec2.new(surf.pin_left, surf.pin_top)) } else { lt.offset }
         let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
         v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
-            draw_script_svg_body(mut v, "img", surf, lt.scale, theme, svg_cache)
+            draw_script_svg_body(mut v, "img", svg_owner_id, surf, lt.scale, theme, svg_cache)
         }
     }
 }
@@ -1966,27 +2012,36 @@ priv fn split_lines_owned(text: str) -> Vec<str> {
     out
 }
 
-priv fn decode_first_utf8_codepoint(text: str) -> Option<u32> {
+priv fn decode_all_utf8_codepoints(text: str) -> Vec<u32> {
     let bytes = std.bytes.of_str(text)
     let n = bytes.len()
-    if n == 0u64 { return .None }
-    let b0 = bytes[0u64].to_u32()
-    if b0 < 0x80u32 {
-        return .Some(b0)
-    } else if (b0 & 0xE0u32) == 0xC0u32 && n >= 2u64 {
-        let b1 = bytes[1u64].to_u32() & 0x3Fu32
-        return .Some(((b0 & 0x1Fu32) << 6u32) | b1)
-    } else if (b0 & 0xF0u32) == 0xE0u32 && n >= 3u64 {
-        let b1 = bytes[1u64].to_u32() & 0x3Fu32
-        let b2 = bytes[2u64].to_u32() & 0x3Fu32
-        return .Some(((b0 & 0x0Fu32) << 12u32) | (b1 << 6u32) | b2)
-    } else if (b0 & 0xF8u32) == 0xF0u32 && n >= 4u64 {
-        let b1 = bytes[1u64].to_u32() & 0x3Fu32
-        let b2 = bytes[2u64].to_u32() & 0x3Fu32
-        let b3 = bytes[3u64].to_u32() & 0x3Fu32
-        return .Some(((b0 & 0x07u32) << 18u32) | (b1 << 12u32) | (b2 << 6u32) | b3)
+    let out: Vec<u32> = []
+    let i = 0u64
+    while i < n {
+        let b0 = bytes[i].to_u32()
+        if b0 < 0x80u32 {
+            out.push(b0)
+            i += 1u64
+        } else if (b0 & 0xE0u32) == 0xC0u32 && i + 1u64 < n {
+            let b1 = bytes[i + 1u64].to_u32() & 0x3Fu32
+            out.push(((b0 & 0x1Fu32) << 6u32) | b1)
+            i += 2u64
+        } else if (b0 & 0xF0u32) == 0xE0u32 && i + 2u64 < n {
+            let b1 = bytes[i + 1u64].to_u32() & 0x3Fu32
+            let b2 = bytes[i + 2u64].to_u32() & 0x3Fu32
+            out.push(((b0 & 0x0Fu32) << 12u32) | (b1 << 6u32) | b2)
+            i += 3u64
+        } else if (b0 & 0xF8u32) == 0xF0u32 && i + 3u64 < n {
+            let b1 = bytes[i + 1u64].to_u32() & 0x3Fu32
+            let b2 = bytes[i + 2u64].to_u32() & 0x3Fu32
+            let b3 = bytes[i + 3u64].to_u32() & 0x3Fu32
+            out.push(((b0 & 0x07u32) << 18u32) | (b1 << 12u32) | (b2 << 6u32) | b3)
+            i += 4u64
+        } else {
+            i += 1u64
+        }
     }
-    .None
+    out
 }
 
 priv fn resolve_color_token(token: UiColorToken, theme: ui.tokens.Theme) -> ui.Color {
@@ -2150,23 +2205,22 @@ priv fn draw_script_input(
                 .Down { .. } => .Send(.SurfaceInputFocus {
                     owner_or_node_id
                     is_overlay
+                    input_key: key.clone()
                     change_action_id: cid
                     submit_action_id: sid
                     multiline: multi
                 })
                 .Up { .. } => .Take
                 .Text { text } => {
-                    match decode_first_utf8_codepoint(text) {
-                        .Some(ch) => .Send(.KeyDown {
-                            key: .Char { ch }
-                            ctrl: false
-                            shift: false
-                            alt: false
+                    if text.is_empty() {
+                        .Take
+                    } else {
+                        .Send(.TextInput {
+                            text
                             time_ms: ev.time_ns / 1_000_000u64
                             vw: ev.rect.w
                             vh: ev.rect.h
                         })
-                        .None => .Take
                     }
                 }
                 .Key { key: k, .. } => .Send(.KeyDown {
@@ -2211,23 +2265,22 @@ priv fn draw_script_input(
                     .Down { .. } => .Send(.SurfaceInputFocus {
                         owner_or_node_id
                         is_overlay
+                        input_key: key.clone()
                         change_action_id: cid
                         submit_action_id: sid
                         multiline: multi
                     })
                     .Up { .. } => .Take
                     .Text { text } => {
-                        match decode_first_utf8_codepoint(text) {
-                            .Some(ch) => .Send(.KeyDown {
-                                key: .Char { ch }
-                                ctrl: false
-                                shift: false
-                                alt: false
+                        if text.is_empty() {
+                            .Take
+                        } else {
+                            .Send(.TextInput {
+                                text
                                 time_ms: ev.time_ns / 1_000_000u64
                                 vw: ev.rect.w
                                 vh: ev.rect.h
                             })
-                            .None => .Take
                         }
                     }
                     .Key { key: k, .. } => .Send(.KeyDown {
@@ -2468,6 +2521,7 @@ priv fn parse_kit_popover_align(s: str) -> ui.kit.PopoverAlign {
 priv fn draw_surface_children_flow(
     mut v: ui.View<HostMsg>,
     owner_or_node_id: u64,
+    svg_owner_id: u64,
     is_overlay: bool,
     children: Vec<UiSurfaceNode>,
     scale: f32,
@@ -2477,7 +2531,7 @@ priv fn draw_surface_children_flow(
 ) {
     let child_lt = LayerTransform { offset: Vec2.zero(), scale }
     for i in 0..children.len() {
-        draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, children[i], child_lt, i, focused, theme, true, svg_cache)
+        draw_surface_node_flow(mut v, owner_or_node_id, svg_owner_id, is_overlay, children[i], child_lt, i, focused, theme, true, svg_cache)
     }
 }
 
@@ -2505,6 +2559,7 @@ priv fn draw_surface_widget_body(
     mut v: ui.View<HostMsg>,
     key: str,
     owner_or_node_id: u64,
+    svg_owner_id: u64,
     is_overlay: bool,
     surf: UiSurfaceNode,
     lt: LayerTransform,
@@ -2519,7 +2574,7 @@ priv fn draw_surface_widget_body(
             draw_script_canvas(mut v, key, owner_or_node_id, is_overlay, surf, lt, cur_theme, in_flow)
         }
         .Svg => {
-            draw_script_svg(mut v, key, surf, lt, cur_theme, in_flow, svg_cache)
+            draw_script_svg(mut v, key, svg_owner_id, surf, lt, cur_theme, in_flow, svg_cache)
         }
         .MorphIcon => {
             draw_script_morph_icon(mut v, key, surf, lt, cur_theme, in_flow)
@@ -2580,7 +2635,7 @@ priv fn draw_surface_widget_body(
                 style: st
             }, surf, lt.scale)
             v.row(key, b) { mut v =>
-                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
+                draw_surface_children_flow(mut v, owner_or_node_id, svg_owner_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
             }
             if surf.spring_size { v.spring_size() }
             apply_surface_mouse_filter(mut v, surf.mouse_filter)
@@ -2616,7 +2671,7 @@ priv fn draw_surface_widget_body(
                 b.max_h = sprung_mh
             }
             v.col(key, b) { mut v =>
-                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
+                draw_surface_children_flow(mut v, owner_or_node_id, svg_owner_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
             }
             if surf.spring_size { v.spring_size() }
             apply_surface_mouse_filter(mut v, surf.mouse_filter)
@@ -2632,7 +2687,7 @@ priv fn draw_surface_widget_body(
                 style: st
             }, surf, lt.scale)
             v.stack(key, b) { mut v =>
-                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
+                draw_surface_children_flow(mut v, owner_or_node_id, svg_owner_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
             }
             if surf.spring_size { v.spring_size() }
             apply_surface_mouse_filter(mut v, surf.mouse_filter)
@@ -2649,7 +2704,7 @@ priv fn draw_surface_widget_body(
                 style: st
             }, surf, lt.scale)
             v.scroll(key, b) { mut v =>
-                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
+                draw_surface_children_flow(mut v, owner_or_node_id, svg_owner_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
             }
             if surf.spring_size { v.spring_size() }
             apply_surface_mouse_filter(mut v, surf.mouse_filter)
@@ -2679,7 +2734,7 @@ priv fn draw_surface_widget_body(
             }
             let track_slice: [ui.GridTrack] = tracks
             v.grid(key, b, track_slice) { mut v =>
-                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
+                draw_surface_children_flow(mut v, owner_or_node_id, svg_owner_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
             }
             if surf.spring_size { v.spring_size() }
             apply_surface_mouse_filter(mut v, surf.mouse_filter)
@@ -2702,7 +2757,13 @@ priv fn draw_surface_widget_body(
             })
             let change_aid = surf.change_action_id
             let total_dim = if is_vert {
-                if surf.h > 0.0 { surf.h * lt.scale } else { 400.0 * lt.scale }
+                if surf.h > 0.0 {
+                    surf.h * lt.scale
+                } else if v.height() > 0.0 {
+                    v.height()
+                } else {
+                    400.0 * lt.scale
+                }
             } else {
                 if surf.w > 0.0 { surf.w * lt.scale } else { 400.0 * lt.scale }
             }
@@ -2710,23 +2771,19 @@ priv fn draw_surface_widget_body(
             let child_lt = LayerTransform { offset: Vec2.zero(), scale: lt.scale }
             let n_kids = surf.children.len()
             if is_vert {
-                let pane0_h: ui.Sizing = if surf.h > 0.0 {
-                    let avail = surf.h * lt.scale - grabber
-                    .Fixed { pt: if avail > 0.0 { avail * ratio } else { 0.0 } }
-                } else {
-                    .Fill
-                }
+                let avail = total_dim - grabber
+                let pane0_h: ui.Sizing = .Fixed { pt: if avail > 0.0 { avail * ratio } else { 0.0 } }
                 v.col(key, b) { mut v =>
                     v.stack("pane0", ui.Box { w: .Fill, h: pane0_h }) { mut v =>
                         if n_kids > 0u64 {
-                            draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[0u64], child_lt, 0u64, focused.clone(), cur_theme, true, svg_cache)
+                            draw_surface_node_flow(mut v, owner_or_node_id, svg_owner_id, is_overlay, surf.children[0u64], child_lt, 0u64, focused.clone(), cur_theme, true, svg_cache)
                         }
                     }
                     v.stack("grabber", ui.Box { w: .Fill, h: .Fixed { pt: grabber }, style: grabber_st }) { mut v =>
                         v.on_drag(|ev: ui.DragEvent| -> Option<HostMsg> {
                             if ev.kind is .Cancel { return .None }
-                            if change_aid is .None { return .None }
-                            let next = clamp_split_ratio(ratio + (ev.y - ev.start_y) / span, lo, hi)
+                            if change_aid is .None || ev.dy == 0.0 { return .None }
+                            let next = clamp_split_ratio(ratio + ev.dy / span, lo, hi)
                             if next == ratio { .None } else {
                                 .Some(make_surface_action_msg(owner_or_node_id, is_overlay, change_aid, .Number { value: next }))
                             }
@@ -2734,7 +2791,7 @@ priv fn draw_surface_widget_body(
                     }
                     v.stack("pane1", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                         if n_kids > 1u64 {
-                            draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[1u64], child_lt, 1u64, focused.clone(), cur_theme, true, svg_cache)
+                            draw_surface_node_flow(mut v, owner_or_node_id, svg_owner_id, is_overlay, surf.children[1u64], child_lt, 1u64, focused.clone(), cur_theme, true, svg_cache)
                         }
                     }
                 }
@@ -2745,14 +2802,14 @@ priv fn draw_surface_widget_body(
                 v.grid(key, b, track_slice) { mut v =>
                     v.stack("pane0", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                         if n_kids > 0u64 {
-                            draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[0u64], child_lt, 0u64, focused.clone(), cur_theme, true, svg_cache)
+                            draw_surface_node_flow(mut v, owner_or_node_id, svg_owner_id, is_overlay, surf.children[0u64], child_lt, 0u64, focused.clone(), cur_theme, true, svg_cache)
                         }
                     }
                     v.stack("grabber", ui.Box { w: .Fixed { pt: grabber }, h: .Fill, style: grabber_st }) { mut v =>
                         v.on_drag(|ev: ui.DragEvent| -> Option<HostMsg> {
                             if ev.kind is .Cancel { return .None }
-                            if change_aid is .None { return .None }
-                            let next = clamp_split_ratio(ratio + (ev.x - ev.start_x) / span, lo, hi)
+                            if change_aid is .None || ev.dx == 0.0 { return .None }
+                            let next = clamp_split_ratio(ratio + ev.dx / span, lo, hi)
                             if next == ratio { .None } else {
                                 .Some(make_surface_action_msg(owner_or_node_id, is_overlay, change_aid, .Number { value: next }))
                             }
@@ -2760,7 +2817,7 @@ priv fn draw_surface_widget_body(
                     }
                     v.stack("pane1", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                         if n_kids > 1u64 {
-                            draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[1u64], child_lt, 1u64, focused.clone(), cur_theme, true, svg_cache)
+                            draw_surface_node_flow(mut v, owner_or_node_id, svg_owner_id, is_overlay, surf.children[1u64], child_lt, 1u64, focused.clone(), cur_theme, true, svg_cache)
                         }
                     }
                 }
@@ -2771,22 +2828,24 @@ priv fn draw_surface_widget_body(
             let spec = ui.kit.ButtonStyle {
                 kind: parse_kit_button_kind(surf.variant)
                 size: parse_kit_button_size(surf.size_preset)
-                radius: if surf.radius > 0.0 { surf.radius } else { 6.0 }
+                radius: (if surf.radius > 0.0 { surf.radius } else { 6.0 }) * lt.scale
                 disabled: surf.disabled
                 fill: surf.fill_width
             }
             let lbl = if !surf.label.is_empty() { surf.label } else { surf.text }
-            let msg = make_surface_action_msg(owner_or_node_id, is_overlay, surf.action_id, .None)
+            let btn_aid = surf.action_id
             let is_foc = is_control_focused(focused, owner_or_node_id, is_overlay, key)
             draw_focus_ring_if(mut v, key, is_foc, lt.scale, cur_theme) { mut v =>
+                let msg = make_surface_action_msg(owner_or_node_id, is_overlay, btn_aid, .None)
                 ui.kit.button(mut v, key, lbl, spec, cur_theme, msg)
             }
         }
         .Switch => {
             let aid = first_action_id(surf.change_action_id, first_action_id(surf.close_action_id, surf.action_id))
-            let msg = make_surface_action_msg(owner_or_node_id, is_overlay, aid, .Bool { value: !surf.checked })
+            let next_checked = !surf.checked
             let is_foc = is_control_focused(focused, owner_or_node_id, is_overlay, key)
             draw_focus_ring_if(mut v, key, is_foc, lt.scale, cur_theme) { mut v =>
+                let msg = make_surface_action_msg(owner_or_node_id, is_overlay, aid, .Bool { value: next_checked })
                 if surf.size_preset == "compact" {
                     ui.kit.switch_compact(mut v, key, surf.label, surf.checked, msg, cur_theme)
                 } else {
@@ -2803,9 +2862,10 @@ priv fn draw_surface_widget_body(
             } else {
                 .Unchecked
             }
-            let msg = make_surface_action_msg(owner_or_node_id, is_overlay, aid, .Bool { value: !surf.checked })
+            let next_checked = !surf.checked
             let is_foc = is_control_focused(focused, owner_or_node_id, is_overlay, key)
             draw_focus_ring_if(mut v, key, is_foc, lt.scale, cur_theme) { mut v =>
+                let msg = make_surface_action_msg(owner_or_node_id, is_overlay, aid, .Bool { value: next_checked })
                 ui.kit.checkbox(mut v, key, surf.label, st, msg, cur_theme)
             }
         }
@@ -2823,7 +2883,7 @@ priv fn draw_surface_widget_body(
                 min: surf.min_value
                 max: surf.max_value
                 step: surf.step_value
-                width: if surf.w > 0.0 { surf.w } else { 180.0 }
+                width: (if surf.w > 0.0 { surf.w } else { 180.0 }) * lt.scale
                 disabled: surf.disabled
             }
             ui.kit.slider(mut v, key, surf.label, surf.num_value, spec, cur_theme, |val| {
@@ -2833,7 +2893,7 @@ priv fn draw_surface_widget_body(
         .Segments => {
             let aid = first_action_id(surf.change_action_id, surf.action_id)
             let sel = surf.selected_index ?? 0u64
-            let width = if surf.w > 0.0 { surf.w } else { 200.0 }
+            let width = (if surf.w > 0.0 { surf.w } else { 200.0 }) * lt.scale
             let opts: [str] = surf.options
             ui.kit.segments(mut v, key, opts, sel, width, cur_theme, |ix| {
                 make_surface_action_msg(owner_or_node_id, is_overlay, aid, .Index { value: ix })
@@ -2858,14 +2918,14 @@ priv fn draw_surface_widget_body(
             })
         }
         .Progress => {
-            ui.kit.progress_bar(mut v, key, surf.num_value, surf.w, cur_theme)
+            ui.kit.progress_bar(mut v, key, surf.num_value, surf.w * lt.scale, cur_theme)
         }
         .Meter => {
-            ui.kit.meter(mut v, key, surf.num_value, surf.warn_at, surf.danger_at, surf.w, cur_theme)
+            ui.kit.meter(mut v, key, surf.num_value, surf.warn_at, surf.danger_at, surf.w * lt.scale, cur_theme)
         }
         .Spinner => {
             let col = resolve_color_spec(surf.text_color, cur_theme) ?? ui.Color.srgb(96u8, 165u8, 250u8, 1.0)
-            ui.kit.spinner(mut v, key, surf.text_size, col)
+            ui.kit.spinner(mut v, key, surf.text_size * lt.scale, col)
         }
         .Badge => {
             let lbl = if !surf.label.is_empty() { surf.label } else { surf.text }
@@ -2882,11 +2942,11 @@ priv fn draw_surface_widget_body(
             let tone = parse_kit_card_tone(surf.variant)
             if !surf.title.is_empty() {
                 ui.kit.card_titled(mut v, key, surf.title, surf.subtitle, tone, cur_theme) { mut v =>
-                    draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
+                    draw_surface_children_flow(mut v, owner_or_node_id, svg_owner_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
                 }
             } else {
                 ui.kit.card_toned(mut v, key, tone, cur_theme) { mut v =>
-                    draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
+                    draw_surface_children_flow(mut v, owner_or_node_id, svg_owner_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
                 }
             }
         }
@@ -2894,7 +2954,7 @@ priv fn draw_surface_widget_body(
             let toggle_aid = first_action_id(surf.close_action_id, first_action_id(surf.change_action_id, surf.action_id))
             let msg = make_surface_action_msg(owner_or_node_id, is_overlay, toggle_aid, .Bool { value: !surf.open })
             ui.kit.accordion(mut v, key, surf.title, surf.open, cur_theme, msg) { mut v =>
-                draw_surface_children_flow(mut v, owner_or_node_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
+                draw_surface_children_flow(mut v, owner_or_node_id, svg_owner_id, is_overlay, surf.children, lt.scale, focused, cur_theme, svg_cache)
             }
         }
         .Dialog => {
@@ -2902,7 +2962,7 @@ priv fn draw_surface_widget_body(
                 let close_aid = first_action_id(surf.close_action_id, surf.action_id)
                 let msg = make_surface_action_msg(owner_or_node_id, true, close_aid, .None)
                 ui.kit.dialog(mut v, key, surf.open, surf.title, cur_theme, msg) { mut v =>
-                    draw_surface_children_flow(mut v, owner_or_node_id, true, surf.children, 1.0, focused, cur_theme, svg_cache)
+                    draw_surface_children_flow(mut v, owner_or_node_id, svg_owner_id, true, surf.children, 1.0, focused, cur_theme, svg_cache)
                 }
             }
         }
@@ -2911,13 +2971,13 @@ priv fn draw_surface_widget_body(
                 let close_aid = first_action_id(surf.close_action_id, surf.action_id)
                 let spec = ui.kit.DrawerSpec {
                     edge: parse_kit_drawer_edge(surf.variant)
-                    size: if surf.text_size > 14.0 { surf.text_size } else if surf.w > 0.0 { surf.w } else { 360.0 }
+                    size: (if surf.text_size > 14.0 { surf.text_size } else if surf.w > 0.0 { surf.w } else { 360.0 }) * lt.scale
                     dismiss_on_scrim: surf.dismiss_on_scrim
                     dismiss_on_escape: surf.dismiss_on_escape
                 }
                 let msg = make_surface_action_msg(owner_or_node_id, true, close_aid, .None)
                 ui.kit.drawer(mut v, key, surf.open, surf.title, cur_theme, spec, msg) { mut v =>
-                    draw_surface_children_flow(mut v, owner_or_node_id, true, surf.children, 1.0, focused, cur_theme, svg_cache)
+                    draw_surface_children_flow(mut v, owner_or_node_id, svg_owner_id, true, surf.children, 1.0, focused, cur_theme, svg_cache)
                 }
             }
         }
@@ -2925,10 +2985,10 @@ priv fn draw_surface_widget_body(
             if is_overlay {
                 let close_aid = first_action_id(surf.close_action_id, surf.action_id)
                 let cfg = ui.kit.PopoverConfig {
-                    width: if surf.w > 0.0 { surf.w } else { 280.0 }
-                    max_height: if surf.max_h > 0.0 { surf.max_h } else { 360.0 }
-                    radius: if surf.radius > 0.0 { surf.radius } else { 8.0 }
-                    pad: if surf.pad > 0.0 { surf.pad } else { 12.0 }
+                    width: (if surf.w > 0.0 { surf.w } else { 280.0 }) * lt.scale
+                    max_height: (if surf.max_h > 0.0 { surf.max_h } else { 360.0 }) * lt.scale
+                    radius: (if surf.radius > 0.0 { surf.radius } else { 8.0 }) * lt.scale
+                    pad: (if surf.pad > 0.0 { surf.pad } else { 12.0 }) * lt.scale
                     side: parse_kit_popover_side(surf.variant)
                     align: parse_kit_popover_align(surf.size_preset)
                     dismiss_on_outside: surf.dismiss_on_scrim
@@ -2936,12 +2996,22 @@ priv fn draw_surface_widget_body(
                 }
                 let msg = make_surface_action_msg(owner_or_node_id, true, close_aid, .None)
                 ui.kit.popover(mut v, key, surf.open, cur_theme, cfg, msg) { mut v =>
-                    draw_surface_children_flow(mut v, owner_or_node_id, true, surf.children, 1.0, focused, cur_theme, svg_cache)
+                    draw_surface_children_flow(mut v, owner_or_node_id, svg_owner_id, true, surf.children, 1.0, focused, cur_theme, svg_cache)
                 }
             }
         }
         .Box => {
-            let has_visual = surf.fill is .Some(_) || surf.border is .Some(_) || surf.role_button
+            let has_visual = surf.fill is .Some(_)
+                || surf.border is .Some(_)
+                || surf.role_button
+                || surf.gradient is .Some(_)
+                || surf.shadow_alpha > 0.0
+                || surf.hover_bg is .Some(_)
+                || surf.pressed_bg is .Some(_)
+                || surf.clip_children
+                || surf.rotation != 0.0
+                || surf.scale != 1.0
+                || surf.opacity < 1.0
             if has_visual && surf.w > 0.0 && surf.h > 0.0 {
                 let w = surf.w * lt.scale
                 let h = surf.h * lt.scale
@@ -3042,7 +3112,7 @@ priv fn draw_surface_widget_body(
                         v.stack(key, box_b) { mut v =>
                             let child_lt = LayerTransform { offset: Vec2.zero(), scale: lt.scale }
                             for i in 0..surf.children.len() {
-                                draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[i], child_lt, i, focused.clone(), cur_theme, false, svg_cache)
+                                draw_surface_node_flow(mut v, owner_or_node_id, svg_owner_id, is_overlay, surf.children[i], child_lt, i, focused.clone(), cur_theme, false, svg_cache)
                             }
                         }
                         if surf.spring_size { v.spring_size() }
@@ -3079,7 +3149,7 @@ priv fn draw_surface_widget_body(
                             if !surf.children.is_empty() {
                                 let child_lt = LayerTransform { offset: Vec2.zero(), scale: lt.scale }
                                 for i in 0..surf.children.len() {
-                                    draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[i], child_lt, i, focused.clone(), cur_theme, false, svg_cache)
+                                    draw_surface_node_flow(mut v, owner_or_node_id, svg_owner_id, is_overlay, surf.children[i], child_lt, i, focused.clone(), cur_theme, false, svg_cache)
                                 }
                             }
                         }
@@ -3088,7 +3158,7 @@ priv fn draw_surface_widget_body(
             } else {
                 v.stack(key, apply_box_constraints(ui.Box.fill(), surf, lt.scale)) { mut v =>
                     for i in 0..surf.children.len() {
-                        draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf.children[i], lt, i, focused.clone(), cur_theme, false, svg_cache)
+                        draw_surface_node_flow(mut v, owner_or_node_id, svg_owner_id, is_overlay, surf.children[i], lt, i, focused.clone(), cur_theme, false, svg_cache)
                     }
                 }
                 apply_surface_mouse_filter(mut v, surf.mouse_filter)
@@ -3100,6 +3170,7 @@ priv fn draw_surface_widget_body(
 priv fn draw_surface_node_flow(
     mut v: ui.View<HostMsg>,
     owner_or_node_id: u64,
+    svg_owner_id: u64,
     is_overlay: bool,
     surf: UiSurfaceNode,
     lt: LayerTransform,
@@ -3119,16 +3190,17 @@ priv fn draw_surface_node_flow(
         let pad = ui.Insets { left: tl.x, top: tl.y, right: 0.0, bottom: 0.0, specified: true }
         let zero_lt = LayerTransform { offset: Vec2.zero(), scale: lt.scale }
         v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
-            draw_surface_widget_body(mut v, "body", owner_or_node_id, is_overlay, surf, zero_lt, focused, theme, true, svg_cache)
+            draw_surface_widget_body(mut v, "body", owner_or_node_id, svg_owner_id, is_overlay, surf, zero_lt, focused, theme, true, svg_cache)
         }
     } else {
-        draw_surface_widget_body(mut v, key, owner_or_node_id, is_overlay, surf, lt, focused, theme, in_flow, svg_cache)
+        draw_surface_widget_body(mut v, key, owner_or_node_id, svg_owner_id, is_overlay, surf, lt, focused, theme, in_flow, svg_cache)
     }
 }
 
 priv fn draw_surface_node_impl(
     mut v: ui.View<HostMsg>,
     owner_or_node_id: u64,
+    svg_owner_id: u64,
     is_overlay: bool,
     surf: UiSurfaceNode,
     lt: LayerTransform,
@@ -3137,12 +3209,13 @@ priv fn draw_surface_node_impl(
     theme: ui.tokens.Theme,
     svg_cache: SvgTextureCache,
 ) {
-    draw_surface_node_flow(mut v, owner_or_node_id, is_overlay, surf, lt, idx, focused, theme, false, svg_cache)
+    draw_surface_node_flow(mut v, owner_or_node_id, svg_owner_id, is_overlay, surf, lt, idx, focused, theme, false, svg_cache)
 }
 
 priv fn draw_surface_node(
     mut v: ui.View<HostMsg>,
     node_id: u64,
+    svg_owner_id: u64,
     surf: UiSurfaceNode,
     lt: LayerTransform,
     idx: u64,
@@ -3150,19 +3223,18 @@ priv fn draw_surface_node(
     theme: ui.tokens.Theme,
     svg_cache: SvgTextureCache,
 ) {
-    draw_surface_node_impl(mut v, node_id, false, surf, lt, idx, focused, theme, svg_cache)
+    draw_surface_node_impl(mut v, node_id, svg_owner_id, false, surf, lt, idx, focused, theme, svg_cache)
 }
 
 priv fn draw_overlays(mut v: ui.View<HostMsg>, s: HostState) {
     if !s.overlays.has_active() { return }
     let theme: ui.tokens.Theme = if s.system_dark { .Dark } else { .Light }
-    let sorted = s.overlays.sorted_entries()
     v.stack(OVERLAYS_KEY, ui.Box.fill()) { mut v =>
-        for ov in sorted {
+        for ov in s.overlays.entries {
             if ov.surface is .Some(surf) {
                 let ov_lt = LayerTransform { offset: Vec2.new(ov.anchor_x, ov.anchor_y), scale: 1.0 }
                 v.stack(ov.id, ui.Box.fill()) { mut v =>
-                    draw_surface_node_impl(mut v, ov.owner_content.raw, true, surf, ov_lt, 0u64, s.focused_widget.clone(), theme, s.svg_cache)
+                    draw_surface_node_impl(mut v, ov.owner_content.raw, ov.owner_content.raw, true, surf, ov_lt, 0u64, s.focused_widget.clone(), theme, s.svg_cache)
                 }
                 if ov.blocks_input {
                     v.on_input { move ev =>
@@ -3242,7 +3314,7 @@ priv fn draw_element_node(
         if u.live {
             if u.surfaces.get_view(node_id.raw) is .Some(surf) {
                 v.stack(key, ui.Box.fill()) { mut v =>
-                    draw_surface_node(mut v, node_id.raw, surf, lt, 0u64, s.focused_widget.clone(), theme, s.svg_cache)
+                    draw_surface_node(mut v, node_id.raw, u.content_id.raw, surf, lt, 0u64, s.focused_widget.clone(), theme, s.svg_cache)
                 }
                 return
             }
@@ -3314,10 +3386,10 @@ priv fn emit_one_scale_tile(
     tile: view ScaleTile,
     vt: ViewTransform,
     shift_st: ui.StyleId,
+    zoom_st: ui.StyleId,
     unit: ui.Size,
 ) {
     let twt = world_ink_transform_scaled(vt, tile.origin_x, tile.origin_y, octave_scale)
-    let zoom_st = v.style(ui.Style { scale: twt.zoom_scale, anchor_x: 0.0, anchor_y: 0.0, transition: .Snap })
     let tkey = "t_${octave_k}_${lod_tag}_${tile.tx}_${tile.ty}"
     v.stack(tkey, ui.Box { w: .Fill, h: .Fill, pad: twt.pad }) { mut v =>
         v.stack("shift", ui.Box { w: .Fixed(twt.neg_x), h: .Fixed(twt.neg_y), style: shift_st }) { mut v =>
@@ -3342,6 +3414,7 @@ priv fn emit_octave_tier(
     unit: ui.Size,
 ) {
     if tier.tiles.is_empty() { return }
+    let zoom_st = v.style(ui.Style { scale: (vt.zoom_d() * oct.scale * 0.5).to_f32(), anchor_x: 0.0, anchor_y: 0.0, transition: .Snap })
     let lod_tag = rel_lod.tag()
     let ts = oct.tile_world_size
     let pad = oct.max_extent_w
@@ -3364,7 +3437,7 @@ priv fn emit_octave_tier(
             while tx <= tx1 {
                 if tier.tiles.get_view(ink_tile_key(tx, ty)) is .Some(tile) {
                     if !tile.prims.is_empty() && tile.intersects_bounds_f64(vis_f64.0, vis_f64.1, vis_f64.2, vis_f64.3) {
-                        emit_one_scale_tile(mut v, oct.octave, oct.scale, lod_tag, tile, vt, shift_st, unit)
+                        emit_one_scale_tile(mut v, oct.octave, oct.scale, lod_tag, tile, vt, shift_st, zoom_st, unit)
                     }
                 }
                 tx += 1i64
@@ -3392,7 +3465,7 @@ priv fn emit_octave_tier(
         }
         for pair in keys {
             if tier.tiles.get_view(ink_tile_key(pair.1, pair.0)) is .Some(tile) {
-                emit_one_scale_tile(mut v, oct.octave, oct.scale, lod_tag, tile, vt, shift_st, unit)
+                emit_one_scale_tile(mut v, oct.octave, oct.scale, lod_tag, tile, vt, shift_st, zoom_st, unit)
             }
         }
     }
@@ -3437,8 +3510,16 @@ priv fn emit_world_ink_octaves(
             let rel_lod = InkRelLod.for_rel_zoom(rel_z)
             match rel_lod {
                 .Full => emit_octave_tier(mut v, oct, rel_lod, oct.full, vt, vis_f64, shift_st, unit)
-                .Mid => emit_octave_tier(mut v, oct, rel_lod, oct.mid, vt, vis_f64, shift_st, unit)
-                .Low => emit_octave_tier(mut v, oct, rel_lod, oct.low, vt, vis_f64, shift_st, unit)
+                .Mid => if !oct.mid.tiles.is_empty() {
+                    emit_octave_tier(mut v, oct, rel_lod, oct.mid, vt, vis_f64, shift_st, unit)
+                } else {
+                    emit_octave_tier(mut v, oct, .Full, oct.full, vt, vis_f64, shift_st, unit)
+                }
+                .Low => if !oct.low.tiles.is_empty() {
+                    emit_octave_tier(mut v, oct, rel_lod, oct.low, vt, vis_f64, shift_st, unit)
+                } else {
+                    emit_octave_tier(mut v, oct, .Full, oct.full, vt, vis_f64, shift_st, unit)
+                }
             }
         }
     }
@@ -3447,8 +3528,12 @@ priv fn emit_world_ink_octaves(
 priv fn draw_ink_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransform, size: ui.Size) {
     if !s.drawing.has_ink() { return }
     let vis_f64 = vt.visible_world_bounds_f64(0.0)
+    let super_matches = match s.ink_prim_cache.superzoom_key {
+        .Some((stk, _)) => stk == TransformKey.from_vt(vt)
+        .None => false
+    }
     v.stack(INK_KEY, ui.Box.fill()) { mut v =>
-        if !s.ink_prim_cache.superzoom_prims.is_empty() {
+        if super_matches && !s.ink_prim_cache.superzoom_prims.is_empty() {
             v.stack("editor.ink.superzoom", ui.Box.fill()) { mut v =>
                 if v.begin_memo("sz", s.ink_prim_cache.superzoom_rev) is .Some(m) {
                     emit_chunked_canvas(mut v, "c", size, s.ink_prim_cache.superzoom_prims)
@@ -3477,18 +3562,29 @@ priv fn draw_selection_outline(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTr
     let .Some(world_b) = world_opt else {
         return
     }
-    let sr = vt.world_rect_to_viewport(world_b)
+    let c = vt.center_d()
+    let z = vt.zoom_d()
+    let hw = vt.viewport_width.to_f64() * 0.5
+    let hh = vt.viewport_height.to_f64() * 0.5
+    let rx0 = (world_b.x.to_f64() - c.x) * z + hw
+    let ry0 = (world_b.y.to_f64() - c.y) * z + hh
+    let rx1 = (world_b.x.to_f64() + world_b.width.to_f64() - c.x) * z + hw
+    let ry1 = (world_b.y.to_f64() + world_b.height.to_f64() - c.y) * z + hh
+    let margin = 4.0
+    let vw = vt.viewport_width.to_f64()
+    let vh = vt.viewport_height.to_f64()
+    if rx1 < -margin || rx0 > vw + margin || ry1 < -margin || ry0 > vh + margin { return }
+    let x0 = clamp_f64(rx0, -margin, vw + margin).to_f32()
+    let y0 = clamp_f64(ry0, -margin, vh + margin).to_f32()
+    let x1 = clamp_f64(rx1, -margin, vw + margin).to_f32()
+    let y1 = clamp_f64(ry1, -margin, vh + margin).to_f32()
     let accent = theme_selection(s.system_dark)
     let st = ui.canvas.StrokeStyle { width: 2.0, ink: accent, caps: ui.CAP_ROUND }
-    let x0 = sr.x
-    let y0 = sr.y
-    let x1 = sr.x + sr.width
-    let y1 = sr.y + sr.height
     v.canvas_static(SELECTION_KEY, size) { mut c =>
-        c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), st)
-        c.line(ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), st)
-        c.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), st)
-        c.line(ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0, y0), st)
+        if ry0 >= -margin && ry0 <= vh + margin { c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y0), st) }
+        if rx1 >= -margin && rx1 <= vw + margin { c.line(ui.canvas.Pt.new(x1, y0), ui.canvas.Pt.new(x1, y1), st) }
+        if ry1 >= -margin && ry1 <= vh + margin { c.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y1), st) }
+        if rx0 >= -margin && rx0 <= vw + margin { c.line(ui.canvas.Pt.new(x0, y1), ui.canvas.Pt.new(x0, y0), st) }
     }
 }
 
@@ -3711,17 +3807,15 @@ pub fn host_draw(s: HostState, mut v: ui.View<HostMsg>) {
                 vh
             })
             .Text { text } => {
-                match decode_first_utf8_codepoint(text) {
-                    .Some(ch) => .Send(.KeyDown {
-                        key: .Char { ch }
-                        ctrl: false
-                        shift: false
-                        alt: false
+                if text.is_empty() {
+                    .Pass
+                } else {
+                    .Send(.TextInput {
+                        text
                         time_ms: ev.time_ns / 1_000_000u64
                         vw
                         vh
                     })
-                    .None => .Pass
                 }
             }
             .Key { key, .. } => .Send(.KeyDown {
@@ -3932,7 +4026,7 @@ priv fn collect_focusable_in_surface(
 /// Collect focusable widgets (`focusMode: "all"` after `auto` resolution) across overlays and live elements.
 pub fn collect_focusable_widgets(s: HostState) -> Vec<FocusedWidget> {
     let out: Vec<FocusedWidget> = []
-    for ov in s.overlays.sorted_entries() {
+    for ov in s.overlays.entries {
         if ov.surface is .Some(surf) {
             collect_focusable_in_surface(surf, ov.owner_content.raw, true, 0u64, mut out)
         }
@@ -4041,6 +4135,21 @@ pub fn host_on(mut s: HostState, move msg: HostMsg, mut cmds: ui.Cmds<HostMsg>) 
                 let _ = s.dispatch_keymap(trigger, time_ms)
             }
         }
+        .TextInput { text, time_ms, vw, vh } => {
+            if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
+            let cps = decode_all_utf8_codepoints(text)
+            for ch in cps {
+                let consumed = provide { std.sys.Clock.Fixed } {
+                    s.handle_focused_key(.Char { ch }, KeyMods {}, time_ms)
+                }
+                if !consumed {
+                    if key_in_name(.Char { ch }) is .Some(name) {
+                        let trigger = format_key_trigger(name, KeyMods {})
+                        let _ = s.dispatch_keymap(trigger, time_ms)
+                    }
+                }
+            }
+        }
         .KeyUp { vw, vh, .. } => {
             if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
         }
@@ -4061,10 +4170,18 @@ pub fn host_on(mut s: HostState, move msg: HostMsg, mut cmds: ui.Cmds<HostMsg>) 
         .OverlayAction { owner_id, action_id, payload } => {
             let _ = invoke_overlay_action_with_payload(mut s, NodeId.new(owner_id), action_id, payload)
         }
-        .SurfaceInputFocus { owner_or_node_id, is_overlay, change_action_id, submit_action_id, multiline } => {
+        .SurfaceInputFocus { owner_or_node_id, is_overlay, input_key, change_action_id, submit_action_id, multiline } => {
             let cid: Option<u64> = if change_action_id > 0u64 { .Some(change_action_id) } else { .None }
             let sid: Option<u64> = if submit_action_id > 0u64 { .Some(submit_action_id) } else { .None }
-            if lookup_surface_input(s, owner_or_node_id, is_overlay, cid, sid) is .Some((ikey, val)) {
+            let found: Option<(str, str)> = if !input_key.is_empty() {
+                match lookup_surface_input_by_key(s, owner_or_node_id, is_overlay, input_key) {
+                    .Some((lk, lv, _, _)) => .Some((lk, lv))
+                    .None => lookup_surface_input(s, owner_or_node_id, is_overlay, cid, sid)
+                }
+            } else {
+                lookup_surface_input(s, owner_or_node_id, is_overlay, cid, sid)
+            }
+            if found is .Some((ikey, val)) {
                 s.focus_text_input(FocusedTextInput {
                     owner_or_node_id
                     is_overlay
@@ -5644,4 +5761,30 @@ test "headless morphPanel springs frame size/radius and bar rotations under Moti
     sc.pending = .Rebuild(.Msg)
     let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
     assert sc.slab.shown.id.len() == sc.slab.shown.exiting_from.to_u64()
+}
+
+test "batch 4 view regressions: decode_all_utf8_codepoints and super-zoom opaque cover order" {
+    let cps = decode_all_utf8_codepoints("aéb")
+    assert cps.len() == 3u64 && cps[0] == 97u32 && cps[1] == 0xE9u32 && cps[2] == 98u32
+
+    let vp = Viewport.new(640.0, 480.0)
+    let doc = DrawingDocument.new()
+    // Older red stroke covered by newer blue wide stroke at super-zoom.
+    assert doc.begin_at_zoom(Vec2.new(-50.0, 0.0), StrokeStyle { color: ui.Color.srgb(255u8, 0u8, 0u8, 1.0), width: 10.0 }, 1.0)
+    assert doc.extend(Vec2.new(50.0, 0.0))
+    assert doc.finish() is .Some(_)
+    assert doc.begin_at_zoom(Vec2.new(-50.0, 0.0), StrokeStyle { color: ui.Color.srgb(0u8, 0u8, 255u8, 1.0), width: 200.0 }, 1.0)
+    assert doc.extend(Vec2.new(50.0, 0.0))
+    assert doc.finish() is .Some(_)
+    let cache = InkPrimCache.new()
+    let vt = ViewTransform.new(vp, Vec2.zero(), 64.0)
+    let _ = cache.sync_with_diag(doc, vt, false)
+    assert !cache.superzoom_prims.is_empty()
+    // First prim must be the opaque blue cover, with no red stroke painted on top of it.
+    for p in cache.superzoom_prims {
+        match p {
+            .Line { style, .. } => assert style.ink.b > style.ink.r
+            .Quad { style, .. } => assert style.ink.b > style.ink.r
+        }
+    }
 }

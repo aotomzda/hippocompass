@@ -62,21 +62,26 @@ priv fn collect_grid_axis(
     if !is_finite_f64(first) || !is_finite_f64(last) || last < first { return }
     let raw_count = clamp_f64(last - first + 1.0, 0.0, MAX_LINES_PER_AXIS.to_f64())
     let count = raw_count.to_u64()
+    let c = vt.center_d()
+    let z = vt.zoom_d()
+    let half_vp = (if vertical { vt.viewport_width } else { vt.viewport_height }).to_f64() * 0.5
+    let center_axis = if vertical { c.x } else { c.y }
+    let use_i64 = first >= -9.0e15 && last <= 9.0e15
+    let first_i = if use_i64 { first.to_i64() } else { 0i64 }
     for i in 0..count {
-        let k = first + i.to_f64()
+        let k = if use_i64 { (first_i + i.to_i64()).to_f64() } else { first + i.to_f64() }
         let world_f64 = k * step
         let world_f32 = world_f64.to_f32()
         if !is_finite_f32(world_f32) { continue }
-        let c = vt.center_d()
-        let z = vt.zoom_d()
-        let screen_f64 = if vertical {
-            (world_f64 - c.x) * z + vt.viewport_width.to_f64() * 0.5
-        } else {
-            (world_f64 - c.y) * z + vt.viewport_height.to_f64() * 0.5
-        }
+        let screen_f64 = (world_f64 - center_axis) * z + half_vp
         let screen = screen_f64.to_f32()
         if !is_finite_f32(screen) { continue }
-        let major = std.f64.rem_euclid(k, MAJOR_LINE_EVERY.to_f64()) == 0.0
+        let major = if use_i64 {
+            let rem = (first_i + i.to_i64()) % MAJOR_LINE_EVERY
+            rem == 0i64
+        } else {
+            std.f64.rem_euclid(k, MAJOR_LINE_EVERY.to_f64()) == 0.0
+        }
         out.push(GridLine { world: world_f32, screen, major })
     }
 }

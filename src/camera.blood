@@ -298,7 +298,7 @@ pub struct CameraController {
     pub drag_active: bool = false
     priv last_drag_delta: Vec2 = Vec2.zero()
     priv drag_start_f64: Vec2d = Vec2d.zero()
-    priv continuous_depth: u32 = 0u32
+    priv last_save_error: Option<str> = .None
 }
 
 pub fn CameraController.new(camera: Camera, store: Option<ViewStore>) -> CameraController {
@@ -322,21 +322,8 @@ pub fn CameraController.view_transform(ctrl: CameraController, viewport: Viewpor
     }
 }
 
-pub fn CameraController.begin_continuous_input(mut ctrl: CameraController) {
-    ctrl.continuous_depth += 1u32
-}
-
-pub fn CameraController.end_continuous_input(mut ctrl: CameraController) {
-    if ctrl.continuous_depth > 0u32 {
-        ctrl.continuous_depth -= 1u32
-    }
-}
-
-priv fn CameraController.mark_changed(mut ctrl: CameraController, defer_persist: bool) {
+priv fn CameraController.mark_changed(mut ctrl: CameraController) {
     ctrl.dirty = true
-    if !defer_persist && ctrl.continuous_depth == 0u32 && !ctrl.drag_active {
-        // Immediate persistence is driven by `persist_if_immediate` when Fs is available.
-    }
 }
 
 /// Flush pending view state to disk when dirty (skipped while a pan drag is active unless forced).
@@ -349,8 +336,17 @@ pub fn CameraController.flush(mut ctrl: CameraController, force: bool, mut logs:
     }
     let res = try s.save(ctrl.camera.to_view_state())
     match res {
-        .Ok(_) => ctrl.dirty = false
-        .Err(_) => logs.push("hippocompass: failed to save view state at ${s.path}")
+        .Ok(_) => {
+            ctrl.dirty = false
+            ctrl.last_save_error = .None
+        }
+        .Err(err) => {
+            let msg = "hippocompass: failed to save view state at ${s.path}: ${err.kind}"
+            if ctrl.last_save_error != .Some(msg.clone()) {
+                logs.push(msg.clone())
+                ctrl.last_save_error = .Some(msg)
+            }
+        }
     }
 }
 
@@ -366,7 +362,7 @@ pub fn CameraController.pan_by_screen_delta(mut ctrl: CameraController, viewport
     if !is_finite_f32(next_x.to_f32()) || !is_finite_f32(next_y.to_f32()) { return false }
     if next_x == cur.x && next_y == cur.y { return false }
     ctrl.camera.set_center_d(Vec2d.new(next_x, next_y))
-    ctrl.mark_changed(false)
+    ctrl.mark_changed()
     true
 }
 
@@ -395,7 +391,7 @@ pub fn CameraController.zoom_by_log_delta_at_screen(
     if !is_finite_f32(next_cx.to_f32()) || !is_finite_f32(next_cy.to_f32()) { return false }
     ctrl.camera.set_center_d(Vec2d.new(next_cx, next_cy))
     ctrl.camera.set_log_zoom_d(next_lz)
-    ctrl.mark_changed(false)
+    ctrl.mark_changed()
     true
 }
 
@@ -413,42 +409,48 @@ pub fn CameraController.fit_bounds(mut ctrl: CameraController, viewport: Viewpor
     let pad = if is_finite_f32(padding) && padding > 0.0 { padding } else { 0.0 }
     let avail_w = viewport.width - 2.0 * pad
     let avail_h = viewport.height - 2.0 * pad
-    let next_zoom = if avail_w > 0.0 && avail_h > 0.0 && (bounds.width > 0.0 || bounds.height > 0.0) {
-        let zx = if bounds.width > 0.0 { avail_w / bounds.width } else { MAX_ZOOM }
-        let zy = if bounds.height > 0.0 { avail_h / bounds.height } else { MAX_ZOOM }
+    let cur_zoom_d = ctrl.camera.zoom_d()
+    let next_zoom_d = if avail_w > 0.0 && avail_h > 0.0 && (bounds.width > 0.0 || bounds.height > 0.0) {
+        let zx = if bounds.width > 0.0 { avail_w.to_f64() / bounds.width.to_f64() } else { MAX_ZOOM_F64 }
+        let zy = if bounds.height > 0.0 { avail_h.to_f64() / bounds.height.to_f64() } else { MAX_ZOOM_F64 }
         let chosen = if zx < zy { zx } else { zy }
-        sanitize_zoom(chosen)
+        if chosen > MAX_ZOOM_F64 { MAX_ZOOM_F64 } else { sanitize_zoom_d(chosen) }
     } else {
-        ctrl.camera.zoom
+        cur_zoom_d
     }
-    if center == ctrl.camera.center && ctrl.camera.center_f64 is .None && next_zoom == ctrl.camera.zoom { return false }
+    if center == ctrl.camera.center && ctrl.camera.center_f64 is .None && next_zoom_d == cur_zoom_d { return false }
     ctrl.camera.set_center_d(Vec2d.from_vec2(center))
-    ctrl.camera.set_zoom_d(next_zoom.to_f64())
-    ctrl.mark_changed(false)
+    ctrl.camera.set_zoom_d(next_zoom_d)
+    ctrl.mark_changed()
     true
 }
 
 /// Center on `point` with an optional clamped `zoom`.
 pub fn CameraController.focus_point(mut ctrl: CameraController, point: Vec2, zoom: Option<f32>) -> bool {
     if !point.is_finite() { return false }
-    let next_zoom = match zoom {
-        .Some(z) if is_finite_f32(z) && z > 0.0 => sanitize_zoom(z)
-        _ => ctrl.camera.zoom
+    let cur_zoom_d = ctrl.camera.zoom_d()
+    let next_zoom_d = match zoom {
+        .Some(z) if z == z && z > 0.0 => if !is_finite_f32(z) { MAX_ZOOM_F64 } else { sanitize_zoom_d(z.to_f64()) }
+        _ => cur_zoom_d
     }
-    if point == ctrl.camera.center && ctrl.camera.center_f64 is .None && next_zoom == ctrl.camera.zoom { return false }
+    if point == ctrl.camera.center && ctrl.camera.center_f64 is .None && next_zoom_d == cur_zoom_d { return false }
     ctrl.camera.set_center_d(Vec2d.from_vec2(point))
-    ctrl.camera.set_zoom_d(next_zoom.to_f64())
-    ctrl.mark_changed(false)
+    ctrl.camera.set_zoom_d(next_zoom_d)
+    ctrl.mark_changed()
     true
 }
 
 /// Reset camera to world origin and zoom `1.0`.
 pub fn CameraController.reset(mut ctrl: CameraController) -> bool {
-    if ctrl.camera.center == DEFAULT_CENTER && ctrl.camera.center_f64 is .None && ctrl.camera.zoom == DEFAULT_ZOOM {
+    if ctrl.camera.center == DEFAULT_CENTER
+        && ctrl.camera.center_f64 is .None
+        && ctrl.camera.zoom == DEFAULT_ZOOM
+        && ctrl.camera.log_zoom_f64 is .None
+    {
         return false
     }
     ctrl.camera = Camera.new()
-    ctrl.mark_changed(false)
+    ctrl.mark_changed()
     true
 }
 
@@ -465,7 +467,6 @@ pub fn CameraController.drag_to(mut ctrl: CameraController, viewport: Viewport, 
     if !is_finite_f32(dx) || !is_finite_f32(dy) { return false }
     let step_x = dx - ctrl.last_drag_delta.x
     let step_y = dy - ctrl.last_drag_delta.y
-    ctrl.last_drag_delta = Vec2 { x: dx, y: dy }
     if step_x == 0.0 && step_y == 0.0 { return false }
     let vt = ctrl.view_transform(viewport)
     let zoom = vt.zoom_d()
@@ -475,8 +476,9 @@ pub fn CameraController.drag_to(mut ctrl: CameraController, viewport: Viewport, 
     if !is_finite_f64(next_x) || !is_finite_f64(next_y) { return false }
     if !is_finite_f32(next_x.to_f32()) || !is_finite_f32(next_y.to_f32()) { return false }
     if next_x == cur.x && next_y == cur.y { return false }
+    ctrl.last_drag_delta = Vec2 { x: dx, y: dy }
     ctrl.camera.set_center_d(Vec2d.new(next_x, next_y))
-    ctrl.mark_changed(true)
+    ctrl.mark_changed()
     true
 }
 
@@ -605,4 +607,26 @@ test "wide zoom range clamps to 1e-6..1e6, preserves anchor at 500x, cancels 100
         assert r_hi.camera.zoom == MAX_ZOOM
         assert logs.is_empty()
     }
+}
+
+test "camera reset checks log_zoom_f64, focus_point preserves zoom_d and inf clamps to MAX_ZOOM, drag_to validates before state update" {
+    let vp = Viewport.new(960.0, 640.0)
+    let ctrl = CameraController.new(Camera.new(), .None)
+    ctrl.camera.set_log_zoom_d(1.0e-9)
+    assert ctrl.reset()
+    assert ctrl.camera.log_zoom_f64 is .None
+
+    ctrl.camera.set_zoom_d(1.00000001)
+    let z0 = ctrl.camera.zoom_d()
+    assert ctrl.focus_point(Vec2.new(10.0, 0.0), .None)
+    assert ctrl.camera.zoom_d() == z0
+    assert ctrl.focus_point(Vec2.new(10.0, 0.0), .Some(1.0 / 0.0))
+    assert ctrl.camera.zoom == MAX_ZOOM
+    assert std.f64.abs(ctrl.camera.zoom_d() - MAX_ZOOM_F64) < 1.0e-6
+
+    let _ = ctrl.begin_drag()
+    ctrl.camera.set_zoom_d(1.0)
+    ctrl.camera.set_center_d(Vec2d.new(3.0e38, 0.0))
+    assert !ctrl.drag_to(vp, -1.0e38, 0.0)
+    assert ctrl.last_drag_delta == Vec2.zero()
 }

@@ -82,17 +82,18 @@ pub fn Viewport.set_size(mut vp: Viewport, width: f32, height: f32) -> bool {
 pub struct LayerTransform {
     pub scale: f32
     pub offset: Vec2
-    pub camera_center: Vec2 = Vec2.zero()
     pub viewport_half: Vec2 = Vec2.zero()
+    pub camera_center_f64: Vec2d = Vec2d.zero()
+    pub scale_f64: f64 = 0.0
     pub camera_relative: bool = false
 }
 
 pub fn LayerTransform.apply(lt: LayerTransform, world: Vec2) -> Vec2 {
-    let s = lt.scale.to_f64()
+    let s = if lt.scale_f64 > 0.0 { lt.scale_f64 } else { lt.scale.to_f64() }
     if lt.camera_relative {
         Vec2 {
-            x: ((world.x.to_f64() - lt.camera_center.x.to_f64()) * s + lt.viewport_half.x.to_f64()).to_f32()
-            y: ((world.y.to_f64() - lt.camera_center.y.to_f64()) * s + lt.viewport_half.y.to_f64()).to_f32()
+            x: ((world.x.to_f64() - lt.camera_center_f64.x) * s + lt.viewport_half.x.to_f64()).to_f32()
+            y: ((world.y.to_f64() - lt.camera_center_f64.y) * s + lt.viewport_half.y.to_f64()).to_f32()
         }
     } else {
         Vec2 {
@@ -222,14 +223,35 @@ pub fn ViewTransform.visible_world_bounds_f64(vt: ViewTransform, padding: f32) -
     (left, top, right, bottom)
 }
 
-/// Visible world rectangle expanded by `padding` viewport points on every side.
+/// Visible world rectangle expanded by `padding` viewport points on every side,
+/// rounded outward in `f32` so it never collapses to zero width at deep zoom far from origin.
 pub fn ViewTransform.visible_world_rect(vt: ViewTransform, padding: f32) -> Rect {
     let (left, top, right, bottom) = vt.visible_world_bounds_f64(padding)
+    let x0 = left.to_f32()
+    let y0 = top.to_f32()
+    let x1 = right.to_f32()
+    let y1 = bottom.to_f32()
+    if is_finite_f32(x0) && x0.to_f64() > left {
+        let step = if x0 == 0.0 { 1.0e-45 } else { abs_f32(x0) * 1.1920929e-7 }
+        x0 = x0 - step
+    }
+    if is_finite_f32(y0) && y0.to_f64() > top {
+        let step = if y0 == 0.0 { 1.0e-45 } else { abs_f32(y0) * 1.1920929e-7 }
+        y0 = y0 - step
+    }
+    if is_finite_f32(x1) && x1.to_f64() < right {
+        let step = if x1 == 0.0 { 1.0e-45 } else { abs_f32(x1) * 1.1920929e-7 }
+        x1 = x1 + step
+    }
+    if is_finite_f32(y1) && y1.to_f64() < bottom {
+        let step = if y1 == 0.0 { 1.0e-45 } else { abs_f32(y1) * 1.1920929e-7 }
+        y1 = y1 + step
+    }
     Rect {
-        x: left.to_f32()
-        y: top.to_f32()
-        width: (right - left).to_f32()
-        height: (bottom - top).to_f32()
+        x: x0
+        y: y0
+        width: x1 - x0
+        height: y1 - y0
     }
 }
 
@@ -256,8 +278,9 @@ pub fn ViewTransform.layer_transform(vt: ViewTransform) -> LayerTransform {
     LayerTransform {
         scale: vt.zoom
         offset: Vec2 { x: ox.to_f32(), y: oy.to_f32() }
-        camera_center: vt.center
         viewport_half: Vec2 { x: half_w.to_f32(), y: half_h.to_f32() }
+        camera_center_f64: c
+        scale_f64: zoom
         camera_relative: true
     }
 }
@@ -280,4 +303,19 @@ test "camera-relative LayerTransform matches world_to_viewport at large offset a
     assert abs_f32(r.y - 320.0) < 0.01
     assert abs_f32(r.width - 500.0) < 0.01
     assert abs_f32(r.height - 250.0) < 0.01
+}
+
+test "viewport LayerTransform f64 center and outward-rounded visible_world_rect at deep zoom" {
+    let vp = Viewport.new(960.0, 640.0)
+    let c = Vec2d.new(100_000.125, -100_000.375)
+    let vt = ViewTransform.new_f64_zoom(vp, c, 1.0e6)
+    let lt = vt.layer_transform()
+    let s1 = vt.world_to_viewport(Vec2.new(100_000.125, -100_000.375))
+    let s2 = lt.apply(Vec2.new(100_000.125, -100_000.375))
+    assert abs_f32(s1.x - s2.x) < 0.01 && abs_f32(s1.y - s2.y) < 0.01
+    let wr = vt.visible_world_rect(0.0)
+    let (l, t, r, b) = vt.visible_world_bounds_f64(0.0)
+    assert wr.width >= 0.0 && wr.height >= 0.0
+    assert wr.x.to_f64() <= l && (wr.x + wr.width).to_f64() >= r
+    assert wr.y.to_f64() <= t && (wr.y + wr.height).to_f64() >= b
 }

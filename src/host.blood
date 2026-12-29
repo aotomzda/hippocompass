@@ -275,33 +275,45 @@ pub fn HostState.sync_caches(mut state: HostState) {
     state.sync_svg_surfaces(state.last_now_ms)
 }
 
+@derive(Copy)
+priv enum SvgCropDecision {
+    Full
+    Cropped { rect: SvgCropRect }
+    Offscreen
+}
+
 priv fn compute_deep_zoom_svg_crop(
     surf: UiSurfaceNode,
     elem_bounds: Option<Rect>,
     vis_world: Rect,
     sw: f32,
     sh: f32,
-) -> Option<SvgCropRect> {
-    let max_ext = if sw >= sh { sw } else { sh }
-    if max_ext <= MAX_SVG_DIM_PX.to_f32() { return .None }
+) -> SvgCropDecision {
     let world_rect: Option<Rect> = if surf.has_pin && surf.w > 0.0 && surf.h > 0.0 {
         .Some(Rect.new(surf.pin_left, surf.pin_top, surf.w, surf.h))
     } else {
         elem_bounds
     }
-    let .Some(wr) = world_rect else { return .None }
-    if !wr.is_valid() || wr.width <= 0.0 || wr.height <= 0.0 { return .None }
-    let ix0 = if vis_world.x > wr.x { vis_world.x } else { wr.x }
-    let iy0 = if vis_world.y > wr.y { vis_world.y } else { wr.y }
-    let ix1 = if vis_world.x + vis_world.width < wr.x + wr.width { vis_world.x + vis_world.width } else { wr.x + wr.width }
-    let iy1 = if vis_world.y + vis_world.height < wr.y + wr.height { vis_world.y + vis_world.height } else { wr.y + wr.height }
-    if ix1 <= ix0 || iy1 <= iy0 { return .None }
-    .Some(SvgCropRect {
-        x: ((ix0 - wr.x) / wr.width).to_f64()
-        y: ((iy0 - wr.y) / wr.height).to_f64()
-        w: ((ix1 - ix0) / wr.width).to_f64()
-        h: ((iy1 - iy0) / wr.height).to_f64()
-    })
+    if world_rect is .Some(wr) {
+        if wr.is_valid() && wr.width > 0.0 && wr.height > 0.0 {
+            let ix0 = if vis_world.x > wr.x { vis_world.x } else { wr.x }
+            let iy0 = if vis_world.y > wr.y { vis_world.y } else { wr.y }
+            let ix1 = if vis_world.x + vis_world.width < wr.x + wr.width { vis_world.x + vis_world.width } else { wr.x + wr.width }
+            let iy1 = if vis_world.y + vis_world.height < wr.y + wr.height { vis_world.y + vis_world.height } else { wr.y + wr.height }
+            if ix1 <= ix0 || iy1 <= iy0 { return .Offscreen }
+            let max_ext = if sw >= sh { sw } else { sh }
+            if max_ext <= MAX_SVG_DIM_PX.to_f32() { return .Full }
+            return .Cropped {
+                rect: SvgCropRect {
+                    x: ((ix0 - wr.x) / wr.width).to_f64()
+                    y: ((iy0 - wr.y) / wr.height).to_f64()
+                    w: ((ix1 - ix0) / wr.width).to_f64()
+                    h: ((iy1 - iy0) / wr.height).to_f64()
+                }
+            }
+        }
+    }
+    .Full
 }
 
 priv fn collect_svg_requests_rec(
@@ -320,13 +332,17 @@ priv fn collect_svg_requests_rec(
             let sw = surf.w * scale
             let sh = surf.h * scale
             let crop: Option<SvgCropRect> = if is_world {
-                compute_deep_zoom_svg_crop(surf, elem_bounds, vis_world, sw, sh)
+                match compute_deep_zoom_svg_crop(surf, elem_bounds, vis_world, sw, sh) {
+                    .Offscreen => return
+                    .Full => .None
+                    .Cropped { rect } => .Some(rect)
+                }
             } else {
                 .None
             }
             let req_w = match crop { .Some(cr) => sw * cr.w.to_f32(), .None => sw }
             let req_h = match crop { .Some(cr) => sh * cr.h.to_f32(), .None => sh }
-            let _ = cache.request(owner_id, surf.svg_markup, bg_opt, req_w, req_h, crop)
+            let _ = cache.request_hashed(owner_id, surf.svg_markup, surf.svg_markup_hash, bg_opt, req_w, req_h, crop)
         }
     }
     for i in 0u64..surf.children.len() {
@@ -494,9 +510,7 @@ pub fn HostState.handle_wheel(mut state: HostState, event: WheelInput) -> bool {
     let .Some(entry) = resolved else { return false }
     if !state.commands.contains(entry.command) { return false }
     if entry.command == CMD_CAMERA_ZOOM {
-        state.camera.begin_continuous_input()
         let changed = apply_wheel_default(mut state.camera, state.viewport, event)
-        state.camera.end_continuous_input()
         if changed {
             state.sync_caches()
             state.notify_viewport_changed()
@@ -537,9 +551,7 @@ pub fn HostState.handle_wheel_full(mut state: HostState, event: WheelInput, now_
         let alt_s = if event.alt { "true" } else { "false" }
         let canc_s = if event.cancelled { "true" } else { "false" }
         let body = "\"kind\":\"wheel\",\"x\":$ex,\"y\":$ey,\"dx\":$edx,\"dy\":$edy,\"mods\":{\"shift\":$shift_s,\"alt\":$alt_s,\"ctrl\":false,\"cmd\":false,\"logo\":false},\"touch\":$touch_s,\"precise\":$prec_s,\"notch\":false,\"page\":false,\"cancelled\":$canc_s,\"momentum\":false,\"ticks\":null,\"ticks_x\":null,\"unrouted_dy\":null,\"phase\":\"moved\""
-        state.camera.begin_continuous_input()
         let claimed = dispatch_scripted_tool_event(mut state, body, .None, now_ms)
-        state.camera.end_continuous_input()
         if claimed is .Some(_) {
             if state.camera.camera != before_cam {
                 state.sync_caches()
@@ -1754,7 +1766,6 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
         return true
     } else if id == CMD_CAMERA_ZOOM {
         if ctx.dx != 0.0 || ctx.dy != 0.0 {
-            state.camera.begin_continuous_input()
             let changed = apply_wheel_default(mut state.camera, state.viewport, WheelInput {
                 x: ctx.x
                 y: ctx.y
@@ -1762,7 +1773,6 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
                 dy: ctx.dy
                 precise: ctx.precise
             })
-            state.camera.end_continuous_input()
             if changed {
                 state.sync_caches()
                 state.notify_viewport_changed()

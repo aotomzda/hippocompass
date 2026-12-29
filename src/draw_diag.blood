@@ -323,7 +323,11 @@ priv fn fmt_rate_hz(count: u64, duration_ns: u64) -> str {
     if duration_ns == 0u64 || count == 0u64 { return "0.00" }
     let rate = count.to_f64() * 1_000_000_000.0 / duration_ns.to_f64()
     if !std.f64.is_finite(rate) || rate <= 0.0 { return "0.00" }
-    let hundredths = std.f64.round(rate * 100.0).to_u64()
+    let scaled = rate * 100.0
+    if !std.f64.is_finite(scaled) || scaled > 1.0e14 {
+        return ">1000000000000.00"
+    }
+    let hundredths = std.f64.round(scaled).to_u64()
     let whole = hundredths / 100u64
     let frac = hundredths % 100u64
     let frac_s = if frac < 10u64 { "0$frac" } else { "$frac" }
@@ -356,6 +360,15 @@ priv fn DrawMonitor.pending_len(m: DrawMonitor) -> u64 {
 priv fn DrawMonitor.compact_pending_if_empty(mut m: DrawMonitor) {
     if m.pending_head >= m.pending.len() {
         m.pending.clear()
+        m.pending_head = 0u64
+    } else if m.pending_head >= DRAW_LOG_MAX_PENDING_COMMITS {
+        let kept: Vec<DrawPendingCommit> = []
+        let i = m.pending_head
+        while i < m.pending.len() {
+            kept.push(m.pending[i].clone())
+            i += 1u64
+        }
+        m.pending = move kept
         m.pending_head = 0u64
     }
 }
@@ -593,6 +606,8 @@ pub fn DrawDiag.flush(mut d: DrawDiag) needs { std.sys.Fs, std.sys.Stdio } {
                 }
                 m.sink = .Disabled
                 d.enabled = false
+                d.monitor = .None
+                return
             }
         }
     }
@@ -742,5 +757,22 @@ test "HostState draw_diag integration records commit, pan cache hits, and keeps 
         assert lines[1u64].contains("rolling ")
         // t0: Pending (no ink yet), t1: DragBegin completed_rev None->0 (miss), t2: commit rev 1 (miss), t3: pan rev 1 (hit)
         assert lines[1u64].contains("completed_hits=1 completed_misses=2")
+    }
+}
+
+test "draw_diag bounds fmt_rate_hz and clears monitor on file write failure" {
+    let rate_s = fmt_rate_hz(1_000_000_000u64, 1u64)
+    assert rate_s == ">1000000000000.00"
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (d, warn) = DrawDiag.from_spec(.File { path: "/diag-fail.log" })
+        assert d.enabled && warn is .None
+        d.stroke_begin(1u64, 0u64)
+        d.stroke_cancel(1u64, 1u64, DrawStrokeGeom { id: 1u64 }, 1_000u64)
+        std.sys.Fs.remove("/diag-fail.log")?
+        // Recreate as a directory so append fails reliably on MemFs.
+        std.sys.Fs.make_dir_all("/diag-fail.log")?
+        d.flush()
+        assert !d.enabled
+        assert d.monitor is .None
     }
 }

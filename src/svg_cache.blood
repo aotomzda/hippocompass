@@ -79,9 +79,15 @@ priv struct SvgRasterRequest {
     is_upgrade: bool
 }
 
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct SvgCacheKey {
+    pub owner_id: u64
+    pub source_hash: u64
+}
+
 pub struct SvgTextureCache {
-    priv entries: Map<u64, SvgCacheEntry> = Map.new()
-    priv pending_requests: Map<u64, SvgRasterRequest> = Map.new()
+    priv entries: Map<SvgCacheKey, SvgCacheEntry> = Map.new()
+    priv pending_requests: Map<SvgCacheKey, SvgRasterRequest> = Map.new()
     pub pending_uploads: Vec<SvgUploadJob> = []
     pub pending_releases: Vec<ui.ImageId> = []
     priv total_bytes: u64 = 0u64
@@ -112,12 +118,17 @@ priv fn fnv1a_u64(h: u64, v: u64) -> u64 {
     acc
 }
 
-pub fn svg_source_hash(markup: str, bg: Option<ui.Color>) -> u64 {
+pub fn svg_markup_hash(markup: str) -> u64 {
     let h: u64 = 14695981039346656037u64
     let bytes = std.bytes.of_str(markup)
     for i in 0u64..bytes.len() {
         h = fnv1a_byte(h, bytes[i])
     }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+pub fn svg_hash_with_bg(markup_hash: u64, bg: Option<ui.Color>) -> u64 {
+    let h: u64 = if markup_hash == 0u64 { 14695981039346656037u64 } else { markup_hash }
     match bg {
         .Some(c) => {
             h = fnv1a_byte(h, 1u8)
@@ -133,15 +144,22 @@ pub fn svg_source_hash(markup: str, bg: Option<ui.Color>) -> u64 {
     if h == 0u64 { 1u64 } else { h }
 }
 
+pub fn svg_source_hash(markup: str, bg: Option<ui.Color>) -> u64 {
+    svg_hash_with_bg(svg_markup_hash(markup), bg)
+}
+
 priv fn svg_crop_key(crop: Option<SvgCropRect>) -> u64 {
     match crop {
         .None => 0u64
         .Some(cr) => {
+            if !is_finite_f64(cr.x) || !is_finite_f64(cr.y) || !is_finite_f64(cr.w) || !is_finite_f64(cr.h) {
+                return 0u64
+            }
             let h: u64 = 14695981039346656037u64
-            let qx = (cr.x * 10000.0 + 0.5).to_u64()
-            let qy = (cr.y * 10000.0 + 0.5).to_u64()
-            let qw = (cr.w * 10000.0 + 0.5).to_u64()
-            let qh = (cr.h * 10000.0 + 0.5).to_u64()
+            let qx = (clamp_f64(cr.x, 0.0, 1.0) * 10000.0 + 0.5).to_u64()
+            let qy = (clamp_f64(cr.y, 0.0, 1.0) * 10000.0 + 0.5).to_u64()
+            let qw = (clamp_f64(cr.w, 0.0, 1.0) * 10000.0 + 0.5).to_u64()
+            let qh = (clamp_f64(cr.h, 0.0, 1.0) * 10000.0 + 0.5).to_u64()
             h = fnv1a_u64(h, qx)
             h = fnv1a_u64(h, qy)
             h = fnv1a_u64(h, qw)
@@ -190,10 +208,14 @@ priv fn color_to_svg_premul(bg: Option<ui.Color>) -> u32 {
 }
 
 priv fn sanitize_crop_rect(crop: SvgCropRect) -> Option<SvgCropRect> {
+    if !is_finite_f64(crop.x) || !is_finite_f64(crop.y) || !is_finite_f64(crop.w) || !is_finite_f64(crop.h) {
+        return .None
+    }
     let x = if crop.x < 0.0 { 0.0 } else if crop.x > 1.0 { 1.0 } else { crop.x }
     let y = if crop.y < 0.0 { 0.0 } else if crop.y > 1.0 { 1.0 } else { crop.y }
     let x2 = crop.x + crop.w
     let y2 = crop.y + crop.h
+    if !is_finite_f64(x2) || !is_finite_f64(y2) { return .None }
     let cx2 = if x2 < 0.0 { 0.0 } else if x2 > 1.0 { 1.0 } else { x2 }
     let cy2 = if y2 < 0.0 { 0.0 } else if y2 > 1.0 { 1.0 } else { y2 }
     let w = cx2 - x
@@ -267,10 +289,6 @@ priv fn svg_cache_entry_count(cache: SvgTextureCache) -> u64 {
     cache.entries.len()
 }
 
-priv fn SvgTextureCache.total_bytes_used(cache: SvgTextureCache) -> u64 {
-    cache.total_bytes
-}
-
 pub fn SvgTextureCache.note_zoom(mut cache: SvgTextureCache, zoom: f32, now_ms: u64) {
     if zoom != cache.last_zoom {
         cache.last_zoom = zoom
@@ -279,11 +297,11 @@ pub fn SvgTextureCache.note_zoom(mut cache: SvgTextureCache, zoom: f32, now_ms: 
 }
 
 priv fn xml_unescape_text(raw: str) -> str {
-    let s = raw.replace("&amp;", "&")
-    s = s.replace("&lt;", "<")
+    let s = raw.replace("&lt;", "<")
     s = s.replace("&gt;", ">")
     s = s.replace("&quot;", "\"")
     s = s.replace("&apos;", "'")
+    s = s.replace("&amp;", "&")
     s
 }
 
@@ -302,25 +320,40 @@ priv fn find_subslice(bytes: [u8], needle: [u8], start: u64) -> Option<u64> {
     .None
 }
 
+priv fn is_xml_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn find_attr_value_start(tb: [u8], pat: [u8]) -> Option<u64> {
+    let cursor = 0u64
+    while cursor < tb.len() {
+        let .Some(p) = find_subslice(tb, pat, cursor) else { return .None }
+        if p == 0u64 || is_xml_ws(tb[p - 1u64]) {
+            return .Some(p + pat.len())
+        }
+        cursor = p + 1u64
+    }
+    .None
+}
+
 priv fn parse_xml_attr(tag: str, name: str) -> Option<str> {
     let tb = std.bytes.of_str(tag)
     let pat = "$name=\""
     let pb = std.bytes.of_str(pat)
-    let start_opt = find_subslice(tb, pb, 0u64)
-    let (pos, quote_b): (u64, u8) = match start_opt {
-        .Some(p) => (p + pb.len(), '"')
+    let (pos, quote_b): (u64, u8) = match find_attr_value_start(tb, pb) {
+        .Some(p) => (p, '"')
         .None => {
             let pat2 = "$name='"
             let pb2 = std.bytes.of_str(pat2)
-            let .Some(p2) = find_subslice(tb, pb2, 0u64) else { return .None }
-            (p2 + pb2.len(), '\'')
+            let .Some(p2) = find_attr_value_start(tb, pb2) else { return .None }
+            (p2, '\'')
         }
     }
     let end = pos
     while end < tb.len() && tb[end] != quote_b {
         end += 1u64
     }
-    if end > tb.len() { return .None }
+    if end >= tb.len() { return .None }
     let val_v: view str = tag[pos..end]
     .Some(val_v.to_owned())
 }
@@ -329,9 +362,23 @@ priv fn parse_f32_simple(raw: str) -> Option<f32> {
     let trimmed = raw.trim()
     let s = if trimmed.ends_with("px") && trimmed.len() > 2u64 {
         let v: view str = trimmed[0u64..(trimmed.len() - 2u64)]
-        v.to_owned()
+        v.to_owned().trim()
     } else {
         trimmed
+    }
+    if s.is_empty() { return .None }
+    if s.starts_with("+") {
+        let v: view str = s[1u64..s.len()]
+        s = v.to_owned()
+    }
+    if s.starts_with(".") {
+        s = "0$s"
+    } else if s.starts_with("-.") {
+        let v: view str = s[1u64..s.len()]
+        s = "-0${v.to_owned()}"
+    }
+    if s.ends_with(".") {
+        s = "${s}0"
     }
     match (try std.json.Value.parse(s)) {
         .Ok(val) => match val.as_f64() {
@@ -346,7 +393,25 @@ priv fn parse_f32_simple(raw: str) -> Option<f32> {
 }
 
 priv fn parse_viewbox_attr(markup: str) -> Option<Rect> {
-    let .Some(vb_s) = parse_xml_attr(markup, "viewBox") else { return .None }
+    let bytes = std.bytes.of_str(markup)
+    let svg_pat = std.bytes.of_str("<svg")
+    let gt_pat = std.bytes.of_str(">")
+    let cursor = 0u64
+    let open_tag: Option<str> = .None
+    while cursor < bytes.len() {
+        let .Some(s) = find_subslice(bytes, svg_pat, cursor) else { break }
+        let after = s + svg_pat.len()
+        if after < bytes.len() && !is_xml_ws(bytes[after]) && bytes[after] != '>' && bytes[after] != '/' {
+            cursor = after
+            continue
+        }
+        let .Some(gt) = find_subslice(bytes, gt_pat, after) else { break }
+        let tag_v: view str = markup[s..(gt + 1u64)]
+        open_tag = .Some(tag_v.to_owned())
+        break
+    }
+    let .Some(tag_s) = open_tag else { return .None }
+    let .Some(vb_s) = parse_xml_attr(tag_s, "viewBox") else { return .None }
     let norm = vb_s.replace(",", " ")
     let parts = norm.split(" ")
     let nums: Vec<f32> = []
@@ -363,6 +428,22 @@ priv fn parse_viewbox_attr(markup: str) -> Option<Rect> {
     }
 }
 
+priv fn strip_xml_tags(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let out = std.bytes.Bytes.new()
+    let in_tag = false
+    for b in bytes {
+        if b == '<' {
+            in_tag = true
+        } else if b == '>' {
+            in_tag = false
+        } else if !in_tag {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
 /// Extract `viewBox` and `<text>` spans for native crisp `ui.View.text` overlay lifting.
 pub fn extract_svg_text_spans(markup: str) -> (Option<Rect>, Vec<SvgTextSpan>) {
     let vb = parse_viewbox_attr(markup)
@@ -377,17 +458,21 @@ pub fn extract_svg_text_spans(markup: str) -> (Option<Rect>, Vec<SvgTextSpan>) {
         let after = start + open_pat.len()
         if after < bytes.len() {
             let ch = bytes[after]
-            if ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r' && ch != '>' {
+            if !is_xml_ws(ch) && ch != '>' && ch != '/' {
                 cursor = after
                 continue
             }
         }
         let .Some(gt) = find_subslice(bytes, gt_pat, after) else { break }
+        if gt > after && bytes[gt - 1u64] == '/' {
+            cursor = gt + 1u64
+            continue
+        }
         let .Some(end_tag) = find_subslice(bytes, close_pat, gt + 1u64) else { break }
         let tag_v: view str = markup[start..(gt + 1u64)]
         let tag_s = tag_v.to_owned()
         let body_v: view str = markup[(gt + 1u64)..end_tag]
-        let text_s = xml_unescape_text(body_v.to_owned().trim())
+        let text_s = xml_unescape_text(strip_xml_tags(body_v.to_owned()).trim())
         if !text_s.is_empty() {
             let x = match parse_xml_attr(tag_s, "x") { .Some(xs) => parse_f32_simple(xs) ?? 0.0, .None => 0.0 }
             let y = match parse_xml_attr(tag_s, "y") { .Some(ys) => parse_f32_simple(ys) ?? 0.0, .None => 0.0 }
@@ -412,60 +497,61 @@ pub fn extract_svg_text_spans(markup: str) -> (Option<Rect>, Vec<SvgTextSpan>) {
     (vb, move spans)
 }
 
-pub fn SvgTextureCache.lookup_full(cache: SvgTextureCache, source_hash: u64) -> Option<(ui.ImageId, Option<SvgCropRect>, Option<Rect>, Vec<SvgTextSpan>)> {
-    match cache.entries.get_view(source_hash) {
-        .Some(ev) => {
-            let spans_copy: Vec<SvgTextSpan> = Vec.with_capacity(ev.text_spans.len())
-            for i in 0u64..ev.text_spans.len() {
-                let sp = ev.text_spans[i]
-                spans_copy.push(SvgTextSpan { x: sp.x, y: sp.y, size: sp.size, text: sp.text.clone(), color: sp.color })
-            }
-            .Some((ev.image_id, ev.crop, ev.viewbox, move spans_copy))
-        }
-        .None => .None
-    }
+pub fn SvgTextureCache.lookup_entry(cache: SvgTextureCache, owner_id: u64, source_hash: u64) -> Option<view SvgCacheEntry> {
+    cache.entries.get_view(SvgCacheKey { owner_id, source_hash })
 }
 
-priv fn SvgTextureCache.lookup(cache: SvgTextureCache, source_hash: u64) -> Option<(ui.ImageId, u64, u64, Option<SvgCropRect>)> {
-    match cache.entries.get_view(source_hash) {
+priv fn SvgTextureCache.lookup(cache: SvgTextureCache, owner_id: u64, source_hash: u64) -> Option<(ui.ImageId, u64, u64, Option<SvgCropRect>)> {
+    match cache.entries.get_view(SvgCacheKey { owner_id, source_hash }) {
         .Some(ev) => .Some((ev.image_id, ev.width, ev.height, ev.crop))
         .None => .None
     }
 }
 
-pub fn SvgTextureCache.request(
+pub fn SvgTextureCache.request_hashed(
     mut cache: SvgTextureCache,
     owner_id: u64,
     markup: str,
+    markup_hash: u64,
     bg: Option<ui.Color>,
     screen_w: f32,
     screen_h: f32,
     crop: Option<SvgCropRect>,
 ) -> u64 {
-    let hash = svg_source_hash(markup, bg)
+    let hash = if markup_hash != 0u64 {
+        svg_hash_with_bg(markup_hash, bg)
+    } else {
+        svg_source_hash(markup, bg)
+    }
     if markup.is_empty() || markup.len() > MAX_SVG_SOURCE_BYTES {
         cache.error_count += 1u64
         return hash
     }
+    let key = SvgCacheKey { owner_id, source_hash: hash }
     cache.tick += 1u64
     let cur_tick = cache.tick
     let sw = if is_finite_f32(screen_w) && screen_w > 0.0 { screen_w } else { MIN_SVG_BUCKET_PX.to_f32() }
     let sh = if is_finite_f32(screen_h) && screen_h > 0.0 { screen_h } else { MIN_SVG_BUCKET_PX.to_f32() }
     let max_ext = if sw >= sh { sw } else { sh }
-    let ck = svg_crop_key(crop)
+    let san_crop: Option<SvgCropRect> = match crop {
+        .Some(rc) => sanitize_crop_rect(rc)
+        .None => .None
+    }
+    let ck = svg_crop_key(san_crop)
 
     let prev_bucket: Option<u64> = .None
+    let prev_w: u64 = 0u64
+    let prev_h: u64 = 0u64
+    let crop_match = false
     let is_upgrade = false
-    if cache.entries.remove(hash) is .Some(entry) {
+    if cache.entries.remove(key) is .Some(entry) {
         let e = entry
         e.last_used_tick = cur_tick
         prev_bucket = .Some(e.bucket_px)
-        let crop_match = same_crop(e.crop, crop)
-        let bucket = quantize_svg_bucket(max_ext, prev_bucket)
-        cache.entries.insert(hash, move e)
-        if crop_match && bucket == prev_bucket.unwrap_or(0u64) {
-            return hash
-        }
+        prev_w = e.width
+        prev_h = e.height
+        crop_match = same_crop(e.crop, san_crop)
+        cache.entries.insert(key, move e)
         is_upgrade = true
     }
 
@@ -481,18 +567,22 @@ pub fn SvgTextureCache.request(
         (if w_u > MAX_SVG_DIM_PX { MAX_SVG_DIM_PX } else { w_u }, bucket)
     }
 
-    if cache.pending_requests.get_view(hash) is .Some(pr) {
+    if is_upgrade && crop_match && bucket == prev_bucket.unwrap_or(0u64) && prev_w == tw && prev_h == th {
+        return hash
+    }
+
+    if cache.pending_requests.get_view(key) is .Some(pr) {
         if pr.bucket_px == bucket && pr.crop_key == ck && pr.target_w == tw && pr.target_h == th {
             return hash
         }
     }
     for j in 0u64..cache.pending_uploads.len() {
         let job = cache.pending_uploads[j]
-        if job.source_hash == hash && job.bucket_px == bucket && job.crop_key == ck {
+        if job.owner_id == owner_id && job.source_hash == hash && job.bucket_px == bucket && job.crop_key == ck && job.width == tw && job.height == th {
             return hash
         }
     }
-    cache.pending_requests.insert(hash, SvgRasterRequest {
+    cache.pending_requests.insert(key, SvgRasterRequest {
         source_hash: hash
         owner_id
         markup: markup.clone()
@@ -501,15 +591,27 @@ pub fn SvgTextureCache.request(
         target_w: tw
         target_h: th
         crop_key: ck
-        crop
+        crop: san_crop
         is_upgrade
     })
     hash
 }
 
+priv fn SvgTextureCache.request(
+    mut cache: SvgTextureCache,
+    owner_id: u64,
+    markup: str,
+    bg: Option<ui.Color>,
+    screen_w: f32,
+    screen_h: f32,
+    crop: Option<SvgCropRect>,
+) -> u64 {
+    cache.request_hashed(owner_id, markup, 0u64, bg, screen_w, screen_h, crop)
+}
+
 priv fn evict_lru_if_needed(mut cache: SvgTextureCache) {
     while cache.entries.len() > MAX_SVG_ENTRIES || cache.total_bytes > MAX_SVG_CACHE_BYTES {
-        let oldest_key: Option<u64> = .None
+        let oldest_key: Option<SvgCacheKey> = .None
         let oldest_tick: u64 = 18_446_744_073_709_551_615u64
         cache.entries.for_each { k, ev =>
             if ev.last_used_tick < oldest_tick {
@@ -535,7 +637,7 @@ pub fn SvgTextureCache.process_pending(mut cache: SvgTextureCache, now_ms: u64, 
         || cache.last_zoom_change_ms == 0u64
         || (now_ms >= cache.last_zoom_change_ms && now_ms - cache.last_zoom_change_ms >= SVG_ZOOM_SETTLE_MS)
 
-    let chosen_keys: Vec<u64> = []
+    let chosen_keys: Vec<SvgCacheKey> = []
     cache.pending_requests.for_each { k, req =>
         if chosen_keys.len() >= MAX_SVG_UPLOADS_PER_FRAME { return }
         if !req.is_upgrade || settled {
@@ -551,14 +653,19 @@ pub fn SvgTextureCache.process_pending(mut cache: SvgTextureCache, now_ms: u64, 
     let produced: u64 = 0u64
     for k in chosen_keys {
         let .Some(req) = cache.pending_requests.remove(k) else { continue }
-        let surf = rasterize_svg_with_ctx(req.markup, req.target_w, req.target_h, req.bg, req.crop, mut ctx) catch {
+        let san_crop: Option<SvgCropRect> = match req.crop {
+            .Some(rc) => sanitize_crop_rect(rc)
+            .None => .None
+        }
+        let san_ck = svg_crop_key(san_crop)
+        let surf = rasterize_svg_with_ctx(req.markup, req.target_w, req.target_h, req.bg, san_crop, mut ctx) catch {
             SvgRenderError { message } => {
                 cache.error_count += 1u64
                 cache.last_error = .Some(message)
                 continue
             }
         }
-        let replace_id: Option<ui.ImageId> = match cache.entries.get_view(req.source_hash) {
+        let replace_id: Option<ui.ImageId> = match cache.entries.get_view(k) {
             .Some(ev) => .Some(ev.image_id)
             .None => .None
         }
@@ -567,8 +674,8 @@ pub fn SvgTextureCache.process_pending(mut cache: SvgTextureCache, now_ms: u64, 
             source_hash: req.source_hash
             owner_id: req.owner_id
             bucket_px: req.bucket_px
-            crop_key: req.crop_key
-            crop: req.crop
+            crop_key: san_ck
+            crop: san_crop
             width: surf.width
             height: surf.height
             replace_id
@@ -596,9 +703,10 @@ pub fn SvgTextureCache.commit_upload(
     viewbox: Option<Rect>,
     move text_spans: Vec<SvgTextSpan>,
 ) {
+    let key = SvgCacheKey { owner_id, source_hash }
     cache.tick += 1u64
     let byte_size = width * height * 4u64
-    if cache.entries.remove(source_hash) is .Some(prev) {
+    if cache.entries.remove(key) is .Some(prev) {
         if cache.total_bytes >= prev.byte_size {
             cache.total_bytes -= prev.byte_size
         } else {
@@ -608,7 +716,7 @@ pub fn SvgTextureCache.commit_upload(
             cache.pending_releases.push(prev.image_id)
         }
     }
-    cache.entries.insert(source_hash, SvgCacheEntry {
+    cache.entries.insert(key, SvgCacheEntry {
         source_hash
         owner_id
         bucket_px
@@ -627,7 +735,7 @@ pub fn SvgTextureCache.commit_upload(
 }
 
 pub fn SvgTextureCache.release_owner(mut cache: SvgTextureCache, owner_id: u64) {
-    let drop_reqs: Vec<u64> = []
+    let drop_reqs: Vec<SvgCacheKey> = []
     cache.pending_requests.for_each { k, req =>
         if req.owner_id == owner_id { drop_reqs.push(k) }
     }
@@ -641,7 +749,7 @@ pub fn SvgTextureCache.release_owner(mut cache: SvgTextureCache, owner_id: u64) 
         }
     }
     cache.pending_uploads = move kept_uploads
-    let drop_entries: Vec<u64> = []
+    let drop_entries: Vec<SvgCacheKey> = []
     cache.entries.for_each { k, ev =>
         if ev.owner_id == owner_id { drop_entries.push(k) }
     }
@@ -737,21 +845,21 @@ test "svg texture cache buckets, mip fallback, replace reuse, debounce, and LRU 
 
     let markup = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"><circle cx=\"32\" cy=\"32\" r=\"24\" fill=\"#22cc66\"/></svg>"
     let h = cache.request(10u64, markup, .None, 80.0, 80.0, .None)
-    assert cache.lookup(h) is .None
+    assert cache.lookup(10u64, h) is .None
     assert cache.process_pending(100u64, false) == 1u64
     assert cache.pending_uploads.len() == 1u64
     assert cache.pending_uploads[0].replace_id is .None
     let next_id = svg_cache_commit_mock_uploads(mut cache, 1u32)
     assert next_id == 2u32
     assert svg_cache_entry_count(cache) == 1u64
-    let hit0 = cache.lookup(h)
+    let hit0 = cache.lookup(10u64, h)
     assert hit0 is .Some(_)
 
     // Request higher bucket during continuous zoom: mip fallback stays visible and upgrade debounces.
     cache.note_zoom(4.0, 120u64)
     let _ = cache.request(10u64, markup, .None, 400.0, 400.0, .None)
     assert cache.process_pending(150u64, false) == 0u64
-    assert cache.lookup(h) is .Some(_)
+    assert cache.lookup(10u64, h) is .Some(_)
     // After settle window, upgrade produces replace_id reusing image handle 1.
     assert cache.process_pending(250u64, false) == 1u64
     assert cache.pending_uploads[0].replace_id == .Some(ui.ImageId { raw: 1u32 })
@@ -805,4 +913,28 @@ test "extract_svg_text_spans parses viewBox and lifts <text> elements with entit
     assert spans[0].text == "A & B"
     assert spans[0].x == 40.0 && spans[0].y == 50.0 && spans[0].size == 16.0
     assert spans[0].color is .Some(_)
+}
+
+test "svg cache owner isolation, entity unescaping, attr boundaries, self-closing text, nested tspan, viewBox scope, and parse_f32_simple" {
+    let cache = SvgTextureCache.new()
+    let svg = "<svg viewBox=\"0 0 100 50\"><rect data-x=\"99\" x=\"0\" y=\"0\" width=\"100\" height=\"50\" fill=\"#000\"/><text x=\"10\" y=\"20\"/><text x=\"10\" y=\"30\"><tspan>Hi</tspan> &amp;lt;ok&amp;gt;</text></svg>"
+    let h1 = cache.request(1u64, svg, .None, 64.0, 64.0, .None)
+    let h2 = cache.request(2u64, svg, .None, 64.0, 64.0, .None)
+    assert h1 == h2
+    assert cache.process_pending(10u64, true) == 2u64
+    let _ = svg_cache_commit_mock_uploads(mut cache, 1u32)
+    cache.release_owner(1u64)
+    assert cache.lookup(1u64, h1) is .None
+    assert cache.lookup(2u64, h2) is .Some(_)
+
+    let (vb, spans) = extract_svg_text_spans(svg)
+    assert vb == .Some(Rect.new(0.0, 0.0, 100.0, 50.0))
+    assert spans.len() == 1u64
+    assert spans[0].text == "Hi &lt;ok&gt;"
+    assert parse_f32_simple(".5") == .Some(0.5)
+    assert parse_f32_simple("+10") == .Some(10.0)
+    assert parse_f32_simple("1.") == .Some(1.0)
+    assert parse_xml_attr("<rect data-x=\"99\"/>", "x") is .None
+    assert parse_xml_attr("<rect x=\"12", "x") is .None
+    assert sanitize_crop_rect(SvgCropRect { x: 0.0 / 0.0, y: 0.0, w: 0.5, h: 0.5 }) is .None
 }

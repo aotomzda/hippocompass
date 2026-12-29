@@ -160,7 +160,16 @@ pub fn main() -> u8 {
                         win.release_image(rel_id)
                     }
                     for job in move uploads {
-                        let img_id = match job.replace_id {
+                        let eff_replace: Option<ui.ImageId> = match job.replace_id {
+                            .Some(prev) => {
+                                let being_released = for rel_id in releases {
+                                    if rel_id.raw == prev.raw { break true }
+                                } else { false }
+                                if being_released { .None } else { .Some(prev) }
+                            }
+                            .None => .None
+                        }
+                        let img_id = match eff_replace {
                             .Some(prev) => win.replace_image(prev, job.pixels.view_of(), job.width, job.height)
                             .None => win.upload_image(job.pixels.view_of(), job.width, job.height)
                         }
