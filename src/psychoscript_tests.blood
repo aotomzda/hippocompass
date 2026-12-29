@@ -2308,3 +2308,83 @@ test "default VM limits enable timeouts/output caps and selection.selectAt hides
     assert b.tools.session.selected_node is .None
     let _ = old_el
 }
+
+test "batch 2: ReferenceError rolls back reload, re-entrancy hits depth cap, require json, subtree remove, props recovery" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("exts/b2")?
+        std.sys.write_text("exts/b2/data.json", "{\"answer\":42}")?
+        std.sys.write_text("exts/b2/init.js", """
+const cmds = require("@app/commands");
+const nodes = require("@app/nodes");
+const cam = require("@app/camera");
+const cfg = require("./data");
+let rootId = null;
+exports.enter = function() {
+  if (cfg.answer !== 42) throw new Error("json require failed");
+  cmds.register("b2.ok", "onOk");
+  cmds.register("b2.spin", "onSpin");
+  cam.viewportChanged.Connect(() => { cmds.run("b2.spin"); });
+  const sc = nodes.list();
+  const content = sc.nodes.find((n) => n.key === "editor.ext.b2");
+  if (content) {
+    rootId = nodes.attachElement(content.id, "render", {}, { key: "b2.p", label: "p", bounds: { x: 0, y: 0, width: 100, height: 100 } });
+    nodes.attachElement(rootId, "render", {}, { key: "b2.c", label: "c", script: "child.js", bounds: { x: 0, y: 0, width: 50, height: 50 } });
+  }
+};
+exports.onOk = function() { return true; };
+exports.onSpin = function() { cam.panBy(1, 0); };
+exports.removeTree = function() {
+  if (rootId !== null) nodes.removeElement(rootId);
+};
+cmds.register("b2.rm", "removeTree");
+return; // top-level return must not skip footer hooks
+""")?
+        std.sys.write_text("exts/b2/child.js", """
+exports.enter = function() { setTimeout(function() {}, 50); };
+exports.render = function() { return { kind: "box", key: "c.box" }; };
+""")?
+        let paths = Paths.for_root(".")
+        paths.extensions = .Some("exts")
+        let state = HostState.load(move paths, Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+        assert state.units.len() == 1u64 && state.units[0].live
+        assert state.commands.contains("b2.ok")
+        std.test.assert_msg(next_timer_wake_ms(state, 0u64) is .Some(_), "expected timer wake; units=${state.units.len()} vms=${state.units[0].node_vms.len()} logs=${std.text.join(state.logs, " | ")}")
+
+        // ReferenceError inside enter() must NOT be swallowed as a missing export — rolls back reload.
+        std.sys.write_text("exts/b2/init.js", "exports.enter = function() { noSuchGlobalVar(); };")?
+        let _ = extensions_load_or_reload(mut state, 10u64)
+        assert state.units[0].live
+        assert state.commands.contains("b2.ok")
+
+        // Re-entrant viewportChanged -> command -> panBy -> viewportChanged hits depth cap cleanly.
+        let _ = state.execute_command("b2.spin", CommandCtx {})
+        let saw_depth = false
+        for line in state.logs {
+            if line.contains("re-entrancy depth limit") { saw_depth = true }
+        }
+        assert saw_depth
+
+        // Subtree removeElement disposes descendant child NodeVmUnit so next_timer_wake_ms becomes .None.
+        let _ = state.execute_command("b2.rm", CommandCtx {})
+        assert next_timer_wake_ms(state, 0u64) is .None
+
+        // Failed scene.nodes unit recovers on props-only fix (no source change needed).
+        std.sys.Fs.make_dir_all("sc/p")?
+        std.sys.write_text("sc/p/init.js", "exports.enter = function(props) { if (!props || !props.ok) throw new Error('bad props'); };")?
+        let p_bad = std.json.Value.parse("{\"scene\":{\"nodes\":[{\"id\":\"precov\",\"script\":\"sc/p\",\"props\":{\"ok\":false}}]}}")?
+        state.config.value = p_bad
+        let _ = state.scene_nodes.apply_config(state.config.value, mut state.logs)
+        let _ = scene_nodes_reconcile(mut state, 20u64)
+        let idx_opt: Option<u64> = for i in 0u64..state.units.len() { if state.units[i].id == "precov" { break .Some(i) } } else { .None }
+        let .Some(idx_bad) = idx_opt else {
+            std.test.fail_msg("precov unit missing")
+            return
+        }
+        assert !state.units[idx_bad].live
+        let p_good = std.json.Value.parse("{\"scene\":{\"nodes\":[{\"id\":\"precov\",\"script\":\"sc/p\",\"props\":{\"ok\":true}}]}}")?
+        state.config.value = p_good
+        let _ = state.scene_nodes.apply_config(state.config.value, mut state.logs)
+        let _ = scene_nodes_reconcile(mut state, 30u64)
+        assert state.units[idx_bad].live
+    }
+}

@@ -34,6 +34,10 @@ pub struct UnitSpec {
     pub hibernate_ms: f64 = DEFAULT_HIBERNATE_MS
 }
 
+pub const MAX_SOURCE_FILE_BYTES: u64 = 2_097_152u64
+pub const MAX_UNIT_SOURCE_BYTES: u64 = 8_388_608u64
+pub const MAX_SCAN_DEPTH: u32 = 16u32
+
 /// Recursively scan `dir` for `.js`, `.ts`, `.jsx`, `.tsx` (excluding `.d.ts`), and `.json`
 /// files, returning `(relative_path -> content)` map and a deterministic fingerprint string.
 pub fn scan_source_dir(dir: str) -> (Map<str, str>, str) needs { std.sys.Fs } {
@@ -42,7 +46,8 @@ pub fn scan_source_dir(dir: str) -> (Map<str, str>, str) needs { std.sys.Fs } {
     if !exists {
         return (move files, "")
     }
-    scan_dir_walk(dir, "", mut files)
+    let total_bytes: u64 = 0u64
+    scan_dir_walk(dir, "", 0u32, mut total_bytes, mut files)
     let keys_sorted: Vec<str> = []
     files.for_each { k, _v => keys_sorted.push(k.clone()) }
     keys_sorted.sort()
@@ -74,21 +79,25 @@ priv fn is_script_source_file(name: str) -> bool {
         || name.ends_with(".svg")
 }
 
-priv fn scan_dir_walk(root: str, rel: str, mut out: Map<str, str>) needs { std.sys.Fs } {
-    if out.len() >= MAX_SOURCE_FILES { return }
+priv fn scan_dir_walk(root: str, rel: str, depth: u32, mut total_bytes: u64, mut out: Map<str, str>) needs { std.sys.Fs } {
+    if depth > MAX_SCAN_DEPTH || out.len() >= MAX_SOURCE_FILES || total_bytes >= MAX_UNIT_SOURCE_BYTES { return }
     let full = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
     let entries = std.sys.Fs.list(full) catch { std.sys.IoError { .. } => return }
     for entry in entries {
-        if out.len() >= MAX_SOURCE_FILES { break }
+        if out.len() >= MAX_SOURCE_FILES || total_bytes >= MAX_UNIT_SOURCE_BYTES { break }
         let name = entry.name
         if name.starts_with(".") { continue }
         let child_rel = if rel.is_empty() { name.clone() } else { "$rel/$name" }
         if entry.kind is std.sys.FileKind.Dir {
-            scan_dir_walk(root, child_rel, mut out)
+            scan_dir_walk(root, child_rel, depth + 1u32, mut total_bytes, mut out)
         } else if is_script_source_file(name) {
             let child_full = std.path.join(root, child_rel)
             if (try std.sys.Fs.read_text(child_full)).ok() is .Some(text) {
-                out.insert(move child_rel, move text)
+                let sz = text.len()
+                if sz <= MAX_SOURCE_FILE_BYTES && total_bytes + sz <= MAX_UNIT_SOURCE_BYTES {
+                    total_bytes += sz
+                    out.insert(move child_rel, move text)
+                }
             }
         }
     }
@@ -186,12 +195,8 @@ pub fn call_required_or_optional_lifecycle(
         return (.None, move bridge)
     }
     let msg = out.error.message
-    if msg.contains("is not defined")
-        || msg.contains("does not export")
-        || msg.contains("not exported")
-        || msg.contains("has no export")
-        || msg.contains("is not a function")
-        || msg.contains("not found")
+    if msg.contains("The session does not export '$export_name'")
+        || msg.contains("The session does not export")
     {
         return (.None, move bridge)
     }
@@ -413,6 +418,14 @@ pub fn unit_mark_failed_node_vm(mut state: HostState, content_id: NodeId, id_raw
     state.units = move out
 }
 
+priv fn unit_spec_fingerprint(spec: UnitSpec) -> str {
+    let b_s = match spec.bounds {
+        .Some(b) => "${b.x},${b.y},${b.width},${b.height}"
+        .None => "none"
+    }
+    "${spec.fingerprint}|props=${spec.props_json}|b=$b_s|ka=${spec.keep_alive}|h=${spec.hidden}|s=${spec.suspended}|hm=${spec.hibernate_ms}"
+}
+
 priv fn unit_record_failure(
     mut state: HostState,
     spec: UnitSpec,
@@ -420,12 +433,13 @@ priv fn unit_record_failure(
     err_msg: str,
     had_live: bool,
 ) {
+    let bad_fp = unit_spec_fingerprint(spec)
     let found = false
     let list = std.mem.take(mut state.units)
     let out: Vec<ScriptUnit> = []
     for u in move list {
         if !found && u.content_id == content_id {
-            u.last_bad_fingerprint = .Some(spec.fingerprint.clone())
+            u.last_bad_fingerprint = .Some(bad_fp.clone())
             if !had_live {
                 u.live = false
                 u.last_error = .Some(err_msg.clone())
@@ -445,7 +459,7 @@ priv fn unit_record_failure(
             props_json: spec.props_json.clone()
             live: false
             last_error: .Some(err_msg.clone())
-            last_bad_fingerprint: .Some(spec.fingerprint.clone())
+            last_bad_fingerprint: .Some(bad_fp)
         })
     }
     state.units = move out
@@ -495,10 +509,11 @@ pub fn mount_or_reload_unit(
     let spec_suspended = spec.suspended
     let spec_hibernate_ms = spec.hibernate_ms
 
+    let spec_fp = unit_spec_fingerprint(spec)
     let existing_meta = unit_meta_by_origin_id(state, origin, unit_id)
     let (content_id, prev_gen, had_live): (NodeId, u64, bool) = match existing_meta {
         .Some((cid, pgen, live, bad_fp)) => {
-            if is_reload && bad_fp == .Some(fingerprint.clone()) {
+            if is_reload && bad_fp == .Some(spec_fp.clone()) {
                 return false
             }
             if cid.raw != 0u64 && state.root_scene.contains(cid) {
@@ -510,7 +525,7 @@ pub fn mount_or_reload_unit(
                     state: .Content { tool_dir: dir.clone(), live: false, error: .None, lifecycle: .Active }
                 }) catch {
                     err => {
-                        state.logs.push("hippocompass: failed to attach content node '$unit_id': $err")
+                        state.push_log("hippocompass: failed to attach content node '$unit_id': $err")
                         return false
                     }
                 }
@@ -524,7 +539,7 @@ pub fn mount_or_reload_unit(
                 state: .Content { tool_dir: dir.clone(), live: false, error: .None, lifecycle: .Active }
             }) catch {
                 err => {
-                    state.logs.push("hippocompass: failed to attach content node '$unit_id': $err")
+                    state.push_log("hippocompass: failed to attach content node '$unit_id': $err")
                     return false
                 }
             }
@@ -533,7 +548,7 @@ pub fn mount_or_reload_unit(
     }
     match (try state.root_scene.set_bounds(content_id, spec_bounds)) {
         .Ok(_) => {}
-        .Err(err) => { state.logs.push("hippocompass: failed to set content bounds '$unit_id': $err") }
+        .Err(err) => { state.push_log("hippocompass: failed to set content bounds '$unit_id': $err") }
     }
 
     let prev_hib_unit_state: Option<str> = .None
@@ -542,11 +557,19 @@ pub fn mount_or_reload_unit(
         if u.content_id == content_id {
             prev_hib_unit_state = u.hibernated_unit_state.clone()
             u.persisted_key_hot_states.for_each { k, v => prev_key_hot_states.insert(k.clone(), v.clone()) }
+            u.hibernated_states.for_each { nid_raw, sv =>
+                if state.root_scene.node_key(NodeId.new(nid_raw)) is .Some(nkey) {
+                    prev_key_hot_states.insert(nkey, sv.clone())
+                }
+            }
             break
         }
     }
     if prev_hib_unit_state is .None {
-        prev_hib_unit_state = state.persisted_scene_hot_states.remove(unit_id)
+        prev_hib_unit_state = match state.persisted_scene_hot_states.get_view(unit_id) {
+            .Some(sv) => .Some(sv.to_owned())
+            .None => .None
+        }
     }
     let prefix = "$unit_id::"
     let matched_pkeys: Vec<str> = []
@@ -556,9 +579,9 @@ pub fn mount_or_reload_unit(
         }
     }
     for mk in matched_pkeys {
-        if state.persisted_node_hot_states.remove(mk) is .Some(sv) {
+        if state.persisted_node_hot_states.get_view(mk) is .Some(sv) {
             let elem_key: view str = mk[prefix.len()..mk.len()]
-            prev_key_hot_states.insert(elem_key.to_owned(), sv)
+            prev_key_hot_states.insert(elem_key.to_owned(), sv.to_owned())
         }
     }
 
@@ -570,6 +593,22 @@ pub fn mount_or_reload_unit(
     }
     let eager_unit = !spec_suspended && (spec_keep_alive || region_on_screen)
     if !eager_unit {
+        if had_live {
+            hibernate_script_unit(mut state, content_id)
+            for u in state.units {
+                if u.content_id == content_id {
+                    if u.hibernated_unit_state is .Some(hs) {
+                        prev_hib_unit_state = .Some(hs.clone())
+                    }
+                    u.persisted_key_hot_states.for_each { k, v => prev_key_hot_states.insert(k.clone(), v.clone()) }
+                    break
+                }
+            }
+        }
+        let _ = state.persisted_scene_hot_states.remove(unit_id)
+        for mk in matched_pkeys {
+            let _ = state.persisted_node_hot_states.remove(mk)
+        }
         let hib_unit = ScriptUnit {
             origin
             id: unit_id
@@ -730,18 +769,23 @@ pub fn mount_or_reload_unit(
     }
 
     let old_node_vms: Map<u64, NodeVmUnit> = Map.new()
+    let old_rt_opt: Option<ps.Runtime> = .None
     let prev_reload_count: u64 = 0u64
     let list_pre = std.mem.take(mut state.units)
     let kept_pre: Vec<ScriptUnit> = []
     for u in move list_pre {
         if u.content_id == content_id {
             old_node_vms = std.mem.replace(mut u.node_vms, Map.new())
+            old_rt_opt = std.mem.replace(mut u.rt, .None)
             prev_reload_count = u.reload_count
         }
         kept_pre.push(move u)
     }
     state.units = move kept_pre
-    dispose_all_node_vms(mut old_node_vms, content_id, mut state)
+    let _ = state.persisted_scene_hot_states.remove(unit_id)
+    for mk in matched_pkeys {
+        let _ = state.persisted_node_hot_states.remove(mk)
+    }
 
     let _ = final_b.scene.remove_owned_except(content_id, .Some(cand_gen))
     final_b.scene.purge_events_except(content_id, .Some(cand_gen))
@@ -773,6 +817,22 @@ pub fn mount_or_reload_unit(
     let committed_signals = std.mem.replace(mut final_b.signals, SignalGraph.new())
     let _ = std.mem.replace(mut final_b.sources, Map.new())
     bridge_return_to_state(mut state, move final_b)
+
+    // Dispose old-gen node VMs and old content VM after returning final_b so exit() side effects are preserved.
+    dispose_all_node_vms(mut old_node_vms, content_id, mut state)
+    if is_reload && had_live {
+        if old_rt_opt is .Some(old_rt) {
+            let ex_bridge = Shared.new_mutex(bridge_take_from_state(
+                mut state,
+                .Content { content_id, generation: prev_gen, is_candidate: false },
+            ))
+            let (_, ex_back) = call_required_or_optional_lifecycle(mut old_rt, "exit", "[]", move ex_bridge)
+            if unwrap_bridge(move ex_back) is .Some(eb) {
+                bridge_return_to_state(mut state, move eb)
+            }
+        }
+        state.svg_cache.release_owner(content_id.raw)
+    }
 
     let init_lc: LifecycleState = if spec_hidden {
         .Hidden
@@ -912,6 +972,7 @@ pub fn hibernate_script_unit(mut state: HostState, content_id: NodeId) needs { s
             break
         }
     }
+    node_ids.sort()
     for nid_raw in node_ids {
         let key_opt: Option<str> = state.root_scene.node_key(NodeId.new(nid_raw))
         hibernate_node_vm(mut state, content_id, NodeId.new(nid_raw))
@@ -995,6 +1056,19 @@ pub fn hibernate_script_unit(mut state: HostState, content_id: NodeId) needs { s
     state.units = move out
     let _ = state.root_scene.update_content_status(content_id, false, .None)
     let _ = state.root_scene.update_content_lifecycle(content_id, .Suspended)
+    if state.tools.session.selected_node is .Some(sel) {
+        if !state.root_scene.contains(sel) { state.tools.session.selected_node = .None }
+    }
+    if state.tools.session.focused_node is .Some(foc) {
+        if !state.root_scene.contains(foc) { state.tools.session.focused_node = .None }
+    }
+    if state.focused_widget is .Some(fw) {
+        let keep = match fw {
+            .TextInput { input } => if input.is_overlay { state.overlays.has_active() } else { state.root_scene.contains(NodeId.new(input.owner_or_node_id)) }
+            .Control { control } => if control.is_overlay { state.overlays.has_active() } else { state.root_scene.contains(NodeId.new(control.owner_or_node_id)) }
+        }
+        if !keep { state.focused_widget = .None }
+    }
     state.svg_cache.release_owner(content_id.raw)
     state.sync_caches()
 }
@@ -1100,6 +1174,22 @@ pub fn drain_unit_signals(mut state: HostState, now_ms: u64) needs { std.sys.Clo
     }
 }
 
+pub fn finish_unit_bridge_call(
+    mut state: HostState,
+    owner: NodeId,
+    move b: ScriptBridge,
+    now_ms: u64,
+) -> Vec<(str, str)> needs { std.sys.Clock } {
+    let pending = std.mem.take(mut b.pending_command_runs)
+    let saved_news = b.newly_scripted_elements.clone()
+    let saved_rems = b.removed_elements.clone()
+    let saved_wakes = b.woken_elements.clone()
+    let saved_resumes = b.resumed_elements.clone()
+    bridge_return_to_state(mut state, move b)
+    apply_lifecycle_lists(mut state, owner, move saved_news, move saved_rems, move saved_wakes, move saved_resumes, now_ms)
+    pending
+}
+
 priv fn drain_signals_for_unit(mut state: HostState, content_id: NodeId, now_ms: u64) needs { std.sys.Clock } {
     let taken_queue: Vec<QueuedSignal> = []
     let list0 = std.mem.take(mut state.units)
@@ -1176,11 +1266,15 @@ priv fn drain_signals_for_unit(mut state: HostState, content_id: NodeId, now_ms:
                 }
             }
         }
+        let pending_sig: Vec<(str, str)> = []
         if unwrap_bridge(move bridge) is .Some(b) {
-            bridge_return_to_state(mut state, move b)
+            pending_sig = finish_unit_bridge_call(mut state, content_id, move b, now_ms)
+        }
+        for pair in pending_sig {
+            let _ = state.execute_command_at_depth(pair.0, CommandCtx { id: pair.0.clone(), args: pair.1.clone() }, 1u64)
         }
         if out_err is .Some(msg) {
-            state.logs.push("hippocompass: signal handler error (${sig.handler}): $msg")
+            state.push_log("hippocompass: signal handler error (${sig.handler}): $msg")
         }
         steps += 1u64
     }
@@ -1239,11 +1333,15 @@ pub fn drain_node_events(mut state: HostState, now_ms: u64) needs { std.sys.Cloc
             if !out.ok { err_opt = .Some(bound_diag(out.error.message)) }
             unit_put_rt(mut state, ev.owner_content, move rt)
         }
+        let pending_ev: Vec<(str, str)> = []
         if unwrap_bridge(move bridge) is .Some(b) {
-            bridge_return_to_state(mut state, move b)
+            pending_ev = finish_unit_bridge_call(mut state, ev.owner_content, move b, now_ms)
+        }
+        for pair in pending_ev {
+            let _ = state.execute_command_at_depth(pair.0, CommandCtx { id: pair.0.clone(), args: pair.1.clone() }, 1u64)
         }
         if err_opt is .Some(msg) {
-            state.logs.push("hippocompass: node-event error: $msg")
+            state.push_log("hippocompass: node-event error: $msg")
         }
     }
     drain_unit_signals(mut state, now_ms)
@@ -1279,11 +1377,15 @@ pub fn units_fire_config_changed(mut state: HostState, now_ms: u64) needs { std.
             }
             unit_put_rt(mut state, content_id, move rt)
         }
+        let pending_cfg: Vec<(str, str)> = []
         if unwrap_bridge(move bridge) is .Some(b) {
-            bridge_return_to_state(mut state, move b)
+            pending_cfg = finish_unit_bridge_call(mut state, content_id, move b, now_ms)
+        }
+        for pair in pending_cfg {
+            let _ = state.execute_command_at_depth(pair.0, CommandCtx { id: pair.0.clone(), args: pair.1.clone() }, 1u64)
         }
         if err_opt is .Some(msg) {
-            state.logs.push("hippocompass: config-changed error: $msg")
+            state.push_log("hippocompass: config-changed error: $msg")
         }
 
         let vm_ids: Vec<u64> = []
@@ -1315,7 +1417,7 @@ pub fn units_fire_config_changed(mut state: HostState, now_ms: u64) needs { std.
                 let (due, nb2) = query_vm_deadline(mut unit.rt, move nb)
                 unit.next_deadline_ms = due
                 if unwrap_bridge(move nb2) is .Some(b) {
-                    bridge_return_to_state(mut state, move b)
+                    let _ = finish_unit_bridge_call(mut state, content_id, move b, now_ms)
                 }
             }
             unit_insert_node_vm(mut state, content_id, id_raw, move unit)
@@ -1412,8 +1514,12 @@ pub fn dispatch_scripted_tool_event(
             out_opt = .Some((out.ok, out.value_json, out.error.message))
             unit_put_rt(mut state, owner, move rt)
         }
+        let pending_tool: Vec<(str, str)> = []
         if unwrap_bridge(move bridge) is .Some(b) {
-            bridge_return_to_state(mut state, move b)
+            pending_tool = finish_unit_bridge_call(mut state, owner, move b, now_ms)
+        }
+        for pair in pending_tool {
+            let _ = state.execute_command_at_depth(pair.0, CommandCtx { id: pair.0.clone(), args: pair.1.clone() }, 1u64)
         }
         let .Some((ok, val_json, err_msg)) = out_opt else { continue }
         if !ok {
@@ -1455,12 +1561,14 @@ priv fn unit_set_timer_meta(
     content_id: NodeId,
     next_due: Option<u64>,
     has_vp_listeners: bool,
+    has_node_listeners: bool,
 ) {
     let n = state.units.len()
     for i in 0u64..n {
         if state.units[i].content_id == content_id {
             state.units[i].next_deadline_ms = next_due
             state.units[i].has_viewport_listeners = has_vp_listeners
+            state.units[i].has_node_event_listeners = has_node_listeners
             return
         }
     }
@@ -1471,7 +1579,7 @@ pub fn poll_unit_timers(mut state: HostState, now_ms: u64) -> bool needs { std.s
     if state.units.is_empty() { return false }
     let due_ids: Vec<(NodeId, u64, u64)> = []
     for u in state.units {
-        if !u.live { continue }
+        if !u.live || u.lifecycle is .Suspended || u.lifecycle is .Hidden { continue }
         if u.next_deadline_ms is .Some(due) {
             let elapsed = if now_ms > u.origin_ms { now_ms - u.origin_ms } else { 0u64 }
             if elapsed >= due {
@@ -1497,7 +1605,7 @@ pub fn poll_unit_timers(mut state: HostState, now_ms: u64) -> bool needs { std.s
                 ps.rt_session_call(mut rt, "__hippo_poll_timers", "[$elapsed]")
             }
             if !poll_out.ok {
-                state.logs.push("hippocompass: unit timer error: ${bound_diag(poll_out.error.message)}")
+                state.push_log("hippocompass: unit timer error: ${bound_diag(poll_out.error.message)}")
             } else {
                 fired = poll_out.value_json != "0" && !poll_out.value_json.is_empty()
             }
@@ -1505,18 +1613,16 @@ pub fn poll_unit_timers(mut state: HostState, now_ms: u64) -> bool needs { std.s
                 ps.rt_session_call(mut rt, "__hippo_has_viewport_listeners", "[]")
             }
             let has_vp = vp_out.ok && vp_out.value_json == "true"
+            let ev_out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
+                ps.rt_session_call(mut rt, "__hippo_has_node_event_listeners", "[]")
+            }
+            let has_ev = ev_out.ok && ev_out.value_json == "true"
             let (next_due, b2) = query_vm_deadline(mut rt, move bridge)
             if unwrap_bridge(move b2) is .Some(b) {
-                pending = std.mem.take(mut b.pending_command_runs)
-                let saved_news = b.newly_scripted_elements.clone()
-                let saved_rems = b.removed_elements.clone()
-                let saved_wakes = b.woken_elements.clone()
-                let saved_resumes = b.resumed_elements.clone()
-                bridge_return_to_state(mut state, move b)
-                apply_lifecycle_lists(mut state, cid, move saved_news, move saved_rems, move saved_wakes, move saved_resumes, now_ms)
+                pending = finish_unit_bridge_call(mut state, cid, move b, now_ms)
             }
             unit_put_rt(mut state, cid, move rt)
-            unit_set_timer_meta(mut state, cid, next_due, has_vp)
+            unit_set_timer_meta(mut state, cid, next_due, has_vp, has_ev)
         }
         if fired { any_fired = true }
         for pair in pending {
@@ -1528,13 +1634,17 @@ pub fn poll_unit_timers(mut state: HostState, now_ms: u64) -> bool needs { std.s
             let _ = resolve_element_runtimes(mut state, now_ms)
             refresh_element_surfaces(mut state, now_ms)
         }
-        drain_history_effects(mut state)
+        drain_history_effects_at_depth(mut state, 1u64)
     }
     any_fired
 }
 
 /// Notify live `ScriptUnit` VMs with `@app/camera.viewportChanged` listeners after a viewport resize or camera pose change.
-pub fn units_fire_viewport_changed(mut state: HostState) {
+pub fn units_fire_viewport_changed_at_depth(mut state: HostState, depth: u64) {
+    if depth >= MAX_COMMAND_RUN_DEPTH {
+        state.push_log("hippocompass: viewportChanged re-entrancy depth limit ($MAX_COMMAND_RUN_DEPTH) exceeded")
+        return
+    }
     if state.units.is_empty() { return }
     let target_ids: Vec<NodeId> = []
     for u in state.units {
@@ -1549,8 +1659,12 @@ pub fn units_fire_viewport_changed(mut state: HostState) {
     let vis = vt.visible_world_rect(0.0)
     let vp_json = "{\"centerX\":${c.x},\"centerY\":${c.y},\"zoom\":$z,\"viewportWidth\":${vt.viewport_width},\"viewportHeight\":${vt.viewport_height},\"visibleWorld\":{\"x\":${vis.x},\"y\":${vis.y},\"w\":${vis.width},\"h\":${vis.height}}}"
     for cid in target_ids {
-        let _ = dispatch_script_raw_args(mut state, cid, "__hippo_fire_viewport", "[$vp_json]", 0u64)
+        let _ = dispatch_script_raw_args(mut state, cid, "__hippo_fire_viewport", "[$vp_json]", depth)
     }
+}
+
+pub fn units_fire_viewport_changed(mut state: HostState) {
+    units_fire_viewport_changed_at_depth(mut state, 0u64)
 }
 
 /// Invoke a script-registered export on its owning `ScriptUnit` VM with pre-formatted JSON args.
@@ -1562,13 +1676,14 @@ pub fn dispatch_script_raw_args(
     depth: u64,
 ) -> bool {
     if depth >= MAX_COMMAND_RUN_DEPTH {
-        state.logs.push("hippocompass: command re-entrancy depth limit ($MAX_COMMAND_RUN_DEPTH) exceeded")
+        state.push_log("hippocompass: command re-entrancy depth limit ($MAX_COMMAND_RUN_DEPTH) exceeded")
         return false
     }
     let .Some((gen, live)) = unit_meta(state, owner) else { return false }
     if !live { return false }
+    let now_ms = state.last_now_ms
     let origin_ms = unit_origin_ms(state, owner)
-    let elapsed = if state.last_now_ms > origin_ms { state.last_now_ms - origin_ms } else { 0u64 }
+    let elapsed = if now_ms > origin_ms { now_ms - origin_ms } else { 0u64 }
     let rev_before = state.root_scene.revision
     let ink_rev_before = state.drawing.revision
     let cam_before = state.camera.camera
@@ -1585,46 +1700,40 @@ pub fn dispatch_script_raw_args(
         }
         bridge = move b_now
         let action_false = false
-        let (err_opt, b_back): (Option<str>, Shared<Mutex<ScriptBridge>>) = if handler_export == "__hippo_invoke_action" {
+        let (err_opt, b_back): (Option<str>, Shared<Mutex<ScriptBridge>>) = {
             let out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore, std.sys.Clock.Fixed } {
                 ps.rt_session_call(mut rt, handler_export, call_args)
             }
             if !out.ok {
                 (.Some(bound_diag(out.error.message)), move bridge)
             } else {
-                if out.value_json == "false" {
+                if handler_export == "__hippo_invoke_action" && out.value_json == "false" {
                     action_false = true
                 }
                 (.None, move bridge)
-            }
-        } else {
-            provide { std.sys.Clock.Fixed } {
-                call_required_or_optional_lifecycle(mut rt, handler_export, call_args, move bridge)
             }
         }
         let vp_out = provide { HippoPsHost(b_back.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore, std.sys.Clock.Fixed } {
             ps.rt_session_call(mut rt, "__hippo_has_viewport_listeners", "[]")
         }
         let has_vp = vp_out.ok && vp_out.value_json == "true"
+        let ev_out = provide { HippoPsHost(b_back.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore, std.sys.Clock.Fixed } {
+            ps.rt_session_call(mut rt, "__hippo_has_node_event_listeners", "[]")
+        }
+        let has_ev = ev_out.ok && ev_out.value_json == "true"
         let (next_due, b_dl) = provide { std.sys.Clock.Fixed } {
             query_vm_deadline(mut rt, move b_back)
         }
         if unwrap_bridge(move b_dl) is .Some(b) {
-            pending = std.mem.take(mut b.pending_command_runs)
-            let saved_news = b.newly_scripted_elements.clone()
-            let saved_rems = b.removed_elements.clone()
-            let saved_wakes = b.woken_elements.clone()
-            let saved_resumes = b.resumed_elements.clone()
-            bridge_return_to_state(mut state, move b)
             provide { std.sys.Clock.Fixed } {
-                apply_lifecycle_lists(mut state, owner, move saved_news, move saved_rems, move saved_wakes, move saved_resumes, 0u64)
+                pending = finish_unit_bridge_call(mut state, owner, move b, now_ms)
             }
         }
         unit_put_rt(mut state, owner, move rt)
-        unit_set_timer_meta(mut state, owner, next_due, has_vp)
+        unit_set_timer_meta(mut state, owner, next_due, has_vp, has_ev)
         ok = err_opt is .None && !action_false
         if err_opt is .Some(err_msg) {
-            state.logs.push("hippocompass: script export '$handler_export' failed: $err_msg")
+            state.push_log("hippocompass: script export '$handler_export' failed: $err_msg")
         }
     }
     for pair in pending {
@@ -1636,22 +1745,22 @@ pub fn dispatch_script_raw_args(
     let hist_changed = state.history.tree.revision != hist_rev_before
     if scene_changed {
         provide { std.sys.Clock.Fixed } {
-            drain_unit_signals(mut state, 0u64)
-            drain_node_events(mut state, 0u64)
-            let _ = resolve_element_runtimes(mut state, 0u64)
-            refresh_element_surfaces(mut state, 0u64)
+            drain_unit_signals(mut state, now_ms)
+            drain_node_events(mut state, now_ms)
+            let _ = resolve_element_runtimes(mut state, now_ms)
+            refresh_element_surfaces(mut state, now_ms)
         }
     }
     if scene_changed || ink_changed || cam_changed || hist_changed {
         state.sync_caches()
     }
     if cam_changed && handler_export != "__hippo_fire_viewport" {
-        units_fire_viewport_changed(mut state)
+        units_fire_viewport_changed_at_depth(mut state, depth + 1u64)
     }
     if ink_changed {
         state.sync_input_contexts()
     }
-    drain_history_effects(mut state)
+    drain_history_effects_at_depth(mut state, depth + 1u64)
     ok
 }
 
@@ -1693,7 +1802,11 @@ pub fn invoke_overlay_action_with_str(mut state: HostState, owner: NodeId, actio
 }
 
 /// Deliver queued `PluginOp` replays and `history.onChange` snapshots at host boundaries.
-pub fn drain_history_effects(mut state: HostState) {
+pub fn drain_history_effects_at_depth(mut state: HostState, depth: u64) {
+    if depth >= MAX_COMMAND_RUN_DEPTH {
+        state.push_log("hippocompass: history effect re-entrancy depth limit ($MAX_COMMAND_RUN_DEPTH) exceeded")
+        return
+    }
     let replays = std.mem.take(mut state.history.pending_plugin_replays)
     if !replays.is_empty() {
         let prev_rep = state.history.replaying
@@ -1707,7 +1820,7 @@ pub fn drain_history_effects(mut state: HostState) {
                         .Backward => r.op.undo_export.clone()
                     }
                     let args_s = if r.op.payload_json.is_empty() { "null" } else { r.op.payload_json.clone() }
-                    let _ = dispatch_script_command(mut state, r.op.owner_content, exp, args_s, 0u64)
+                    let _ = dispatch_script_command(mut state, r.op.owner_content, exp, args_s, depth)
                 }
                 _ => {}
             }
@@ -1724,14 +1837,27 @@ pub fn drain_history_effects(mut state: HostState) {
             }
             for i in 0u64..listeners.len() {
                 let l = listeners[i]
-                let _ = dispatch_script_command(mut state, l.owner_content, l.handler_export, snap_json, 0u64)
+                match unit_meta(state, l.owner_content) {
+                    .Some((gen, live)) if live && gen == l.generation => {
+                        let _ = dispatch_script_command(mut state, l.owner_content, l.handler_export, snap_json, depth)
+                    }
+                    _ => {}
+                }
             }
         }
     }
 }
 
+pub fn drain_history_effects(mut state: HostState) {
+    drain_history_effects_at_depth(mut state, 0u64)
+}
+
 /// Deliver `input.leader` change snapshots to registered generation-tagged listeners at host boundaries.
-pub fn dispatch_leader_change_listeners(mut state: HostState) {
+pub fn dispatch_leader_change_listeners_at_depth(mut state: HostState, depth: u64) {
+    if depth >= MAX_COMMAND_RUN_DEPTH {
+        state.push_log("hippocompass: leaderChange re-entrancy depth limit ($MAX_COMMAND_RUN_DEPTH) exceeded")
+        return
+    }
     if state.input_state.leader_listeners.is_empty() { return }
     let snapshot_json = state.active_leader.to_json()
     let listeners: Vec<LeaderListener> = []
@@ -1739,8 +1865,17 @@ pub fn dispatch_leader_change_listeners(mut state: HostState) {
         listeners.push(l.clone())
     }
     for l in listeners {
-        let _ = dispatch_script_command(mut state, l.owner_content, l.handler_export, snapshot_json, 0u64)
+        match unit_meta(state, l.owner_content) {
+            .Some((gen, live)) if live && gen == l.generation => {
+                let _ = dispatch_script_command(mut state, l.owner_content, l.handler_export, snapshot_json, depth)
+            }
+            _ => {}
+        }
     }
+}
+
+pub fn dispatch_leader_change_listeners(mut state: HostState) {
+    dispatch_leader_change_listeners_at_depth(mut state, 0u64)
 }
 
 /// Scan `--tool` directory on disk and hot-reload only when fingerprint changes.

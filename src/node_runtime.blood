@@ -465,9 +465,10 @@ priv fn parse_canvas_drift(v: std.json.Value) -> ui.canvas.Drift {
     if !dv.is_object() { return .Still }
     let .Some(kind) = json_str(dv, "kind") else { return .Still }
     let period_ms_raw = json_f64(dv, "periodMs") ?? 1000.0
-    let period_ns: u64 = if is_finite_f32(period_ms_raw.to_f32()) && period_ms_raw > 0.0 {
+    let period_ns: u64 = if is_finite_f64(period_ms_raw) && period_ms_raw > 0.0 {
         let clamped = if period_ms_raw > 3_600_000.0 { 3_600_000.0 } else { period_ms_raw }
-        (clamped * 1_000_000.0).to_u64()
+        let raw_ns = (clamped * 1_000_000.0).to_u64()
+        if raw_ns == 0u64 { 1u64 } else { raw_ns }
     } else {
         1_000_000_000u64
     }
@@ -795,13 +796,20 @@ priv fn parse_justify_mode(v: std.json.Value) -> UiJustifyMode {
     }
 }
 
-priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceNode> {
-    if depth > MAX_SURFACE_DEPTH || !v.is_object() { return .None }
+pub const MAX_SURFACE_NODES: u64 = 2048u64
+
+priv fn opt_finite_f32(raw: f32, fallback: f32) -> f32 {
+    if is_finite_f32(raw) { raw } else { fallback }
+}
+
+priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32, mut remaining: u64) -> Option<UiSurfaceNode> {
+    if depth > MAX_SURFACE_DEPTH || remaining == 0u64 || !v.is_object() { return .None }
+    remaining -= 1u64
     let kind = parse_surface_kind(json_str(v, "kind") ?? "box")
     let (w_mode, w_val) = parse_size_mode(v, "w")
     let (h_mode, h_val) = parse_size_mode(v, "h")
-    let pin_left = json_num(v, "pinLeft") ?? 0.0
-    let pin_top = json_num(v, "pinTop") ?? 0.0
+    let pin_left = opt_finite_f32(json_num(v, "pinLeft") ?? 0.0, 0.0)
+    let pin_top = opt_finite_f32(json_num(v, "pinTop") ?? 0.0, 0.0)
     let has_pin = v.get_view("pinLeft") is .Some(_) || v.get_view("pinTop") is .Some(_)
     let role_button = (json_str(v, "role") ?? "") == "button"
     let prims: Vec<UiCanvasPrim> = []
@@ -858,7 +866,7 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceN
             if n > MAX_SURFACE_CHILDREN { n = MAX_SURFACE_CHILDREN }
             for i in 0..n {
                 if cv.at_view(i) is .Some(child_v) {
-                    if parse_ui_surface_rec(child_v, depth + 1u32) is .Some(child_node) {
+                    if parse_ui_surface_rec(child_v, depth + 1u32, mut remaining) is .Some(child_node) {
                         children.push(move child_node)
                     }
                 }
@@ -910,10 +918,10 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceN
         pin_top
         w: w_val
         h: h_val
-        radius: json_num(v, "radius") ?? 0.0
+        radius: opt_finite_f32(json_num(v, "radius") ?? 0.0, 0.0)
         fill: parse_surface_color_spec(v, "fill")
         border: parse_surface_color_spec(v, "border")
-        border_w: json_num(v, "thickness") ?? json_num(v, "borderWidth") ?? 0.0
+        border_w: opt_finite_f32(json_num(v, "thickness") ?? json_num(v, "borderWidth") ?? 0.0, 0.0)
         role_button
         label: json_str(v, "label") ?? ""
         action_id: json_u64(v, "actionId")
@@ -936,10 +944,10 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceN
         min_w: sanitize_nonneg_f32(v, "minW")
         max_w: sanitize_nonneg_f32(v, "maxW")
         min_h: sanitize_nonneg_f32(v, "minH")
-        gap: if is_split { split_grabber } else { json_num(v, "gap") ?? 0.0 }
-        pad: json_num(v, "pad") ?? 0.0
-        pad_x: json_num(v, "padX") ?? -1.0
-        pad_y: json_num(v, "padY") ?? -1.0
+        gap: if is_split { split_grabber } else { opt_finite_f32(json_num(v, "gap") ?? 0.0, 0.0) }
+        pad: opt_finite_f32(json_num(v, "pad") ?? 0.0, 0.0)
+        pad_x: opt_finite_f32(json_num(v, "padX") ?? -1.0, -1.0)
+        pad_y: opt_finite_f32(json_num(v, "padY") ?? -1.0, -1.0)
         align: parse_align_mode(v)
         justify: parse_justify_mode(v)
         hover_bg: parse_surface_color_spec(v, "hoverBg")
@@ -983,17 +991,20 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32) -> Option<UiSurfaceN
         dismiss_on_scrim: json_bool(v, "dismissOnScrim") ?? true
         dismiss_on_escape: json_bool(v, "dismissOnEscape") ?? true
         selected_index: json_u64(v, "selected")
-        num_value: if is_split { split_ratio } else { json_num(v, "numValue") ?? 0.0 }
-        min_value: if is_split { split_min } else { json_num(v, "min") ?? 0.0 }
-        max_value: if is_split { split_max } else { json_num(v, "max") ?? 1.0 }
-        step_value: json_num(v, "step") ?? 0.0
-        warn_at: json_num(v, "warnAt") ?? 0.7
-        danger_at: json_num(v, "dangerAt") ?? 0.9
+        num_value: if is_split { split_ratio } else { opt_finite_f32(json_num(v, "numValue") ?? 0.0, 0.0) }
+        min_value: if is_split { split_min } else { opt_finite_f32(json_num(v, "min") ?? 0.0, 0.0) }
+        max_value: if is_split { split_max } else { opt_finite_f32(json_num(v, "max") ?? 1.0, 1.0) }
+        step_value: opt_finite_f32(json_num(v, "step") ?? 0.0, 0.0)
+        warn_at: opt_finite_f32(json_num(v, "warnAt") ?? 0.7, 0.7)
+        danger_at: opt_finite_f32(json_num(v, "dangerAt") ?? 0.9, 0.9)
         max_h: sanitize_nonneg_f32(v, "maxH")
         close_action_id: json_u64(v, "closeActionId")
         options: move options
         prims: move prims
-        svg_markup: json_str(v, "markup") ?? ""
+        svg_markup: {
+            let raw_svg = json_str(v, "markup") ?? ""
+            if raw_svg.len() <= MAX_SVG_SOURCE_BYTES { raw_svg } else { "" }
+        }
         svg_asset: json_str(v, "asset") ?? ""
         children: move children
     })
@@ -1022,7 +1033,8 @@ pub fn parse_ui_surface_json(json: str) -> Option<UiSurfaceNode> {
         std.json.Bad { .. } => return .None
     }
     if val.is_null() { return .None }
-    parse_ui_surface_rec(val, 0u32)
+    let remaining = MAX_SURFACE_NODES
+    parse_ui_surface_rec(val, 0u32, mut remaining)
 }
 
 pub const MAX_HIBERNATED_STATE_BYTES: u64 = 65_536u64
@@ -1103,7 +1115,7 @@ pub fn next_timer_wake_ms(state: HostState, now_ms: u64) -> Option<u64> {
     if state.units.is_empty() { return .None }
     let best: Option<u64> = .None
     for c in state.units {
-        if !c.live { continue }
+        if !c.live || c.lifecycle is .Suspended || c.lifecycle is .Hidden { continue }
         if !c.signals.queue.is_empty() { return .Some(0u64) }
         if c.next_deadline_ms is .Some(unit_due) {
             let elapsed = if now_ms > c.origin_ms { now_ms - c.origin_ms } else { 0u64 }
@@ -1113,8 +1125,9 @@ pub fn next_timer_wake_ms(state: HostState, now_ms: u64) -> Option<u64> {
                 .None => .Some(wait)
             }
         }
-        c.node_vms.for_each { _k, u =>
+        c.node_vms.for_each { k, u =>
             if !u.live || u.pause_started_ms is .Some(_) { return }
+            if !state.root_scene.contains(NodeId.new(k)) { return }
             if u.next_deadline_ms is .Some(due) {
                 let vnow = u.virtual_now_ms(now_ms)
                 let wait = if due > vnow { due - vnow } else { 0u64 }
@@ -1235,9 +1248,8 @@ pub fn boot_scripted_elements(
                             let vt = b.camera.view_transform(b.viewport)
                             let vis_world = vt.visible_world_rect(0.0)
                             let screen_lod = classify_element_screen_lod(b.scene.node_bounds(nid), vis_world, vt.zoom, .None)
-                            let eager = es.pause.keep_alive
-                                || (es.pause.mode is .Off)
-                                || (!(es.pause.manual is .Full) && (screen_lod is .Full))
+                            let eager = !(es.pause.manual is .Full)
+                                && (es.pause.keep_alive || (es.pause.mode is .Off) || (screen_lod is .Full))
                             let is_vis = !(screen_lod is .Culled)
                             let nkey = b.scene.node_key(nid)
                             .Some((nid, sp.clone(), nkey, eager, is_vis))
@@ -1248,7 +1260,10 @@ pub fn boot_scripted_elements(
                 }
             }
         }
-        let .Some((nid, script_path, nkey_opt, eager, is_vis)) = next_opt else { break }
+        let .Some((nid, script_path, nkey_opt, eager, is_vis)) = next_opt else {
+            let any_left = bridge.with_mutex { b => !b.newly_scripted_elements.is_empty() }
+            if any_left { continue } else { break }
+        }
         if node_vms.contains(nid.raw) { continue }
         if !eager {
             let rt_err: Option<str> = bridge.with_mutex { mut b =>
@@ -1316,7 +1331,7 @@ priv fn hibernate_node_vm(
         }
     }
     dispose_node_vm_unit(mut unit, content_id, mut state)
-    state.svg_cache.release_owner(id.raw)
+    state.svg_cache.release_owner(content_id.raw)
 }
 
 priv fn rehydrate_node_vm(
@@ -1557,29 +1572,53 @@ priv fn collect_filtered_element_metas(
         }
     }
     if needed.is_empty() { return [] }
-    let full = scene.collect_element_metas(owner_content)
+    // Collect needed IDs in parent-before-child order without scanning the whole scene.
+    let ordered: Vec<NodeId> = []
+    let visited: Set<u64> = Set.new()
+    let ids_list: Vec<u64> = []
+    needed.for_each { k => ids_list.push(k) }
+    ids_list.sort()
+    for raw_id in ids_list {
+        if visited.contains(raw_id) { continue }
+        let chain: Vec<NodeId> = []
+        let cur: Option<NodeId> = .Some(NodeId.new(raw_id))
+        while cur is .Some(cid) {
+            if cid == owner_content || !needed.contains(cid.raw) || visited.contains(cid.raw) { break }
+            chain.push(cid)
+            cur = scene.node_parent(cid)
+        }
+        loop (ci: u64 = chain.len()) {
+            if ci == 0u64 { break }
+            let idx = ci - 1u64
+            let node_id = chain[idx]
+            if visited.insert(node_id.raw) {
+                ordered.push(node_id)
+            }
+            continue(idx)
+        }
+    }
     let out: Vec<ElementMeta> = []
     let idx_map: Map<u64, u64> = Map.new()
-    for i in 0u64..full.len() {
-        let m = full[i]
-        if !needed.contains(m.id.raw) { continue }
-        let remapped_parent: Option<u64> = match m.parent_idx {
-            .Some(pi) => match idx_map.get_view(full[pi].id.raw) {
+    for nid in ordered {
+        let .Some(es) = scene.element_state_copy(nid) else { continue }
+        if es.owner_content != .Some(owner_content) { continue }
+        let remapped_parent: Option<u64> = match scene.node_parent(nid) {
+            .Some(pid) => match idx_map.get_view(pid.raw) {
                 .Some(nv) => .Some(nv)
                 .None => .None
             }
             .None => .None
         }
         let next_i = out.len()
-        idx_map.insert(m.id.raw, next_i)
+        idx_map.insert(nid.raw, next_i)
         out.push(ElementMeta {
-            id: m.id
+            id: nid
             parent_idx: remapped_parent
-            bounds: m.bounds
-            pause: m.pause
-            runtime: m.runtime
-            render_version: m.render_version
-            has_script: m.has_script
+            bounds: scene.node_bounds(nid)
+            pause: es.pause
+            runtime: es.runtime
+            render_version: es.render_version
+            has_script: es.script is .Some(_)
         })
     }
     out
@@ -1631,23 +1670,36 @@ priv fn resolve_unit_element_runtimes(mut state: HostState, content_id: NodeId, 
                 return true
             }
             let lc_changed = unit_set_lifecycle(mut state, content_id, .Suspended, .Some(ps))
-            let list_p = std.mem.take(mut state.units)
-            let out_p: Vec<ScriptUnit> = []
-            for c in move list_p {
-                if c.content_id == content_id {
+            let un = state.units.len()
+            for ui_idx in 0u64..un {
+                if state.units[ui_idx].content_id == content_id {
                     let vm_keys: Vec<u64> = []
-                    c.node_vms.for_each { k, _v => vm_keys.push(k) }
+                    state.units[ui_idx].node_vms.for_each { k, _v => vm_keys.push(k) }
                     for vk in vm_keys {
-                        if c.node_vms.remove(vk) is .Some(v) {
+                        if state.units[ui_idx].node_vms.remove(vk) is .Some(v) {
                             let u_vm = v
                             if u_vm.pause_started_ms is .None { u_vm.pause_started_ms = .Some(now_ms) }
-                            c.node_vms.insert(vk, move u_vm)
+                            state.units[ui_idx].node_vms.insert(vk, move u_vm)
+                        }
+                    }
+                    break
+                }
+            }
+            let child_ids: Vec<NodeId> = []
+            state.root_scene.collect_subtree_ids(content_id, mut child_ids)
+            for cid in child_ids {
+                if cid == content_id { continue }
+                if state.root_scene.element_state_copy(cid) is .Some(ces) {
+                    if !ces.runtime.logic_paused {
+                        let next_rt = ces.runtime
+                        next_rt.logic_paused = true
+                        match (try state.root_scene.set_element_runtime(cid, next_rt)) {
+                            .Ok(_) => {}
+                            .Err(err) => { state.push_log("hippocompass: suspend runtime error: $err") }
                         }
                     }
                 }
-                out_p.push(move c)
             }
-            state.units = move out_p
             return lc_changed
         } else if !region_vis && u_keep_alive {
             if !u_live {
@@ -1732,7 +1784,13 @@ priv fn resolve_unit_element_runtimes(mut state: HostState, content_id: NodeId, 
             } else if all_bounded[pidx] {
                 if subtree_bounds[idx] is .Some(cb) {
                     subtree_bounds[pidx] = match subtree_bounds[pidx] {
-                        .Some(pb) => .Some(rect_union(pb, cb))
+                        .Some(pb) => {
+                            let u = rect_union(pb, cb)
+                            if u.is_valid() { .Some(u) } else {
+                                all_bounded[pidx] = false
+                                .None
+                            }
+                        }
                         .None => .Some(cb)
                     }
                 }
@@ -1797,26 +1855,27 @@ priv fn resolve_unit_element_runtimes(mut state: HostState, content_id: NodeId, 
         }
 
         let offscreen_elapsed_ms: u64 = 0u64
-        let list_os = std.mem.take(mut state.units)
-        let out_os: Vec<ScriptUnit> = []
-        for c in move list_os {
-            if c.content_id == content_id {
-                if hb && !on_screen_full {
-                    let since: u64 = match c.offscreen_since.get_view(id.raw) {
-                        .Some(s) => s
-                        .None => {
-                            c.offscreen_since.insert(id.raw, now_ms)
-                            now_ms
-                        }
-                    }
-                    offscreen_elapsed_ms = if now_ms > since { now_ms - since } else { 0u64 }
-                } else if !c.offscreen_since.is_empty() {
-                    let _ = c.offscreen_since.remove(id.raw)
-                }
+        let unit_idx_opt: Option<u64> = .None
+        for ui_k in 0u64..state.units.len() {
+            if state.units[ui_k].content_id == content_id {
+                unit_idx_opt = .Some(ui_k)
+                break
             }
-            out_os.push(move c)
         }
-        state.units = move out_os
+        if unit_idx_opt is .Some(ui_k) {
+            if hb && !on_screen_full {
+                let since: u64 = match state.units[ui_k].offscreen_since.get_view(id.raw) {
+                    .Some(s) => s
+                    .None => {
+                        state.units[ui_k].offscreen_since.insert(id.raw, now_ms)
+                        now_ms
+                    }
+                }
+                offscreen_elapsed_ms = if now_ms > since { now_ms - since } else { 0u64 }
+            } else if !state.units[ui_k].offscreen_since.is_empty() {
+                let _ = state.units[ui_k].offscreen_since.remove(id.raw)
+            }
+        }
 
         let eff_manual = strongest_manual_pause(parent_manual, pause.manual)
         let auto_mode: PauseMode = if hb && !on_screen_full && !(pause.mode is .Off) {
@@ -1921,6 +1980,11 @@ priv fn resolve_unit_element_runtimes(mut state: HostState, content_id: NodeId, 
         eff_lp_vec.push(want_lp)
         eff_bw_vec.push(bg_wake)
 
+        if unit_idx_opt is .Some(ui_k) {
+            if is_hibernated && hb && !on_screen_full && !state.units[ui_k].offscreen_since.is_empty() {
+                let _ = state.units[ui_k].offscreen_since.remove(id.raw)
+            }
+        }
         let next_rt = ElementRuntime {
             visible
             render_culled: want_culled
@@ -1980,6 +2044,8 @@ priv fn compute_subtree_vis(scene: RootScene, id: NodeId, vis_world: Rect) -> (b
     if scene.node_bounds(id) is .Some(b) {
         self_has = true
         self_vis = b.intersects(vis_world)
+    } else {
+        return (false, true)
     }
     let any_has = self_has
     let any_vis = self_vis
@@ -1987,6 +2053,7 @@ priv fn compute_subtree_vis(scene: RootScene, id: NodeId, vis_world: Rect) -> (b
     for cid in kids {
         if scene.node_kind(cid) == .Some(.Element) {
             let (ch, cv) = compute_subtree_vis(scene, cid, vis_world)
+            if !ch { return (false, true) }
             if ch { any_has = true }
             if cv { any_vis = true }
         }
@@ -2001,10 +2068,25 @@ pub fn apply_uniform_wake(mut state: HostState, target_id: NodeId, now_ms: u64) 
     if !es.runtime.logic_paused && !es.runtime.hibernated { return true }
     let .Some(owner_cid) = es.owner_content else { return false }
 
-    let vis_world = state.view_transform().visible_world_rect(0.0)
+    let vt_wake = state.view_transform()
+    let vis_world = vt_wake.visible_world_rect(0.0)
     let (has_bounds, subtree_vis) = compute_subtree_vis(state.root_scene, wake_root, vis_world)
     let visible = if has_bounds { subtree_vis } else { true }
-    let fg_ok = visible && (es.pause.manual is .None)
+    let full_lod = if has_bounds {
+        match state.root_scene.node_bounds(wake_root) {
+            .Some(b) => classify_element_screen_lod(.Some(b), vis_world, vt_wake.zoom, .None) is .Full
+            .None => true
+        }
+    } else { true }
+    let eff_manual = es.pause.manual
+    let cur_anc = state.root_scene.node_parent(wake_root)
+    while cur_anc is .Some(aid) {
+        if state.root_scene.element_state_copy(aid) is .Some(aes) {
+            eff_manual = strongest_manual_pause(eff_manual, aes.pause.manual)
+        }
+        cur_anc = state.root_scene.node_parent(aid)
+    }
+    let fg_ok = visible && full_lod && (eff_manual is .None)
 
     if fg_ok {
         let next_rt = ElementRuntime {
@@ -2121,7 +2203,14 @@ pub fn apply_lifecycle_lists(
             if state.logs.len() < MAX_BRIDGE_LOGS { state.logs.push(l.clone()) }
         }
         if unwrap_bridge(move shared_back) is .Some(final_b) {
+            let nested_news = final_b.newly_scripted_elements.clone()
+            let nested_rems = final_b.removed_elements.clone()
+            let nested_wakes = final_b.woken_elements.clone()
+            let nested_resumes = final_b.resumed_elements.clone()
             bridge_return_to_state(mut state, move final_b)
+            if !nested_rems.is_empty() || !nested_wakes.is_empty() || !nested_resumes.is_empty() || !nested_news.is_empty() {
+                apply_lifecycle_lists(mut state, owner_content, move nested_news, move nested_rems, move nested_wakes, move nested_resumes, now_ms)
+            }
         }
         let pending_kh: Option<Map<str, str>> = .Some(move key_hs)
         let list_ns = std.mem.take(mut state.units)
@@ -2219,7 +2308,7 @@ pub fn poll_node_vms(mut state: HostState, now_ms: u64) -> bool needs { std.sys.
             unit.next_deadline_ms = next_due
             unit_insert_node_vm(mut state, content_id, id_raw, move unit)
             if unwrap_bridge(move b2) is .Some(b) {
-                bridge_return_to_state(mut state, move b)
+                let _ = finish_unit_bridge_call(mut state, content_id, move b, now_ms)
                 any_changed = true
             }
         }
@@ -2316,7 +2405,7 @@ pub fn refresh_element_surfaces(mut state: HostState, now_ms: u64) needs { std.s
                                 ps.rt_session_call(mut unit.rt, "__hippo_render_export", call_args)
                             }
                             if unwrap_bridge(move b2) is .Some(b) {
-                                bridge_return_to_state(mut state, move b)
+                                let _ = finish_unit_bridge_call(mut state, content_id, move b, now_ms)
                             }
                             if out.ok {
                                 render_json = .Some(out.value_json)
@@ -2344,7 +2433,7 @@ pub fn refresh_element_surfaces(mut state: HostState, now_ms: u64) needs { std.s
                         unit_put_rt(mut state, content_id, move rt)
                     }
                     if unwrap_bridge(move bridge) is .Some(b) {
-                        bridge_return_to_state(mut state, move b)
+                        let _ = finish_unit_bridge_call(mut state, content_id, move b, now_ms)
                     }
                 }
             }
@@ -2445,11 +2534,30 @@ priv fn invoke_element_action_raw_json(
         }
         .None => {
             if unit_take_rt(mut state, content_id) is .Some(rt) {
+                let origin_ms: u64 = 0u64
+                for c in state.units {
+                    if c.content_id == content_id {
+                        origin_ms = c.origin_ms
+                        break
+                    }
+                }
+                let elapsed = if now_ms > origin_ms { now_ms - origin_ms } else { 0u64 }
+                let (_, b_now) = call_optional_export(mut rt, "__hippo_set_now", "[$elapsed]", move bridge)
+                bridge = move b_now
                 let out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
                     ps.rt_session_call(mut rt, "__hippo_invoke_action", args)
                 }
                 ok = out.ok && out.value_json == "true"
                 if !out.ok { err_opt = .Some(bound_diag(out.error.message)) }
+                let (due, b_dl) = query_vm_deadline(mut rt, move bridge)
+                bridge = move b_dl
+                let un = state.units.len()
+                for ui_idx in 0u64..un {
+                    if state.units[ui_idx].content_id == content_id {
+                        state.units[ui_idx].next_deadline_ms = due
+                        break
+                    }
+                }
                 unit_put_rt(mut state, content_id, move rt)
             }
         }
@@ -2465,16 +2573,18 @@ priv fn invoke_element_action_raw_json(
         apply_lifecycle_lists(mut state, content_id, move saved_news, move saved_rems, move saved_wakes, move saved_resumes, now_ms)
     }
     if err_opt is .Some(msg) {
-        state.logs.push("hippocompass: element action error: $msg")
+        state.push_log("hippocompass: element action error: $msg")
     }
     for pair in pending {
-        let _ = state.execute_command(pair.0, CommandCtx { id: pair.0.clone(), args: pair.1.clone() })
+        let _ = state.execute_command_at_depth(pair.0, CommandCtx { id: pair.0.clone(), args: pair.1.clone() }, 1u64)
     }
     drain_unit_signals(mut state, now_ms)
     drain_node_events(mut state, now_ms)
     let _ = resolve_element_runtimes(mut state, now_ms)
     refresh_element_surfaces(mut state, now_ms)
     state.sync_caches()
+    state.sync_input_contexts()
+    drain_history_effects_at_depth(mut state, 1u64)
     ok
 }
 

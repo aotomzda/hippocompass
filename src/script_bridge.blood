@@ -272,7 +272,7 @@ pub fn bridge_from_state(state: HostState, scope: ScriptScope, sources: Map<str,
         overlays: state.overlays.clone_registry()
         input_state: state.input_state.clone_machine()
         drawing: state.drawing.clone_document()
-        history: HistorySession.new_disabled()
+        history: HistorySession.clone_readonly(state.history)
         system_dark: state.system_dark
         active_leader: state.active_leader.clone()
         signals: move sigs
@@ -401,16 +401,27 @@ priv fn has_script_ext(path: str) -> bool {
     path.ends_with(".js") || path.ends_with(".ts") || path.ends_with(".jsx") || path.ends_with(".tsx")
 }
 
-pub fn lookup_source_module(sources: Map<str, str>, raw: str) -> Option<str> {
+pub fn lookup_source_module_path(sources: Map<str, str>, raw: str) -> Option<(str, str)> {
     let .Some(norm) = normalize_rel_module(raw) else { return .None }
-    if sources.get_view(norm) is .Some(code) { return .Some(code.to_owned()) }
+    if sources.get_view(norm) is .Some(code) { return .Some((norm, code.to_owned())) }
     let with_js = "$norm.js"
-    if sources.get_view(with_js) is .Some(code) { return .Some(code.to_owned()) }
+    if sources.get_view(with_js) is .Some(code) { return .Some((with_js, code.to_owned())) }
     let with_ts = "$norm.ts"
-    if sources.get_view(with_ts) is .Some(code) { return .Some(code.to_owned()) }
+    if sources.get_view(with_ts) is .Some(code) { return .Some((with_ts, code.to_owned())) }
+    let with_jsx = "$norm.jsx"
+    if sources.get_view(with_jsx) is .Some(code) { return .Some((with_jsx, code.to_owned())) }
+    let with_tsx = "$norm.tsx"
+    if sources.get_view(with_tsx) is .Some(code) { return .Some((with_tsx, code.to_owned())) }
     let with_json = "$norm.json"
-    if sources.get_view(with_json) is .Some(code) { return .Some(code.to_owned()) }
+    if sources.get_view(with_json) is .Some(code) { return .Some((with_json, code.to_owned())) }
     .None
+}
+
+pub fn lookup_source_module(sources: Map<str, str>, raw: str) -> Option<str> {
+    match lookup_source_module_path(sources, raw) {
+        .Some((_path, code)) => .Some(code)
+        .None => .None
+    }
 }
 
 priv fn json_f64(v: std.json.Value, key: str) -> Option<f64> {
@@ -592,7 +603,7 @@ priv fn parse_pause_patch(v: std.json.Value, base: ElementPause) -> Option<Eleme
     .Some(ElementPause { mode, timeout_ms, manual, keep_alive, hibernate_ms })
 }
 
-priv fn apply_top_level_lifecycle_opts(v: std.json.Value, base: ElementPause) -> (ElementPause, bool) {
+priv fn apply_top_level_lifecycle_opts(v: std.json.Value, base: ElementPause) -> Option<(ElementPause, bool)> {
     let next = base
     let any = false
     if json_bool(v, "keepAlive") is .Some(kb) {
@@ -600,12 +611,10 @@ priv fn apply_top_level_lifecycle_opts(v: std.json.Value, base: ElementPause) ->
         any = true
     }
     if v.get_view("hibernateMs") is .Some(hv) {
-        if hv.as_f64() is .Some(hf) {
-            if is_finite_f32(hf.to_f32()) && hf >= 0.0 {
-                next.hibernate_ms = hf
-                any = true
-            }
-        }
+        let .Some(hf) = hv.as_f64() else { return .None }
+        if !is_finite_f64(hf) || hf < 0.0 { return .None }
+        next.hibernate_ms = hf
+        any = true
     }
     if json_bool(v, "hidden") is .Some(hid) {
         if hid {
@@ -623,7 +632,7 @@ priv fn apply_top_level_lifecycle_opts(v: std.json.Value, base: ElementPause) ->
         }
         any = true
     }
-    (next, any)
+    .Some((next, any))
 }
 
 priv fn parse_groups_strict(v: std.json.Value) -> Option<Vec<str>> {
@@ -710,8 +719,13 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
     }
     if op == "module.read" {
         let spec = json_str(payload, "spec") ?? ""
-        match lookup_source_module(b.sources, spec) {
-            .Some(code) => return .Value { value: ps.str(json_escape_str(code)) }
+        match lookup_source_module_path(b.sources, spec) {
+            .Some((resolved_path, code)) => {
+                if json_bool(payload, "withMeta") == .Some(true) {
+                    return .Value { value: ps.str("{\"path\":${json_escape_str(resolved_path)},\"code\":${json_escape_str(code)}}") }
+                }
+                return .Value { value: ps.str(json_escape_str(code)) }
+            }
             .None => return .Fail { failure: ps.failure("ModuleNotFound", "module '$spec' not found") }
         }
     }
@@ -897,7 +911,9 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
             }
             .None => ElementPause {}
         }
-        let (pause, _) = apply_top_level_lifecycle_opts(payload, pause_base)
+        let .Some((pause, _)) = apply_top_level_lifecycle_opts(payload, pause_base) else {
+            return .Value { value: ps.str("null") }
+        }
         let groups: Vec<str> = match payload.get_view("groups") {
             .Some(gv) => {
                 if gv.is_null() {
@@ -1008,9 +1024,11 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
                 if fv.is_null() {
                     .Some(.None)
                 } else if fv.as_str() is .Some(hex) {
-                    .Some(parse_hex_color(hex))
+                    let .Some(c) = parse_hex_color(hex) else { return .Value { value: ps.str("false") } }
+                    .Some(.Some(c))
                 } else {
-                    .Some(parse_color_value(fv))
+                    let .Some(c) = parse_color_value(fv) else { return .Value { value: ps.str("false") } }
+                    .Some(.Some(c))
                 }
             }
             .None => .None
@@ -1036,7 +1054,9 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
             .None => .None
         }
         let pause_seed = pause_from_obj ?? cur_state.pause
-        let (pause_merged, top_lc) = apply_top_level_lifecycle_opts(patch_v, pause_seed)
+        let .Some((pause_merged, top_lc)) = apply_top_level_lifecycle_opts(patch_v, pause_seed) else {
+            return .Value { value: ps.str("false") }
+        }
         if top_lc { recognized = true }
         let pause: Option<ElementPause> = if pause_from_obj is .Some(_) || top_lc {
             .Some(pause_merged)
@@ -1090,6 +1110,8 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         if b.scene.node_kind(nid) != .Some(.Element) { return .Value { value: ps.str("false") } }
         if b.scene.node_owner(nid) != .Some(content_id) { return .Value { value: ps.str("false") } }
         let pre_snap: Option<(NodeId, u64, Vec<SceneNodeSnapshot>)> = if b.history.recording_enabled { b.scene.snapshot_subtree(nid) } else { .None }
+        let removed_subtree: Vec<NodeId> = []
+        b.scene.collect_subtree_ids(nid, mut removed_subtree)
         let res = try b.scene.detach_node(nid)
         if res.is_ok() {
             if pre_snap is .Some((sp, si, snaps)) {
@@ -1100,8 +1122,10 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
                     .Scene { op: .DetachElement { parent: sp, index: si, subtree: move snaps } },
                 )
             }
-            b.signals.prune_node(nid)
-            b.removed_elements.push(nid)
+            for rid in removed_subtree {
+                b.signals.prune_node(rid)
+                b.removed_elements.push(rid)
+            }
             return .Value { value: ps.str("true") }
         }
         return .Value { value: ps.str("false") }
@@ -2221,34 +2245,57 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     delete __overlayActionIds[id];
   }
   function __serializeOverlaySurface(id, surfaceNode) {
-    __clearOverlayActions(id);
     if (!surfaceNode) return null;
     const bucket = __actionsByNode[0] || (__actionsByNode[0] = {});
     const ids = [];
     const surf = __serializeUi(surfaceNode, bucket, ids);
-    __overlayActionIds[id] = ids;
-    return surf;
+    return { surf, ids };
+  }
+  function __commitOverlayActions(id, ids) {
+    __clearOverlayActions(id);
+    if (Array.isArray(ids) && ids.length > 0) {
+      __overlayActionIds[id] = ids;
+    }
+  }
+  function __rollbackOverlayActions(ids) {
+    if (!Array.isArray(ids)) return;
+    const bucket = __actionsByNode[0];
+    if (!bucket) return;
+    for (let i = 0; i < ids.length; i += 1) {
+      delete bucket[ids[i]];
+    }
   }
   const __overlaysMod = {
     open(id, opts) {
       const o = opts && typeof opts === "object" ? opts : {};
-      let surf = null;
-      if (o.surface) {
-        surf = __serializeOverlaySurface(id, o.surface);
-      }
-      return __hc("overlays.open", {
+      const ser = o.surface ? __serializeOverlaySurface(id, o.surface) : null;
+      const ok = __hc("overlays.open", {
         id,
         anchorX: o.anchorX,
         anchorY: o.anchorY,
         modal: o.modal,
         blocksInput: o.blocksInput,
         zOrder: o.zOrder,
-        surface: surf,
+        surface: ser ? ser.surf : null,
       });
+      if (ok) {
+        if (ser) __commitOverlayActions(id, ser.ids);
+        else __clearOverlayActions(id);
+      } else if (ser) {
+        __rollbackOverlayActions(ser.ids);
+      }
+      return ok;
     },
     update(id, surfaceNode) {
-      const surf = __serializeOverlaySurface(id, surfaceNode);
-      return __hc("overlays.update", { id, surface: surf });
+      const ser = __serializeOverlaySurface(id, surfaceNode);
+      const ok = __hc("overlays.update", { id, surface: ser ? ser.surf : null });
+      if (ok) {
+        if (ser) __commitOverlayActions(id, ser.ids);
+        else __clearOverlayActions(id);
+      } else if (ser) {
+        __rollbackOverlayActions(ser.ids);
+      }
+      return ok;
     },
     patch(id, patch, opts) {
       const p = { id, patch: patch || {} };
@@ -2663,46 +2710,84 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     }
     return out;
   }
-  const __modCache = {};
-  function require(spec) {
-    if (spec === "@app/camera") return __camMod;
-    if (spec === "@app/config") return __cfgMod;
-    if (__ALLOW_CONTENT__) {
-      if (spec === "@app/nodes") return __nodesMod;
-      if (spec === "@app/signals") return __signalsMod;
-      if (spec === "@rune/ui" || spec === "@hippo/ui") return __uiMod;
-      if (__ALLOW_TOOLS__ && spec === "@app/tools") return __toolsMod;
-      if (__ALLOW_TOOLS__ && spec === "@app/commands") return __commandsMod;
-      if (__ALLOW_TOOLS__ && spec === "@app/slots") return __slotsMod;
-      if (__ALLOW_TOOLS__ && spec === "@app/input") return __inputMod;
-      if (__ALLOW_TOOLS__ && spec === "@app/overlays") return __overlaysMod;
-      if (__ALLOW_TOOLS__ && spec === "@app/ink") return __inkMod;
-      if (__ALLOW_TOOLS__ && spec === "@app/history") return __historyMod;
-      if (__ALLOW_TOOLS__ && spec === "@app/selection") return __selectionMod;
-      if (__ALLOW_TOOLS__ && spec === "@app/clipboard") return __clipboardMod;
-      if (!__ALLOW_TOOLS__ && (spec === "@app/tools" || spec === "@app/commands" || spec === "@app/slots" || spec === "@app/input" || spec === "@app/overlays" || spec === "@app/ink" || spec === "@app/history" || spec === "@app/selection" || spec === "@app/clipboard")) {
-        throw new Error("module '" + spec + "' is not available in node VM scope");
+  function __resolveRelFrom(baseDir, spec) {
+    if (typeof spec !== "string" || !spec) return spec;
+    if (!baseDir || (!spec.startsWith("./") && !spec.startsWith("../"))) return spec;
+    const combined = baseDir + "/" + spec;
+    const parts = combined.split("/");
+    const out = [];
+    for (let i = 0; i < parts.length; i += 1) {
+      const p = parts[i];
+      if (!p || p === ".") continue;
+      if (p === "..") {
+        if (out.length === 0) return spec;
+        out.pop();
+      } else {
+        out.push(p);
       }
     }
-    if (Object.prototype.hasOwnProperty.call(__modCache, spec)) return __modCache[spec];
-    const code = __hc("module.read", { spec });
-    if (spec.endsWith(".json")) {
-      const parsed = JSON.parse(code);
-      __modCache[spec] = parsed;
-      return parsed;
-    }
-    const m = { exports: {} };
-    __modCache[spec] = m.exports;
-    const fn = new Function("require", "module", "exports", "console", "setTimeout", "setInterval", "clearTimeout", "clearInterval", code);
-    fn(require, m, m.exports, console, setTimeout, setInterval, clearTimeout, clearInterval);
-    __modCache[spec] = m.exports;
-    return m.exports;
+    return out.join("/");
   }
+  function __dirOf(path) {
+    if (typeof path !== "string") return "";
+    const idx = path.lastIndexOf("/");
+    return idx >= 0 ? path.slice(0, idx) : "";
+  }
+  function __makeRequire(baseDir) {
+    return function require(spec) {
+      if (spec === "@app/camera") return __camMod;
+      if (spec === "@app/config") return __cfgMod;
+      if (__ALLOW_CONTENT__) {
+        if (spec === "@app/nodes") return __nodesMod;
+        if (spec === "@app/signals") return __signalsMod;
+        if (spec === "@rune/ui" || spec === "@hippo/ui") return __uiMod;
+        if (__ALLOW_TOOLS__ && spec === "@app/tools") return __toolsMod;
+        if (__ALLOW_TOOLS__ && spec === "@app/commands") return __commandsMod;
+        if (__ALLOW_TOOLS__ && spec === "@app/slots") return __slotsMod;
+        if (__ALLOW_TOOLS__ && spec === "@app/input") return __inputMod;
+        if (__ALLOW_TOOLS__ && spec === "@app/overlays") return __overlaysMod;
+        if (__ALLOW_TOOLS__ && spec === "@app/ink") return __inkMod;
+        if (__ALLOW_TOOLS__ && spec === "@app/history") return __historyMod;
+        if (__ALLOW_TOOLS__ && spec === "@app/selection") return __selectionMod;
+        if (__ALLOW_TOOLS__ && spec === "@app/clipboard") return __clipboardMod;
+        if (!__ALLOW_TOOLS__ && (spec === "@app/tools" || spec === "@app/commands" || spec === "@app/slots" || spec === "@app/input" || spec === "@app/overlays" || spec === "@app/ink" || spec === "@app/history" || spec === "@app/selection" || spec === "@app/clipboard")) {
+          throw new Error("module '" + spec + "' is not available in node VM scope");
+        }
+      }
+      const reqPath = __resolveRelFrom(baseDir, spec);
+      const meta = __hc("module.read", { spec: reqPath, withMeta: true });
+      const resolvedPath = meta && typeof meta.path === "string" ? meta.path : reqPath;
+      const code = meta && typeof meta.code === "string" ? meta.code : "";
+      if (Object.prototype.hasOwnProperty.call(__modCache, resolvedPath)) return __modCache[resolvedPath];
+      if (resolvedPath.endsWith(".json")) {
+        const parsed = JSON.parse(code);
+        __modCache[resolvedPath] = parsed;
+        return parsed;
+      }
+      const m = { exports: {} };
+      __modCache[resolvedPath] = m.exports;
+      try {
+        const fn = new Function("require", "module", "exports", "console", "setTimeout", "setInterval", "clearTimeout", "clearInterval", code);
+        fn(__makeRequire(__dirOf(resolvedPath)), m, m.exports, console, setTimeout, setInterval, clearTimeout, clearInterval);
+        __modCache[resolvedPath] = m.exports;
+        return m.exports;
+      } catch (err) {
+        delete __modCache[resolvedPath];
+        throw err;
+      }
+    };
+  }
+  const __modCache = {};
+  const require = __makeRequire("");
   const module = { exports: {} };
   const exports = module.exports;
 """
     let footer = """
-  const __exp = module.exports && typeof module.exports === "object" ? module.exports : {};
+  const __rawExp = module.exports && typeof module.exports === "object" ? module.exports : {};
+  const __exp = Object.isFrozen(__rawExp) ? Object.assign({}, __rawExp) : __rawExp;
+  __exp.__hippo_clear_overlay_actions = function(id) {
+    __clearOverlayActions(id);
+  };
   __exp.__hippo_set_now = function(ms) {
     if (typeof ms === "number" && isFinite(ms) && ms >= 0) __nowMs = ms;
   };
@@ -2804,9 +2889,9 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
 })()
 """
     let out = header.clone()
-    out.push("\n")
+    out.push("\n(function(require, module, exports, console, setTimeout, setInterval, clearTimeout, clearInterval) {\n")
     out.push(entry_code)
-    out.push("\n")
+    out.push("\n})(require, module, exports, console, setTimeout, setInterval, clearTimeout, clearInterval);\n")
     out.push(footer)
     out
 }

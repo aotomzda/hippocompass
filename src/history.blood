@@ -634,6 +634,34 @@ pub fn HistorySession.new_disabled() -> HistorySession {
     }
 }
 
+/// Read-only clone of `session` (same tree snapshot, recording disabled) for candidate reloads.
+pub fn HistorySession.clone_readonly(session: HistorySession) -> HistorySession {
+    let nodes: Map<u64, HistoryNode<HistoryBatch>> = Map.new()
+    session.tree.nodes.for_each { k, n =>
+        nodes.insert(k, HistoryNode<HistoryBatch> {
+            id: n.id
+            parent: n.parent
+            children: n.children.clone()
+            active_child: n.active_child
+            source_id: n.source_id
+            label: n.label.clone()
+            timestamp_ms: n.timestamp_ms
+            merge_key: n.merge_key.clone()
+            payload: clone_history_batch(n.payload)
+        })
+    }
+    HistorySession {
+        tree: UndoTree<HistoryBatch> {
+            root: session.tree.root
+            current: session.tree.current
+            revision: session.tree.revision
+            next_id: session.tree.next_id
+            nodes: move nodes
+        }
+        recording_enabled: false
+    }
+}
+
 pub fn HistorySession.record_op(
     mut session: HistorySession,
     label: str,

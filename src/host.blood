@@ -94,6 +94,21 @@ pub struct HostState {
     pub svg_cache: SvgTextureCache = SvgTextureCache.new()
 }
 
+pub const MAX_HOST_LOGS: u64 = 512u64
+
+/// Append a bounded host diagnostic log entry (dropping the oldest entry when full).
+pub fn HostState.push_log(mut state: HostState, msg: str) {
+    if state.logs.len() >= MAX_HOST_LOGS {
+        let kept: Vec<str> = []
+        let start = state.logs.len() - (MAX_HOST_LOGS - 1u64)
+        for i in start..state.logs.len() {
+            kept.push(state.logs[i].clone())
+        }
+        state.logs = move kept
+    }
+    state.logs.push(msg.clone())
+}
+
 /// Pure in-memory host state (no filesystem access, no script VMs).
 pub fn HostState.new_in_memory(viewport: Viewport) -> HostState {
     let world = World.empty()
