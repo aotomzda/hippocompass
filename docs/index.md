@@ -40,6 +40,7 @@ Documentation map for Hippocompass (native Blood host with embedded pure-Blood P
 
 - [Code Mode](references/codemode.md): agent tool-execution reference.
 - [OpenCode Reloaded](references/opencode-reloaded.md): hot-reloading plugins and registries via composable `State` transformations.
+- [Agent canvas research](references/agent-canvas-research.md): Hex Annotate, OpenCode v2.6.7 loopback/MCP/free-model specs, and Godot inter-scene communication patterns.
 
 ## Decision log (`.agents/notes/`)
 
