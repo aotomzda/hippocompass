@@ -12,7 +12,7 @@ notify() {
 
 # Desktop-launched shells often lack user tool directories. Keep existing PATH
 # precedence and append these as fallbacks for blood and user-local tools.
-for dir in "$HOME/.local/bin" "$HOME/.local/share/mise/shims" "$HOME/.cargo/bin"; do
+for dir in "$HOME/.blood/bin" "$HOME/.local/bin" "$HOME/.local/share/mise/shims" "$HOME/.cargo/bin"; do
   if [[ -d "$dir" ]]; then
     case ":$PATH:" in
       *":$dir:"*) ;;
@@ -67,7 +67,7 @@ if (( $# > 0 )); then
   args=("$@")
 fi
 has_tool_arg=0
-for arg in "${args[@]}"; do
+for arg in ${args[@]+"${args[@]}"}; do
   case "$arg" in
     --tool|--tool=*)
       has_tool_arg=1
@@ -105,7 +105,7 @@ run_host() {
 }
 
 if command -v blood >/dev/null 2>&1; then
-  if run_host "run" blood run --release -- "${args[@]}"; then
+  if run_host "run" blood run --release -- ${args[@]+"${args[@]}"}; then
     status=0
   else
     status=$?
@@ -123,7 +123,7 @@ else
     fi
     fail 127 "blood not found and $ROOT/hippocompass is not executable; build with: blood build --release"
   fi
-  if run_host "run" "$host_bin" "${args[@]}"; then
+  if run_host "run" "$host_bin" ${args[@]+"${args[@]}"}; then
     status=0
   else
     status=$?
@@ -133,7 +133,7 @@ fi
 if (( status != 0 )); then
   log_line "finished with status $status"
   notify "Hippocompass host exited with status $status. See $LOG_FILE"
-  echo "hippocompass-dev-launch: hippocompass-host exited with status $status (log: $LOG_FILE)" >&2
+  echo "hippocompass-dev-launch: hippocompass exited with status $status (log: $LOG_FILE)" >&2
   exit "$status"
 fi
 if (( INTERACTIVE == 0 )); then

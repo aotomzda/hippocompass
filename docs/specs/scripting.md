@@ -17,7 +17,7 @@ Wheel policy is native Blood in `src/input.blood`:
 
 - `WHEEL_ZOOM_POINTS_PER_UNIT = 200.0`, `WHEEL_ZOOM_FACTOR_MIN = 0.05`, `WHEEL_ZOOM_FACTOR_MAX = 20.0`.
 - `wheel_zoom_factor(dy)`: `exp(dy / 200)` clamped to `[0.05, 20.0]`; zero or non-finite deltas yield `1.0`. Opposite equal deltas are exact reciprocals.
-- `apply_wheel_default`: ignores `cancelled` or zero deltas; pans via `camera.pan_by_screen_delta` for touch/precise scroll, Shift/Alt, or horizontal-dominant deltas (`|dx| > |dy|`); otherwise zooms at the cursor via `camera.zoom_at_screen` (zoom clamped to `[0.001, 1000.0]`).
+- `apply_wheel_default`: ignores `cancelled` or zero deltas; pans via `camera.pan_by_screen_delta` for touch/precise scroll, Shift/Alt, or horizontal-dominant deltas (`|dx| > |dy|`); otherwise zooms at the cursor via `camera.zoom_at_screen` (zoom clamped to `[1e-6, 1e6]`).
 
 ## Direct input hooks
 
@@ -37,15 +37,15 @@ Retired in microkernel Phase 4 (`src/input_hooks.blood` and `--hooks`/`HIPPOCOMP
 
 | Module | Content / Extension VM | Scripted-Element Node VM | Summary |
 | --- | :---: | :---: | --- |
-| `@rune/ui` | Yes | Yes | Retained UI primitives (`box`, `row`, `col`, `stack`, `scroll`, `grid`, `split`, `text` with `size`/`face`/`align`/`lineHeight`, `button`, flow-aware `input`, `svg` inline markup or bundled `.svg` `asset` with zoom-bucketed raster cache + deep-zoom crop + `<text>` lift, flow-aware/interactive `canvas` + `line`/`quad`/`cubic`/`arc`/`ring`/`tri`/`canvasPath` (`d` via `svg.parse_path_d`) with `dashPeriod`/`dashDuty`/`s0`/`s1`/`drift` and `onPointer`/`onDrag`, capped at `512` children / `2048` canvas prims; `minW`/`maxW`/`minH`/`maxH`, `mouseFilter`, `focusMode`, `gradient`, `shadow`, `radii`, `hoverBorder`/`pressedBorder`/`hoverColor`/`pressedColor`, `rotation`/`scale`/`anchorX`/`anchorY`/`springSize`/`animate`/`fadeEnter`/`fadeExit`, reusable `morphIcon`/`morphPanel` presets, and `"$..."` theme tokens) and native `ui.kit` controls (`kitButton`, `switch`, `checkbox`, `radioGroup`, `slider`, `segments`, `tabs`, `select`, `progress`, `meter`, `spinner`, `badge`, `callout`, `divider`, `card`, `accordion`, plus screen-space `dialog`, `drawer`, `popover`) |
-| `@app/camera` | Yes | Yes | `get()`, `panByScreenDelta`, `zoomAtScreen`, `fitBounds`, `focusPoint`, `reset`, `viewportChanged` signal (fires on viewport resize and camera pose changes: wheel zoom, magnify, pan, reset, and script camera mutations) |
+| `@rune/ui` | Yes | Yes | Retained UI primitives (`box` including `role: "button"`, `row`, `col`, `stack`, `scroll`, `grid`, `split`, `text` with `size`/`face`/`align`/`lineHeight`, flow-aware `input`, `svg` inline markup or bundled `.svg` `asset` with zoom-bucketed raster cache + deep-zoom crop + `<text>` lift, flow-aware/interactive `canvas` + `line`/`quad`/`cubic`/`arc`/`ring`/`tri`/`canvasPath` (`d` via `svg.parse_path_d`) with `dashPeriod`/`dashDuty`/`s0`/`s1`/`drift` and `onPointer`/`onDrag`, capped at `512` children / `2048` canvas prims; `minW`/`maxW`/`minH`/`maxH`, `mouseFilter`, `focusMode`, `gradient`, `shadow`, `radii`, `hoverBorder`/`pressedBorder`/`hoverColor`/`pressedColor`, `rotation`/`scale`/`anchorX`/`anchorY`/`springSize`/`animate`/`fadeEnter`/`fadeExit`, reusable `morphIcon`/`morphPanel` presets, and `"$..."` theme tokens) and native `ui.kit` controls (`kitButton`, `switch`, `checkbox`, `radioGroup`, `slider`, `segments`, `tabs`, `select`, `progress`, `meter`, `spinner`, `badge`, `callout`, `divider`, `card`, `accordion`, plus screen-space `dialog`, `drawer`, `popover`) |
+| `@app/camera` | Yes | Yes | `get()`, `panBy`, `zoomAt`, `focusBounds`, `focusPoint`, `reset`, `viewportChanged` signal (fires on viewport resize and camera pose changes: wheel zoom, magnify, pan, reset, and script camera mutations) |
 | `@app/config` | Yes | Yes | `get()` (full raw valid `config.json`) and `changed` signal |
 | `@app/nodes` | Yes (owned + controllers) | Subtree only | Scene snapshots, `Background`/`Grid` controllers (content only), `Element` CRUD, pause/resume/wake, group queries, `node-event` |
 | `@app/signals` | Yes (owned Elements) | Subtree only | Runtime-only generation-tagged plain-JSON signal declarations, connections, and FIFO queued deliveries |
 | `@app/tools` | Yes | No | `register(name, handlerExportName?)`, `session()`, `selectNode(id\|null)`, `focusNode(id\|null)` |
 | `@app/commands` | Yes | No | `register(id, handlerExportName, { lane?, fallback?, priority? })`, `unregister(id)`, `run(id, args?)`, `list()` |
 | `@app/slots` | Yes | No | `contribute(entry)`, `patch(slot, id, patch, { priority? })`, `hide(slot, id, { priority? })`, `remove(slot, id)`, `list(slot, { filterWhen? })` |
-| `@app/overlays` | Yes | No | `open(id, opts)`, `update(id, opts)`, `patch(id, patch, { priority? })`, `close(id)`, `list()` — screen-space `editor.overlays` |
+| `@app/overlays` | Yes | No | `open(id, opts)`, `update(id, surfaceNode)`, `patch(id, patch, { priority? })`, `close(id)`, `list()` — screen-space `editor.overlays` |
 | `@app/ink` | Yes | No | `getStyle`/`setStyle` (including `widthMode`: `"world" \| "screen"` and `screenRelative`), `count`, `list`, `exportSvg(padding?)`, `hitTest`, `selected`/`select`, `translateStroke`, `restyleStroke`, `removeStroke`, `undo`/`redo`/`canUndo`/`canRedo` (delegating to `@app/history`), `clear` (plus host command `ink.toggleWidthMode`) |
 | `@app/history` | Yes | No | Unified undo tree: `undo`, `redo`, `goto`, `drop`, `cherryPick`, `rebase`, `switchBranch`, `canUndo`, `canRedo`, `begin`/`commit`/`abort`, `record`, `tree`, `onChange`, `clear` |
 | `@app/selection` | Yes | No | `get()`, `select(id\|null)`, `focus(id\|null)`, `selectAt(wx, wy)`, `clear()` (owner/visibility-scoped) |
@@ -65,7 +65,7 @@ Retired in microkernel Phase 4 (`src/input_hooks.blood` and `--hooks`/`HIPPOCOMP
 
 ### `@app/signals`
 
-- Generation-tagged per-node signal ports and connections (`declare`, `connect`, `disconnect`, `emit`, `ports`, `connections`), scoped to owned Elements (content VM) or own subtree (node VM).
+- Generation-tagged per-node signal ports and connections (`declareSignal`, `connect`, `disconnect`, `emit`, `ports`, `connections`), scoped to owned Elements (content VM) or own subtree (node VM).
 - Payloads and returns are plain JSON (never handles); foreign, stale, hidden, or native/`Content`/`Controller` endpoints fail closed. Deliveries are bounded FIFO and automatically cleaned up on Element removal, reload, or unmount.
 
 ### `@app/tools`, `@app/commands`, `@app/slots`, and `@app/overlays`

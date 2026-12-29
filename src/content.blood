@@ -769,14 +769,12 @@ pub fn mount_or_reload_unit(
     }
 
     let old_node_vms: Map<u64, NodeVmUnit> = Map.new()
-    let old_rt_opt: Option<ps.Runtime> = .None
     let prev_reload_count: u64 = 0u64
     let list_pre = std.mem.take(mut state.units)
     let kept_pre: Vec<ScriptUnit> = []
     for u in move list_pre {
         if u.content_id == content_id {
             old_node_vms = std.mem.replace(mut u.node_vms, Map.new())
-            old_rt_opt = std.mem.replace(mut u.rt, .None)
             prev_reload_count = u.reload_count
         }
         kept_pre.push(move u)
@@ -818,19 +816,9 @@ pub fn mount_or_reload_unit(
     let _ = std.mem.replace(mut final_b.sources, Map.new())
     bridge_return_to_state(mut state, move final_b)
 
-    // Dispose old-gen node VMs and old content VM after returning final_b so exit() side effects are preserved.
+    // Dispose old-gen node VMs after returning final_b; unit-level exit() runs on unmount/hibernate only, never on reload.
     dispose_all_node_vms(mut old_node_vms, content_id, mut state)
     if is_reload && had_live {
-        if old_rt_opt is .Some(old_rt) {
-            let ex_bridge = Shared.new_mutex(bridge_take_from_state(
-                mut state,
-                .Content { content_id, generation: prev_gen, is_candidate: false },
-            ))
-            let (_, ex_back) = call_required_or_optional_lifecycle(mut old_rt, "exit", "[]", move ex_bridge)
-            if unwrap_bridge(move ex_back) is .Some(eb) {
-                bridge_return_to_state(mut state, move eb)
-            }
-        }
         state.svg_cache.release_owner(content_id.raw)
     }
 

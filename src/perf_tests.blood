@@ -769,10 +769,19 @@ test "finishing strokes matches active centerline bit-for-bit across capture zoo
         assert oct.full.segments == active_snapshot.len()
         assert oct.full.tiles.len() <= 4u64
         let total_tile_prims = 0u64
+        let single_tile_eq = true
         oct.full.tiles.for_each { _tk, tile =>
+            if oct.full.tiles.len() == 1u64 && tile.prims.len() == active_snapshot.len() {
+                for pi in 0u64..active_snapshot.len() {
+                    if !prim_eq(active_snapshot[pi], tile.prims[pi]) {
+                        single_tile_eq = false
+                    }
+                }
+            }
             total_tile_prims += tile.prims.len()
         }
         assert total_tile_prims == active_snapshot.len()
+        std.test.assert_msg(single_tile_eq, "active vs committed single-tile prim mismatch for zoom=$zoom")
     }
 
     // Case 2: midpoint-Bezier corner-cutting regression (45-deg straight-leg bend) and 64-pt S-curve.

@@ -544,7 +544,7 @@ priv fn SweepSummary.record_circle(
     total_tiles: u64,
     draw_avg_us: u64,
     commit_us: u64,
-    ui_us: u64,
+    ui_us: Option<u64>,
     strict_dense: bool,
 ) {
     s.circles += 1u64
@@ -567,7 +567,9 @@ priv fn SweepSummary.record_circle(
     if total_tiles > s.max_total_tiles { s.max_total_tiles = total_tiles }
     s.draw_avg_us.push(draw_avg_us)
     s.commit_us.push(commit_us)
-    s.ui_us.push(ui_us)
+    if ui_us is .Some(u) {
+        s.ui_us.push(u)
+    }
 }
 
 priv fn SweepSummary.merge_into(s: SweepSummary, mut dst: SweepSummary) {
@@ -781,7 +783,7 @@ priv fn sweep_draw_and_check_circle(
         std.test.assert_msg(cl_res.closure_gap_px < 2.0, "$label: sparse closure_gap_px=${cl_res.closure_gap_px} >= 2.0")
     }
 
-    sum.record_circle(label, cl_res, gpu_res, new_tiles, total_tiles, draw_avg_us, commit_us, ui_us, strict_dense)
+    sum.record_circle(label, cl_res, gpu_res, new_tiles, total_tiles, draw_avg_us, commit_us, .Some(ui_us), strict_dense)
 
     if log_row {
         let row = "INK_CIRCLE_SWEEP label=$label zoom=${sweep_fmt_f64_4(scale_z)} oct=$oct_k strokes=${state.drawing.strokes.len()} raw=$raw_pts filt=$filtered_pts segs=$lod_segs gpu=$active_fb_count fb_total=$post_fb_len tiles=$new_tiles/$total_tiles cl_err=${sweep_fmt_f64_3(cl_res.max_rad_err_px)} gpu_err=${sweep_fmt_f64_3(gpu_res.max_rad_err_px)} band=${sweep_fmt_f64_3(cl_res.band_px)} ratio=${sweep_fmt_f64_4(cl_res.ratio)} turn=${sweep_fmt_f64_3(cl_res.max_turn_deg)} tan=${sweep_fmt_f64_3(cl_res.tangent_err_px)} draw_us=$draw_avg_us/$draw_max_us commit_us=$commit_us ui_us=$ui_us"
@@ -1059,7 +1061,7 @@ priv fn sweep_check_mid_stroke_case(
         ink_cache_total_tile_count(state.ink_prim_cache),
         draw_total_ns / (SWEEP_DENSE_STEPS * 1000u64),
         (c1 - c0) / 1000u64,
-        0u64,
+        .None,
         true,
     )
     sweep_eprintln("INK_CIRCLE_SWEEP label=$label zoom=${sweep_fmt_f64_4(z0.to_f64())} cl_err=${sweep_fmt_f64_3(cl_res.max_rad_err_px)} band=${sweep_fmt_f64_3(cl_res.band_px)} ratio=${sweep_fmt_f64_4(cl_res.ratio)} turn=${sweep_fmt_f64_3(cl_res.max_turn_deg)}")

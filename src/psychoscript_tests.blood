@@ -389,7 +389,18 @@ test "real scripts/proof init.js + card.js mounts isolated node VMs, timers, pau
         }
         assert invoke_element_action_with_payload(mut state, sync_el, sync_aid, .None, 1650u64)
         let orig_synced = state.root_scene.list_scene_snapshot_json(.Some(orig_root), .Some(cid), .None)
+        let copy_synced = state.root_scene.list_scene_snapshot_json(.Some(copy_root), .Some(cid), .None)
         assert !orig_synced.contains("\"elapsedMs\":200")
+        let os_idx = orig_synced.find("\"elapsedMs\":")?
+        let cs_idx = copy_synced.find("\"elapsedMs\":")?
+        let orig_tail = orig_synced[os_idx..orig_synced.len()]
+        let copy_tail = copy_synced[cs_idx..copy_synced.len()]
+        let o_end = orig_tail.find(",")?
+        let c_end = copy_tail.find(",")?
+        std.test.assert_msg(
+            orig_tail[0u64..o_end] == copy_tail[0u64..c_end],
+            "time-sync mismatch: ${orig_tail[0u64..o_end]} != ${copy_tail[0u64..c_end]}",
+        )
 
         // Stop button emits "time-stop" stopping both cards' timers.
         let .Some((stop_el, stop_aid)) = find_btn(state, orig_root, "proof.stop") else {
@@ -1145,10 +1156,24 @@ exports.onVerify = function () {
         assert ut_surf.children[0u64].fill == .Some(.Token { token: .SurfaceOverlay })
 
         // Reload htest extension -> stale PluginOp generation becomes a safe no-op on undo/redo.
+        let plug_undo_before = 0u64
+        let plug_redo_before = 0u64
+        for line in state.logs {
+            if line == "htest.plugUndo:42" { plug_undo_before += 1u64 }
+            if line == "htest.plugRedo:42" { plug_redo_before += 1u64 }
+        }
+        assert plug_undo_before == 1u64 && plug_redo_before == 1u64
         std.sys.write_text("exts/htest/init.js", "exports.enter = function () {}; exports.renderStub = function () { return null; };")?
         assert extensions_load_or_reload(mut state, 200u64)
         let _ = state.history_undo()
         let _ = state.history_redo(.None)
+        let plug_undo_after = 0u64
+        let plug_redo_after = 0u64
+        for line in state.logs {
+            if line == "htest.plugUndo:42" { plug_undo_after += 1u64 }
+            if line == "htest.plugRedo:42" { plug_redo_after += 1u64 }
+        }
+        assert plug_undo_after == plug_undo_before && plug_redo_after == plug_redo_before
     }
 }
 
@@ -1861,8 +1886,7 @@ exports.renderBigSvg = function () {
     key: "big",
     w: 100,
     h: 100,
-    pinLeft: 0,
-    pinTop: 0,
+    pin: { left: 0, top: 0 },
     markup: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect x="0" y="0" width="50" height="100" fill="#ff0000"/><rect x="50" y="0" width="50" height="100" fill="#0000ff"/></svg>'
   });
 };
@@ -2386,5 +2410,186 @@ exports.render = function() { return { kind: "box", key: "c.box" }; };
         let _ = state.scene_nodes.apply_config(state.config.value, mut state.logs)
         let _ = scene_nodes_reconcile(mut state, 30u64)
         assert state.units[idx_bad].live
+    }
+}
+
+test "batch 5: hold-menu clamping/coords/empty, ink-editor, leader-hud, and undo-tree actions" {
+    let hm_src = provide { std.sys.Host } { std.sys.Fs.read_text("scripts/extensions/hold-menu/init.js")? }
+    let ie_src = provide { std.sys.Host } { std.sys.Fs.read_text("scripts/extensions/ink-editor/init.js")? }
+    let lh_src = provide { std.sys.Host } { std.sys.Fs.read_text("scripts/extensions/leader-hud/init.js")? }
+    let ut_src = provide { std.sys.Host } { std.sys.Fs.read_text("scripts/extensions/undo-tree/init.js")? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("exts/hold-menu")?
+        std.sys.Fs.make_dir_all("exts/ink-editor")?
+        std.sys.Fs.make_dir_all("exts/leader-hud")?
+        std.sys.Fs.make_dir_all("exts/undo-tree")?
+        std.sys.Fs.make_dir_all("exts/spy")?
+        std.sys.write_text("exts/hold-menu/init.js", hm_src)?
+        std.sys.write_text("exts/ink-editor/init.js", ie_src)?
+        std.sys.write_text("exts/leader-hud/init.js", lh_src)?
+        std.sys.write_text("exts/undo-tree/init.js", ut_src)?
+        std.sys.write_text("exts/spy/init.js", """
+const cmds = require("@app/commands");
+const slots = require("@app/slots");
+exports.enter = function() {
+  cmds.register("spy.act", "onAct");
+  slots.contribute({ slot: "menu.hold", id: "spy.item", label: "Spy Item", command: "spy.act", args: { tag: "hi" }, order: 5 });
+};
+exports.onAct = function(args) {
+  console.log("spy:" + args.tag + ":" + args.x + ":" + args.y + ":" + args.worldX + ":" + args.worldY);
+};
+""")?
+        let paths = Paths.for_root(".")
+        paths.extensions = .Some("exts")
+        let state = HostState.load(move paths, Viewport.new(960.0, 640.0))
+
+        // hold-menu clamps negative and oversized coordinates into viewport bounds.
+        assert state.execute_command("holdMenu.open", CommandCtx { x: -50.0, y: -20.0, world_x: 12.0, world_y: 34.0, has_screen: true, has_world: true })
+        let .Some(hm_lo) = find_test_overlay_entry(state, "ext.hold-menu") else {
+            std.test.fail_msg("ext.hold-menu missing (low clamp)")
+            return
+        }
+        assert hm_lo.anchor_x == 8.0 && hm_lo.anchor_y == 8.0
+
+        assert state.execute_command("holdMenu.open", CommandCtx { x: 2000.0, y: 2000.0, world_x: 56.0, world_y: 78.0, has_screen: true, has_world: true })
+        let .Some(hm_hi) = find_test_overlay_entry(state, "ext.hold-menu") else {
+            std.test.fail_msg("ext.hold-menu missing (high clamp)")
+            return
+        }
+        assert hm_hi.anchor_x <= 960.0 - 220.0 - 8.0 + 0.01
+        assert hm_hi.anchor_y <= 640.0 - 40.0 && hm_hi.anchor_y >= 8.0
+
+        // Clicking spy item merges item.args with { x, y, worldX, worldY }.
+        let .Some(hm_owner) = find_unit_content_id(state, .Extension, "hold-menu") else {
+            std.test.fail_msg("hold-menu owner missing")
+            return
+        }
+        let .Some(spy_aid) = find_panel_action_id(state, "ext.hold-menu", "item.spy.item", false) else {
+            std.test.fail_msg("item.spy.item action missing")
+            return
+        }
+        assert invoke_overlay_action_with_payload(mut state, hm_owner, spy_aid, .None)
+        std.test.assert_msg(state.logs.contains("spy:hi:2000:2000:56:78"), "logs=${std.text.join(state.logs, " | ")}")
+
+        // Empty-state hold-menu displays "No actions available" when no slot items match.
+        let _ = state.slots.remove_owned_except(hm_owner, .None)
+        if find_unit_content_id(state, .Extension, "ink-editor") is .Some(ie_owner_tmp) {
+            let _ = state.slots.remove_owned_except(ie_owner_tmp, .None)
+        }
+        if find_unit_content_id(state, .Extension, "spy") is .Some(spy_owner_tmp) {
+            let _ = state.slots.remove_owned_except(spy_owner_tmp, .None)
+        }
+        if find_unit_content_id(state, .Extension, "undo-tree") is .Some(ut_owner_tmp) {
+            let _ = state.slots.remove_owned_except(ut_owner_tmp, .None)
+        }
+        state.slots.reload()
+        assert state.execute_command("holdMenu.open", CommandCtx { x: 100.0, y: 100.0, has_screen: true })
+        let .Some(hm_empty) = find_test_overlay_surface(state, "ext.hold-menu") else {
+            std.test.fail_msg("ext.hold-menu missing (empty)")
+            return
+        }
+        assert find_surface_node_by_key(hm_empty, "empty") is .Some(em) && em.text == "No actions available"
+        assert state.execute_command("holdMenu.close", CommandCtx {})
+
+        // ink-editor mode switches and restyle/bold commands.
+        assert state.execute_command("inkEditor.modeMove", CommandCtx {})
+        assert state.input_state.context_value("ink.mode") == .Some("move")
+        assert state.execute_command("inkEditor.modeErase", CommandCtx {})
+        assert state.input_state.context_value("ink.mode") == .Some("erase")
+        assert state.execute_command("inkEditor.modePen", CommandCtx {})
+        assert state.input_state.context_value("ink.mode") == .Some("pen")
+        assert state.execute_command("ink.draw", CommandCtx { world_x: 10.0, world_y: 10.0, phase: "begin", has_world: true })
+        assert state.execute_command("ink.draw", CommandCtx { world_x: 40.0, world_y: 20.0, phase: "update", has_world: true })
+        assert state.execute_command("ink.draw", CommandCtx { phase: "end" })
+        assert state.drawing.strokes.len() == 1u64
+        let stroke_hist_id = state.history.tree.current
+        assert stroke_hist_id > 0u64
+        let sid = state.drawing.strokes[0].id
+        assert state.drawing.select_stroke(.Some(sid))
+        assert state.execute_command("inkEditor.restyleBold", CommandCtx {})
+        assert state.drawing.strokes[0].style.width == 6.0
+        assert state.execute_command("inkEditor.restyleBlue", CommandCtx {})
+        let blue = ui.Color.srgb(96u8, 165u8, 250u8, 1.0)
+        assert state.drawing.strokes[0].style.color.r == blue.r && state.drawing.strokes[0].style.color.b == blue.b
+
+        // leader-hud opens on leader prefix change and closes when cleared.
+        state.input_state.leader_prefix = "space"
+        state.active_leader = state.input_state.leader_state(state.keymap.current)
+        dispatch_leader_change_listeners(mut state)
+        let .Some(lh_surf) = find_test_overlay_surface(state, "ext.leader-hud") else {
+            std.test.fail_msg("ext.leader-hud did not open on leader prefix")
+            return
+        }
+        assert find_surface_node_by_key(lh_surf, "prefix") is .Some(pref) && pref.text.contains("space")
+        state.input_state.clear_leader()
+        state.active_leader = state.input_state.leader_state(state.keymap.current)
+        dispatch_leader_change_listeners(mut state)
+        assert find_test_overlay_entry(state, "ext.leader-hud") is .None
+
+        // undo-tree panel actions: goto, drop, and cherryPick (Apply).
+        let .Some(ut_owner) = find_unit_content_id(state, .Extension, "undo-tree") else {
+            std.test.fail_msg("undo-tree owner missing")
+            return
+        }
+        assert state.execute_command("undoTree.toggle", CommandCtx {})
+        let .Some(ut_surf) = find_test_overlay_surface(state, "ext.undoTree") else {
+            std.test.fail_msg("ext.undoTree missing")
+            return
+        }
+        assert find_surface_node_by_key(ut_surf, "ut.graph") is .Some(gr) && gr.w == 96.0 && gr.clip_children
+        let cur_id = state.history.tree.current
+        assert cur_id > 0u64
+        let .Some(go0_aid) = find_panel_action_id(state, "ext.undoTree", "ut.go.0", false) else {
+            std.test.fail_msg("ut.go.0 action missing")
+            return
+        }
+        assert invoke_overlay_action_with_payload(mut state, ut_owner, go0_aid, .None)
+        assert state.history.tree.current == 0u64
+        let pick_key = "ut.pick.${stroke_hist_id}"
+        let .Some(pick_aid) = find_panel_action_id(state, "ext.undoTree", pick_key, false) else {
+            std.test.fail_msg("$pick_key action missing")
+            return
+        }
+        assert invoke_overlay_action_with_payload(mut state, ut_owner, pick_aid, .None)
+        assert state.history.tree.current != 0u64
+        let picked_id = state.history.tree.current
+        let drop_key = "ut.drop.${picked_id}"
+        let .Some(drop_aid) = find_panel_action_id(state, "ext.undoTree", drop_key, false) else {
+            std.test.fail_msg("$drop_key action missing")
+            return
+        }
+        assert invoke_overlay_action_with_payload(mut state, ut_owner, drop_aid, .None)
+        assert state.history.tree.current == 0u64
+    }
+}
+
+test "batch 5: menu-button preserves open hot state across reload and uses justify between" {
+    let menu_src = provide { std.sys.Host } {
+        std.sys.Fs.read_text("scripts/nodes/menu-button/init.js")?
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("scripts/nodes/menu-button")?
+        std.sys.write_text("scripts/nodes/menu-button/init.js", menu_src)?
+        std.sys.write_text("config.json", """
+{"scene":{"nodes":[{"id":"menu-button","script":"scripts/nodes/menu-button","enabled":true}]}}
+""")?
+        let state = HostState.load(Paths.for_root("."), Viewport.new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
+        assert state.execute_command("menu.toggle", CommandCtx {})
+        let .Some(open_surf) = find_test_overlay_surface(state, "scene.menu-button") else {
+            std.test.fail_msg("menu-button missing when open")
+            return
+        }
+        assert find_surface_node_by_key(open_surf, "menu.icon") is .Some(ic0) && ic0.open
+        assert find_surface_node_by_key(open_surf, "menu.view.hdr") is .Some(vh) && vh.justify == .SpaceBetween
+        assert find_surface_node_by_key(open_surf, "menu.ink.hdr") is .Some(ih) && ih.justify == .SpaceBetween
+
+        // Source reload while open preserves open state via saveHotState/loadHotState.
+        std.sys.write_text("scripts/nodes/menu-button/init.js", "${menu_src}\n// touch reload\n")?
+        assert state.poll_watch_at(250u64)
+        let .Some(reloaded_surf) = find_test_overlay_surface(state, "scene.menu-button") else {
+            std.test.fail_msg("menu-button missing after reload")
+            return
+        }
+        assert find_surface_node_by_key(reloaded_surf, "menu.icon") is .Some(ic1) && ic1.open
     }
 }

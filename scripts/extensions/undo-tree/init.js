@@ -19,18 +19,6 @@ function refreshSnapshot() {
   snapshot = history.tree();
 }
 
-function nodeDepth(nodeMap, id) {
-  let d = 0;
-  let cur = nodeMap[id];
-  let guard = 0;
-  while (cur && cur.parent !== null && guard < 128) {
-    d += 1;
-    cur = nodeMap[cur.parent];
-    guard += 1;
-  }
-  return d;
-}
-
 function flattenTree(tree) {
   if (!tree || !Array.isArray(tree.nodes)) return [];
   const nodeMap = {};
@@ -60,17 +48,17 @@ function buildConnectorPrims(rows) {
   for (let i = 0; i < rows.length; i += 1) {
     rowIndex[rows[i].node.id] = i;
   }
-  const stepX = 16;
-  const stepY = 22;
+  const stepX = 14;
+  const stepY = 32;
   for (let i = 0; i < rows.length; i += 1) {
     const r = rows[i];
-    const x = 10 + Math.min(r.depth, 10) * stepX;
-    const y = 10 + i * stepY;
+    const x = 10 + Math.min(r.depth, 5) * stepX;
+    const y = 16 + i * stepY;
     if (r.node.parent !== null && rowIndex[r.node.parent] !== undefined) {
       const pi = rowIndex[r.node.parent];
       const pr = rows[pi];
-      const px = 10 + Math.min(pr.depth, 10) * stepX;
-      const py = 10 + pi * stepY;
+      const px = 10 + Math.min(pr.depth, 5) * stepX;
+      const py = 16 + pi * stepY;
       prims.push(ui.line(px, py, px, y, { width: 1.5, color: "#64748b" }));
       prims.push(ui.line(px, y, x, y, { width: 1.5, color: "#64748b" }));
     }
@@ -129,7 +117,7 @@ function buildRow(item, curId) {
         {
           key: "ut.go." + n.id,
           role: "button",
-          w: n.id === 0 ? 340 : 270,
+          w: n.id === 0 ? 270 : 210,
           h: 24,
           radius: 4,
           label: title,
@@ -152,7 +140,7 @@ function buildSurface() {
   for (let i = 0; i < rows.length; i += 1) {
     rowNodes.push(buildRow(rows[i], snapshot.current));
   }
-  const graphH = Math.max(40, rows.length * 22);
+  const graphH = Math.max(40, rows.length * 32);
   return ui.box({ key: "ut.root" }, [
     ui.col(
       {
@@ -211,7 +199,7 @@ function buildSurface() {
         ]),
         ui.scroll({ key: "ut.scroll", w: "fill", h: "fill", gap: 4 }, [
           ui.row({ key: "ut.body", w: "fill", gap: 6, align: "start" }, [
-            ui.canvas({ key: "ut.graph", w: 48, h: graphH, mouseFilter: "ignore" }, prims),
+            ui.canvas({ key: "ut.graph", w: 96, h: graphH, clipChildren: true, mouseFilter: "ignore" }, prims),
             ui.col({ key: "ut.list", w: "fill", gap: 2 }, rowNodes),
           ]),
         ]),
@@ -220,9 +208,13 @@ function buildSurface() {
   ]);
 }
 
-function renderPanel() {
+function renderPanel(nextSnap) {
   if (!isOpen) return;
-  refreshSnapshot();
+  if (nextSnap && typeof nextSnap === "object" && Array.isArray(nextSnap.nodes)) {
+    snapshot = nextSnap;
+  } else {
+    refreshSnapshot();
+  }
   overlays.open(OVERLAY_ID, {
     anchorX,
     anchorY,
@@ -272,5 +264,5 @@ exports.onClose = closePanel;
 
 exports.onHistoryChange = function (next) {
   snapshot = next;
-  if (isOpen) renderPanel();
+  if (isOpen) renderPanel(next);
 };

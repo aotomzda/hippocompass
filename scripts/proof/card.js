@@ -320,16 +320,30 @@ function render(view, props) {
 }
 
 function renderSpinner(view, props) {
+  const secs = typeof props.spinSeconds === "number" && isFinite(props.spinSeconds) && props.spinSeconds > 0
+    ? props.spinSeconds
+    : 4;
+  const radPerSec = (Math.PI * 2) / secs;
   return ui.box({ w: 1, h: 1 }, [
-    ui.box({
-      key: props.key,
-      pin: { left: -132, top: props.offsetY + 10 },
-      w: 56,
-      h: 56,
-      radius: 14,
-      fill: ui.hex(props.accent),
-      loop: "spin:" + props.spinSeconds,
-    }),
+    ui.canvas(
+      {
+        key: props.key,
+        pin: { left: -132, top: props.offsetY + 10 },
+        w: 56,
+        h: 56,
+        radius: 14,
+        fill: ui.hex("#1e293b"),
+        border: ui.hex(props.accent),
+        borderWidth: 1,
+      },
+      [
+        ui.arc(28, 28, 18, 0, Math.PI * 1.4, {
+          width: 4,
+          color: props.accent,
+          drift: { kind: "spin", radPerSec },
+        }),
+      ],
+    ),
   ]);
 }
 

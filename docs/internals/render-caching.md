@@ -12,8 +12,8 @@ Implementation details of `host_draw`, O(1) world-space transforms, primitive ca
    - `.Content`: screen-space error card (`editor.content.error`) when `!live` and `error` is present.
    - `.Element`: gated by `ElementScreenLod` (`classify_element_screen_lod` using `HostState.element_lod_cache` hysteresis against enclosing `subtree_bounds` and `subtree_end`): `.Culled` (`< 2 px` or off-screen) skips the subtree, `.Proxy` (`< 16 px`) draws a micro-rect, `.Summary` (`< 36 px`) draws a bordered card with optional label, and `.Full` renders either a scripted `@rune/ui` surface or a plain fill box and recurses.
 2. **`editor.ink`** (`draw_ink_overlay`, omitted when `!s.drawing.has_ink()`):
+   - `editor.ink.superzoom`: viewport-clipped `f64 → f32` path for `rel_zoom > 16.0` coarse strokes with Euclidean cover/tangent guards, painted oldest-to-newest with opaque cover occlusion behind newer fine detail.
    - `editor.ink.completed` (`emit_world_ink_octaves`): visible hash-keyed `[0, 256]` `ScaleTile`s across intrinsic `ScaleOctave`s (lazy `Full`/`Mid`/`Low` tiers, O(1) `< 1.5 px` sub-pixel cull), culled in `f64` against `vt.visible_world_bounds_f64(0.0)`.
-   - `editor.ink.superzoom`: viewport-clipped `f64 → f32` path for `rel_zoom > 16.0` coarse strokes with Euclidean cover/tangent guards.
    - `editor.ink.active` (`emit_world_ink_layer`): in-progress stroke primitives at native octave `Full` LOD when non-empty.
 3. **`editor.selection`** (`draw_selection_outline`): non-interactive 2 px accent outline around the selected `Element` or selected ink stroke.
 4. **`editor.overlays`** (`draw_overlays`): screen-space script overlays from `OverlayRegistry`, sorted by `z_order` (with optional `blocks_input` event capture).
@@ -39,6 +39,7 @@ Implementation details of `host_draw`, O(1) world-space transforms, primitive ca
 | `InkPrimCache` (`octaves`) | `src/view.blood` | `completed_revision`, `mutated_revision`, `InkRelLod` (lazy `Mid`/`Low`) | Yes |
 | `InkPrimCache` (`superzoom_prims`) | `src/view.blood` | `(TransformKey, base_mutated_rev)`, `superzoom_seen_strokes`, `superzoom_empty_*` | Yes (`occ_mask` + `SegChunk` + cover occlusion) |
 | `InkPrimCache` (active) | `src/view.blood` | `drawing.revision` (native octave `Full` LOD) → `active_prims_rev` | Rebuilt via `sync_active_only` |
+| `SvgTextureCache` | `src/svg_cache.blood` | `SvgCacheKey { owner_id, source_hash }`, zoom bucket, sanitized crop rect | Yes (debounce + LRU) |
 
 - On `ActiveDrag.Draw` (`begin_active_drag` / `update_active_drag`), `HostState.sync_active_ink_if_unmonitored` calls only `ink_prim_cache.sync_active_only(state.drawing)`.
 - When `HIPPOCOMPASS_DRAW_LOG` is enabled, `main.blood` calls `sync_caches_timed(now_ns)` so `DrawDiag` records accurate build timings and cache hit/miss counters; when disabled, `draw_diag` performs zero clock reads or allocations.

@@ -43,7 +43,7 @@ curl -s "https://api.github.com/repos/anomalyco/psychoscript/compare/$PIN...$TAR
 
 ## Upgrading Blood (compiler and `.Blood` packages)
 
-All `.Blood` dependencies (`ui`, `ui.app`, `ui.tokens`, `svg`, and `regex`, plus transitive `xml`) resolve together in [`package.lock`](../../package.lock) against the installed Blood release tag.
+All `.Blood` dependencies (`ui`, `ui.app`, `ui.tokens`, `motion`, `svg`, and `regex`, plus transitive `xml`) resolve together in [`package.lock`](../../package.lock) against the installed Blood release tag.
 
 1. Upgrade the `blood` toolchain and verify the active version, default toolchain, and `store vintage` hash (needed for the pin line above):
 

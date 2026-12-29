@@ -7,6 +7,7 @@ const ui = require("@rune/ui");
 const OVERLAY_ID = "scene.help-button";
 
 const DEFAULT_PROPS = {
+  overlayId: OVERLAY_ID,
   anchor: "bottom-right",
   margin: 20,
   size: 40,
@@ -30,12 +31,13 @@ function resolveAnchor(anchor) {
 
 function normalizeProps(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
+  const overlayId = typeof src.overlayId === "string" && src.overlayId.length > 0 ? src.overlayId : DEFAULT_PROPS.overlayId;
   const anchor = typeof src.anchor === "string" ? src.anchor : DEFAULT_PROPS.anchor;
   const margin = typeof src.margin === "number" && isFinite(src.margin) && src.margin >= 0 ? src.margin : DEFAULT_PROPS.margin;
   const size = typeof src.size === "number" && isFinite(src.size) && src.size >= 16 ? src.size : DEFAULT_PROPS.size;
   const label = typeof src.label === "string" && src.label.length > 0 ? src.label : DEFAULT_PROPS.label;
   const command = typeof src.command === "string" && src.command.length > 0 ? src.command : DEFAULT_PROPS.command;
-  return { anchor, margin, size, label, command };
+  return { overlayId, anchor, margin, size, label, command };
 }
 
 function buildSurface(cfg) {
@@ -85,7 +87,7 @@ exports.enter = function (props) {
   const cfg = normalizeProps(props);
   // Registers a default fallback stub superseded by any extension/node owning this command.
   cmds.register(cfg.command, "onHelpToggle", { fallback: true });
-  overlays.open(OVERLAY_ID, {
+  overlays.open(cfg.overlayId, {
     anchorX: 0,
     anchorY: 0,
     modal: false,

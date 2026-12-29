@@ -18,7 +18,7 @@ const DEFAULT_SPIN_SECONDS = 4;
 const COPY_OFFSET_Y = 184;
 
 const cardScene = {
-  export: "renderCard",
+  export: "render",
   script: "card.js",
   pause(instance) {
     return { mode: instance.initialBackgroundLogic ? "render" : "full", timeoutMs: 0 };
@@ -229,7 +229,7 @@ function enter() {
   copyRootId = null;
   const scene = nodes.list();
   const content = scene && Array.isArray(scene.nodes)
-    ? scene.nodes.find((node) => node.kind === "content")
+    ? (scene.nodes.find((node) => node.key === "editor.content") || scene.nodes.find((node) => node.kind === "content"))
     : null;
   if (!content) return;
   originalRootId = attachCard(content.id, {

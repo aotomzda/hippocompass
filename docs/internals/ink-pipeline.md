@@ -58,7 +58,7 @@ Raw samples are never mutated by smoothing or LOD simplification.
 
 - **`revision`:** bumped on any active or completed change (`begin`, `extend`, `finish`, `cancel`, `translate`, `restyle`, `remove`, `undo`, `redo`, `clear`, `restore_persisted`).
 - **`completed_revision`:** bumped on stroke commit or completed mutation.
-- **`mutated_revision`:** bumped on in-place or non-append completed edits (`translate`, `restyle`, `remove`, `undo`, `redo`, `clear`, `restore_persisted`) to invalidate prefix-append caches (`base_entries` and `InkLodLayer`).
+- **`mutated_revision`:** bumped on in-place or non-append completed edits (`translate`, `restyle`, `remove`, `undo`, `redo`, `clear`, `restore_persisted`) to invalidate prefix-append caches (`base_entries` and `ScaleOctave`/`OctaveLodTier`).
 
 `restore_persisted` replaces completed strokes and pen defaults, clears `active` and `selected_stroke`, sets `next_id = max_id + 1`, rebuilds `spatial`, and bumps all three revisions.
 

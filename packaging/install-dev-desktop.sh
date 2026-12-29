@@ -111,6 +111,7 @@ chmod 0644 "$tmp_icon"
 mv -f "$tmp_icon" "$ICON_OUT"
 tmp_icon=""
 
+chmod 0644 "$tmp_desktop"
 if ! mv -f "$tmp_desktop" "$DESKTOP_OUT"; then
   die "failed to install desktop entry: $DESKTOP_OUT"
 fi
@@ -130,5 +131,5 @@ fi
 echo "Installed desktop entry: $DESKTOP_OUT"
 echo "Launcher symlink: $LAUNCH_LINK -> $LAUNCH_SRC"
 echo "Repository root: $ROOT"
-echo "Launch from the app menu: Hippocompass Dev (Thin Host)"
+echo "Launch from the app menu: Hippocompass Dev"
 echo "Or run: $LAUNCH_LINK"

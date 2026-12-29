@@ -65,7 +65,7 @@ function submitDraft(text) {
   if (content.trim().length === 0) return;
   const lines = content.split("\n");
   const title = lines[0].slice(0, 48);
-  const body = lines.length > 1 ? lines.slice(1).join("\n") : content;
+  const body = lines.length > 1 ? lines.slice(1).join("\n") : "";
   spawnCanvasNote(title, body);
   draft = "";
   openComposerOverlay();
@@ -222,6 +222,7 @@ exports.renderNote = function (view, props) {
       fill: "#1e2430",
       border: "#475569",
       borderWidth: 1,
+      mouseFilter: "stop",
     },
     [
       ui.input({

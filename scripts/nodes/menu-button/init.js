@@ -13,6 +13,7 @@ const ui = require("@rune/ui");
 const OVERLAY_ID = "scene.menu-button";
 
 const DEFAULT_PROPS = {
+  overlayId: OVERLAY_ID,
   anchor: "top-left",
   margin: 20,
   size: 40,
@@ -25,16 +26,18 @@ const DEFAULT_PROPS = {
 
 const WIDTH_PRESETS = [2, 4, 8];
 const COLOR_PRESETS = [
-  { id: "auto", label: "A", value: null, fill: "$text", textColor: "$bg" },
-  { id: "blue", label: "", value: "#60a5fa", fill: "#60a5fa", textColor: null },
-  { id: "red", label: "", value: "#ef4444", fill: "#ef4444", textColor: null },
-  { id: "green", label: "", value: "#22c55e", fill: "#22c55e", textColor: null },
-  { id: "amber", label: "", value: "#f59e0b", fill: "#f59e0b", textColor: null },
-  { id: "purple", label: "", value: "#a855f7", fill: "#a855f7", textColor: null },
+  { id: "auto", label: "Auto", glyph: "A", value: null, fill: "$text", textColor: "$bg" },
+  { id: "blue", label: "Blue", glyph: "", value: "#60a5fa", fill: "#60a5fa", textColor: null },
+  { id: "red", label: "Red", glyph: "", value: "#ef4444", fill: "#ef4444", textColor: null },
+  { id: "green", label: "Green", glyph: "", value: "#22c55e", fill: "#22c55e", textColor: null },
+  { id: "amber", label: "Amber", glyph: "", value: "#f59e0b", fill: "#f59e0b", textColor: null },
+  { id: "purple", label: "Purple", glyph: "", value: "#a855f7", fill: "#a855f7", textColor: null },
 ];
 
 let activeCfg = DEFAULT_PROPS;
 let isOpen = false;
+let restoredOpen = null;
+let entered = false;
 let statusMsg = "";
 let lastZoomLabel = "";
 let lastMaxH = 0;
@@ -60,6 +63,7 @@ function formatZoomLabel(zoom) {
 
 function normalizeProps(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
+  const overlayId = typeof src.overlayId === "string" && src.overlayId.length > 0 ? src.overlayId : DEFAULT_PROPS.overlayId;
   const anchor = typeof src.anchor === "string" ? src.anchor : DEFAULT_PROPS.anchor;
   const margin = typeof src.margin === "number" && isFinite(src.margin) && src.margin >= 0 ? src.margin : DEFAULT_PROPS.margin;
   const size = typeof src.size === "number" && isFinite(src.size) && src.size >= 16 ? src.size : DEFAULT_PROPS.size;
@@ -76,7 +80,7 @@ function normalizeProps(raw) {
     typeof rawMaxH === "number" && isFinite(rawMaxH) && rawMaxH >= 240
       ? rawMaxH
       : DEFAULT_PROPS.maxHeight;
-  return { anchor, margin, size, title, command, slot, panelWidth, maxHeight };
+  return { overlayId, anchor, margin, size, title, command, slot, panelWidth, maxHeight };
 }
 
 function closestWidthIndex(width) {
@@ -155,8 +159,8 @@ function buildMenuBody(cfg, cam) {
       size: "sm",
       fill: true,
       onPress: () => {
-        cmds.run("workspace.save");
-        statusMsg = "Workspace saved";
+        const ok = cmds.run("workspace.save");
+        statusMsg = ok ? "Workspace saved" : "Could not save workspace";
         renderOverlay();
       },
     })
@@ -166,7 +170,7 @@ function buildMenuBody(cfg, cam) {
   children.push(
     ui.divider({ key: "menu.div.view", orientation: "horizontal" }),
     ui.row(
-      { key: "menu.view.hdr", w: "fill", align: "center", justify: "space-between" },
+      { key: "menu.view.hdr", w: "fill", align: "center", justify: "between" },
       [
         ui.text("View", { color: "$muted", size: 12, face: "semibold" }),
         ui.badge({ key: "menu.zoom.badge", label: zoomLabel, tone: "neutral" }),
@@ -247,8 +251,8 @@ function buildMenuBody(cfg, cam) {
   for (let i = 0; i < COLOR_PRESETS.length; i += 1) {
     const preset = COLOR_PRESETS[i];
     const selected = colorMatchesPreset(style, preset);
-    const swatchKids = preset.label.length > 0
-      ? [ui.text(preset.label, { color: preset.textColor, size: 11 })]
+    const swatchKids = preset.glyph.length > 0
+      ? [ui.text(preset.glyph, { color: preset.textColor, size: 11 })]
       : [];
     swatches.push(
       ui.box(
@@ -275,7 +279,7 @@ function buildMenuBody(cfg, cam) {
   children.push(
     ui.divider({ key: "menu.div.ink", orientation: "horizontal" }),
     ui.row(
-      { key: "menu.ink.hdr", w: "fill", align: "center", justify: "space-between" },
+      { key: "menu.ink.hdr", w: "fill", align: "center", justify: "between" },
       [
         ui.text("Ink", { color: "$muted", size: 12, face: "semibold" }),
         ui.badge({
@@ -411,7 +415,7 @@ function renderOverlay() {
     },
     isOpen ? buildMenuBody(activeCfg, cam) : []
   );
-  overlays.open(OVERLAY_ID, {
+  overlays.open(activeCfg.overlayId, {
     anchorX: 0,
     anchorY: 0,
     modal: false,
@@ -429,7 +433,9 @@ function setOpen(next) {
 
 exports.enter = function (props) {
   activeCfg = normalizeProps(props);
-  isOpen = false;
+  isOpen = restoredOpen !== null ? restoredOpen : false;
+  restoredOpen = null;
+  entered = true;
   statusMsg = "";
   cmds.register(activeCfg.command, "onMenuToggle", { fallback: true });
   history.onChange("onHistoryChange");
@@ -459,11 +465,15 @@ exports.saveHotState = function () {
 
 exports.loadHotState = function (state) {
   if (state && typeof state.open === "boolean") {
-    isOpen = state.open;
-    renderOverlay();
+    if (entered) {
+      isOpen = state.open;
+      renderOverlay();
+    } else {
+      restoredOpen = state.open;
+    }
   }
 };
 
 exports.exit = function () {
-  overlays.close(OVERLAY_ID);
+  overlays.close(activeCfg.overlayId);
 };

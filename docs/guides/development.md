@@ -65,7 +65,7 @@ BLOOD_NO_VERDICT_CACHE=1 HIPPOCOMPASS_PERF_PROBE=1 \
   blood test 'hippocompass.' -k 'perf probe' --release --engine native --show-output
 ```
 
-It runs unmodified `scripts/proof/{init,card}.js` (2 isolated node VMs, 16 Elements) inside a headless `1280×800` `ui.Scene` with `ui.Window.headless(.Dark)` and prints `PERF_PROBE` (`1`–`2,001` dense 64-pt strokes), `LOD_SWEEP` (`zoom = 1.0`, `0.5`, `0.2`), and `TILED_4X4` (`2,001` strokes across 16 `1024×1024` tiles). `host_us` measures host logic plus `sync_caches()`, while `ui_us` measures `pkg/ui`'s CPU retained-tree and `fb.strokes` projection pass (excluding GPU rasterization and compositor latency).
+It runs unmodified `scripts/proof/{init,card}.js` (2 isolated node VMs, 16 Elements) inside a headless `1280×800` `ui.Scene` with `ui.Window.headless(.Dark)` and prints `PERF_PROBE` (`1`–`2,001` dense 64-pt strokes), `LOD_SWEEP` (`zoom = 1.0`, `0.5`, `0.2` against the intrinsic scale-octave pyramid), and `TILED_4X4` (`2,001` strokes across 16 `1024×1024` world-unit cells on the scale-octave pyramid). `host_us` measures host logic plus `sync_caches()`, while `ui_us` measures `pkg/ui`'s CPU retained-tree and `fb.strokes` projection pass (excluding GPU rasterization and compositor latency).
 
 ### Scroll-wheel zoom-sweep circle ink test (opt-in)
 
