@@ -2898,3 +2898,132 @@ test "extensions-manager contributes menu.main slot, uses justify between, reloa
         assert find_test_overlay_surface(state, "ext.extensions-manager") is .None
     }
 }
+
+priv fn find_menu_overlay_entry(s: HostState, id: str) -> Option<(NodeId, Option<u64>, Option<UiSurfaceNode>)> {
+    for ov in s.overlays.sorted_entries() {
+        if ov.id == id {
+            return .Some((ov.owner_content, ov.outside_press_action_id, ov.surface.clone()))
+        }
+    }
+    .None
+}
+
+test "menu-button auto-closes passively on canvas press when narrow, respects toggle, resize, and hot state" {
+    let menu_src = provide { std.sys.Host } {
+        std.sys.Fs.read_text("scripts/nodes/menu-button/init.js")?
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
+        std.sys.Fs.make_dir_all("scripts/nodes/menu-button")?
+        std.sys.write_text("scripts/nodes/menu-button/init.js", menu_src)?
+        std.sys.write_text("config.json", """
+{"scene":{"nodes":[{"id":"menu-button","script":"scripts/nodes/menu-button","enabled":true,"props":{"anchor":"top-left","margin":20,"size":40,"title":"Menu","command":"menu.toggle","slot":"menu.main"}}]}}
+""")?
+        let state = HostState.load(Paths.for_root("."), Viewport.new(800.0, 640.0))
+
+        // Open menu at narrow viewport (< 900): toggle is checked and outside-press hook is armed.
+        assert state.execute_command("menu.toggle", CommandCtx {})
+        let .Some((owner, outside1, .Some(surf1))) = find_menu_overlay_entry(state, "scene.menu-button") else {
+            assert false
+            return
+        }
+        assert outside1 is .Some(_)
+        assert find_surface_node_by_key(surf1, "menu.view.autoClose") is .Some(sw1) && sw1.checked
+
+        // Primary canvas press + drag closes menu passively AND still draws the stroke.
+        let _ = state.handle_pointer_down(.Primary, Vec2.new(450.0, 300.0))
+        assert state.handle_pointer_move(Vec2.new(520.0, 320.0))
+        assert state.handle_pointer_up(.Primary, Vec2.new(520.0, 320.0), false)
+        assert state.drawing.strokes.len() == 1u64
+        let .Some((_, outside_after, .Some(surf_after))) = find_menu_overlay_entry(state, "scene.menu-button") else {
+            assert false
+            return
+        }
+        assert outside_after is .None
+        assert find_surface_node_by_key(surf_after, "menu.view.autoClose") is .None
+
+        // Re-open and toggle auto-close OFF: canvas press must keep menu open.
+        assert state.execute_command("menu.toggle", CommandCtx {})
+        let .Some((_, _, .Some(surf2))) = find_menu_overlay_entry(state, "scene.menu-button") else {
+            assert false
+            return
+        }
+        let .Some(sw2) = find_surface_node_by_key(surf2, "menu.view.autoClose") else {
+            assert false
+            return
+        }
+        let .Some(sw2_aid) = sw2.change_action_id else {
+            assert false
+            return
+        }
+        assert invoke_overlay_action(mut state, owner, sw2_aid)
+        let .Some((_, outside_off, .Some(surf_off))) = find_menu_overlay_entry(state, "scene.menu-button") else {
+            assert false
+            return
+        }
+        assert outside_off is .None
+        assert find_surface_node_by_key(surf_off, "menu.view.autoClose") is .Some(sw_off) && !sw_off.checked
+        let _ = state.handle_pointer_down(.Primary, Vec2.new(500.0, 350.0))
+        let _ = state.handle_pointer_up(.Primary, Vec2.new(500.0, 350.0), false)
+        let .Some((_, _, .Some(surf_still_open))) = find_menu_overlay_entry(state, "scene.menu-button") else {
+            assert false
+            return
+        }
+        assert find_surface_node_by_key(surf_still_open, "menu.view.autoClose") is .Some(_)
+
+        // Reload preserves both open == true and autoCloseNarrow == false.
+        std.sys.write_text("scripts/nodes/menu-button/init.js", "${menu_src}\n// touch\n")?
+        assert state.poll_watch_at(250u64)
+        let .Some((owner2, outside_reloaded, .Some(surf_reloaded))) = find_menu_overlay_entry(state, "scene.menu-button") else {
+            assert false
+            return
+        }
+        assert outside_reloaded is .None
+        let .Some(sw_reloaded) = find_surface_node_by_key(surf_reloaded, "menu.view.autoClose") else {
+            assert false
+            return
+        }
+        assert !sw_reloaded.checked
+        let .Some(sw_reloaded_aid) = sw_reloaded.change_action_id else {
+            assert false
+            return
+        }
+
+        // Toggle back ON while narrow -> armed; resize wide (>= 900) -> disarmed and stays open.
+        assert invoke_overlay_action(mut state, owner2, sw_reloaded_aid)
+        let .Some((_, outside_on, _)) = find_menu_overlay_entry(state, "scene.menu-button") else {
+            assert false
+            return
+        }
+        assert outside_on is .Some(_)
+
+        assert state.set_viewport_size(1100.0, 640.0)
+        let .Some((_, outside_wide, _)) = find_menu_overlay_entry(state, "scene.menu-button") else {
+            assert false
+            return
+        }
+        assert outside_wide is .None
+        let _ = state.handle_pointer_down(.Primary, Vec2.new(600.0, 350.0))
+        let _ = state.handle_pointer_up(.Primary, Vec2.new(600.0, 350.0), false)
+        let .Some((_, _, .Some(surf_wide_open))) = find_menu_overlay_entry(state, "scene.menu-button") else {
+            assert false
+            return
+        }
+        assert find_surface_node_by_key(surf_wide_open, "menu.view.autoClose") is .Some(_)
+
+        // Resize back to narrow (< 900) -> re-arms and canvas press auto-closes menu again.
+        assert state.set_viewport_size(750.0, 640.0)
+        let .Some((_, outside_narrow2, _)) = find_menu_overlay_entry(state, "scene.menu-button") else {
+            assert false
+            return
+        }
+        assert outside_narrow2 is .Some(_)
+        let _ = state.handle_pointer_down(.Primary, Vec2.new(500.0, 350.0))
+        let _ = state.handle_pointer_up(.Primary, Vec2.new(500.0, 350.0), false)
+        let .Some((_, outside_closed2, .Some(surf_closed2))) = find_menu_overlay_entry(state, "scene.menu-button") else {
+            assert false
+            return
+        }
+        assert outside_closed2 is .None
+        assert find_surface_node_by_key(surf_closed2, "menu.view.autoClose") is .None
+    }
+}

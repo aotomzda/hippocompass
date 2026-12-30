@@ -1531,6 +1531,10 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
             .Some(v) => match v.as_f64() { .Some(n) => n.to_i64(), .None => 0i64 }
             .None => 0i64
         }
+        let outside_press_action_id: Option<u64> = match payload.get_view("outsidePressActionId") {
+            .Some(v) if !v.is_null() => v.as_u64()
+            _ => .None
+        }
         let surface: Option<UiSurfaceNode> = match payload.get_view("surface") {
             .Some(sv) if !sv.is_null() => match parse_ui_surface_json(sv.encode()) {
                 .Some(s) => {
@@ -1551,6 +1555,7 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
             modal
             blocks_input
             z_order
+            outside_press_action_id
             surface: move surface
         })
         return .Value { value: ps.str(if ok { "true" } else { "false" }) }
@@ -2646,7 +2651,8 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     onLeaderChange(handler) { return __hc("input.onLeaderChange", { handler }); },
   };
   const __overlayActionIds = {};
-  function __clearOverlayActions(id) {
+  const __overlayOutsideActionId = {};
+  function __clearOverlaySurfaceActions(id) {
     const prev = __overlayActionIds[id];
     if (!Array.isArray(prev)) return;
     const bucket = __actionsByNode[0];
@@ -2657,6 +2663,18 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     }
     delete __overlayActionIds[id];
   }
+  function __clearOverlayOutsideAction(id) {
+    const prevOutside = __overlayOutsideActionId[id];
+    if (prevOutside !== undefined) {
+      const bucket = __actionsByNode[0];
+      if (bucket) delete bucket[prevOutside];
+      delete __overlayOutsideActionId[id];
+    }
+  }
+  function __clearOverlayActions(id) {
+    __clearOverlaySurfaceActions(id);
+    __clearOverlayOutsideAction(id);
+  }
   function __serializeOverlaySurface(id, surfaceNode) {
     if (!surfaceNode) return null;
     const bucket = __actionsByNode[0] || (__actionsByNode[0] = {});
@@ -2665,7 +2683,7 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     return { surf, ids };
   }
   function __commitOverlayActions(id, ids) {
-    __clearOverlayActions(id);
+    __clearOverlaySurfaceActions(id);
     if (Array.isArray(ids) && ids.length > 0) {
       __overlayActionIds[id] = ids;
     }
@@ -2682,6 +2700,13 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     open(id, opts) {
       const o = opts && typeof opts === "object" ? opts : {};
       const ser = o.surface ? __serializeOverlaySurface(id, o.surface) : null;
+      const outsideIds = [];
+      let outsidePressActionId = null;
+      if (typeof o.onOutsidePress === "function") {
+        const bucket = __actionsByNode[0] || (__actionsByNode[0] = {});
+        const aid = __regAction(bucket, o.onOutsidePress, outsideIds);
+        if (aid !== undefined) outsidePressActionId = aid;
+      }
       const ok = __hc("overlays.open", {
         id,
         anchorX: o.anchorX,
@@ -2689,13 +2714,17 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
         modal: o.modal,
         blocksInput: o.blocksInput,
         zOrder: o.zOrder,
+        outsidePressActionId,
         surface: ser ? ser.surf : null,
       });
       if (ok) {
         if (ser) __commitOverlayActions(id, ser.ids);
-        else __clearOverlayActions(id);
-      } else if (ser) {
-        __rollbackOverlayActions(ser.ids);
+        else __clearOverlaySurfaceActions(id);
+        __clearOverlayOutsideAction(id);
+        if (outsidePressActionId !== null) __overlayOutsideActionId[id] = outsidePressActionId;
+      } else {
+        if (ser) __rollbackOverlayActions(ser.ids);
+        if (outsideIds.length > 0) __rollbackOverlayActions(outsideIds);
       }
       return ok;
     },
@@ -2704,7 +2733,7 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
       const ok = __hc("overlays.update", { id, surface: ser ? ser.surf : null });
       if (ok) {
         if (ser) __commitOverlayActions(id, ser.ids);
-        else __clearOverlayActions(id);
+        else __clearOverlaySurfaceActions(id);
       } else if (ser) {
         __rollbackOverlayActions(ser.ids);
       }

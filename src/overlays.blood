@@ -18,6 +18,7 @@ pub struct OverlayEntry {
     pub modal: bool = false
     pub blocks_input: bool = true
     pub z_order: i64 = 0i64
+    pub outside_press_action_id: Option<u64> = .None
     pub surface: Option<UiSurfaceNode> = .None
 }
 
@@ -130,6 +131,7 @@ pub fn OverlayRegistry.reload(mut reg: OverlayRegistry) {
                     modal: entry.modal
                     blocks_input: entry.blocks_input
                     z_order: entry.z_order
+                    outside_press_action_id: entry.outside_press_action_id
                     surface: entry.surface.clone()
                 })
             }
@@ -149,6 +151,7 @@ pub fn OverlayRegistry.reload(mut reg: OverlayRegistry) {
                         modal: entry.modal
                         blocks_input: entry.blocks_input
                         z_order: entry.z_order
+                        outside_press_action_id: entry.outside_press_action_id
                         surface: move next_surf
                     }
                 }
@@ -182,6 +185,7 @@ pub fn OverlayRegistry.reload(mut reg: OverlayRegistry) {
                     modal: cur.modal
                     blocks_input: cur.blocks_input
                     z_order: next_z
+                    outside_press_action_id: cur.outside_press_action_id
                     surface: cur.surface.clone()
                 }
                 if hidden is .Some(h) {
@@ -227,6 +231,27 @@ pub fn OverlayRegistry.has_blocking_or_modal(reg: OverlayRegistry) -> bool {
     false
 }
 
+/// True when any active overlay registered a passive outside-press action callback.
+pub fn OverlayRegistry.has_outside_press_targets(reg: OverlayRegistry) -> bool {
+    for e in reg.entries {
+        if e.outside_press_action_id is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+/// Collect `(owner_content, action_id)` pairs for active overlays with passive outside-press callbacks.
+pub fn OverlayRegistry.outside_press_targets(reg: OverlayRegistry) -> Vec<(NodeId, u64)> {
+    let out: Vec<(NodeId, u64)> = []
+    for e in reg.entries {
+        if e.outside_press_action_id is .Some(aid) {
+            out.push((e.owner_content, aid))
+        }
+    }
+    out
+}
+
 /// Open or update an overlay owned by `entry.owner_content`.
 /// Rejects empty `id` or collisions with a foreign owner's overlay.
 pub fn OverlayRegistry.open(mut reg: OverlayRegistry, entry: OverlayEntry) -> bool {
@@ -262,6 +287,7 @@ pub fn OverlayRegistry.open(mut reg: OverlayRegistry, entry: OverlayEntry) -> bo
         modal: entry.modal
         blocks_input: entry.blocks_input
         z_order: entry.z_order
+        outside_press_action_id: entry.outside_press_action_id
         surface: if entry.surface is .Some(_) { entry.surface.clone() } else { move prev_surface }
     }
     match replaced_idx {
@@ -330,6 +356,7 @@ pub fn OverlayRegistry.update_surface(mut reg: OverlayRegistry, id: str, owner: 
                 modal: ex.modal
                 blocks_input: ex.blocks_input
                 z_order: ex.z_order
+                outside_press_action_id: ex.outside_press_action_id
                 surface: surface.clone()
             }
         }
@@ -593,4 +620,45 @@ test "overlay registry State.reload composes Patch, survives upstream reload, an
         let is_dlg_patch = match t.op { .Patch { id: pid, .. } => pid == "dlg", _ => false }
         assert !is_dlg_patch
     }
+}
+
+test "overlay registry preserves outside_press_action_id across patch, update_surface, and reload" {
+    let reg = OverlayRegistry.new()
+    let owner = NodeId.new(11u64)
+    let policy = NodeId.new(22u64)
+    assert !reg.has_outside_press_targets()
+    assert reg.outside_press_targets().is_empty()
+
+    assert reg.open(OverlayEntry {
+        id: "menu"
+        owner_content: owner
+        generation: 1u64
+        z_order: 10i64
+        modal: false
+        blocks_input: false
+        outside_press_action_id: .Some(42u64)
+    })
+    assert reg.has_outside_press_targets()
+    let t1 = reg.outside_press_targets()
+    assert t1.len() == 1u64 && t1[0] == (owner, 42u64)
+
+    assert reg.patch("menu", .Some(50.0), .None, .Some(20i64), .None, 0i64, 1u64, policy)
+    assert reg.entries[0].outside_press_action_id == .Some(42u64)
+
+    assert reg.update_surface("menu", owner, .None)
+    assert reg.entries[0].outside_press_action_id == .Some(42u64)
+
+    reg.reload()
+    assert reg.entries[0].outside_press_action_id == .Some(42u64)
+
+    assert reg.open(OverlayEntry {
+        id: "menu"
+        owner_content: owner
+        generation: 1u64
+        z_order: 10i64
+        modal: false
+        blocks_input: false
+        outside_press_action_id: .None
+    })
+    assert !reg.has_outside_press_targets()
 }
