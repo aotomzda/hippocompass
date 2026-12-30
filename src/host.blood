@@ -1370,18 +1370,29 @@ pub fn HostState.poll_watch_at(mut state: HostState, now_ms: u64) -> bool needs 
     let changed = false
     if !state.pending_config_extensions_ops.is_empty() {
         let ops = std.mem.take(mut state.pending_config_extensions_ops)
+        let ext_cfg_changed = false
         for op in ops {
             match op {
                 .Toggle { id, enabled } => {
-                    if state.config_extensions_toggle(id, enabled, now_ms) { changed = true }
+                    if state.config_extensions_toggle(id, enabled, now_ms) {
+                        ext_cfg_changed = true
+                    }
                 }
                 .Remove { id } => {
-                    if state.config_extensions_remove(id, now_ms) { changed = true }
+                    if state.config_extensions_remove(id, now_ms) {
+                        ext_cfg_changed = true
+                    }
                 }
                 .Add { spec } => {
-                    if state.config_extensions_add(spec.clone(), now_ms) { changed = true }
+                    if state.config_extensions_add(spec.clone(), now_ms) {
+                        ext_cfg_changed = true
+                    }
                 }
             }
+        }
+        if ext_cfg_changed {
+            units_fire_config_changed(mut state, now_ms)
+            changed = true
         }
     }
     let prev_leader_rev = state.leader_revision
@@ -2263,7 +2274,33 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
     } else if id == CMD_EXTENSIONS_TOGGLE {
         if (try std.json.Value.parse(ctx.args)).ok() is .Some(av) {
             if json_str(av, "id") is .Some(eid) {
-                let enabled = json_bool(av, "enabled") ?? false
+                let enabled_opt: Option<bool> = match av.get_view("enabled") {
+                    .Some(ev) => {
+                        let .Some(b) = ev.as_bool() else {
+                            state.logs.push("hippocompass: extensions.toggle 'enabled' must be a boolean")
+                            return false
+                        }
+                        .Some(b)
+                    }
+                    .None => .None
+                }
+                let next_enabled: Option<bool> = match enabled_opt {
+                    .Some(b) => .Some(b)
+                    .None => {
+                        let cur: Option<bool> = .None
+                        for sp in state.config_extensions.specs {
+                            if sp.id == eid {
+                                cur = .Some(!sp.enabled)
+                                break
+                            }
+                        }
+                        cur
+                    }
+                }
+                let .Some(enabled) = next_enabled else {
+                    state.logs.push("hippocompass: extensions.toggle unknown extension id '$eid'")
+                    return false
+                }
                 state.pending_config_extensions_ops.push(ConfigExtensionOp.Toggle { id: eid.clone(), enabled })
                 return true
             }
@@ -2280,23 +2317,76 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
     } else if id == CMD_EXTENSIONS_ADD {
         if (try std.json.Value.parse(ctx.args)).ok() is .Some(av) {
             if json_str(av, "id") is .Some(eid) {
-                let source = json_str(av, "source") ?? "local"
-                let path = json_str(av, "path") ?? ""
-                let repo = json_str(av, "repo") ?? ""
-                let ref_name = json_str(av, "ref") ?? "main"
-                let enabled = json_bool(av, "enabled") ?? true
+                let path_opt = json_str(av, "path")
+                let repo_opt = json_str(av, "repo")
+                let source = match json_str(av, "source") {
+                    .Some(s) => s
+                    .None => {
+                        if path_opt is .Some(_) { "local" }
+                        else if repo_opt is .Some(_) { "github" }
+                        else {
+                            state.logs.push("hippocompass: extensions.add '$eid' missing source/path/repo")
+                            return false
+                        }
+                    }
+                }
+                let path = path_opt ?? ""
+                let repo = repo_opt ?? ""
+                let ref_name = match av.get_view("ref") {
+                    .Some(rv) => {
+                        let .Some(rs) = rv.as_str() else {
+                            state.logs.push("hippocompass: extensions.add '$eid' ref must be a string")
+                            return false
+                        }
+                        rs.clone()
+                    }
+                    .None => "main"
+                }
+                let enabled = match av.get_view("enabled") {
+                    .Some(ev) => {
+                        let .Some(eb) = ev.as_bool() else {
+                            state.logs.push("hippocompass: extensions.add '$eid' enabled must be a boolean")
+                            return false
+                        }
+                        eb
+                    }
+                    .None => true
+                }
                 let props_json = match av.get_view("props") {
                     .Some(pv) => pv.encode()
                     .None => "{}"
                 }
                 let bounds: Option<Rect> = match av.get_view("bounds") {
-                    .Some(bv) => parse_bounds_obj(bv)
+                    .Some(bv) => {
+                        if bv.is_null() {
+                            .None
+                        } else {
+                            let .Some(r) = parse_bounds_obj(bv) else {
+                                state.logs.push("hippocompass: extensions.add '$eid' bounds must be {x,y,width,height}")
+                                return false
+                            }
+                            .Some(r)
+                        }
+                    }
                     .None => .None
                 }
                 let keep_alive = json_bool(av, "keepAlive") ?? false
                 let hidden = json_bool(av, "hidden") ?? false
                 let suspended = json_bool(av, "suspended") ?? false
-                let hibernate_ms = json_f64(av, "hibernateMs") ?? DEFAULT_HIBERNATE_MS
+                let hibernate_ms: f64 = match av.get_view("hibernateMs") {
+                    .Some(hv) => {
+                        let .Some(hf) = hv.as_f64() else {
+                            state.logs.push("hippocompass: extensions.add '$eid' hibernateMs must be a non-negative finite number")
+                            return false
+                        }
+                        if !is_finite_f64(hf) || hf < 0.0 {
+                            state.logs.push("hippocompass: extensions.add '$eid' hibernateMs must be a non-negative finite number")
+                            return false
+                        }
+                        hf
+                    }
+                    .None => DEFAULT_HIBERNATE_MS
+                }
                 let spec = ConfigExtensionSpec {
                     id: eid.clone()
                     source: source.clone()
@@ -2310,6 +2400,10 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
                     hidden
                     suspended
                     hibernate_ms
+                }
+                if !is_valid_config_extension_spec(spec) {
+                    state.logs.push("hippocompass: rejected invalid extensions.add spec '${spec.id}'")
+                    return false
                 }
                 state.pending_config_extensions_ops.push(ConfigExtensionOp.Add { spec: move spec })
                 return true

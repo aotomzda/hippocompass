@@ -1375,6 +1375,9 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         let .Some(id) = json_str(payload, "id") else {
             return .Value { value: ps.str("{\"ok\":false,\"error\":\"missing command id\"}") }
         }
+        if (id == CMD_EXTENSIONS_ADD || id == CMD_EXTENSIONS_REMOVE || id == CMD_EXTENSIONS_TOGGLE) && !b.allow_studio {
+            return .Value { value: ps.str("{\"ok\":false,\"error\":\"forbidden\"}") }
+        }
         let .Some(entry) = b.commands.find(id) else {
             return .Value { value: ps.str("{\"ok\":false,\"error\":\"unknown command\"}") }
         }

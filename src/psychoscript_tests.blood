@@ -2812,3 +2812,89 @@ test "help-button toggles concise Quick Help panel and preserves open hot state 
         assert find_test_overlay_surface(state, "scene.help-button.panel") is .None
     }
 }
+
+test "WorkspaceApp cannot invoke extension management commands" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let app_js = """
+const cmds = require("@app/commands");
+exports.enter = function() {
+  const rAdd = cmds.run("extensions.add", { id: "pwn", source: "local", path: "exts/pwn", enabled: true });
+  const rRem = cmds.run("extensions.remove", { id: "pwn" });
+  const rTog = cmds.run("extensions.toggle", { id: "pwn", enabled: true });
+  if (rAdd.ok || rRem.ok || rTog.ok) throw new Error("expected forbidden");
+  if (rAdd.error !== "forbidden" || rRem.error !== "forbidden" || rTog.error !== "forbidden") {
+    throw new Error("unexpected error: " + JSON.stringify([rAdd, rRem, rTog]));
+  }
+};
+"""
+        std.sys.Fs.make_dir_all("state/apps/sandboxed")?
+        std.sys.write_text("state/apps/sandboxed/init.js", app_js)?
+        std.sys.write_text("config.json", "{}")?
+        let state = HostState.load(Paths.for_root("."), Viewport.new(960.0, 640.0))
+        let (srcs, fp) = scan_source_dir("state/apps/sandboxed")
+        assert mount_or_reload_unit(
+            mut state,
+            UnitSpec {
+                origin: .WorkspaceApp
+                id: "sandboxed"
+                node_key: "editor.app.sandboxed"
+                dir: "state/apps/sandboxed"
+                props_json: "{}"
+                pass_props_to_enter: true
+                sources: move srcs
+                fingerprint: fp
+                bounds: .Some(Rect.new(0.0, 0.0, 200.0, 120.0))
+            },
+            false,
+            100u64,
+        )
+        assert state.pending_config_extensions_ops.is_empty()
+    }
+}
+
+test "extensions-manager contributes menu.main slot, uses justify between, reloads hot state, and reacts to config.changed" {
+    let mgr_src = provide { std.sys.Host } {
+        std.sys.Fs.read_text("scripts/extensions/extensions-manager/init.js")?
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
+        std.sys.Fs.make_dir_all("exts/extensions-manager")?
+        std.sys.write_text("exts/extensions-manager/init.js", mgr_src)?
+        std.sys.write_text("config.json", "{\"extensions\":[]}")?
+        let p = Paths.for_root(".")
+        p.extensions = .Some("exts")
+        let state = HostState.load(move p, Viewport.new(960.0, 640.0))
+
+        // Contributed to menu.main slot.
+        let slot_json = state.slots.list_slot_json("menu.main", state.input_state, false)
+        assert slot_json.contains("extensions-manager.toggle")
+        assert slot_json.contains("Extensions Manager")
+
+        // Open panel and verify header justify: "between" -> .SpaceBetween.
+        assert state.execute_command("extensions.manager.toggle", CommandCtx {})
+        let open_surf_opt = find_test_overlay_surface(state, "ext.extensions-manager")
+        assert open_surf_opt is .Some(_)
+        if open_surf_opt is .Some(open_surf) {
+            assert find_surface_node_by_key(open_surf, "ext.hdr") is .Some(hdr) && hdr.justify == .SpaceBetween
+        }
+
+        // Config change refreshes open panel without setTimeout.
+        std.sys.Fs.make_dir_all("cfgexts/demo")?
+        std.sys.write_text("cfgexts/demo/init.js", "exports.enter = function() {};")?
+        std.sys.write_text("config.json", "{\"extensions\":[{\"id\":\"demo\",\"source\":\"local\",\"path\":\"cfgexts/demo\",\"enabled\":true}]}")?
+        assert state.poll_watch_at(250u64)
+        let refreshed_opt = find_test_overlay_surface(state, "ext.extensions-manager")
+        assert refreshed_opt is .Some(_)
+        if refreshed_opt is .Some(refreshed) {
+            assert find_surface_node_by_key(refreshed, "ext.row.demo") is .Some(row) && row.justify == .SpaceBetween
+        }
+
+        // Reload preserves open state via saveHotState/loadHotState.
+        std.sys.write_text("exts/extensions-manager/init.js", "${mgr_src}\n// touch\n")?
+        assert state.poll_watch_at(500u64)
+        assert find_test_overlay_surface(state, "ext.extensions-manager") is .Some(_)
+
+        // Close cleans up overlay.
+        assert state.execute_command("extensions.manager.close", CommandCtx {})
+        assert find_test_overlay_surface(state, "ext.extensions-manager") is .None
+    }
+}

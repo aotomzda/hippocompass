@@ -138,5 +138,3 @@ Hippocompass's scripting tier is PsychoScript (pure Blood, `caps: []`), not Node
 2. Cache invalidation: clone-if-missing only, or `git fetch` + reset on each poll? (Recommend clone-if-missing + manual cache wipe; fetch on explicit `--refresh-extensions` to avoid 200 ms stalls.)
 3. Should config extensions reuse the existing root-scan semantics (a directory whose subdirs are extensions) or be one-extension-per-entry? (Recommend one per entry for explicit config, matching `scene.nodes`.)
 4. Local discovery directories (`.hippocompass/extensions/`) — add now or defer? (Recommend defer to keep first slice minimal.)
-EOF
-echo written

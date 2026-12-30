@@ -18,10 +18,10 @@ After adding config-driven extensions, there was no in-app UI to inspect, enable
 
 ## Decision
 Added a new opt-in PsychoScript extension `scripts/extensions/extensions-manager/init.js` plus host-side management commands:
-- Built-in commands `extensions.toggle`, `extensions.remove`, `extensions.add` (registered in `CommandRegistry`).
-- Host functions `config_extensions_toggle/remove/add/persist` mutate specs, persist `config.json` atomically, and reconcile via the existing pipeline.
-- Pending operations are queued from `execute_command_at_depth` (service-free) and applied in `poll_watch_at`.
-- The panel reads config via `@app/config.get()`, renders rows with toggle/remove, and an add form; mutations call the built-in commands.
+- Built-in commands `extensions.toggle`, `extensions.remove`, `extensions.add` (registered in `CommandRegistry`, gated by `allow_studio` in `commands.run` so `WorkspaceApp` VMs cannot escalate privileges).
+- Host functions `config_extensions_toggle/remove/add/persist` mutate specs, persist `config.json` atomically via `ConfigStore.persist_value` (`std.sys.Fs.write_atomic`), roll back on persist failure, and reconcile via the existing pipeline.
+- Pending operations are queued from `execute_command_at_depth` (service-free), applied in `poll_watch_at`, and fire `units_fire_config_changed` on success.
+- The panel contributes to `menu.main` via `@app/slots`, reads config via `@app/config.get()`, refreshes on `config.changed.Connect` and `camera.viewportChanged.Connect`, preserves state across reloads via `saveHotState`/`loadHotState`, renders rows with toggle/remove, and validates Add form inputs before calling the built-in commands.
 
 ## Alternatives considered
 - Pure PsychoScript editing via `config.get()` only: cannot persist; rejected.
@@ -30,7 +30,7 @@ Added a new opt-in PsychoScript extension `scripts/extensions/extensions-manager
 ## Consequences
 Benefits: in-app management of config-driven extensions without restarting.
 Costs: new `@app`-mediated host write path for config; remote adds clone lazily on reconcile.
-Verification: `blood check .`, `blood lint .` (0 src findings), `blood test 'hippocompass.' --engine native` (153/153), `blood build --dev`, and headless smoke of the extension.
+Verification: `blood check .`, `blood lint .` (0 src findings), `blood test 'hippocompass.' --engine native` (158/158), `blood build --dev`, and headless smoke of the extension.
 Mistakes / lessons learned:
 - Implemented this feature without first writing a `proposed/` note and obtaining explicit approval, violating the approval gate; recorded post-hoc as implemented.
 - Initially required `std.sys.Fs`/`Clock`/`Process`/`Env` on `execute_command_at_depth`, which would have forced service wiring through many callers/tests; avoided by queuing pending operations and applying them in `poll_watch_at`.

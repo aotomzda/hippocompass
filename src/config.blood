@@ -1,8 +1,9 @@
 /// Host-local generic JSON configuration store and live file scanner.
 ///
-/// The host does not interpret config keys except the reserved `input.bindings` namespace
-/// (`bindings.blood`). Missing or invalid files fall back to `{}` (and keep the last good
-/// snapshot on later bad edits), logging each distinct bad file text once.
+/// The host does not interpret config keys except the reserved `input.keymap` / legacy
+/// `input.bindings` (`bindings.blood`), `scene.nodes`, and `extensions` (`extensions.blood`)
+/// namespaces. Missing or invalid files fall back to `{}` (and keep the last good snapshot
+/// on later bad edits), logging each distinct bad file text once.
 namespace hippocompass
 
 /// Result of one config file scan.
@@ -117,8 +118,39 @@ pub fn ConfigStore.scan(mut store: ConfigStore, mut logs: Vec<str>) -> ConfigCha
     .Valid { value: move parsed }
 }
 
+/// Atomically persist `newval` (which must be a JSON object) to `store.path`, creating parent
+/// directories if needed. Updates in-memory `encoded`, `value`, and `last_attempt` only after
+/// the disk write succeeds so subsequent `scan()` calls do not trigger a redundant reload.
+pub fn ConfigStore.persist_value(mut store: ConfigStore, move newval: std.json.Value, mut logs: Vec<str>) -> bool needs { std.sys.Fs } {
+    if !newval.is_object() {
+        logs.push("hippocompass: refusing to persist non-object config at ${store.path}")
+        return false
+    }
+    if (try std.path.parent(store.path)).ok() is .Some(parent) {
+        if !parent.is_empty() && parent != "." {
+            std.sys.Fs.make_dir_all(parent) catch {
+                err => {
+                    logs.push("hippocompass: could not create config directory '$parent': $err")
+                    return false
+                }
+            }
+        }
+    }
+    let encoded = newval.encode()
+    std.sys.Fs.write_atomic(store.path, encoded) catch {
+        err => {
+            logs.push("hippocompass: could not persist config at ${store.path}: $err")
+            return false
+        }
+    }
+    store.last_attempt = .Some(.Ok { text: encoded.clone() })
+    store.encoded = encoded
+    store.value = move newval
+    true
+}
+
 test "config store tolerant load and live reload" {
-    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+    provide { std.sys.MemFs } {
         let logs: Vec<str> = []
         let store = ConfigStore.load("config.json", mut logs)
         assert store.value.is_object()

@@ -470,6 +470,10 @@ test "scene.nodes parser validates entries, rejects traversal/duplicates, and pr
 
 /// Config-driven extensions (`config.json` top-level `extensions` array). One entry per extension,
 /// local directory or GitHub repository, reconciled as `UnitOrigin.ConfigExtension`.
+pub const CONFIG_EXTENSION_NODE_KEY_PREFIX: str = "editor.cfgext."
+pub const EXTENSION_READY_MARKER: str = ".hippocompass-ready"
+pub const GITHUB_CLONE_TIMEOUT_NS: u64 = 15_000_000_000u64
+
 @derive(Eq, Show)
 pub struct ConfigExtensionSpec {
     pub id: str
@@ -606,6 +610,12 @@ pub fn parse_config_extensions(config: std.json.Value) -> Vec<ConfigExtensionSpe
             }
         } else {
             let .Some(r) = repo_opt else { fail ConfigExtensionParseError { message: "extensions[$i] (github) missing repo" } }
+            if normalize_github_repo_slug(r) is .None {
+                fail ConfigExtensionParseError { message: "invalid github repo '$r' in extensions[$i]" }
+            }
+            if !is_valid_github_ref(ref_name) {
+                fail ConfigExtensionParseError { message: "invalid github ref '$ref_name' in extensions[$i]" }
+            }
             ConfigExtensionSpec {
                 id: id.clone(), source: "github", path: "", repo: r.clone(), ref_name: ref_name.clone(),
                 enabled, props_json: props_json.clone(), bounds, keep_alive, hidden, suspended, hibernate_ms
@@ -671,35 +681,153 @@ priv fn fnv1a64(s: str) -> u64 {
     h
 }
 
-priv fn ensure_github_extension(repo: str, ref_name: str, cache_root: str, mut logs: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
-    // Reject inputs that could be interpreted as git options or contain control chars.
-    if repo.is_empty() {
-        logs.push("hippocompass: github extension repo must not be empty")
+priv fn is_github_slug_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+}
+
+priv fn is_valid_github_segment(seg: [u8]) -> bool {
+    if seg.len() == 0u64 || seg[0u64] == '-' { return false }
+    if seg.len() == 1u64 && seg[0u64] == '.' { return false }
+    if seg.len() == 2u64 && seg[0u64] == '.' && seg[1u64] == '.' { return false }
+    for i in 0u64..seg.len() {
+        if !is_github_slug_byte(seg[i]) { return false }
+    }
+    true
+}
+
+/// Strictly validate and normalize a GitHub repo specifier to `"<owner>/<name>"`.
+/// Accepts only `<owner>/<name>` or `https://github.com/<owner>/<name>` (optional trailing `.git`).
+/// Rejects arbitrary schemes (`file://`, `http://`, `ssh://`, `ext::`, `git@`), query/fragment,
+/// whitespace, control chars, option-like segments, and path traversal.
+pub fn normalize_github_repo_slug(repo: str) -> Option<str> {
+    if repo.is_empty() { return .None }
+    let raw = if repo.starts_with("https://github.com/") {
+        let rest_bytes = std.bytes.of_str(repo)
+        let prefix_len = 19u64
+        let out = std.bytes.Bytes.new()
+        for i in prefix_len..rest_bytes.len() {
+            out.push_byte(rest_bytes[i])
+        }
+        match (try out.to_str()) {
+            .Ok(s) => s
+            .Err(_) => return .None
+        }
+    } else if repo.contains("://") || repo.starts_with("git@") || repo.starts_with("-") || repo.contains(":") {
+        return .None
+    } else {
+        repo.clone()
+    }
+    if raw.contains("?") || raw.contains("#") || raw.contains("\\") { return .None }
+    let bytes = std.bytes.of_str(raw)
+    let slash_idx: Option<u64> = .None
+    for i in 0u64..bytes.len() {
+        let c = bytes[i]
+        if c == '/' {
+            if slash_idx is .Some(_) { return .None }
+            slash_idx = .Some(i)
+        } else if !is_github_slug_byte(c) {
+            return .None
+        }
+    }
+    let .Some(si) = slash_idx else { return .None }
+    if si == 0u64 || si + 1u64 >= bytes.len() { return .None }
+    let owner_bytes = std.bytes.Bytes.new()
+    for i in 0u64..si { owner_bytes.push_byte(bytes[i]) }
+    let name_bytes = std.bytes.Bytes.new()
+    let end_idx = bytes.len()
+    if end_idx >= si + 5u64
+        && bytes[end_idx - 4u64] == '.'
+        && bytes[end_idx - 3u64] == 'g'
+        && bytes[end_idx - 2u64] == 'i'
+        && bytes[end_idx - 1u64] == 't'
+    {
+        end_idx = end_idx - 4u64
+    }
+    for i in (si + 1u64)..end_idx { name_bytes.push_byte(bytes[i]) }
+    if !is_valid_github_segment(owner_bytes.view_of()) || !is_valid_github_segment(name_bytes.view_of()) {
         return .None
     }
-    if repo.contains("\n") || repo.contains("\r") {
-        logs.push("hippocompass: github extension repo contains invalid characters")
-        return .None
+    let owner = match (try owner_bytes.to_str()) { .Ok(s) => s, .Err(_) => return .None }
+    let name = match (try name_bytes.to_str()) { .Ok(s) => s, .Err(_) => return .None }
+    .Some("${owner}/${name}")
+}
+
+/// Validate a GitHub git ref (branch, tag, or commit). Empty string selects the default branch.
+pub fn is_valid_github_ref(ref_name: str) -> bool {
+    if ref_name.is_empty() { return true }
+    let bytes = std.bytes.of_str(ref_name)
+    if bytes.len() > 128u64 { return false }
+    if bytes[0u64] == '-' || bytes[0u64] == '/' || bytes[0u64] == '.' { return false }
+    let last = bytes[bytes.len() - 1u64]
+    if last == '/' || last == '.' { return false }
+    let prev: u8 = 0u8
+    for i in 0u64..bytes.len() {
+        let c = bytes[i]
+        let ok = is_github_slug_byte(c) || c == '/'
+        if !ok { return false }
+        if (prev == '.' && c == '.') || (prev == '/' && c == '/') { return false }
+        prev = c
     }
-    if ref_name.starts_with("-") || ref_name.contains("\n") || ref_name.contains("\r") {
-        logs.push("hippocompass: github extension ref must not start with '-' or contain control characters")
-        return .None
-    }
-    let slug = sanitize_cache_name(repo)
+    true
+}
+
+priv fn has_extension_entry_file(dir: str) -> bool needs { std.sys.Fs } {
+    let init_js = std.sys.Fs.exists(std.path.join(dir, EXTENSION_ENTRY_FILE)) catch { std.sys.IoError { .. } => false }
+    if init_js { return true }
+    std.sys.Fs.exists(std.path.join(dir, "init.ts")) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn is_github_cache_ready(target: str) -> bool needs { std.sys.Fs } {
+    let marker = std.sys.Fs.exists(std.path.join(target, EXTENSION_READY_MARKER)) catch { std.sys.IoError { .. } => false }
+    marker && has_extension_entry_file(target)
+}
+
+priv fn github_cache_dir_name(norm_repo: str, ref_name: str) -> str {
+    let slug = sanitize_cache_name(norm_repo)
     let ref_slug = sanitize_cache_name(ref_name)
-    let dir_name = "${slug}@${ref_slug}@${fnv1a64(repo)}"
+    let cache_key = "${norm_repo}@${ref_name}"
+    "${slug}@${ref_slug}@${fnv1a64(cache_key)}"
+}
+
+priv fn remove_tree_if_exists(path: str, mut logs: Vec<str>) needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if exists {
+        let _ = std.sys.Fs.remove_tree(path) catch {
+            err => logs.push("hippocompass: could not remove '$path': $err")
+        }
+    }
+}
+
+priv fn ensure_github_extension(repo: str, ref_name: str, cache_root: str, mut logs: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(norm_repo) = normalize_github_repo_slug(repo) else {
+        logs.push("hippocompass: invalid github extension repo '$repo'")
+        return .None
+    }
+    if !is_valid_github_ref(ref_name) {
+        logs.push("hippocompass: invalid github extension ref '$ref_name'")
+        return .None
+    }
+    let dir_name = github_cache_dir_name(norm_repo, ref_name)
     let target = std.path.join(cache_root, dir_name)
-    let init_path = std.path.join(target, "init.js")
-    let exists_init = std.sys.Fs.exists(init_path) catch { std.sys.IoError { .. } => false }
-    if exists_init {
+    if is_github_cache_ready(target) {
         return .Some(target)
     }
-    // clone
-    let _ = std.sys.Fs.make_dir_all(cache_root) catch { std.sys.IoError { .. } => { logs.push("hippocompass: could not create extension cache") } }
+    let _ = std.sys.Fs.make_dir_all(cache_root) catch {
+        err => {
+            logs.push("hippocompass: could not create extension cache '$cache_root': $err")
+            return .None
+        }
+    }
     let tmp = std.path.join(cache_root, ".tmp-${dir_name}")
-    let _ = std.sys.Fs.remove_tree(tmp) catch { std.sys.IoError { .. } => { logs.push("hippocompass: io error") } }
+    remove_tree_if_exists(tmp, mut logs)
     let argv: Vec<str> = []
     argv.push("git")
+    argv.push("-c")
+    argv.push("core.askPass=")
+    argv.push("-c")
+    argv.push("credential.helper=")
+    argv.push("-c")
+    argv.push("credential.interactive=never")
     argv.push("clone")
     argv.push("--depth")
     argv.push("1")
@@ -707,34 +835,42 @@ priv fn ensure_github_extension(repo: str, ref_name: str, cache_root: str, mut l
         argv.push("--branch")
         argv.push(ref_name.clone())
     }
-    // normalize repo url
-    let url = if repo.contains("://") || repo.starts_with("git@") {
-        repo.clone()
-    } else {
-        "https://github.com/${repo}.git"
-    }
+    let url = "https://github.com/${norm_repo}.git"
     argv.push("--")
     argv.push(url)
     argv.push(tmp.clone())
     let cmd = std.sys.argv_command(argv)
+    std.sys.timeout(mut cmd, GITHUB_CLONE_TIMEOUT_NS)
     let ok = (try std.sys.Process.run(cmd)).ok() is .Some(_)
     if !ok {
-        logs.push("hippocompass: failed to clone github extension '$repo'")
-        let _ = std.sys.Fs.remove_tree(tmp) catch { std.sys.IoError { .. } => { logs.push("hippocompass: io error") } }
+        logs.push("hippocompass: failed to clone github extension '$norm_repo'")
+        remove_tree_if_exists(tmp, mut logs)
         return .None
     }
-    // rename tmp -> target (remove target first if partial)
-    let _ = std.sys.Fs.remove_tree(target) catch { std.sys.IoError { .. } => { logs.push("hippocompass: io error") } }
-    let _ = std.sys.Fs.rename(tmp, target) catch { std.sys.IoError { .. } => { logs.push("hippocompass: io error") } }
-    let target_ok = std.sys.Fs.exists(std.path.join(target, "init.js")) catch { std.sys.IoError { .. } => false }
-    if !target_ok {
-        logs.push("hippocompass: failed to finalize github extension '$repo'")
-        let _ = std.sys.Fs.remove_tree(tmp) catch { std.sys.IoError { .. } => { logs.push("hippocompass: io error") } }
+    if !has_extension_entry_file(tmp) {
+        logs.push("hippocompass: cloned github extension '$norm_repo' has no init.js or init.ts")
+        remove_tree_if_exists(tmp, mut logs)
         return .None
     }
-    let ready_init = std.sys.Fs.exists(std.path.join(target, "init.js")) catch { std.sys.IoError { .. } => false }
-    if !ready_init {
-        logs.push("hippocompass: cloned github extension '$repo' has no init.js")
+    let marker_path = std.path.join(tmp, EXTENSION_READY_MARKER)
+    let marker_ok = std.sys.write_text(marker_path, "ready\n") catch {
+        err => {
+            logs.push("hippocompass: failed to write ready marker for '$norm_repo': $err")
+            remove_tree_if_exists(tmp, mut logs)
+            return .None
+        }
+    }
+    let _ = marker_ok
+    remove_tree_if_exists(target, mut logs)
+    std.sys.Fs.rename(tmp, target) catch {
+        err => {
+            logs.push("hippocompass: failed to finalize github extension '$norm_repo': $err")
+            remove_tree_if_exists(tmp, mut logs)
+            return .None
+        }
+    }
+    if !is_github_cache_ready(target) {
+        logs.push("hippocompass: failed to verify github extension '$norm_repo'")
         return .None
     }
     .Some(target)
@@ -758,13 +894,14 @@ pub fn config_extensions_load_or_reload(mut state: HostState, now_ms: u64) -> bo
             let resolved = resolve_scene_script_dir(state.paths.config, sp.path)
             .Some(resolved)
         } else {
-            let next_allowed = state.config_extensions.clone_backoff.get(sp.repo.clone()) ?? 0u64
+            let backoff_key = "${sp.repo}@${sp.ref_name}"
+            let next_allowed = state.config_extensions.clone_backoff.get(backoff_key.clone()) ?? 0u64
             if now_ms < next_allowed {
                 .None
             } else {
                 let res = ensure_github_extension(sp.repo, sp.ref_name, cache_root, mut state.logs)
                 if res is .None {
-                    state.config_extensions.clone_backoff.insert(sp.repo.clone(), now_ms + 10000u64)
+                    state.config_extensions.clone_backoff.insert(backoff_key, now_ms + 10000u64)
                 }
                 res
             }
@@ -790,7 +927,7 @@ pub fn config_extensions_load_or_reload(mut state: HostState, now_ms: u64) -> bo
         desired.push(UnitSpec {
             origin: .ConfigExtension
             id: sp.id
-            node_key: "editor.ext.${sp.id}"
+            node_key: "${CONFIG_EXTENSION_NODE_KEY_PREFIX}${sp.id}"
             dir: dir
             props_json: sp.props_json
             pass_props_to_enter: true
@@ -815,6 +952,16 @@ pub fn config_extensions_load_or_reload(mut state: HostState, now_ms: u64) -> bo
     changed
 }
 
+priv fn json_num_f64(val: f64) -> std.json.Value {
+    let safe = if is_finite_f64(val) { val } else { 0.0 }
+    std.json.Value.Number { value: std.json.Number { text: "$safe" } }
+}
+
+priv fn json_num_f32(val: f32) -> std.json.Value {
+    let safe = if is_finite_f32(val) { val } else { 0.0 }
+    std.json.Value.Number { value: std.json.Number { text: "$safe" } }
+}
+
 priv fn config_extension_spec_to_json(move sp: ConfigExtensionSpec) -> std.json.Value {
     let o = std.json.object()
     o.push("id", std.json.Value.Str { value: sp.id })
@@ -827,24 +974,24 @@ priv fn config_extension_spec_to_json(move sp: ConfigExtensionSpec) -> std.json.
         o.push("ref", std.json.Value.Str { value: sp.ref_name })
     }
     o.push("enabled", std.json.Value.Bool { value: sp.enabled })
-    let props_val = std.json.Value.parse(sp.props_json) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let props_val = std.json.Value.parse(sp.props_json) catch { std.json.Bad { .. } => std.json.Value.parse("{}") catch { std.json.Bad { .. } => std.json.Value.Null } }
     o.push("props", props_val)
     if sp.bounds is .Some(rb) {
         let bo = std.json.object()
-        bo.push("x", std.json.Value.parse("${rb.x}") catch { std.json.Bad { .. } => std.json.Value.Null })
-        bo.push("y", std.json.Value.parse("${rb.y}") catch { std.json.Bad { .. } => std.json.Value.Null })
-        bo.push("width", std.json.Value.parse("${rb.width}") catch { std.json.Bad { .. } => std.json.Value.Null })
-        bo.push("height", std.json.Value.parse("${rb.height}") catch { std.json.Bad { .. } => std.json.Value.Null })
+        bo.push("x", json_num_f32(rb.x))
+        bo.push("y", json_num_f32(rb.y))
+        bo.push("width", json_num_f32(rb.width))
+        bo.push("height", json_num_f32(rb.height))
         o.push("bounds", std.json.ObjectBuilder.finish(bo))
     }
     o.push("keepAlive", std.json.Value.Bool { value: sp.keep_alive })
     o.push("hidden", std.json.Value.Bool { value: sp.hidden })
     o.push("suspended", std.json.Value.Bool { value: sp.suspended })
-    o.push("hibernateMs", std.json.Value.parse("${sp.hibernate_ms}") catch { std.json.Bad { .. } => std.json.Value.Null })
+    o.push("hibernateMs", json_num_f64(sp.hibernate_ms))
     std.json.ObjectBuilder.finish(o)
 }
 
-pub fn HostState.config_extensions_persist(mut state: HostState) needs { std.sys.Fs } {
+pub fn HostState.config_extensions_persist(mut state: HostState) -> bool needs { std.sys.Fs } {
     let old = state.config.value
     let o = std.json.object()
     match old {
@@ -863,12 +1010,11 @@ pub fn HostState.config_extensions_persist(mut state: HostState) needs { std.sys
     }
     o.push("extensions", std.json.Value.List { items })
     let newval = std.json.ObjectBuilder.finish(o)
-    state.config.value = newval.clone()
-    state.config.encoded = newval.encode()
-    let _ = std.sys.write_text(state.config.path, state.config.encoded) catch { std.sys.IoError { .. } => { state.logs.push("hippocompass: could not persist config") } }
+    state.config.persist_value(move newval, mut state.logs)
 }
 
 pub fn HostState.config_extensions_toggle(mut state: HostState, id: str, enabled: bool, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let prev = state.config_extensions.specs.clone()
     let found = false
     for i in 0u64..state.config_extensions.specs.len() {
         if state.config_extensions.specs[i].id == id {
@@ -877,12 +1023,16 @@ pub fn HostState.config_extensions_toggle(mut state: HostState, id: str, enabled
         }
     }
     if !found { return false }
-    state.config_extensions_persist()
+    if !state.config_extensions_persist() {
+        state.config_extensions.specs = move prev
+        return false
+    }
     let _ = config_extensions_load_or_reload(mut state, now_ms)
     true
 }
 
 pub fn HostState.config_extensions_remove(mut state: HostState, id: str, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let prev = state.config_extensions.specs.clone()
     let found = false
     let kept: Vec<ConfigExtensionSpec> = []
     for sp in state.config_extensions.specs {
@@ -894,7 +1044,10 @@ pub fn HostState.config_extensions_remove(mut state: HostState, id: str, now_ms:
     }
     if !found { return false }
     state.config_extensions.specs = move kept
-    state.config_extensions_persist()
+    if !state.config_extensions_persist() {
+        state.config_extensions.specs = move prev
+        return false
+    }
     let _ = config_extensions_load_or_reload(mut state, now_ms)
     true
 }
@@ -906,19 +1059,30 @@ priv fn is_valid_config_extension_spec(sp: ConfigExtensionSpec) -> bool {
         if sp.path.is_empty() { return false }
         if !is_safe_scene_script_path(sp.path) { return false }
     } else {
-        if sp.repo.is_empty() { return false }
+        if normalize_github_repo_slug(sp.repo) is .None { return false }
+        if !is_valid_github_ref(sp.ref_name) { return false }
     }
     if !is_finite_f64(sp.hibernate_ms) || sp.hibernate_ms < 0.0 { return false }
     true
 }
 
 pub fn HostState.config_extensions_add(mut state: HostState, move spec: ConfigExtensionSpec, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
-    if !is_valid_config_extension_spec(spec) { return false }
-    for sp in state.config_extensions.specs {
-        if sp.id == spec.id { return false }
+    if !is_valid_config_extension_spec(spec) {
+        state.logs.push("hippocompass: rejected invalid config extension spec '${spec.id}'")
+        return false
     }
+    for sp in state.config_extensions.specs {
+        if sp.id == spec.id {
+            state.logs.push("hippocompass: duplicate config extension id '${spec.id}'")
+            return false
+        }
+    }
+    let prev = state.config_extensions.specs.clone()
     state.config_extensions.specs.push(move spec)
-    state.config_extensions_persist()
+    if !state.config_extensions_persist() {
+        state.config_extensions.specs = move prev
+        return false
+    }
     let _ = config_extensions_load_or_reload(mut state, now_ms)
     true
 }
@@ -973,11 +1137,108 @@ test "config extensions parser validates entries and rejects bad fields" {
     assert p.specs[0].id == "local-ext"
 }
 
-test "ensure github extension rejects option-like refs" {
-    let cfg = std.json.Value.parse("{\"extensions\":[{\"id\":\"g\",\"source\":\"github\",\"repo\":\"o/r\",\"ref\":\"--evil\"}]}")?
+test "github extension validation rejects unsafe repos/refs and hashes ref into cache dir" {
+    assert normalize_github_repo_slug("owner/repo") == .Some("owner/repo")
+    assert normalize_github_repo_slug("https://github.com/owner/repo") == .Some("owner/repo")
+    assert normalize_github_repo_slug("https://github.com/owner/repo.git") == .Some("owner/repo")
+    assert normalize_github_repo_slug("file:///etc/passwd") is .None
+    assert normalize_github_repo_slug("ssh://git@github.com/o/r") is .None
+    assert normalize_github_repo_slug("ext::sh -c id") is .None
+    assert normalize_github_repo_slug("git@github.com:o/r.git") is .None
+    assert normalize_github_repo_slug("http://github.com/o/r") is .None
+    assert normalize_github_repo_slug("o/r/extra") is .None
+    assert normalize_github_repo_slug("-bad/repo") is .None
+    assert normalize_github_repo_slug("o/r\n") is .None
+
+    assert is_valid_github_ref("")
+    assert is_valid_github_ref("main")
+    assert is_valid_github_ref("feat/sub-branch")
+    assert !is_valid_github_ref("--evil")
+    assert !is_valid_github_ref("-b")
+    assert !is_valid_github_ref("a..b")
+    assert !is_valid_github_ref("a//b")
+    assert !is_valid_github_ref("main\n")
+
+    // Distinct refs that sanitize to the same slug must produce distinct cache dirs.
+    assert github_cache_dir_name("o/r", "feat/a") != github_cache_dir_name("o/r", "feat-a")
+
     let p = ConfigExtensionsPipeline.empty()
     let logs: Vec<str> = []
-    assert p.apply_config(cfg, mut logs)
-    assert p.specs.len() == 1u64
-    assert p.specs[0].ref_name == "--evil"
+    let bad_ref_cfg = std.json.Value.parse("{\"extensions\":[{\"id\":\"g\",\"source\":\"github\",\"repo\":\"o/r\",\"ref\":\"--evil\"}]}")?
+    let bad_url_cfg = std.json.Value.parse("{\"extensions\":[{\"id\":\"g\",\"source\":\"github\",\"repo\":\"file:///tmp/x\"}]}")?
+    assert !p.apply_config(bad_ref_cfg, mut logs)
+    assert !p.apply_config(bad_url_cfg, mut logs)
+    assert p.specs.is_empty()
+    assert logs.len() == 2u64
+
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        let elogs: Vec<str> = []
+        assert ensure_github_extension("o/r", "--evil", "state/extensions-cache", mut elogs) is .None
+        assert ensure_github_extension("ext::id", "main", "state/extensions-cache", mut elogs) is .None
+        assert elogs.len() == 2u64
+
+        // Cache readiness requires BOTH .hippocompass-ready and init.js/init.ts.
+        std.sys.Fs.make_dir_all("cache-a")?
+        std.sys.write_text("cache-a/init.js", "exports.enter = function() {};")?
+        assert !is_github_cache_ready("cache-a")
+        std.sys.write_text("cache-a/.hippocompass-ready", "ready\n")?
+        assert is_github_cache_ready("cache-a")
+
+        std.sys.Fs.make_dir_all("cache-b")?
+        std.sys.write_text("cache-b/.hippocompass-ready", "ready\n")?
+        assert !is_github_cache_ready("cache-b")
+        std.sys.write_text("cache-b/init.ts", "exports.enter = function() {};")?
+        assert is_github_cache_ready("cache-b")
+    }
+}
+
+test "config extensions isolate node keys from CLI extensions and support atomic commands" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
+        std.sys.Fs.make_dir_all("exts/shared")?
+        std.sys.write_text("exts/shared/init.js", "exports.enter = function() {};")?
+        std.sys.Fs.make_dir_all("cfgexts/shared")?
+        std.sys.write_text("cfgexts/shared/init.js", "exports.enter = function() {};")?
+        std.sys.write_text("config.json", "{\"extensions\":[{\"id\":\"shared\",\"source\":\"local\",\"path\":\"cfgexts/shared\",\"enabled\":true}]}")?
+
+        let paths = Paths.for_root(".")
+        paths.extensions = .Some("exts")
+        let state = HostState.load(move paths, Viewport.new(960.0, 640.0))
+
+        // Both CLI --extensions and config.json extensions with the same id coexist without DuplicateKey.
+        assert state.unit_count(.Extension) == 1u64
+        assert state.unit_count(.ConfigExtension) == 1u64
+        assert state.root_scene.node_id_by_key("editor.ext.shared") is .Some(_)
+        assert state.root_scene.node_id_by_key("editor.cfgext.shared") is .Some(_)
+
+        // CMD_EXTENSIONS_ADD infers source and rejects invalid specs up front.
+        assert !state.execute_command(CMD_EXTENSIONS_ADD, CommandCtx { args: "{\"id\":\"bad\",\"source\":\"github\",\"repo\":\"file:///tmp/x\"}" })
+        assert !state.execute_command(CMD_EXTENSIONS_ADD, CommandCtx { args: "{\"id\":\"bad2\",\"path\":\"../escape\"}" })
+        assert state.execute_command(CMD_EXTENSIONS_ADD, CommandCtx { args: "{\"id\":\"added\",\"path\":\"cfgexts/shared\",\"enabled\":true}" })
+        assert state.poll_watch_at(100u64)
+        assert state.unit_count(.ConfigExtension) == 2u64
+        assert state.root_scene.node_id_by_key("editor.cfgext.added") is .Some(_)
+        // config.json persisted atomically with both entries and no redundant scan reload.
+        let disk_cfg = std.sys.Fs.read_text("config.json")?
+        assert disk_cfg.contains("\"added\"")
+        assert state.config.scan(mut state.logs) is .Unchanged
+
+        // CMD_EXTENSIONS_TOGGLE flips when enabled is omitted and rejects unknown ids / wrong types.
+        assert !state.execute_command(CMD_EXTENSIONS_TOGGLE, CommandCtx { args: "{\"id\":\"missing\"}" })
+        assert !state.execute_command(CMD_EXTENSIONS_TOGGLE, CommandCtx { args: "{\"id\":\"added\",\"enabled\":\"yes\"}" })
+        assert state.execute_command(CMD_EXTENSIONS_TOGGLE, CommandCtx { args: "{\"id\":\"added\"}" })
+        assert state.poll_watch_at(200u64)
+        assert state.unit_count(.ConfigExtension) == 1u64
+
+        // Explicit enable re-mounts; CMD_EXTENSIONS_REMOVE deletes and unmounts.
+        assert state.execute_command(CMD_EXTENSIONS_TOGGLE, CommandCtx { args: "{\"id\":\"added\",\"enabled\":true}" })
+        assert state.poll_watch_at(300u64)
+        assert state.unit_count(.ConfigExtension) == 2u64
+
+        assert state.execute_command(CMD_EXTENSIONS_REMOVE, CommandCtx { args: "{\"id\":\"added\"}" })
+        assert state.poll_watch_at(400u64)
+        assert state.unit_count(.ConfigExtension) == 1u64
+        assert state.root_scene.node_id_by_key("editor.cfgext.added") is .None
+        let disk_cfg2 = std.sys.Fs.read_text("config.json")?
+        assert !disk_cfg2.contains("\"added\"")
+    }
 }

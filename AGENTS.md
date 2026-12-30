@@ -11,7 +11,7 @@ Agent-agnostic working rules for Hippocompass on the `blood` branch (native Bloo
 
 ## Core invariants
 
-- **Microkernel / thin generic host:** Long-term goal is an OS-like workspace where users customize or replace behavior in PsychoScript without recompiling the host. Keep proof-/app-specific logic out of `src/*.blood`; config keys outside `input.keymap` / legacy `input.bindings` and `scene.nodes` stay opaque. See [docs/specs/architecture.md](docs/specs/architecture.md).
+- **Microkernel / thin generic host:** Long-term goal is an OS-like workspace where users customize or replace behavior in PsychoScript without recompiling the host. Keep proof-/app-specific logic out of `src/*.blood`; config keys outside `input.keymap` / legacy `input.bindings`, `scene.nodes`, and `extensions` stay opaque. See [docs/specs/architecture.md](docs/specs/architecture.md).
 - **Empty workspace invariant:** Default `RootScene` has only native `Camera`, `Background`, and `Grid`—no default `Content`/`Element`, no script VM, no panels/toolbars/open menu. Freehand ink, native wheel, middle-pan, and hold-menu work here (Day-0 startup starts empty and writes no `state/workspace.json` until mutated).
 - **Layer boundaries:**
   - `Viewport` owns runtime size; `CameraController` owns pose/persistence/`ViewTransform`; `RootScene` owns the 7-kind node tree; `ToolLayer` sits above the scene.
