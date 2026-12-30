@@ -76,6 +76,8 @@ pub struct HostState {
     pub tool_dir: Option<str> = .None
     pub units: Vec<ScriptUnit> = []
     pub extensions: ExtensionsPipeline = ExtensionsPipeline.empty()
+    pub config_extensions: ConfigExtensionsPipeline = ConfigExtensionsPipeline.empty()
+    pub pending_config_extensions_ops: Vec<ConfigExtensionOp> = []
     pub scene_nodes: SceneNodesPipeline = SceneNodesPipeline.empty()
     pub system_dark: bool = true
     pub logs: Vec<str> = []
@@ -147,7 +149,7 @@ pub fn HostState.new_in_memory(viewport: Viewport) -> HostState {
 
 /// Load host state from `paths`, reading config + `input.keymap`, persisted camera pose,
 /// optional mounted content (`paths.tool`), and optional extensions (`paths.extensions`).
-pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs { std.sys.Fs, std.sys.Clock } {
+pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     let state = HostState.new_in_memory(viewport)
     let logs: Vec<str> = []
     let config = ConfigStore.load(paths.config, mut logs)
@@ -201,6 +203,12 @@ pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs 
     if ext_opt is .Some(edir) {
         state.extensions.root_dir = .Some(edir)
         let _ = extensions_load_or_reload(mut state, host_clock_ms())
+    }
+    let _ = state.config_extensions.apply_config(state.config.value, mut state.logs)
+    let ce_now = host_clock_ms()
+    if config_extensions_load_or_reload(mut state, ce_now) {
+        let _ = resolve_element_runtimes(mut state, ce_now)
+        refresh_element_surfaces(mut state, ce_now)
     }
     let _ = state.scene_nodes.apply_config(state.config.value, mut state.logs)
     let sn_now = host_clock_ms()
@@ -1357,9 +1365,36 @@ pub fn HostState.poll_frame(mut state: HostState, now_ms: u64) -> bool needs { s
 }
 
 /// Scan config, mounted content sources, and hook sources on the 200 ms watch cadence at `now_ms`.
-pub fn HostState.poll_watch_at(mut state: HostState, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+pub fn HostState.poll_watch_at(mut state: HostState, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     state.last_now_ms = now_ms
     let changed = false
+    if !state.pending_config_extensions_ops.is_empty() {
+        let ops = std.mem.take(mut state.pending_config_extensions_ops)
+        let ext_cfg_changed = false
+        for op in ops {
+            match op {
+                .Toggle { id, enabled } => {
+                    if state.config_extensions_toggle(id, enabled, now_ms) {
+                        ext_cfg_changed = true
+                    }
+                }
+                .Remove { id } => {
+                    if state.config_extensions_remove(id, now_ms) {
+                        ext_cfg_changed = true
+                    }
+                }
+                .Add { spec } => {
+                    if state.config_extensions_add(spec.clone(), now_ms) {
+                        ext_cfg_changed = true
+                    }
+                }
+            }
+        }
+        if ext_cfg_changed {
+            units_fire_config_changed(mut state, now_ms)
+            changed = true
+        }
+    }
     let prev_leader_rev = state.leader_revision
     state.input_state.tick(now_ms)
     state.sync_leader_state()
@@ -1370,6 +1405,7 @@ pub fn HostState.poll_watch_at(mut state: HostState, now_ms: u64) -> bool needs 
         .Valid { value } => {
             let _ = state.keymap.apply_config(value, mut state.logs)
             let _ = state.scene_nodes.apply_config(value, mut state.logs)
+            let _ = state.config_extensions.apply_config(value, mut state.logs)
             state.input_state.leader_timeout_ms = state.keymap.current.leader_timeout_ms
             units_fire_config_changed(mut state, now_ms)
             changed = true
@@ -1380,6 +1416,9 @@ pub fn HostState.poll_watch_at(mut state: HostState, now_ms: u64) -> bool needs 
         changed = true
     }
     if extensions_load_or_reload(mut state, now_ms) {
+        changed = true
+    }
+    if config_extensions_load_or_reload(mut state, now_ms) {
         changed = true
     }
     if scene_nodes_reconcile(mut state, now_ms) {
@@ -1402,7 +1441,7 @@ pub fn HostState.poll_watch_at(mut state: HostState, now_ms: u64) -> bool needs 
 }
 
 /// Scan config, mounted content sources, and hook sources on the 200 ms watch cadence.
-pub fn HostState.poll_watch(mut state: HostState) -> bool needs { std.sys.Fs, std.sys.Clock } {
+pub fn HostState.poll_watch(mut state: HostState) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     state.poll_watch_at(host_clock_ms())
 }
 
@@ -1967,7 +2006,7 @@ test "host configured leader timeout propagates to input state" {
 }
 
 test "host poll_watch_at applies keymap config" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.write_text("config.json", "{\"input\":{\"leaderTimeoutMs\":555,\"keymap\":[{\"trigger\":\"primary.click\",\"when\":\"canvas\",\"command\":\"selection.select\"}]}}")?
         let paths = Paths.for_root(".")
         let state = HostState.load(move paths, Viewport.new(960.0, 640.0))
@@ -2232,6 +2271,145 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
     } else if id == CMD_WORKSPACE_SAVE {
         state.pending_workspace_save = true
         return true
+    } else if id == CMD_EXTENSIONS_TOGGLE {
+        if (try std.json.Value.parse(ctx.args)).ok() is .Some(av) {
+            if json_str(av, "id") is .Some(eid) {
+                let enabled_opt: Option<bool> = match av.get_view("enabled") {
+                    .Some(ev) => {
+                        let .Some(b) = ev.as_bool() else {
+                            state.logs.push("hippocompass: extensions.toggle 'enabled' must be a boolean")
+                            return false
+                        }
+                        .Some(b)
+                    }
+                    .None => .None
+                }
+                let next_enabled: Option<bool> = match enabled_opt {
+                    .Some(b) => .Some(b)
+                    .None => {
+                        let cur: Option<bool> = .None
+                        for sp in state.config_extensions.specs {
+                            if sp.id == eid {
+                                cur = .Some(!sp.enabled)
+                                break
+                            }
+                        }
+                        cur
+                    }
+                }
+                let .Some(enabled) = next_enabled else {
+                    state.logs.push("hippocompass: extensions.toggle unknown extension id '$eid'")
+                    return false
+                }
+                state.pending_config_extensions_ops.push(ConfigExtensionOp.Toggle { id: eid.clone(), enabled })
+                return true
+            }
+        }
+        return false
+    } else if id == CMD_EXTENSIONS_REMOVE {
+        if (try std.json.Value.parse(ctx.args)).ok() is .Some(av) {
+            if json_str(av, "id") is .Some(eid) {
+                state.pending_config_extensions_ops.push(ConfigExtensionOp.Remove { id: eid.clone() })
+                return true
+            }
+        }
+        return false
+    } else if id == CMD_EXTENSIONS_ADD {
+        if (try std.json.Value.parse(ctx.args)).ok() is .Some(av) {
+            if json_str(av, "id") is .Some(eid) {
+                let path_opt = json_str(av, "path")
+                let repo_opt = json_str(av, "repo")
+                let source = match json_str(av, "source") {
+                    .Some(s) => s
+                    .None => {
+                        if path_opt is .Some(_) { "local" }
+                        else if repo_opt is .Some(_) { "github" }
+                        else {
+                            state.logs.push("hippocompass: extensions.add '$eid' missing source/path/repo")
+                            return false
+                        }
+                    }
+                }
+                let path = path_opt ?? ""
+                let repo = repo_opt ?? ""
+                let ref_name = match av.get_view("ref") {
+                    .Some(rv) => {
+                        let .Some(rs) = rv.as_str() else {
+                            state.logs.push("hippocompass: extensions.add '$eid' ref must be a string")
+                            return false
+                        }
+                        rs.clone()
+                    }
+                    .None => "main"
+                }
+                let enabled = match av.get_view("enabled") {
+                    .Some(ev) => {
+                        let .Some(eb) = ev.as_bool() else {
+                            state.logs.push("hippocompass: extensions.add '$eid' enabled must be a boolean")
+                            return false
+                        }
+                        eb
+                    }
+                    .None => true
+                }
+                let props_json = match av.get_view("props") {
+                    .Some(pv) => pv.encode()
+                    .None => "{}"
+                }
+                let bounds: Option<Rect> = match av.get_view("bounds") {
+                    .Some(bv) => {
+                        if bv.is_null() {
+                            .None
+                        } else {
+                            let .Some(r) = parse_bounds_obj(bv) else {
+                                state.logs.push("hippocompass: extensions.add '$eid' bounds must be {x,y,width,height}")
+                                return false
+                            }
+                            .Some(r)
+                        }
+                    }
+                    .None => .None
+                }
+                let keep_alive = json_bool(av, "keepAlive") ?? false
+                let hidden = json_bool(av, "hidden") ?? false
+                let suspended = json_bool(av, "suspended") ?? false
+                let hibernate_ms: f64 = match av.get_view("hibernateMs") {
+                    .Some(hv) => {
+                        let .Some(hf) = hv.as_f64() else {
+                            state.logs.push("hippocompass: extensions.add '$eid' hibernateMs must be a non-negative finite number")
+                            return false
+                        }
+                        if !is_finite_f64(hf) || hf < 0.0 {
+                            state.logs.push("hippocompass: extensions.add '$eid' hibernateMs must be a non-negative finite number")
+                            return false
+                        }
+                        hf
+                    }
+                    .None => DEFAULT_HIBERNATE_MS
+                }
+                let spec = ConfigExtensionSpec {
+                    id: eid.clone()
+                    source: source.clone()
+                    path: path.clone()
+                    repo: repo.clone()
+                    ref_name: ref_name.clone()
+                    enabled
+                    props_json: props_json.clone()
+                    bounds
+                    keep_alive
+                    hidden
+                    suspended
+                    hibernate_ms
+                }
+                if !is_valid_config_extension_spec(spec) {
+                    state.logs.push("hippocompass: rejected invalid extensions.add spec '${spec.id}'")
+                    return false
+                }
+                state.pending_config_extensions_ops.push(ConfigExtensionOp.Add { spec: move spec })
+                return true
+            }
+        }
+        return false
     }
     false
 }
@@ -3039,7 +3217,7 @@ test "ink.toggleWidthMode switches between world and screen-relative stroke widt
 }
 
 test "day-0 empty workspace creates no workspace.json and workspace.save flags pending flush" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.write_text("config.json", "{}")?
         let state = HostState.load(Paths.for_root("."), Viewport.new(960.0, 640.0))
         assert state.drawing.strokes.is_empty()
@@ -3133,7 +3311,7 @@ test "batch 3 host regressions: selection clear, drag cancel, surrogates, text p
     assert state.execute_command(CMD_HISTORY_SWITCH_BRANCH, CommandCtx { args: "{\"delta\":1e30}" })
 
     // flush_workspace persists pen defaults changes on an already-saved workspace.
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.write_text("config.json", "{}")?
         let s2 = HostState.load(Paths.for_root("."), Viewport.new(960.0, 640.0))
         let _ = s2.execute_command(CMD_WORKSPACE_SAVE, CommandCtx {})

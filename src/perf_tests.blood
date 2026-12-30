@@ -356,7 +356,7 @@ test "proof stopwatch tick re-renders only dirty stopwatch Elements and idle pol
         )
     }
 
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("proof")?
         std.sys.write_text("proof/init.js", init_src)?
         std.sys.write_text("proof/card.js", card_src)?
@@ -804,7 +804,7 @@ test "finishing strokes matches active centerline bit-for-bit across capture zoo
 }
 
 test "HIPPOCOMPASS_SEED_STROKES overrides persisted camera to (0, 0) @ 1.0 without touching state file" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("state")?
         let saved = "{\"schema_version\":1,\"center\":[5000,-4000],\"zoom\":0.25}\n"
         std.sys.write_text("state/workspace-view.json", saved)?
@@ -898,7 +898,7 @@ test "perf probe: proof cards with scaling ink" {
         )
     }
 
-    provide { std.sys.MemFs, std.sys.Clock.Live } {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("proof")?
         std.sys.write_text("proof/init.js", init_src)?
         std.sys.write_text("proof/card.js", card_src)?

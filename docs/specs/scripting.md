@@ -94,6 +94,15 @@ All `--tool`, `--extensions`, and `scene.nodes` units share the unified `ScriptU
 - On load/compile/runtime error, the transaction rolls back cleanly, discarding candidate transforms and preserving the last-good live VM and registries while surfacing a screen-space error card (`editor.content.error`, keyed uniquely for additional failed nodes) for failed initial mounts.
 - Unmounting runs cleanup bottom-up, invokes optional `exit` once (never on reload), drops all transforms owned by the unit, and calls `reload()` on affected registries.
 
+### Extension development (hot reload)
+
+When iterating on an extension or `scene.nodes` script while it is mounted:
+
+- Write sources atomically (temp + rename) so the 200 ms scan never sees partial files.
+- Keep reloads coherent: the host transactionally swaps the candidate VM and rolls back to the last-good unit on any failure.
+- Implement `saveHotState`/`loadHotState` so UI state survives reloads.
+- For remote/GitHub extensions, clone into a temp dir and atomically rename into the cache; load only when `init.js` (or `init.ts`) and `.hippocompass-ready` are present.
+- Disable an extension (`enabled: false`) or test via `--tool` during heavy refactors, then re-enable.
 ## Proof contract (`scripts/proof/`)
 
 `scripts/proof/{init.js,card.js}` is a non-hardcoded proof content unit mounted only via `--tool scripts/proof`:

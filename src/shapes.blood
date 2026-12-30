@@ -820,7 +820,7 @@ test "shapes containment, arrow-to-app linking, undo/redo, and semantic bundle" 
 }
 
 test "sketch archive, restore, history undo/redo, and persistence round-trip" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         let state = HostState.load(Paths.for_root("."), Viewport.new(1280.0, 800.0))
         let col = ui.Color.srgb(230u8, 230u8, 230u8, 1.0)
         assert state.shapes.add_shape(CanvasShape {
