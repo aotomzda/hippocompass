@@ -32,6 +32,21 @@ function readExtensions() {
   return [];
 }
 
+function readExtensionStatuses() {
+  if (!config || typeof config.extensionStatus !== "function") return {};
+  try {
+    const raw = config.extensionStatus();
+    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+  } catch (_e) {}
+  return {};
+}
+
+function truncateText(s, maxLen) {
+  if (typeof s !== "string") return "";
+  return s.length > maxLen ? s.slice(0, maxLen - 1) + "…" : s;
+}
+
 function isValidExtId(id) {
   return /^[A-Za-z0-9._-]+$/.test(id);
 }
@@ -101,6 +116,18 @@ function persistRemove(id) {
   return true;
 }
 
+function persistRetry(id) {
+  const res = cmds.run("extensions.retry", { id });
+  if (!cmdSucceeded(res)) {
+    addStatus = "Failed to retry: " + id;
+    renderPanel();
+    return false;
+  }
+  addStatus = "Retrying " + id + "…";
+  renderPanel();
+  return true;
+}
+
 function persistAdd(spec) {
   const res = cmds.run("extensions.add", spec);
   if (!cmdSucceeded(res)) {
@@ -116,7 +143,7 @@ function closePanel() {
   overlays.close(OVERLAY_ID);
 }
 
-function buildRow(ext, idx) {
+function buildRow(ext, idx, statuses) {
   const id = ext && typeof ext.id === "string" ? ext.id : "";
   const rowKey = id ? id : "idx-" + idx;
   const enabled = !!(ext && ext.enabled);
@@ -125,6 +152,65 @@ function buildRow(ext, idx) {
     srcLabel === "github" && ext && ext.repo
       ? srcLabel + " · " + ext.repo + (ext.ref ? "@" + ext.ref : "")
       : srcLabel + (ext && ext.path ? " · " + ext.path : "");
+  const st = id && statuses && statuses[id] && typeof statuses[id] === "object" ? statuses[id] : null;
+  const state = st && typeof st.state === "string" ? st.state : enabled ? "ready" : "disabled";
+  let statusLine = "";
+  let statusColor = "$muted";
+  if (state === "disabled") {
+    statusLine = "disabled";
+  } else if (state === "queued") {
+    statusLine = "queued…";
+  } else if (state === "fetching") {
+    statusLine = "fetching (" + (st && typeof st.stage === "string" && st.stage ? st.stage : "cloning") + ")…";
+    statusColor = "$accent";
+  } else if (state === "failed") {
+    statusLine = "failed: " + truncateText(st && typeof st.error === "string" ? st.error : "fetch error", 64);
+    statusColor = "$danger";
+  } else if (srcLabel === "github") {
+    statusLine = "ready";
+    statusColor = "$ok";
+  }
+  const infoChildren = [
+    ui.text(id || "(invalid entry)", { color: "$text", size: 12, face: "semibold" }),
+    ui.text(detail, { color: "$muted", size: 10 }),
+  ];
+  if (statusLine) {
+    infoChildren.push(ui.text(statusLine, { color: statusColor, size: 10 }));
+  }
+  const actionChildren = [];
+  if (enabled && srcLabel === "github" && state === "failed") {
+    actionChildren.push(
+      ui.kitButton({
+        key: "ext.retry." + rowKey,
+        label: "Retry",
+        size: "sm",
+        kind: "primary",
+        onPress: () => {
+          if (id) persistRetry(id);
+        },
+      })
+    );
+  }
+  actionChildren.push(
+    ui.kitButton({
+      key: "ext.toggle." + rowKey,
+      label: enabled ? "Disable" : "Enable",
+      size: "sm",
+      kind: enabled ? "secondary" : "primary",
+      onPress: () => {
+        if (id) persistToggle(id, !enabled);
+      },
+    }),
+    ui.kitButton({
+      key: "ext.remove." + rowKey,
+      label: "Remove",
+      size: "sm",
+      kind: "danger",
+      onPress: () => {
+        if (id) persistRemove(id);
+      },
+    })
+  );
   return ui.row(
     {
       key: "ext.row." + rowKey,
@@ -140,30 +226,8 @@ function buildRow(ext, idx) {
       borderWidth: 1,
     },
     [
-      ui.col({ key: "ext.info." + rowKey, w: "fill", gap: 2 }, [
-        ui.text(id || "(invalid entry)", { color: "$text", size: 12, face: "semibold" }),
-        ui.text(detail, { color: "$muted", size: 10 }),
-      ]),
-      ui.row({ key: "ext.actions." + rowKey, gap: 4, align: "center" }, [
-        ui.kitButton({
-          key: "ext.toggle." + rowKey,
-          label: enabled ? "Disable" : "Enable",
-          size: "sm",
-          kind: enabled ? "secondary" : "primary",
-          onPress: () => {
-            if (id) persistToggle(id, !enabled);
-          },
-        }),
-        ui.kitButton({
-          key: "ext.remove." + rowKey,
-          label: "Remove",
-          size: "sm",
-          kind: "danger",
-          onPress: () => {
-            if (id) persistRemove(id);
-          },
-        }),
-      ]),
+      ui.col({ key: "ext.info." + rowKey, w: "fill", gap: 2 }, infoChildren),
+      ui.row({ key: "ext.actions." + rowKey, gap: 4, align: "center" }, actionChildren),
     ]
   );
 }
@@ -322,10 +386,11 @@ function buildAddForm() {
 function renderPanel() {
   if (!isOpen) return;
   const exts = readExtensions();
+  const statuses = readExtensionStatuses();
   const rows =
     exts.length === 0
       ? [ui.text("No configured extensions. Use the form below to add one.", { color: "$muted", size: 11 })]
-      : exts.map((ext, idx) => buildRow(ext, idx));
+      : exts.map((ext, idx) => buildRow(ext, idx, statuses));
   const vp = camera.get() || {};
   const vw = typeof vp.viewportWidth === "number" && vp.viewportWidth > 0 ? vp.viewportWidth : 960;
   const vh = typeof vp.viewportHeight === "number" && vp.viewportHeight > 0 ? vp.viewportHeight : 640;

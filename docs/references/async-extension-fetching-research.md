@@ -64,7 +64,7 @@ Related docs:
 
 | Option | Capabilities | Interruptibility / shutdown | Host state ownership |
 | --- | --- | --- | --- |
-| `std.sys.spawn_io` (`std.sys.IoChild`) | Reuses existing `.Process` (zero new caps) | `own_group: true`, `try_wait`, `read_stderr_within(..., 0)`, `IoChild.abort` kills process group immediately | Non-linear `Option<std.sys.IoChild>` stored directly inside `GithubFetchJob` in `ConfigExtensionsPipeline` |
+| `std.sys.spawn_io` (`std.sys.IoChild`) | Reuses existing `.Process` (zero new caps) | `own_group: true`, `try_wait`, `read_stderr_within(..., 0)`, `IoChild.abort` kills process group immediately | `IoChild` holds a linear `guard` field, so live handles live in a sibling 4-slot `linear struct GithubFetchRuntime` (matching `OpenCodeRuntime`), keeping `ConfigExtensionsPipeline` and `HostState` strictly `Discard` |
 | `std.sys.Thread.spawn` + `Process.run` | Requires adding `.Threads` to `package.blood` | `Process.run` is blocking inside the worker thread; shutdown must wait up to timeout or detach | Requires `linear struct Thread<T>` + `Channel<T>` plumbing and explicit thread lifecycle management |
 
 ### Recommended architecture
