@@ -74,7 +74,7 @@ function buildRow(ext) {
           kind: enabled ? "secondary" : "primary",
           onPress: () => {
             persistToggle(id, !enabled);
-            renderPanel();
+            setTimeout(() => renderPanel(), 250);
           },
         }),
         ui.kitButton({
@@ -84,7 +84,7 @@ function buildRow(ext) {
           kind: "danger",
           onPress: () => {
             persistRemove(id);
-            renderPanel();
+            setTimeout(() => renderPanel(), 250);
           },
         }),
       ]),
@@ -128,7 +128,7 @@ function buildAddForm() {
         addPath = "";
         addRepo = "";
         addRef = "main";
-        renderPanel();
+        setTimeout(() => renderPanel(), 250);
       },
     }),
     addStatus ? ui.text(addStatus, { color: "$muted", size: 10 }) : ui.box({ w: 1, h: 1 }, []),
