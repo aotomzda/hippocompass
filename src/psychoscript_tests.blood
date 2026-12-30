@@ -24,7 +24,7 @@ test "psychoscript pure eval, typescript stripping, and max_steps limit" {
 }
 
 test "mounted content uses exact @app/camera, @app/config, @app/nodes, @app/tools contracts" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("tool")?
         std.sys.write_text("config.json", "{\"label\":\"Alpha\"}")?
         std.sys.write_text("tool/init.js", """
@@ -165,7 +165,7 @@ module.exports = { enter, loadHotState };
 }
 
 test "reload generation rollback preserves last-good VM and initial failure shows error card" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("broken")?
         std.sys.write_text("broken/init.js", "function bad( {")?
         let paths = Paths { config: "config.json", state: "state/workspace-view.json", tool: .Some("broken") }
@@ -213,7 +213,7 @@ throw new Error("boom");
 }
 
 test "host-managed @app/signals returns connection id, disconnects by id, and drains FIFO" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("sigtool")?
         std.sys.write_text("sigtool/init.js", """
 const nodes = require("@app/nodes");
@@ -269,7 +269,7 @@ test "real scripts/proof init.js + card.js mounts isolated node VMs, timers, pau
         )
     }
 
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("proof")?
         std.sys.write_text("proof/init.js", init_src)?
         std.sys.write_text("proof/card.js", card_src)?
@@ -424,7 +424,7 @@ test "composer extension opens floating overlay, submits multiline text into edi
     let composer_src = provide { std.sys.Host } {
         std.sys.Fs.read_text("scripts/extensions/composer/init.js")?
     }
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("exts/composer")?
         std.sys.write_text("exts/composer/init.js", composer_src)?
 
@@ -534,7 +534,7 @@ priv fn find_test_overlay_surface(s: HostState, id: str) -> Option<UiSurfaceNode
 }
 
 test "rune ui native layout, kit widgets, and ActionPayload round-trip" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("ext/kitdemo")?
         std.sys.write_text("ext/kitdemo/init.js", """
 const overlays = require("@app/overlays");
@@ -627,7 +627,7 @@ test "scene.nodes mounts help-button, coexists with --extensions, hot-reloads pr
     let help_src = provide { std.sys.Host } {
         std.sys.Fs.read_text("scripts/nodes/help-button/init.js")?
     }
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("scripts/nodes/help-button")?
         std.sys.write_text("scripts/nodes/help-button/init.js", help_src)?
 
@@ -767,7 +767,7 @@ test "order-independent help-button fallback, cross-plugin slot/overlay patches,
     let help_src = provide { std.sys.Host } {
         std.sys.Fs.read_text("scripts/nodes/help-button/init.js")?
     }
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("scripts/nodes/help-button")?
         std.sys.write_text("scripts/nodes/help-button/init.js", help_src)?
         std.sys.Fs.make_dir_all("exts/provider")?
@@ -911,7 +911,7 @@ test "godot-inspired ui primitives end-to-end: composer mouseFilter, help-button
     let help_src = provide { std.sys.Host } {
         std.sys.Fs.read_text("scripts/nodes/help-button/init.js")?
     }
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("exts/composer")?
         std.sys.write_text("exts/composer/init.js", composer_src)?
         std.sys.Fs.make_dir_all("scripts/nodes/help-button")?
@@ -1034,7 +1034,7 @@ test "unified undo tree end-to-end: interleaved SceneOp/InkOp, PluginOp tx, stal
     let ut_src = provide { std.sys.Host } {
         std.sys.Fs.read_text("scripts/extensions/undo-tree/init.js")?
     }
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("exts/undo-tree")?
         std.sys.write_text("exts/undo-tree/init.js", ut_src)?
         std.sys.Fs.make_dir_all("exts/htest")?
@@ -1177,7 +1177,7 @@ exports.onVerify = function () {
 }
 
 test "bridge parity: overlay action cleanup, canvas pointer/drag, ScriptUnit timers, viewport resize, and clipboard" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("exts/parity")?
         let script = """
 const ui = require("@rune/ui");
@@ -1352,7 +1352,7 @@ exports.pwmCheck = function () {
   console.log("s2:" + s2.widthMode + ":" + s2.screenRelative);
 };
 """
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("pwm")?
         std.sys.write_text("pwm/init.js", init_src)?
         std.sys.write_text("config.json", "{}")?
@@ -1452,7 +1452,7 @@ exports.exit = function () {
   if (timer) { clearInterval(timer); timer = null; }
 };
 """
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("lw")?
         std.sys.write_text("lw/init.js", init_src)?
         std.sys.write_text("lw/worker.js", worker_src)?
@@ -1576,7 +1576,7 @@ exports.exit = function () {
   }
 }
 """
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("scenes/far")?
         std.sys.Fs.make_dir_all("scenes/bg")?
         std.sys.write_text("scenes/far/init.js", region_src)?
@@ -1699,7 +1699,7 @@ exports.onInc = function () {
   console.log("p2.count:" + count);
 };
 """
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("p2tool")?
         std.sys.write_text("p2tool/init.js", init_src)?
         std.sys.write_text("p2tool/counter.js", counter_src)?
@@ -1821,7 +1821,7 @@ exports.renderIcon = function () {
 };
 """
     let logo_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\"><rect x=\"4\" y=\"4\" width=\"56\" height=\"56\" fill=\"#00aaee\"/></svg>"
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("svgtool")?
         std.sys.write_text("svgtool/init.js", init_src)?
         std.sys.write_text("svgtool/logo.svg", logo_svg)?
@@ -1895,7 +1895,7 @@ exports.onExport = function () {
   console.log("svg.exported:" + (svgStr.indexOf("<path d=") >= 0));
 };
 """
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("svg2")?
         std.sys.write_text("svg2/init.js", init_src)?
         std.sys.write_text("config.json", "{}")?
@@ -1969,7 +1969,7 @@ exports.onMainAction = function () {
   input.setContext("ext.mainCalled", "true");
 };
 """
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("scripts/nodes/menu-button")?
         std.sys.write_text("scripts/nodes/menu-button/init.js", menu_src)?
         std.sys.Fs.make_dir_all("exts/sample")?
@@ -2235,7 +2235,7 @@ test "menu-button zoom badge updates live on wheel scroll and camera reset" {
     let menu_src = provide { std.sys.Host } {
         std.sys.Fs.read_text("scripts/nodes/menu-button/init.js")?
     }
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("scripts/nodes/menu-button")?
         std.sys.write_text("scripts/nodes/menu-button/init.js", menu_src)?
         std.sys.write_text("config.json", """
@@ -2333,7 +2333,7 @@ test "default VM limits enable timeouts/output caps and selection.selectAt hides
 }
 
 test "batch 2: ReferenceError rolls back reload, re-entrancy hits depth cap, require json, subtree remove, props recovery" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("exts/b2")?
         std.sys.write_text("exts/b2/data.json", "{\"answer\":42}")?
         std.sys.write_text("exts/b2/init.js", """
@@ -2417,7 +2417,7 @@ test "batch 5: hold-menu clamping/coords/empty, ink-editor, leader-hud, and undo
     let ie_src = provide { std.sys.Host } { std.sys.Fs.read_text("scripts/extensions/ink-editor/init.js")? }
     let lh_src = provide { std.sys.Host } { std.sys.Fs.read_text("scripts/extensions/leader-hud/init.js")? }
     let ut_src = provide { std.sys.Host } { std.sys.Fs.read_text("scripts/extensions/undo-tree/init.js")? }
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("exts/hold-menu")?
         std.sys.Fs.make_dir_all("exts/ink-editor")?
         std.sys.Fs.make_dir_all("exts/leader-hud")?
@@ -2566,7 +2566,7 @@ test "batch 5: menu-button preserves open hot state across reload and uses justi
     let menu_src = provide { std.sys.Host } {
         std.sys.Fs.read_text("scripts/nodes/menu-button/init.js")?
     }
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("scripts/nodes/menu-button")?
         std.sys.write_text("scripts/nodes/menu-button/init.js", menu_src)?
         std.sys.write_text("config.json", """
@@ -2594,7 +2594,7 @@ test "batch 5: menu-button preserves open hot state across reload and uses justi
 }
 
 test "workspace apps: event bus pub/sub, shared resource watch, hibernation wake, and persistence" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         let state = HostState.load(Paths.for_root("."), Viewport.new(1280.0, 800.0))
 
         let sender_js = """
@@ -2688,7 +2688,7 @@ test "agent-studio extension: toolbar, shapes, archive/restore, allowlist, and W
     let studio_src = provide { std.sys.Host } {
         std.sys.Fs.read_text("scripts/extensions/agent-studio/init.js")?
     }
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("scripts/extensions/agent-studio")?
         std.sys.write_text("scripts/extensions/agent-studio/init.js", studio_src)?
         let p = Paths.for_root(".")
@@ -2762,7 +2762,7 @@ exports.enter = function() {
 }
 
 test "studio shapes.getSelected and shapes.archiveRegion bridge ops" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         let script = """
 const shapes = require("@app/shapes");
 exports.enter = function() {
@@ -2791,7 +2791,7 @@ test "help-button toggles concise Quick Help panel and preserves open hot state 
     let help_src = provide { std.sys.Host } {
         std.sys.Fs.read_text("scripts/nodes/help-button/init.js")?
     }
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("scripts/nodes/help-button")?
         std.sys.write_text("scripts/nodes/help-button/init.js", help_src)?
         std.sys.write_text("config.json", """

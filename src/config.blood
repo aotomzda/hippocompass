@@ -118,7 +118,7 @@ pub fn ConfigStore.scan(mut store: ConfigStore, mut logs: Vec<str>) -> ConfigCha
 }
 
 test "config store tolerant load and live reload" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
         let logs: Vec<str> = []
         let store = ConfigStore.load("config.json", mut logs)
         assert store.value.is_object()

@@ -1346,7 +1346,7 @@ test "workspace snapshot encode/decode round-trip and atomic MemFs store" {
     assert (try WorkspaceSnapshot.decode("{not-json")).is_err()
 
     // Atomic MemFs save/load round-trip.
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
         let store = WorkspaceStore.new("state/workspace.json")
         let logs: Vec<str> = []
         assert store.load(mut logs) is .None

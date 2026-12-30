@@ -23,7 +23,7 @@ blood run --release -- --extensions scripts/extensions
 
 ### Hot reload & live config
 
-Mounted content (`--tool`), extensions (`--extensions`), and `config.json` (override with `HIPPOCOMPASS_CONFIG`) are scanned on a 200 ms watch cadence with transactional reload/rollback. Camera view state persists atomically to `state/workspace-view.json` (`center` + `zoom` only; override with `HIPPOCOMPASS_STATE`), and schema-v1 workspace state persists atomically to `state/workspace.json` (ink strokes + pen defaults, host-owned `Element` nodes, and `ScriptUnit` hot states; override with `HIPPOCOMPASS_WORKSPACE`; Day-0 blank invariant). Viewport size, selection, overlays, and render caches remain session-only in memory.
+Mounted content (`--tool`), extensions (`--extensions`), configured `extensions` in `config.json`, and `scene.nodes` are scanned on a 200 ms watch cadence with transactional reload/rollback. Config `extensions` entries may be local directories or GitHub repositories (cloned into `state/extensions-cache/` on first use). Camera view state persists atomically to `state/workspace-view.json` (`center` + `zoom` only; override with `HIPPOCOMPASS_STATE`), and schema-v1 workspace state persists atomically to `state/workspace.json` (ink strokes + pen defaults, host-owned `Element` nodes, and `ScriptUnit` hot states; override with `HIPPOCOMPASS_WORKSPACE`; Day-0 blank invariant). Viewport size, selection, overlays, and render caches remain session-only in memory.
 
 ## Build, check, lint, and test
 

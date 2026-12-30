@@ -163,9 +163,28 @@ function buildMenuBody(cfg, cam) {
         statusMsg = ok ? "Workspace saved" : "Could not save workspace";
         renderOverlay();
       },
-    })
-  );
-
+    }),
+    ui.box(
+      {
+        key: "menu.extensions",
+        role: "button",
+        label: "Extensions",
+        w: cfg.panelWidth - 28,
+        h: 26,
+        radius: 6,
+        fill: "#2563eb",
+        hoverBg: "#3b82f6",
+        pressedBg: "#1d4ed8",
+        align: "center",
+        justify: "center",
+        onPress: () => {
+          const ok = cmds.run("extensions.manager.toggle");
+          statusMsg = ok ? "Extensions opened" : "Extensions manager not loaded";
+          setOpen(false);
+        },
+      },
+      [ui.text("Extensions", { color: "#f8fafc", size: 11 })]
+    )  );
   // View
   children.push(
     ui.divider({ key: "menu.div.view", orientation: "horizontal" }),

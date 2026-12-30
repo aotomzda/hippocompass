@@ -532,7 +532,7 @@ pub fn remove_workspace_app(mut state: HostState, app_id: str) -> bool needs { s
 }
 
 test "playground validates in isolation, rejects broken drafts, and publishes atomically" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         let paths = Paths.for_root(".")
         let state = HostState.load(move paths, Viewport.new(1280.0, 800.0))
 

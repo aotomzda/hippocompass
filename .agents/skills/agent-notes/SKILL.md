@@ -99,7 +99,7 @@ Before planning or reviewing, retrieve only notes relevant to the current scope:
 
 1. **Proposed** — align in discussion first; write `proposed/<category>/yyyy-mm-dd-topic.md` with `status: proposed`. Revise while aligning.
 2. **Approved** — user explicitly approves the proposal. Execution may proceed.
-3. **Implemented** — after verification passes, update the note with final decision + key implementation details and verification results, set `status: implemented`, and move it to `implemented/<category>/`. Once landed, treat it as an immutable log entry.
+3. **Implemented** — after verification passes, update the note with final decision + key implementation details and verification results, set `status: implemented`, and move it to `implemented/<category>/`. Attach concrete verification evidence (commands and results, renders) before flipping; do not flip on intent alone. Once landed, treat it as an immutable log entry.
 4. **Rejected** — if the user explicitly rejects a written proposal, move it to `rejected/<category>/`, set `status: rejected`, and record the reason given.
 
 If execution is blocked, leave the proposal in `proposed/`; do not flip it.
