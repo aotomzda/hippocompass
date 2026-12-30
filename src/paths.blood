@@ -98,13 +98,19 @@ priv fn parse_bool_flag(args: [str], flag: str) -> bool {
 }
 
 priv fn is_truthy_env(v: str) -> bool {
-    let t = std.text.trim(v)
+    let t = std.text.trim(v).lower()
     t == "1" || t == "true" || t == "yes" || t == "on"
 }
 
-priv fn parse_dir_arg(args: [str], flag: str) -> Option<str> {
+priv enum DirArgOverride {
+    Absent
+    Cleared
+    Set { value: str }
+}
+
+priv fn parse_dir_arg_override(args: [str], flag: str) -> DirArgOverride {
     let prefix = "$flag="
-    let out: Option<str> = .None
+    let out: DirArgOverride = .Absent
     let i: u64 = 0u64
     let n = args.len()
     while i < n {
@@ -113,18 +119,18 @@ priv fn parse_dir_arg(args: [str], flag: str) -> Option<str> {
         if arg.starts_with(prefix) {
             let val: view str = arg[prefix.len()..arg.len()]
             if val.is_empty() {
-                out = .None
+                out = .Cleared
             } else {
-                out = .Some(val.to_owned())
+                out = .Set { value: val.to_owned() }
             }
         } else if arg == flag {
             if i + 1u64 < n {
                 let next = args[i + 1u64]
                 if next.is_empty() {
-                    out = .None
+                    out = .Cleared
                     i += 1u64
                 } else if !next.starts_with("--") {
-                    out = .Some(next.clone())
+                    out = .Set { value: next.clone() }
                     i += 1u64
                 }
             }
@@ -132,6 +138,21 @@ priv fn parse_dir_arg(args: [str], flag: str) -> Option<str> {
         i += 1u64
     }
     out
+}
+
+priv fn parse_dir_arg(args: [str], flag: str) -> Option<str> {
+    match parse_dir_arg_override(args, flag) {
+        .Set { value } => .Some(value)
+        .Absent | .Cleared => .None
+    }
+}
+
+priv fn resolve_dir_override(args: [str], flag: str, env_name: str) -> Option<str> needs { std.sys.Env } {
+    match parse_dir_arg_override(args, flag) {
+        .Set { value } => .Some(value)
+        .Cleared => .None
+        .Absent => non_empty_env(env_name)
+    }
 }
 
 /// Parse `--tool DIR` / `--tool=DIR` from command-line arguments.
@@ -162,30 +183,19 @@ pub fn Paths.from_env_at_and_args(root: str, args: [str]) -> Paths needs { std.s
         .Some(v) => .Some(v)
         .None => if env_state is .Some(_) { .None } else { base.workspace }
     }
-    let tool: Option<str> = match parse_tool_arg(args) {
-        .Some(v) => .Some(v)
-        .None => non_empty_env(ENV_TOOL)
-    }
-    let extensions: Option<str> = match parse_extensions_arg(args) {
-        .Some(v) => .Some(v)
-        .None => non_empty_env(ENV_EXTENSIONS)
-    }
+    let tool = resolve_dir_override(args, "--tool", ENV_TOOL)
+    let extensions = resolve_dir_override(args, "--extensions", ENV_EXTENSIONS)
     let draw_log = non_empty_env(ENV_DRAW_LOG)
     let seed_strokes = non_empty_env(ENV_SEED_STROKES)
-    let opencode_url: Option<str> = match parse_dir_arg(args, "--opencode-url") {
-        .Some(v) => .Some(v)
-        .None => non_empty_env(ENV_OPENCODE_URL)
-    }
-    let opencode_service_file: Option<str> = match parse_dir_arg(args, "--opencode-service") {
-        .Some(v) => .Some(v)
-        .None => non_empty_env(ENV_OPENCODE_SERVICE)
-    }
+    let opencode_url = resolve_dir_override(args, "--opencode-url", ENV_OPENCODE_URL)
+    let opencode_service_file = resolve_dir_override(args, "--opencode-service", ENV_OPENCODE_SERVICE)
     let opencode_enabled = parse_bool_flag(args, "--opencode")
         || match non_empty_env(ENV_OPENCODE) {
             .Some(v) => is_truthy_env(v)
             .None => false
         }
         || (opencode_url is .Some(_))
+        || (opencode_service_file is .Some(_))
     Paths {
         config
         state

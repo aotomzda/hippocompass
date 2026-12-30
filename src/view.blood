@@ -3317,18 +3317,29 @@ priv fn draw_element_node(
                 if !surf.has_pin {
                     if bounds is .Some(b) {
                         if b.is_valid() && b.width > 0.0 && b.height > 0.0 {
-                            let r = vt.world_rect_to_viewport(b)
-                            let zero_lt = LayerTransform { offset: Vec2.zero(), scale: lt.scale }
-                            let pad = ui.Insets {
-                                left: if r.x > 0.0 { r.x } else { 0.0 }
-                                top: if r.y > 0.0 { r.y } else { 0.0 }
-                                right: 0.0
-                                bottom: 0.0
-                                specified: true
+                            let c = vt.center_d()
+                            let z = vt.zoom_d()
+                            let rx_d = vt.viewport_width.to_f64() * 0.5 + (b.x.to_f64() - c.x) * z
+                            let ry_d = vt.viewport_height.to_f64() * 0.5 + (b.y.to_f64() - c.y) * z
+                            let rw_d = b.width.to_f64() * z
+                            let rh_d = b.height.to_f64() * z
+                            let vw_d = vt.viewport_width.to_f64()
+                            let vh_d = vt.viewport_height.to_f64()
+                            if !is_finite_f64(rx_d) || !is_finite_f64(ry_d) || !is_finite_f64(rw_d) || !is_finite_f64(rh_d) {
+                                return
                             }
+                            if rx_d + rw_d <= 0.0 || ry_d + rh_d <= 0.0 || rx_d >= vw_d || ry_d >= vh_d {
+                                return
+                            }
+                            let rx = rx_d.to_f32()
+                            let ry = ry_d.to_f32()
+                            let rw = clamp_f32(rw_d.to_f32(), 1.0, 16_384.0)
+                            let rh = clamp_f32(rh_d.to_f32(), 1.0, 16_384.0)
+                            let zero_lt = LayerTransform { offset: Vec2.zero(), scale: lt.scale }
+                            let pad = ui.Insets { left: rx, top: ry, right: 0.0, bottom: 0.0, specified: true }
                             let clip_st = v.style(ui.Style { clip_children: true })
                             v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
-                                v.stack("bounds", ui.Box { w: .Fixed(r.width), h: .Fixed(r.height), style: clip_st }) { mut v =>
+                                v.stack("bounds", ui.Box { w: .Fixed(rw), h: .Fixed(rh), style: clip_st }) { mut v =>
                                     draw_surface_node_flow(mut v, node_id.raw, u.content_id.raw, false, surf, zero_lt, 0u64, s.focused_widget.clone(), theme, true, s.svg_cache)
                                 }
                             }
@@ -3599,27 +3610,74 @@ priv fn draw_selection_handles(mut v: ui.View<HostMsg>, key_prefix: str, min_x: 
     }
 }
 
+priv fn clamp_f64_safe(v: f64, lo: f64, hi: f64) -> f64 {
+    if v != v { return lo }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn world_to_vp_d(vt: ViewTransform, wx: f64, wy: f64) -> Vec2d {
+    let c = vt.center_d()
+    let z = vt.zoom_d()
+    Vec2d.new(
+        vt.viewport_width.to_f64() * 0.5 + (wx - c.x) * z,
+        vt.viewport_height.to_f64() * 0.5 + (wy - c.y) * z,
+    )
+}
+
+/// Liang-Barsky segment clip in `f64` so extreme-zoom lines/arrows never overflow `hypot` to `Inf/Inf`.
+priv fn clip_segment_d(ax: f64, ay: f64, bx: f64, by: f64, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Option<(f64, f64, f64, f64)> {
+    let dx = bx - ax
+    let dy = by - ay
+    if !is_finite_f64(ax) || !is_finite_f64(ay) || !is_finite_f64(bx) || !is_finite_f64(by) || !is_finite_f64(dx) || !is_finite_f64(dy) {
+        return .None
+    }
+    let t0 = 0.0
+    let t1 = 1.0
+    let p_arr = [-dx, dx, -dy, dy]
+    let q_arr = [ax - min_x, max_x - ax, ay - min_y, max_y - ay]
+    for i in 0u64..4u64 {
+        let p = p_arr[i]
+        let q = q_arr[i]
+        if p == 0.0 {
+            if q < 0.0 { return .None }
+        } else {
+            let r = q / p
+            if p < 0.0 {
+                if r > t1 { return .None }
+                if r > t0 { t0 = r }
+            } else {
+                if r < t0 { return .None }
+                if r < t1 { t1 = r }
+            }
+        }
+    }
+    .Some((ax + t0 * dx, ay + t0 * dy, ax + t1 * dx, ay + t1 * dy))
+}
+
 priv fn draw_one_shape_screen(mut v: ui.View<HostMsg>, key_prefix: str, s: CanvasShape, vt: ViewTransform, size: ui.Size, selected: bool) {
     let is_preview = key_prefix == "sh.preview"
-    let p0 = vt.world_to_viewport(Vec2.new(s.x0.to_f32(), s.y0.to_f32()))
-    let p1 = vt.world_to_viewport(Vec2.new(s.x1.to_f32(), s.y1.to_f32()))
-    let raw_min_x = if p0.x <= p1.x { p0.x } else { p1.x }
-    let raw_min_y = if p0.y <= p1.y { p0.y } else { p1.y }
-    let raw_max_x = if p0.x >= p1.x { p0.x } else { p1.x }
-    let raw_max_y = if p0.y >= p1.y { p0.y } else { p1.y }
+    let p0_d = world_to_vp_d(vt, s.x0, s.y0)
+    let p1_d = world_to_vp_d(vt, s.x1, s.y1)
+    let raw_min_x = if p0_d.x <= p1_d.x { p0_d.x } else { p1_d.x }
+    let raw_min_y = if p0_d.y <= p1_d.y { p0_d.y } else { p1_d.y }
+    let raw_max_x = if p0_d.x >= p1_d.x { p0_d.x } else { p1_d.x }
+    let raw_max_y = if p0_d.y >= p1_d.y { p0_d.y } else { p1_d.y }
+    let vw_d = size.w.to_f64()
+    let vh_d = size.h.to_f64()
     let accent = ui.Color.srgb(96u8, 165u8, 250u8, 1.0)
     let stroke_col = if selected { accent } else { s.stroke_color }
-    let bw = if s.stroke_width > 0.5 { s.stroke_width } else { 1.5 }
+    let bw = if is_finite_f32(s.stroke_width) && s.stroke_width > 0.5 { clamp_f32(s.stroke_width, 0.5, 64.0) } else { 1.5 }
     match s.kind {
         .Rect { radius } => {
-            let min_x = clamp_f32(raw_min_x, -2.0, size.w + 2.0)
-            let min_y = clamp_f32(raw_min_y, -2.0, size.h + 2.0)
-            let max_x = clamp_f32(raw_max_x, -2.0, size.w + 2.0)
-            let max_y = clamp_f32(raw_max_y, -2.0, size.h + 2.0)
+            let min_x = clamp_f64_safe(raw_min_x, -2.0, vw_d + 2.0).to_f32()
+            let min_y = clamp_f64_safe(raw_min_y, -2.0, vh_d + 2.0).to_f32()
+            let max_x = clamp_f64_safe(raw_max_x, -2.0, vw_d + 2.0).to_f32()
+            let max_y = clamp_f64_safe(raw_max_y, -2.0, vh_d + 2.0).to_f32()
             let w = max_x - min_x
             let h = max_y - min_y
             if w >= 1.0 && h >= 1.0 && max_x > 0.0 && max_y > 0.0 && min_x < size.w && min_y < size.h {
-                let rad = clamp_f32((radius * vt.zoom_d()).to_f32(), 0.0, if w < h { w * 0.5 } else { h * 0.5 })
+                let rad_d = clamp_f64_safe(radius * vt.zoom_d(), 0.0, (if w < h { w * 0.5 } else { h * 0.5 }).to_f64())
+                let rad = rad_d.to_f32()
                 let st = v.style(ui.Style {
                     bg: s.fill_color
                     border: .Some(stroke_col)
@@ -3652,10 +3710,10 @@ priv fn draw_one_shape_screen(mut v: ui.View<HostMsg>, key_prefix: str, s: Canva
             }
         }
         .Ellipse => {
-            let min_x = clamp_f32(raw_min_x, -2.0, size.w + 2.0)
-            let min_y = clamp_f32(raw_min_y, -2.0, size.h + 2.0)
-            let max_x = clamp_f32(raw_max_x, -2.0, size.w + 2.0)
-            let max_y = clamp_f32(raw_max_y, -2.0, size.h + 2.0)
+            let min_x = clamp_f64_safe(raw_min_x, -2.0, vw_d + 2.0).to_f32()
+            let min_y = clamp_f64_safe(raw_min_y, -2.0, vh_d + 2.0).to_f32()
+            let max_x = clamp_f64_safe(raw_max_x, -2.0, vw_d + 2.0).to_f32()
+            let max_y = clamp_f64_safe(raw_max_y, -2.0, vh_d + 2.0).to_f32()
             let w = max_x - min_x
             let h = max_y - min_y
             if w >= 1.0 && h >= 1.0 && max_x > 0.0 && max_y > 0.0 && min_x < size.w && min_y < size.h {
@@ -3683,33 +3741,41 @@ priv fn draw_one_shape_screen(mut v: ui.View<HostMsg>, key_prefix: str, s: Canva
             }
         }
         .Line | .Arrow => {
-            let sx = p1.x - p0.x
-            let sy = p1.y - p0.y
-            let len = std.f32.hypot(sx, sy)
-            if len >= 1.0 {
+            let .Some((cx0, cy0, cx1, cy1)) = clip_segment_d(p0_d.x, p0_d.y, p1_d.x, p1_d.y, -24.0, -24.0, vw_d + 24.0, vh_d + 24.0) else {
+                return
+            }
+            let p0 = ui.canvas.Pt.new(cx0.to_f32(), cy0.to_f32())
+            let p1 = ui.canvas.Pt.new(cx1.to_f32(), cy1.to_f32())
+            let sx = cx1 - cx0
+            let sy = cy1 - cy0
+            let len_d = std.f64.hypot(sx, sy)
+            let p1_visible = p1_d.x >= -24.0 && p1_d.x <= vw_d + 24.0 && p1_d.y >= -24.0 && p1_d.y <= vh_d + 24.0
+            if is_finite_f64(len_d) && len_d >= 1.0 {
                 let st_line = ui.canvas.StrokeStyle { width: bw, ink: stroke_col, caps: ui.CAP_ROUND }
                 let prims: Vec<CanvasPrim> = [
-                    .Line { a: ui.canvas.Pt.new(p0.x, p0.y), b: ui.canvas.Pt.new(p1.x, p1.y), style: st_line },
+                    .Line { a: p0, b: p1, style: st_line },
                 ]
-                if s.kind is .Arrow {
-                    let ux = sx / len
-                    let uy = sy / len
-                    let head_len = if len * 0.35 < 14.0 { len * 0.35 } else { 14.0 }
+                if s.kind is .Arrow && p1_visible {
+                    let ux = sx / len_d
+                    let uy = sy / len_d
+                    let head_len = if len_d * 0.35 < 14.0 { len_d * 0.35 } else { 14.0 }
                     let head_w = head_len * 0.45
-                    let bx = p1.x - ux * head_len
-                    let by = p1.y - uy * head_len
+                    let bx = cx1 - ux * head_len
+                    let by = cy1 - uy * head_len
                     let nx = -uy * head_w
                     let ny = ux * head_w
-                    prims.push(.Line { a: ui.canvas.Pt.new(p1.x, p1.y), b: ui.canvas.Pt.new(bx + nx, by + ny), style: st_line })
-                    prims.push(.Line { a: ui.canvas.Pt.new(p1.x, p1.y), b: ui.canvas.Pt.new(bx - nx, by - ny), style: st_line })
+                    prims.push(.Line { a: p1, b: ui.canvas.Pt.new((bx + nx).to_f32(), (by + ny).to_f32()), style: st_line })
+                    prims.push(.Line { a: p1, b: ui.canvas.Pt.new((bx - nx).to_f32(), (by - ny).to_f32()), style: st_line })
                 }
                 emit_chunked_canvas(mut v, key_prefix, size, prims)
-                if !s.label.is_empty() && len >= 36.0 {
-                    let mx = (p0.x + p1.x) * 0.5
-                    let my = (p0.y + p1.y) * 0.5 - 14.0
+                if !s.label.is_empty() && len_d >= 36.0 {
+                    let mx = (cx0 + cx1).to_f32() * 0.5
+                    let my = (cy0 + cy1).to_f32() * 0.5 - 14.0
                     let approx_w = (s.label.len().to_f32() * 6.5) + 12.0
-                    let lx = clamp_f32(mx - approx_w * 0.5, 4.0, size.w - 4.0)
-                    let ly = clamp_f32(my - 9.0, 4.0, size.h - 4.0)
+                    let max_lx = if size.w - 4.0 > 4.0 { size.w - 4.0 } else { 4.0 }
+                    let max_ly = if size.h - 4.0 > 4.0 { size.h - 4.0 } else { 4.0 }
+                    let lx = clamp_f32(mx - approx_w * 0.5, 4.0, max_lx)
+                    let ly = clamp_f32(my - 9.0, 4.0, max_ly)
                     let pill_st = v.style(ui.Style {
                         bg: .Some(ui.Color.srgb(15u8, 23u8, 42u8, 0.90))
                         border: .Some(stroke_col)
@@ -3731,15 +3797,17 @@ priv fn draw_one_shape_screen(mut v: ui.View<HostMsg>, key_prefix: str, s: Canva
             }
         }
         .Text { text, size: txt_sz } => {
-            if p0.x >= -200.0 && p0.x <= size.w + 20.0 && p0.y >= -60.0 && p0.y <= size.h + 20.0 {
-                let eff_sz = clamp_f32(txt_sz * vt.zoom, 8.0, 96.0)
+            if raw_min_x >= -200.0 && raw_min_x <= vw_d + 20.0 && raw_min_y >= -60.0 && raw_min_y <= vh_d + 20.0 {
+                let eff_sz = clamp_f64_safe(txt_sz.to_f64() * vt.zoom_d(), 8.0, 96.0).to_f32()
                 let tst = v.style(ui.Style {
                     font: ui.Font { size_pt: eff_sz, face: ui.FACE_REGULAR }
                     color: .Some(stroke_col)
                 })
+                let tx = raw_min_x.to_f32()
+                let ty = raw_min_y.to_f32()
                 let pos_pad = ui.Insets {
-                    left: if p0.x > 0.0 { p0.x } else { 0.0 }
-                    top: if p0.y > 0.0 { p0.y } else { 0.0 }
+                    left: if tx > 0.0 { tx } else { 0.0 }
+                    top: if ty > 0.0 { ty } else { 0.0 }
                     right: 0.0
                     bottom: 0.0
                     specified: true
@@ -3791,12 +3859,14 @@ priv fn draw_shapes_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTrans
                     draw_one_shape_screen(mut v, "sh.preview", preview, vt, size, true)
                 }
                 .SelectRegion { start_world_d, cur_world_d } => {
-                    let p0 = vt.world_to_viewport(Vec2.new(start_world_d.x.to_f32(), start_world_d.y.to_f32()))
-                    let p1 = vt.world_to_viewport(Vec2.new(cur_world_d.x.to_f32(), cur_world_d.y.to_f32()))
-                    let rx = clamp_f32(if p0.x <= p1.x { p0.x } else { p1.x }, 0.0, size.w)
-                    let ry = clamp_f32(if p0.y <= p1.y { p0.y } else { p1.y }, 0.0, size.h)
-                    let rx1 = clamp_f32(if p0.x >= p1.x { p0.x } else { p1.x }, 0.0, size.w)
-                    let ry1 = clamp_f32(if p0.y >= p1.y { p0.y } else { p1.y }, 0.0, size.h)
+                    let p0_d = world_to_vp_d(vt, start_world_d.x, start_world_d.y)
+                    let p1_d = world_to_vp_d(vt, cur_world_d.x, cur_world_d.y)
+                    let vw_d = size.w.to_f64()
+                    let vh_d = size.h.to_f64()
+                    let rx = clamp_f64_safe(if p0_d.x <= p1_d.x { p0_d.x } else { p1_d.x }, 0.0, vw_d).to_f32()
+                    let ry = clamp_f64_safe(if p0_d.y <= p1_d.y { p0_d.y } else { p1_d.y }, 0.0, vh_d).to_f32()
+                    let rx1 = clamp_f64_safe(if p0_d.x >= p1_d.x { p0_d.x } else { p1_d.x }, 0.0, vw_d).to_f32()
+                    let ry1 = clamp_f64_safe(if p0_d.y >= p1_d.y { p0_d.y } else { p1_d.y }, 0.0, vh_d).to_f32()
                     let rw = rx1 - rx
                     let rh = ry1 - ry
                     if rw >= 2.0 && rh >= 2.0 {
@@ -3817,12 +3887,14 @@ priv fn draw_shapes_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTrans
             }
         }
         if s.shapes.selected_region is .Some(sr) {
-            let p0 = vt.world_to_viewport(Vec2.new(sr.x.to_f32(), sr.y.to_f32()))
-            let p1 = vt.world_to_viewport(Vec2.new((sr.x + sr.width).to_f32(), (sr.y + sr.height).to_f32()))
-            let rx = clamp_f32(p0.x, 0.0, size.w)
-            let ry = clamp_f32(p0.y, 0.0, size.h)
-            let rx1 = clamp_f32(p1.x, 0.0, size.w)
-            let ry1 = clamp_f32(p1.y, 0.0, size.h)
+            let p0_d = world_to_vp_d(vt, sr.x, sr.y)
+            let p1_d = world_to_vp_d(vt, sr.x + sr.width, sr.y + sr.height)
+            let vw_d = size.w.to_f64()
+            let vh_d = size.h.to_f64()
+            let rx = clamp_f64_safe(p0_d.x, 0.0, vw_d).to_f32()
+            let ry = clamp_f64_safe(p0_d.y, 0.0, vh_d).to_f32()
+            let rx1 = clamp_f64_safe(p1_d.x, 0.0, vw_d).to_f32()
+            let ry1 = clamp_f64_safe(p1_d.y, 0.0, vh_d).to_f32()
             let rw = rx1 - rx
             let rh = ry1 - ry
             if rw >= 2.0 && rh >= 2.0 {
@@ -3854,7 +3926,9 @@ priv fn draw_shapes_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTrans
                     cy += seg_step
                 }
                 emit_chunked_canvas(mut v, "sh.selected_region.dash", size, dprims)
-                let badge_txt = "${sr.width.round().to_i64()}×${sr.height.round().to_i64()}"
+                let bw_i = clamp_f64_safe(sr.width, 0.0, 1.0e15).round().to_i64()
+                let bh_i = clamp_f64_safe(sr.height, 0.0, 1.0e15).round().to_i64()
+                let badge_txt = "${bw_i}×${bh_i}"
                 let bst = v.style(ui.Style {
                     bg: .Some(ui.Color.srgb(37u8, 99u8, 235u8, 0.95))
                     radius: 4.0
