@@ -1374,6 +1374,23 @@ pub fn HostState.poll_frame(mut state: HostState, now_ms: u64) -> bool needs { s
 pub fn HostState.poll_watch_at(mut state: HostState, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
     state.last_now_ms = now_ms
     let changed = false
+    let prev_leader_rev = state.leader_revision
+    state.input_state.tick(now_ms)
+    state.sync_leader_state()
+    if state.leader_revision != prev_leader_rev {
+        changed = true
+    }
+    match state.config.scan(mut state.logs) {
+        .Valid { value } => {
+            let _ = state.keymap.apply_config(value, mut state.logs)
+            let _ = state.scene_nodes.apply_config(value, mut state.logs)
+            let _ = state.config_extensions.apply_config(value, mut state.logs)
+            state.input_state.leader_timeout_ms = state.keymap.current.leader_timeout_ms
+            units_fire_config_changed(mut state, now_ms)
+            changed = true
+        }
+        _ => {}
+    }
     if !state.pending_config_extensions_ops.is_empty() {
         let ops = std.mem.take(mut state.pending_config_extensions_ops)
         let ext_cfg_changed = false
@@ -1400,23 +1417,6 @@ pub fn HostState.poll_watch_at(mut state: HostState, now_ms: u64) -> bool needs 
             units_fire_config_changed(mut state, now_ms)
             changed = true
         }
-    }
-    let prev_leader_rev = state.leader_revision
-    state.input_state.tick(now_ms)
-    state.sync_leader_state()
-    if state.leader_revision != prev_leader_rev {
-        changed = true
-    }
-    match state.config.scan(mut state.logs) {
-        .Valid { value } => {
-            let _ = state.keymap.apply_config(value, mut state.logs)
-            let _ = state.scene_nodes.apply_config(value, mut state.logs)
-            let _ = state.config_extensions.apply_config(value, mut state.logs)
-            state.input_state.leader_timeout_ms = state.keymap.current.leader_timeout_ms
-            units_fire_config_changed(mut state, now_ms)
-            changed = true
-        }
-        _ => {}
     }
     if tool_poll_sources(mut state, now_ms) {
         changed = true

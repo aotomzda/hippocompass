@@ -28,8 +28,9 @@ pub fn main() -> u8 {
                 sh.on_change { info => .ViewportChanged { w: info.w, h: info.h } }
                 sh.every("poll", std.time.millis(WATCH_INTERVAL_MS.to_i64()), .PollTick)
                 if s.opencode.enabled {
-                    sh.every("oc-pump", std.time.millis(32i64), .FrameTick)
-                } else if !s.frame_armed {
+                    sh.every("oc-pump", std.time.millis(32i64), .OpenCodePump)
+                }
+                if !s.frame_armed {
                     if next_timer_wake_ms(s, host_clock_ms()) is .Some(_) {
                         sh.every("frame-kick", std.time.millis(16i64), .FrameTick)
                     }
@@ -152,7 +153,10 @@ pub fn main() -> u8 {
                 }
             }
             if !opened {
-                if !runner.is_open(ui.app.MAIN) { return 2u8 }
+                if !runner.is_open(ui.app.MAIN) {
+                    unregister_mcp_best_effort(state.opencode)
+                    return 2u8
+                }
                 opened = true
             }
             if std.mem.replace(mut state.pending_clipboard_text, .None) is .Some(clip_text) {

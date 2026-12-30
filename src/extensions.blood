@@ -788,11 +788,43 @@ priv fn is_github_cache_ready(target: str) -> bool needs { std.sys.Fs } {
     marker && has_extension_entry_file(target)
 }
 
+priv fn truncate_str_prefix(s: str, max_bytes: u64) -> str {
+    let b = std.bytes.of_str(s)
+    if b.len() <= max_bytes { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..max_bytes { out.push_byte(b[i]) }
+    match (try out.to_str()) { .Ok(v) => v, .Err(_) => "ext" }
+}
+
 priv fn github_cache_dir_name(norm_repo: str, ref_name: str) -> str {
-    let slug = sanitize_cache_name(norm_repo)
-    let ref_slug = sanitize_cache_name(ref_name)
+    let slug = truncate_str_prefix(sanitize_cache_name(norm_repo), 48u64)
+    let ref_slug = truncate_str_prefix(sanitize_cache_name(ref_name), 48u64)
     let cache_key = "${norm_repo}@${ref_name}"
     "${slug}@${ref_slug}@${fnv1a64(cache_key)}"
+}
+
+priv fn is_hex_sha(ref_name: str) -> bool {
+    let b = std.bytes.of_str(ref_name)
+    if b.len() < 7u64 || b.len() > 40u64 { return false }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn run_hardened_git(args_tail: Vec<str>, cwd_opt: Option<str>, env_list: Vec<str>) -> bool needs { std.sys.Process } {
+    let argv: Vec<str> = []
+    push_hardened_git_prefix(mut argv)
+    for a in args_tail { argv.push(a.clone()) }
+    let cmd = std.sys.argv_command(argv)
+    if cwd_opt is .Some(cwd) {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    cmd.env = .Some(env_list.clone())
+    std.sys.timeout(mut cmd, GITHUB_CLONE_TIMEOUT_NS)
+    (try std.sys.Process.run(cmd)).ok() is .Some(_)
 }
 
 priv fn remove_tree_if_exists(path: str, mut logs: Vec<str>) needs { std.sys.Fs } {
@@ -868,23 +900,30 @@ priv fn ensure_github_extension(repo: str, ref_name: str, cache_root: str, mut l
     }
     let tmp = std.path.join(cache_root, ".tmp-${dir_name}")
     remove_tree_if_exists(tmp, mut logs)
-    let argv: Vec<str> = []
-    push_hardened_git_prefix(mut argv)
-    argv.push("clone")
-    argv.push("--depth")
-    argv.push("1")
-    if !ref_name.is_empty() {
-        argv.push("--branch")
-        argv.push(ref_name.clone())
-    }
     let url = "https://github.com/${norm_repo}.git"
-    argv.push("--")
-    argv.push(url)
-    argv.push(tmp.clone())
-    let cmd = std.sys.argv_command(argv)
-    cmd.env = .Some(build_safe_git_env())
-    std.sys.timeout(mut cmd, GITHUB_CLONE_TIMEOUT_NS)
-    let ok = (try std.sys.Process.run(cmd)).ok() is .Some(_)
+    let git_env = build_safe_git_env()
+    let ok = if is_hex_sha(ref_name) {
+        let _ = std.sys.Fs.make_dir_all(tmp) catch {
+            err => {
+                logs.push("hippocompass: could not create temp dir '$tmp': $err")
+                return .None
+            }
+        }
+        let init_ok = run_hardened_git(["init"], .Some(tmp.clone()), git_env)
+        let remote_ok = init_ok && run_hardened_git(["remote", "add", "origin", url], .Some(tmp.clone()), git_env)
+        let fetch_ok = remote_ok && run_hardened_git(["fetch", "--depth", "1", "origin", ref_name.clone()], .Some(tmp.clone()), git_env)
+        fetch_ok && run_hardened_git(["checkout", "--detach", "FETCH_HEAD"], .Some(tmp.clone()), git_env)
+    } else {
+        let tail: Vec<str> = ["clone", "--depth", "1"]
+        if !ref_name.is_empty() {
+            tail.push("--branch")
+            tail.push(ref_name.clone())
+        }
+        tail.push("--")
+        tail.push(url)
+        tail.push(tmp.clone())
+        run_hardened_git(tail, .None, git_env)
+    }
     if !ok {
         logs.push("hippocompass: failed to clone github extension '$norm_repo'")
         remove_tree_if_exists(tmp, mut logs)
@@ -928,6 +967,22 @@ pub fn config_extensions_load_or_reload(mut state: HostState, now_ms: u64) -> bo
     if enabled.is_empty() && state.unit_count(.ConfigExtension) == 0u64 {
         return false
     }
+    // Prune clone_backoff keys that no longer match any configured GitHub extension.
+    let active_bkeys: Set<str> = Set.new()
+    for sp0 in specs {
+        if sp0.source == "github" {
+            let norm = normalize_github_repo_slug(sp0.repo) ?? sp0.repo.clone()
+            active_bkeys.insert("${norm}@${sp0.ref_name}")
+        }
+    }
+    let stale_bkeys: Vec<str> = []
+    state.config_extensions.clone_backoff.for_each { k, _v =>
+        if !active_bkeys.contains(k) { stale_bkeys.push(k.clone()) }
+    }
+    for sk in stale_bkeys {
+        let _ = state.config_extensions.clone_backoff.remove(sk)
+    }
+
     let cache_root = config_extension_cache_root(state)
     let fp_buf = std.bytes.Bytes.new()
     let desired: Vec<UnitSpec> = []
@@ -937,20 +992,44 @@ pub fn config_extensions_load_or_reload(mut state: HostState, now_ms: u64) -> bo
             let resolved = resolve_scene_script_dir(state.paths.config, sp.path)
             .Some(resolved)
         } else {
-            let backoff_key = "${sp.repo}@${sp.ref_name}"
+            let norm = normalize_github_repo_slug(sp.repo) ?? sp.repo.clone()
+            let backoff_key = "${norm}@${sp.ref_name}"
             let next_allowed = state.config_extensions.clone_backoff.get(backoff_key.clone()) ?? 0u64
-            if now_ms < next_allowed {
+            let clock_ms = host_clock_ms()
+            let check_ms = if clock_ms > now_ms { clock_ms } else { now_ms }
+            if check_ms < next_allowed {
                 .None
             } else {
                 let res = ensure_github_extension(sp.repo, sp.ref_name, cache_root, mut state.logs)
                 if res is .None {
-                    state.config_extensions.clone_backoff.insert(backoff_key, now_ms + 10000u64)
+                    // Use post-clone clock so a 15s timeout never puts backoff in the past.
+                    let post_ms = host_clock_ms()
+                    let base_ms = if post_ms > now_ms { post_ms } else { now_ms }
+                    state.config_extensions.clone_backoff.insert(backoff_key, base_ms + 30_000u64)
+                } else {
+                    let _ = state.config_extensions.clone_backoff.remove(backoff_key)
                 }
                 res
             }
         }
-        let .Some(dir) = dir_opt else { continue }
-        let (srcs, ufp) = scan_source_dir(dir)
+        let (dir, srcs, ufp) = match dir_opt {
+            .Some(d) => {
+                let (s, f) = scan_source_dir(d)
+                (d, move s, f)
+            }
+            .None => {
+                // Preserve an already-live unit on transient clone failure/backoff instead of unmounting it.
+                let kept_live: Option<(str, Map<str, str>, str)> = for u in state.units {
+                    if u.origin == .ConfigExtension && u.id == sp.id && u.live {
+                        break .Some((u.dir.clone(), u.sources.clone(), u.last_fingerprint.clone()))
+                    }
+                } else { .None }
+                match kept_live {
+                    .Some(triple) => triple
+                    .None => continue
+                }
+            }
+        }
         fp_buf.push_str(sp.id)
         fp_buf.push_byte('|')
         fp_buf.push_str(dir)
@@ -1106,6 +1185,7 @@ priv fn is_valid_config_extension_spec(sp: ConfigExtensionSpec) -> bool {
         if !is_valid_github_ref(sp.ref_name) { return false }
     }
     if !is_finite_f64(sp.hibernate_ms) || sp.hibernate_ms < 0.0 { return false }
+    if sp.bounds is .Some(b) && !b.is_valid() { return false }
     true
 }
 

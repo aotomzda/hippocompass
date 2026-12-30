@@ -27,6 +27,7 @@ pub struct ConfigStore {
     pub value: std.json.Value
     pub encoded: str = "{}"
     priv last_attempt: Option<ConfigReadAttempt> = .None
+    priv last_valid: bool = true
 }
 
 priv fn empty_json_object() -> std.json.Value {
@@ -49,6 +50,7 @@ pub fn ConfigStore.load(path: str, mut logs: Vec<str>) -> ConfigStore needs { st
         }
         std.Malformed { .. } => {
             store.last_attempt = .Some(.InvalidUtf8)
+            store.last_valid = false
             logs.push("hippocompass: invalid UTF-8 config at $path; using empty config")
             return store
         }
@@ -56,14 +58,17 @@ pub fn ConfigStore.load(path: str, mut logs: Vec<str>) -> ConfigStore needs { st
     store.last_attempt = .Some(.Ok { text: text.clone() })
     let parsed = std.json.Value.parse(text) catch {
         err => {
+            store.last_valid = false
             logs.push("hippocompass: invalid config at $path: ${err.format()}; using empty config")
             return store
         }
     }
     if !parsed.is_object() {
+        store.last_valid = false
         logs.push("hippocompass: config root at $path must be a JSON object; using empty config")
         return store
     }
+    store.last_valid = true
     store.encoded = parsed.encode()
     store.value = move parsed
     store
@@ -82,6 +87,7 @@ pub fn ConfigStore.scan(mut store: ConfigStore, mut logs: Vec<str>) -> ConfigCha
         std.Malformed { .. } => {
             if store.last_attempt == .Some(.InvalidUtf8) { return .Unchanged }
             store.last_attempt = .Some(.InvalidUtf8)
+            store.last_valid = false
             logs.push("hippocompass: invalid UTF-8 config at ${store.path}; keeping previous config")
             return .Invalid
         }
@@ -99,20 +105,24 @@ pub fn ConfigStore.scan(mut store: ConfigStore, mut logs: Vec<str>) -> ConfigCha
             return .Invalid
         }
         .InvalidUtf8 => {
+            store.last_valid = false
             logs.push("hippocompass: invalid UTF-8 config at ${store.path}; keeping previous config")
             return .Invalid
         }
     }
     let parsed = std.json.Value.parse(text) catch {
         err => {
+            store.last_valid = false
             logs.push("hippocompass: invalid config at ${store.path}: ${err.format()}")
             return .Invalid
         }
     }
     if !parsed.is_object() {
+        store.last_valid = false
         logs.push("hippocompass: config root at ${store.path} must be a JSON object; keeping previous config")
         return .Invalid
     }
+    store.last_valid = true
     store.encoded = parsed.encode()
     store.value = parsed.clone()
     .Valid { value: move parsed }
@@ -126,6 +136,10 @@ pub fn ConfigStore.persist_value(mut store: ConfigStore, move newval: std.json.V
         logs.push("hippocompass: refusing to persist non-object config at ${store.path}")
         return false
     }
+    if !store.last_valid {
+        logs.push("hippocompass: refusing to overwrite invalid config file at ${store.path}; fix JSON syntax first")
+        return false
+    }
     if (try std.path.parent(store.path)).ok() is .Some(parent) {
         if !parent.is_empty() && parent != "." {
             std.sys.Fs.make_dir_all(parent) catch {
@@ -136,7 +150,10 @@ pub fn ConfigStore.persist_value(mut store: ConfigStore, move newval: std.json.V
             }
         }
     }
-    let encoded = newval.encode()
+    let raw_encoded = newval.encode()
+    let pretty = std.json.format_pretty(raw_encoded) catch { std.json.Bad { .. } => raw_encoded.clone() }
+    let encoded = pretty
+    encoded.push("\n")
     std.sys.Fs.write_atomic(store.path, encoded) catch {
         err => {
             logs.push("hippocompass: could not persist config at ${store.path}: $err")
@@ -144,7 +161,8 @@ pub fn ConfigStore.persist_value(mut store: ConfigStore, move newval: std.json.V
         }
     }
     store.last_attempt = .Some(.Ok { text: encoded.clone() })
-    store.encoded = encoded
+    store.last_valid = true
+    store.encoded = raw_encoded
     store.value = move newval
     true
 }

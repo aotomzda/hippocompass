@@ -35,6 +35,7 @@ pub enum HostMsg {
     ViewportChanged { w: f32, h: f32 }
     FrameTick
     PollTick
+    OpenCodePump
 }
 
 priv fn theme_bg(dark: bool) -> ui.Color {
@@ -4520,6 +4521,7 @@ pub fn host_on(mut s: HostState, move msg: HostMsg, mut cmds: ui.Cmds<HostMsg>) 
         }
         .FrameTick => {}
         .PollTick => {}
+        .OpenCodePump => {}
     }
 }
 

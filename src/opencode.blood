@@ -9,6 +9,9 @@ pub const OPENCODE_MODEL_BEAM: str = "beam-contributor"
 pub const OPENCODE_MODEL_ICEMAN: str = "iceman-contributor-free"
 pub const OPENCODE_MCP_SERVER_NAME: str = "hippocompass"
 pub const MAX_AGENT_MESSAGES: u64 = 200u64
+pub const MAX_OPENCODE_OUTBOX: u64 = 32u64
+pub const MAX_OPENCODE_STREAM_BYTES: u64 = 131_072u64
+pub const MAX_MCP_CLIENT_TIMEOUT_MS: u64 = 15_000u64
 pub const MAX_HTTP_BODY_BYTES: u64 = 4_194_304u64
 pub const ENV_OPENCODE_LIVE_TEST: str = "HIPPOCOMPASS_OPENCODE_LIVE_TEST"
 
@@ -205,33 +208,7 @@ priv fn parse_hex_u64(s: str) -> Option<u64> {
     .Some(acc)
 }
 
-/// Decode HTTP/1.1 `Transfer-Encoding: chunked` body. Returns `.Some(decoded)` when complete.
-pub fn decode_http_chunked(raw: str) -> Option<str> {
-    let out = std.bytes.Bytes.new()
-    let pos = 0u64
-    let n = raw.len()
-    while pos < n {
-        let tail: view str = raw[pos..n]
-        let .Ok(crlf) = (try tail.find("\r\n")) else { return .None }
-        let size_s = tail[0u64..crlf]
-        let chunk_len = parse_hex_u64(size_s)?
-        let data_start = pos + crlf + 2u64
-        if chunk_len == 0u64 {
-            if n >= data_start + 2u64 {
-                return match (try out.to_str()) {
-                    .Ok(s) => .Some(s)
-                    .Err(std.Malformed { .. }) => .None
-                }
-            }
-            return .None
-        }
-        let data_end = data_start + chunk_len
-        if n < data_end + 2u64 { return .None }
-        out.push_str(raw[data_start..data_end])
-        pos = data_end + 2u64
-    }
-    .None
-}
+// (HTTP chunked decoding is performed directly on raw bytes by `bytes_decode_http_chunked`.)
 
 priv fn http_header_value(headers: str, name_lower: str) -> Option<str> {
     let lines = std.text.split(headers, "\r\n")
@@ -360,7 +337,6 @@ pub struct OpenCodeBridgeState {
     pub outbox: Vec<OpenCodeHttpJob> = []
     pub listeners: Vec<AgentListener> = []
     pub pending_notify: bool = false
-    pub want_unregister: bool = false
 }
 
 pub fn OpenCodeBridgeState.new() -> OpenCodeBridgeState { OpenCodeBridgeState {} }
@@ -394,7 +370,6 @@ pub fn OpenCodeBridgeState.clone_state(src: OpenCodeBridgeState) -> OpenCodeBrid
         outbox: move outbox
         listeners: move listeners
         pending_notify: src.pending_notify
-        want_unregister: src.want_unregister
     }
 }
 
@@ -475,7 +450,11 @@ pub fn OpenCodeBridgeState.queue_instructions(mut oc: OpenCodeBridgeState, sid: 
 
 pub fn OpenCodeBridgeState.queue_prompt(mut oc: OpenCodeBridgeState, text: str, ts_ms: u64) -> Result<(), str> {
     if !oc.enabled { return .Err("OpenCode bridge is disabled (launch with --opencode)") }
+    if oc.busy { return .Err("agent is busy") }
     if std.text.trim(text).is_empty() { return .Err("empty prompt") }
+    if oc.outbox.len() + 2u64 >= MAX_OPENCODE_OUTBOX {
+        return .Err("OpenCode outbox full")
+    }
     if !is_allowed_opencode_model(OPENCODE_ALLOWED_PROVIDER, oc.selected_model) {
         return .Err("selected model is not in free Go allowlist")
     }
@@ -530,6 +509,14 @@ pub fn OpenCodeBridgeState.new_session(mut oc: OpenCodeBridgeState) {
     oc.busy = false
     oc.stream_buffer = ""
     oc.messages.clear()
+    // Drop stale jobs targeting the old session or uncreated pending prompts.
+    let kept: Vec<OpenCodeHttpJob> = []
+    for j in oc.outbox {
+        if j.tag == "register_mcp" {
+            kept.push(j.clone())
+        }
+    }
+    oc.outbox = move kept
     oc.event_revision += 1u64
     oc.pending_notify = true
     if oc.enabled && oc.server_port > 0u16 {
@@ -581,6 +568,13 @@ pub fn OpenCodeBridgeState.handle_http_response(mut oc: OpenCodeBridgeState, tag
         oc.last_error = .Some(msg.clone())
         oc.push_item("error", msg, now_ms)
         if tag == "prompt" || tag == "create_session" { oc.busy = false }
+        if tag == "create_session" {
+            let kept: Vec<OpenCodeHttpJob> = []
+            for j in oc.outbox {
+                if j.tag != "prompt_pending" { kept.push(j.clone()) }
+            }
+            oc.outbox = move kept
+        }
         return
     }
     oc.last_error = .None
@@ -607,18 +601,28 @@ pub fn OpenCodeBridgeState.handle_http_response(mut oc: OpenCodeBridgeState, tag
                 }
                 oc.session_id = .Some(sid.clone())
                 oc.instructions_ready = false
-                oc.queue_instructions(sid)
-                // Patch any queued `prompt_pending` jobs with the real session ID.
+                // Place `set_instructions` BEFORE any patched `prompt_pending` job so the first
+                // prompt always runs with HIPPOCOMPASS_AGENT_GUIDE installed.
+                let next_outbox: Vec<OpenCodeHttpJob> = []
+                next_outbox.push(OpenCodeHttpJob {
+                    tag: "set_instructions"
+                    method: "PUT"
+                    path: "/api/experimental/session/$sid/instructions/entries/hippocompass-guide"
+                    body: "{\"value\":${json_escape_str(HIPPOCOMPASS_AGENT_GUIDE)}}"
+                })
                 for i in 0u64..oc.outbox.len() {
                     if oc.outbox[i].tag == "prompt_pending" {
-                        oc.outbox[i] = OpenCodeHttpJob {
+                        next_outbox.push(OpenCodeHttpJob {
                             tag: "prompt"
                             method: "POST"
                             path: "/api/session/$sid/prompt"
                             body: oc.outbox[i].body.clone()
-                        }
+                        })
+                    } else {
+                        next_outbox.push(oc.outbox[i].clone())
                     }
                 }
+                oc.outbox = move next_outbox
                 oc.event_revision += 1u64
                 oc.pending_notify = true
             }
@@ -695,7 +699,9 @@ pub fn opencode_apply_sse_event(mut oc: OpenCodeBridgeState, data_json: str, now
     }
     if ev_type == "session.text.delta" {
         if json_str(props, "delta") is .Some(delta) {
-            oc.stream_buffer.push(delta)
+            if oc.stream_buffer.len() + delta.len() <= MAX_OPENCODE_STREAM_BYTES {
+                oc.stream_buffer.push(delta)
+            }
             if oc.messages.is_empty() || oc.messages[oc.messages.len() - 1u64].kind != "assistant" {
                 oc.push_item("assistant", oc.stream_buffer.clone(), now_ms)
             } else {
@@ -948,7 +954,7 @@ linear struct HttpClientConn {
     tag: str
     tx: std.bytes.Bytes
     tx_pos: u64
-    rx: str
+    rx: std.bytes.Bytes
     started_ms: u64
 }
 
@@ -956,17 +962,21 @@ linear struct SseClientConn {
     fd: std.os.Fd
     tx: std.bytes.Bytes
     tx_pos: u64
-    rx: str
+    rx: std.bytes.Bytes
+    decoded: std.bytes.Bytes
     headers_done: bool
     is_chunked: bool
+    chunk_rem: Option<u64>
+    chunk_skip_crlf: bool
 }
 
 linear struct McpClientConn {
     fd: std.os.Fd
-    rx: str
+    rx: std.bytes.Bytes
     tx: std.bytes.Bytes
     tx_pos: u64
     reply_ready: bool
+    started_ms: u64
 }
 
 pub linear struct OpenCodeRuntime {
@@ -974,6 +984,7 @@ pub linear struct OpenCodeRuntime {
     mcp_conn: Option<McpClientConn>
     http_inflight: Option<HttpClientConn>
     sse_conn: Option<SseClientConn>
+    next_sse_retry_ms: u64
 }
 
 pub fn OpenCodeRuntime.inactive() -> OpenCodeRuntime {
@@ -982,6 +993,7 @@ pub fn OpenCodeRuntime.inactive() -> OpenCodeRuntime {
         mcp_conn: .None
         http_inflight: .None
         sse_conn: .None
+        next_sse_retry_ms: 0u64
     }
 }
 
@@ -1045,6 +1057,7 @@ pub fn OpenCodeRuntime.start(mut state: HostState) -> OpenCodeRuntime needs { st
         mcp_conn: .None
         http_inflight: .None
         sse_conn: .None
+        next_sse_retry_ms: 0u64
     }
 }
 
@@ -1068,13 +1081,96 @@ priv fn build_http_response(status: u16, reason: str, content_type: str, body: s
     b
 }
 
-priv fn try_parse_http_complete(rx: str) -> Option<(str, str)> {
-    let .Ok(hdr_end) = (try rx.find("\r\n\r\n")) else { return .None }
-    let hdrs = rx[0u64..hdr_end].clone()
-    let body_raw = rx[(hdr_end + 4u64)..rx.len()].clone()
+priv fn bytes_find_sub(hay: std.bytes.Bytes, needle: str, from: u64) -> Option<u64> {
+    let nb = std.bytes.of_str(needle)
+    let nlen = nb.len()
+    let hlen = hay.len()
+    if nlen == 0u64 { return .Some(from) }
+    if from + nlen > hlen { return .None }
+    let limit = hlen - nlen
+    for i in from..=limit {
+        let matched = for j in 0u64..nlen {
+            if hay.byte(i + j) != nb[j] { break false }
+        } else {
+            true
+        }
+        if matched { return .Some(i) }
+    }
+    .None
+}
+
+priv fn bytes_append_bytes(mut dst: std.bytes.Bytes, src: std.bytes.Bytes) {
+    for i in 0u64..src.len() {
+        dst.push_byte(src.byte(i))
+    }
+}
+
+priv fn bytes_append_range(mut dst: std.bytes.Bytes, src: std.bytes.Bytes, from: u64, to: u64) {
+    if to <= from { return }
+    let end = if to <= src.len() { to } else { src.len() }
+    for i in from..end {
+        dst.push_byte(src.byte(i))
+    }
+}
+
+priv fn bytes_drop_prefix(mut buf: std.bytes.Bytes, count: u64) {
+    let n = buf.len()
+    if count >= n {
+        buf.clear()
+        return
+    }
+    let rem = n - count
+    let next = std.bytes.Bytes.with_capacity(rem)
+    bytes_append_range(mut next, buf, count, n)
+    buf = move next
+}
+
+priv fn bytes_slice_str_lossy(src: std.bytes.Bytes, from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    bytes_append_range(mut out, src, from, to)
+    out.into_str_lossy()
+}
+
+priv fn bytes_decode_http_chunked(raw: std.bytes.Bytes, start: u64) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let pos = start
+    let n = raw.len()
+    while pos < n {
+        let .Some(crlf) = bytes_find_sub(raw, "\r\n", pos) else { return .None }
+        let size_s = match (try raw.to_str_range(pos, crlf)) {
+            .Ok(s) => s
+            .Err(_) => return .None
+        }
+        let chunk_len = parse_hex_u64(size_s)?
+        let data_start = crlf + 2u64
+        if chunk_len == 0u64 {
+            if n >= data_start + 2u64 {
+                return match (try out.to_str()) {
+                    .Ok(s) => .Some(s)
+                    .Err(std.Malformed { .. }) => .None
+                }
+            }
+            return .None
+        }
+        let data_end = data_start + chunk_len
+        if n < data_end + 2u64 { return .None }
+        bytes_append_range(mut out, raw, data_start, data_end)
+        pos = data_end + 2u64
+    }
+    .None
+}
+
+priv fn try_parse_http_complete_bytes(rx: std.bytes.Bytes) -> Option<(str, str)> {
+    let .Some(hdr_end) = bytes_find_sub(rx, "\r\n\r\n", 0u64) else { return .None }
+    let hdrs = match (try rx.to_str_range(0u64, hdr_end)) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    let body_start = hdr_end + 4u64
+    let body_len = if rx.len() > body_start { rx.len() - body_start } else { 0u64 }
     if http_header_value(hdrs, "transfer-encoding") is .Some(te) {
         if te.lower().contains("chunked") {
-            return match decode_http_chunked(body_raw) {
+            return match bytes_decode_http_chunked(rx, body_start) {
                 .Some(dec) => .Some((hdrs, dec))
                 .None => .None
             }
@@ -1082,30 +1178,85 @@ priv fn try_parse_http_complete(rx: str) -> Option<(str, str)> {
     }
     if http_header_value(hdrs, "content-length") is .Some(cls) {
         if parse_u64_digits(cls) is .Some(clen) {
-            if body_raw.len() >= clen {
-                return .Some((hdrs, body_raw[0u64..clen].clone()))
+            if body_len >= clen {
+                let body = match (try rx.to_str_range(body_start, body_start + clen)) {
+                    .Ok(s) => s
+                    .Err(_) => return .None
+                }
+                return .Some((hdrs, body))
             }
             return .None
         }
     }
     let (method, _) = http_request_line(hdrs)
     if method == "GET" || method == "DELETE" || method == "HEAD" {
-        return .Some((hdrs, body_raw))
+        let body = match (try rx.to_str_range(body_start, rx.len())) {
+            .Ok(s) => s
+            .Err(_) => ""
+        }
+        return .Some((hdrs, body))
     }
     .None
 }
 
-priv fn recv_available(fd: std.os.Fd) -> (str, bool) needs { std.sys.Net } {
+priv fn drain_sse_chunked(mut rx: std.bytes.Bytes, mut decoded: std.bytes.Bytes, mut chunk_rem: Option<u64>, mut skip_crlf: bool) {
+    while !rx.is_empty() {
+        if skip_crlf {
+            if rx.len() < 2u64 { return }
+            bytes_drop_prefix(mut rx, 2u64)
+            skip_crlf = false
+            continue
+        }
+        match chunk_rem {
+            .Some(rem) => {
+                let take = if rx.len() < rem { rx.len() } else { rem }
+                bytes_append_range(mut decoded, rx, 0u64, take)
+                bytes_drop_prefix(mut rx, take)
+                if take == rem {
+                    chunk_rem = .None
+                    skip_crlf = true
+                } else {
+                    chunk_rem = .Some(rem - take)
+                }
+            }
+            .None => {
+                let .Some(crlf) = bytes_find_sub(rx, "\r\n", 0u64) else { return }
+                let size_s = match (try rx.to_str_range(0u64, crlf)) {
+                    .Ok(s) => s
+                    .Err(_) => {
+                        rx.clear()
+                        return
+                    }
+                }
+                bytes_drop_prefix(mut rx, crlf + 2u64)
+                let .Some(sz) = parse_hex_u64(size_s) else {
+                    rx.clear()
+                    return
+                }
+                if sz == 0u64 {
+                    skip_crlf = true
+                } else {
+                    chunk_rem = .Some(sz)
+                }
+            }
+        }
+    }
+}
+
+priv fn recv_available_bytes(fd: std.os.Fd) -> (std.bytes.Bytes, bool) needs { std.sys.Net } {
     let buf = std.bytes.Bytes.with_capacity(8192u64)
     let res = try std.sys.Net.recv(fd, mut buf)
     match res {
-        .Ok(0u64) => ("", true)
-        .Ok(_n) => match (try buf.to_str()) {
-            .Ok(s) => (s, false)
-            .Err(std.Malformed { .. }) => ("", true)
-        }
-        .Err(err) => if err.kind is .WouldBlock { ("", false) } else { ("", true) }
+        .Ok(0u64) => (std.bytes.Bytes.new(), true)
+        .Ok(_n) => (buf, false)
+        .Err(err) => if err.kind is .WouldBlock { (std.bytes.Bytes.new(), false) } else { (std.bytes.Bytes.new(), true) }
     }
+}
+
+priv fn recv_available(fd: std.os.Fd) -> (str, bool) needs { std.sys.Net } {
+    let (bs, eof) = recv_available_bytes(fd)
+    if bs.is_empty() { return ("", eof) }
+    (bs.into_str_lossy(), eof)
 }
 
 priv fn send_progress(fd: std.os.Fd, tx: std.bytes.Bytes, pos: u64) -> (u64, bool) needs { std.sys.Net } {
@@ -1150,10 +1301,11 @@ pub fn OpenCodeRuntime.pump(mut rt: OpenCodeRuntime, mut state: HostState, now_m
                 if (try std.sys.Net.accept_nonblocking(ref_l)).ok() is .Some(cfd) {
                     put_mcp_conn(mut rt.mcp_conn, McpClientConn {
                         fd: move cfd
-                        rx: ""
+                        rx: std.bytes.Bytes.new()
                         tx: std.bytes.Bytes.new()
                         tx_pos: 0u64
                         reply_ready: false
+                        started_ms: now_ms
                     })
                 }
             }
@@ -1167,38 +1319,49 @@ pub fn OpenCodeRuntime.pump(mut rt: OpenCodeRuntime, mut state: HostState, now_m
     if std.mem.replace(mut rt.mcp_conn, .None) is .Some(conn) {
         let keep = true
         if !conn.reply_ready {
-            let (chunk, eof) = recv_available(conn.fd)
-            if !chunk.is_empty() && conn.rx.len() + chunk.len() <= MAX_HTTP_BODY_BYTES {
-                conn.rx.push(chunk)
-            }
-            if try_parse_http_complete(conn.rx) is .Some((hdrs, body)) {
-                let auth = http_header_value(hdrs, "authorization") ?? ""
-                let expected = "Bearer ${state.opencode.mcp_token}"
-                let (method, path) = http_request_line(hdrs)
-                if !const_time_eq(auth, expected) {
-                    conn.tx = build_http_response(401u16, "Unauthorized", "application/json", "{\"error\":\"unauthorized\"}")
-                } else if path != "/mcp" {
-                    conn.tx = build_http_response(404u16, "Not Found", "application/json", "{\"error\":\"not found\"}")
-                } else if method == "GET" {
-                    conn.tx = build_http_response(405u16, "Method Not Allowed", "application/json", "{\"error\":\"use POST /mcp\"}")
-                } else if method == "DELETE" {
-                    conn.tx = build_http_response(200u16, "OK", "application/json", "{\"ok\":true}")
-                } else if method == "POST" {
-                    match mcp_handle_jsonrpc(mut state, body) {
-                        .Some(resp_json) => {
-                            conn.tx = build_http_response(200u16, "OK", "application/json", resp_json)
-                            changed = true
-                        }
-                        .None => {
-                            conn.tx = build_http_response(202u16, "Accepted", "text/plain", "")
-                        }
-                    }
-                } else {
-                    conn.tx = build_http_response(405u16, "Method Not Allowed", "text/plain", "")
-                }
-                conn.reply_ready = true
-            } else if eof {
+            if now_ms > conn.started_ms + MAX_MCP_CLIENT_TIMEOUT_MS {
                 keep = false
+            } else {
+                let (chunk, eof) = recv_available_bytes(conn.fd)
+                if !chunk.is_empty() {
+                    if conn.rx.len() + chunk.len() > MAX_HTTP_BODY_BYTES {
+                        conn.tx = build_http_response(413u16, "Payload Too Large", "application/json", "{\"error\":\"payload too large\"}")
+                        conn.reply_ready = true
+                    } else {
+                        bytes_append_bytes(mut conn.rx, chunk)
+                    }
+                }
+                if !conn.reply_ready {
+                    if try_parse_http_complete_bytes(conn.rx) is .Some((hdrs, body)) {
+                        let auth = http_header_value(hdrs, "authorization") ?? ""
+                        let expected = "Bearer ${state.opencode.mcp_token}"
+                        let (method, path) = http_request_line(hdrs)
+                        if !const_time_eq(auth, expected) {
+                            conn.tx = build_http_response(401u16, "Unauthorized", "application/json", "{\"error\":\"unauthorized\"}")
+                        } else if path != "/mcp" {
+                            conn.tx = build_http_response(404u16, "Not Found", "application/json", "{\"error\":\"not found\"}")
+                        } else if method == "GET" {
+                            conn.tx = build_http_response(405u16, "Method Not Allowed", "application/json", "{\"error\":\"use POST /mcp\"}")
+                        } else if method == "DELETE" {
+                            conn.tx = build_http_response(200u16, "OK", "application/json", "{\"ok\":true}")
+                        } else if method == "POST" {
+                            match mcp_handle_jsonrpc(mut state, body) {
+                                .Some(resp_json) => {
+                                    conn.tx = build_http_response(200u16, "OK", "application/json", resp_json)
+                                    changed = true
+                                }
+                                .None => {
+                                    conn.tx = build_http_response(202u16, "Accepted", "text/plain", "")
+                                }
+                            }
+                        } else {
+                            conn.tx = build_http_response(405u16, "Method Not Allowed", "text/plain", "")
+                        }
+                        conn.reply_ready = true
+                    } else if eof {
+                        keep = false
+                    }
+                }
             }
         }
         if keep && conn.reply_ready {
@@ -1226,18 +1389,23 @@ pub fn OpenCodeRuntime.pump(mut rt: OpenCodeRuntime, mut state: HostState, now_m
             keep = false
             changed = true
         } else if hc.tx_pos >= hc.tx.len() {
-            let (chunk, eof) = recv_available(hc.fd)
+            let (chunk, eof) = recv_available_bytes(hc.fd)
             if !chunk.is_empty() && hc.rx.len() + chunk.len() <= MAX_HTTP_BODY_BYTES {
-                hc.rx.push(chunk)
+                bytes_append_bytes(mut hc.rx, chunk)
             }
-            if try_parse_http_complete(hc.rx) is .Some((hdrs, body)) {
+            if try_parse_http_complete_bytes(hc.rx) is .Some((hdrs, body)) {
                 let code = http_status_code(hdrs)
                 state.opencode.handle_http_response(hc.tag, code, body, now_ms)
                 keep = false
                 changed = true
             } else if eof {
-                let code = if (try hc.rx.find("\r\n\r\n")) is .Ok(he) { http_status_code(hc.rx[0u64..he]) } else { 0u16 }
-                let body = if (try hc.rx.find("\r\n\r\n")) is .Ok(he) { hc.rx[(he + 4u64)..hc.rx.len()].clone() } else { hc.rx.clone() }
+                let (code, body) = match bytes_find_sub(hc.rx, "\r\n\r\n", 0u64) {
+                    .Some(he) => (
+                        http_status_code(bytes_slice_str_lossy(hc.rx, 0u64, he)),
+                        bytes_slice_str_lossy(hc.rx, he + 4u64, hc.rx.len()),
+                    )
+                    .None => (0u16, bytes_slice_str_lossy(hc.rx, 0u64, hc.rx.len()))
+                }
                 state.opencode.handle_http_response(hc.tag, code, body, now_ms)
                 keep = false
                 changed = true
@@ -1279,7 +1447,7 @@ pub fn OpenCodeRuntime.pump(mut rt: OpenCodeRuntime, mut state: HostState, now_m
                                 changed = true
                             } else {
                                 let tx = build_http_request(job.method, job.path, state.opencode.server_host, state.opencode.server_port, state.opencode.auth_header, job.body, "application/json")
-                                put_http_conn(mut rt.http_inflight, HttpClientConn { fd: move fd, tag: job.tag, tx: move tx, tx_pos: 0u64, rx: "", started_ms: now_ms })
+                                put_http_conn(mut rt.http_inflight, HttpClientConn { fd: move fd, tag: job.tag, tx: move tx, tx_pos: 0u64, rx: std.bytes.Bytes.new(), started_ms: now_ms })
                             }
                         }
                         .Err(e) => {
@@ -1292,18 +1460,34 @@ pub fn OpenCodeRuntime.pump(mut rt: OpenCodeRuntime, mut state: HostState, now_m
         }
     }
 
-    // 4. Drive persistent SSE stream (`GET /api/event`).
+    // 4. Drive persistent SSE stream (`GET /api/event`) with reconnect backoff.
     match std.mem.replace(mut rt.sse_conn, .None) {
         .Some(existing) => { put_sse_conn(mut rt.sse_conn, move existing) }
         .None => {
-            if state.opencode.server_port > 0u16 && state.opencode.mcp_registered {
+            if state.opencode.server_port > 0u16 && state.opencode.mcp_registered && now_ms >= rt.next_sse_retry_ms {
                 let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: state.opencode.server_port }
-                if (try std.sys.Net.connect(addr, .None)).ok() is .Some(fd) {
-                    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
-                        std.sys.Net.close_quiet(move fd)
-                    } else {
-                        let tx = build_http_request("GET", "/api/event", state.opencode.server_host, state.opencode.server_port, state.opencode.auth_header, "", "text/event-stream")
-                        put_sse_conn(mut rt.sse_conn, SseClientConn { fd: move fd, tx: move tx, tx_pos: 0u64, rx: "", headers_done: false, is_chunked: false })
+                match (try std.sys.Net.connect(addr, .None)) {
+                    .Ok(fd) => {
+                        if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) {
+                            std.sys.Net.close_quiet(move fd)
+                            rt.next_sse_retry_ms = now_ms + 1000u64
+                        } else {
+                            let tx = build_http_request("GET", "/api/event", state.opencode.server_host, state.opencode.server_port, state.opencode.auth_header, "", "text/event-stream")
+                            put_sse_conn(mut rt.sse_conn, SseClientConn {
+                                fd: move fd
+                                tx: move tx
+                                tx_pos: 0u64
+                                rx: std.bytes.Bytes.new()
+                                decoded: std.bytes.Bytes.new()
+                                headers_done: false
+                                is_chunked: false
+                                chunk_rem: .None
+                                chunk_skip_crlf: false
+                            })
+                        }
+                    }
+                    .Err(_) => {
+                        rt.next_sse_retry_ms = now_ms + 1000u64
                     }
                 }
             }
@@ -1316,23 +1500,33 @@ pub fn OpenCodeRuntime.pump(mut rt: OpenCodeRuntime, mut state: HostState, now_m
         if serr {
             keep = false
         } else if sc.tx_pos >= sc.tx.len() {
-            let (chunk, eof) = recv_available(sc.fd)
+            let (chunk, eof) = recv_available_bytes(sc.fd)
             if !chunk.is_empty() {
-                sc.rx.push(chunk)
+                bytes_append_bytes(mut sc.rx, chunk)
                 if !sc.headers_done {
-                    if (try sc.rx.find("\r\n\r\n")) is .Ok(he) {
-                        let hdrs = sc.rx[0u64..he]
+                    if bytes_find_sub(sc.rx, "\r\n\r\n", 0u64) is .Some(he) {
+                        let hdrs = bytes_slice_str_lossy(sc.rx, 0u64, he)
                         if http_header_value(hdrs, "transfer-encoding") is .Some(te) {
                             sc.is_chunked = te.lower().contains("chunked")
                         }
-                        sc.rx = sc.rx[(he + 4u64)..sc.rx.len()].clone()
+                        bytes_drop_prefix(mut sc.rx, he + 4u64)
                         sc.headers_done = true
                     }
                 }
                 if sc.headers_done {
-                    while (try sc.rx.find("\n")) is .Ok(nl) {
-                        let line = std.text.trim(sc.rx[0u64..nl])
-                        sc.rx = sc.rx[(nl + 1u64)..sc.rx.len()].clone()
+                    if sc.is_chunked {
+                        drain_sse_chunked(mut sc.rx, mut sc.decoded, mut sc.chunk_rem, mut sc.chunk_skip_crlf)
+                    } else {
+                        bytes_append_bytes(mut sc.decoded, sc.rx)
+                        sc.rx.clear()
+                    }
+                    while bytes_find_sub(sc.decoded, "\n", 0u64) is .Some(nl) {
+                        let line_raw = match (try sc.decoded.to_str_range(0u64, nl)) {
+                            .Ok(s) => s
+                            .Err(_) => ""
+                        }
+                        bytes_drop_prefix(mut sc.decoded, nl + 1u64)
+                        let line = std.text.trim(line_raw)
                         if line.starts_with("data:") {
                             let data = std.text.trim(line[5u64..line.len()])
                             if !data.is_empty() {
@@ -1344,13 +1538,15 @@ pub fn OpenCodeRuntime.pump(mut rt: OpenCodeRuntime, mut state: HostState, now_m
                 }
             }
             if eof { keep = false }
-            if sc.rx.len() > 262_144u64 { sc.rx = "" }
+            if sc.rx.len() > 262_144u64 { sc.rx.clear() }
+            if sc.decoded.len() > 262_144u64 { sc.decoded.clear() }
         }
         if keep {
             put_sse_conn(mut rt.sse_conn, move sc)
         } else {
             let SseClientConn { fd, .. } = move sc
             std.sys.Net.close_quiet(move fd)
+            rt.next_sse_retry_ms = now_ms + 1000u64
         }
     }
 
@@ -1387,7 +1583,7 @@ pub fn unregister_mcp_best_effort(oc: OpenCodeBridgeState) needs { std.sys.Net, 
 
 /// Cleanly unregister MCP (best-effort) and close all owned linear OS descriptors.
 pub fn OpenCodeRuntime.close(move rt: OpenCodeRuntime) needs { std.sys.Net } {
-    let OpenCodeRuntime { mcp_listener, mcp_conn, http_inflight, sse_conn } = move rt
+    let OpenCodeRuntime { mcp_listener, mcp_conn, http_inflight, sse_conn, .. } = move rt
     match move mcp_conn { .Some(McpClientConn { fd, .. }) => std.sys.Net.close_quiet(move fd), .None => {} }
     match move http_inflight { .Some(HttpClientConn { fd, .. }) => std.sys.Net.close_quiet(move fd), .None => {} }
     match move sse_conn { .Some(SseClientConn { fd, .. }) => std.sys.Net.close_quiet(move fd), .None => {} }
@@ -1419,7 +1615,9 @@ test "opencode allowlist, base64, loopback URL, and chunked decoding" {
     assert parse_loopback_http_url("http://example.com:80") is .None
     assert parse_loopback_http_url("https://127.0.0.1:49374") is .None
 
-    let dec = decode_http_chunked("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+    let chunk_raw = std.bytes.Bytes.new()
+    chunk_raw.push_str("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+    let dec = bytes_decode_http_chunked(chunk_raw, 0u64)
     assert dec == .Some("hello world")
 }
 
@@ -1476,7 +1674,7 @@ test "opencode loopback MCP server enforces Bearer auth and serves JSON-RPC" {
                 return
             }
         }
-        let rt = OpenCodeRuntime { mcp_listener: .Some(move listener), mcp_conn: .None, http_inflight: .None, sse_conn: .None }
+        let rt = OpenCodeRuntime { mcp_listener: .Some(move listener), mcp_conn: .None, http_inflight: .None, sse_conn: .None, next_sse_retry_ms: 0u64 }
         defer rt.close()
 
         // 1. Unauthorized POST /mcp -> 401.

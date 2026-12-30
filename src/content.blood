@@ -497,6 +497,16 @@ pub fn mount_or_reload_unit(
     is_reload: bool,
     now_ms: u64,
 ) -> bool needs { std.sys.Clock } {
+    mount_or_reload_unit_impl(mut state, move spec, is_reload, false, now_ms)
+}
+
+priv fn mount_or_reload_unit_impl(
+    mut state: HostState,
+    move spec: UnitSpec,
+    is_reload: bool,
+    force_wake: bool,
+    now_ms: u64,
+) -> bool needs { std.sys.Clock } {
     let origin = spec.origin
     let unit_id = spec.id.clone()
     let node_key = spec.node_key.clone()
@@ -593,7 +603,7 @@ pub fn mount_or_reload_unit(
         .Some(rb) => rb.intersects(vis_mount) && !(classify_element_screen_lod(.Some(rb), vis_mount, vt_mount.zoom, .None) is .Culled)
         .None => true
     }
-    let eager_unit = !spec_suspended && (spec_keep_alive || region_on_screen)
+    let eager_unit = !spec_suspended && (force_wake || spec_keep_alive || region_on_screen)
     if !eager_unit {
         if had_live {
             hibernate_script_unit(mut state, content_id)
@@ -861,6 +871,7 @@ pub fn mount_or_reload_unit(
         suspended: spec_suspended
         hibernate_ms: spec_hibernate_ms
         lifecycle: init_lc
+        unit_paused_since_ms: if force_wake && !region_on_screen && !spec_keep_alive { .Some(now_ms) } else { .None }
         persisted_key_hot_states: move prev_key_hot_states
     }
 
@@ -1071,6 +1082,15 @@ pub fn hibernate_script_unit(mut state: HostState, content_id: NodeId) needs { s
 
 /// Rehydrate a hibernated `ScriptUnit` from its retained spec and `hibernated_unit_state`.
 pub fn rehydrate_script_unit(mut state: HostState, content_id: NodeId, now_ms: u64) -> bool needs { std.sys.Clock } {
+    rehydrate_script_unit_impl(mut state, content_id, false, now_ms)
+}
+
+/// Rehydrate a hibernated `ScriptUnit` even if its bounds are currently off-screen (used for `wake_on_event`).
+pub fn rehydrate_script_unit_forced(mut state: HostState, content_id: NodeId, now_ms: u64) -> bool needs { std.sys.Clock } {
+    rehydrate_script_unit_impl(mut state, content_id, true, now_ms)
+}
+
+priv fn rehydrate_script_unit_impl(mut state: HostState, content_id: NodeId, force_wake: bool, now_ms: u64) -> bool needs { std.sys.Clock } {
     let spec_opt: Option<UnitSpec> = .None
     for u in state.units {
         if u.content_id == content_id && !u.live && u.rt is .None && u.last_error is .None && !u.suspended {
@@ -1093,7 +1113,13 @@ pub fn rehydrate_script_unit(mut state: HostState, content_id: NodeId, now_ms: u
         }
     }
     let .Some(spec) = spec_opt else { return false }
-    mount_or_reload_unit(mut state, move spec, false, now_ms)
+    let ok = mount_or_reload_unit_impl(mut state, move spec, false, force_wake, now_ms)
+    if ok && force_wake {
+        if unit_meta(state, content_id) is .Some((new_gen, true)) {
+            state.workspace_bus.rebind_owner_generation(content_id, new_gen)
+        }
+    }
+    ok
 }
 
 /// Unmount the primary `--tool` unit if present.
@@ -1768,7 +1794,7 @@ pub fn dispatch_script_raw_args(
         }
         if state.opencode.pending_notify {
             state.opencode.pending_notify = false
-            dispatch_agent_event_listeners(mut state)
+            dispatch_agent_event_listeners_at_depth(mut state, depth + 1u64)
         }
     }
     ok
@@ -1902,42 +1928,57 @@ pub fn drain_workspace_bus_deliveries(mut state: HostState, now_ms: u64, depth: 
         return false
     }
     if state.workspace_bus.pending_deliveries.is_empty() { return false }
-    let batch = std.mem.take(mut state.workspace_bus.pending_deliveries)
     let dispatched = false
-    for d in move batch {
-        let mut_wake = false
-        for u in state.units {
-            if u.content_id == d.target_owner {
-                if !u.live && d.wake_if_hibernated && u.lifecycle == .Suspended {
-                    mut_wake = true
+    let cur_depth = depth
+    while !state.workspace_bus.pending_deliveries.is_empty() && cur_depth < MAX_COMMAND_RUN_DEPTH {
+        let batch = std.mem.take(mut state.workspace_bus.pending_deliveries)
+        let woken_owners: Set<u64> = Set.new()
+        for d in move batch {
+            let need_wake = false
+            for u in state.units {
+                if u.content_id == d.target_owner {
+                    if !u.live && d.wake_if_hibernated && u.lifecycle == .Suspended {
+                        need_wake = true
+                    }
+                    break
                 }
-                break
+            }
+            if need_wake {
+                if rehydrate_script_unit_forced(mut state, d.target_owner, now_ms) {
+                    woken_owners.insert(d.target_owner.raw)
+                }
+            }
+            let was_woken = woken_owners.contains(d.target_owner.raw)
+            match unit_meta(state, d.target_owner) {
+                .Some((gen, live)) if live && (gen == d.target_generation || (was_woken && d.wake_if_hibernated)) => {
+                    let ev_json = match d.kind {
+                        .Topic { topic } => {
+                            "{\"topic\":${json_escape_str(topic)},\"payload\":${d.payload_json}}"
+                        }
+                        .ResourceChanged { key } => {
+                            "{\"key\":${json_escape_str(key)},\"value\":${d.payload_json}}"
+                        }
+                    }
+                    let _ = dispatch_script_command(mut state, d.target_owner, d.handler_export, ev_json, cur_depth + 1u64)
+                    dispatched = true
+                }
+                _ => {}
             }
         }
-        if mut_wake {
-            let _ = rehydrate_script_unit(mut state, d.target_owner, now_ms)
-        }
-        match unit_meta(state, d.target_owner) {
-            .Some((gen, live)) if live && (gen == d.target_generation || mut_wake) => {
-                let ev_json = match d.kind {
-                    .Topic { topic } => {
-                        "{\"topic\":${json_escape_str(topic)},\"payload\":${d.payload_json}}"
-                    }
-                    .ResourceChanged { key } => {
-                        "{\"key\":${json_escape_str(key)},\"value\":${d.payload_json}}"
-                    }
-                }
-                let _ = dispatch_script_command(mut state, d.target_owner, d.handler_export, ev_json, depth + 1u64)
-                dispatched = true
-            }
-            _ => {}
-        }
+        cur_depth += 1u64
+    }
+    if !state.workspace_bus.pending_deliveries.is_empty() {
+        state.push_log("hippocompass: workspace bus re-entrancy depth limit ($MAX_COMMAND_RUN_DEPTH) exceeded")
     }
     dispatched
 }
 
 /// Notify `@app/agent.onEvent` subscribers whenever OpenCode status/messages change.
-pub fn dispatch_agent_event_listeners(mut state: HostState) {
+pub fn dispatch_agent_event_listeners_at_depth(mut state: HostState, depth: u64) {
+    if depth >= MAX_COMMAND_RUN_DEPTH {
+        state.push_log("hippocompass: agent event listener depth limit ($MAX_COMMAND_RUN_DEPTH) exceeded")
+        return
+    }
     if state.opencode.listeners.is_empty() { return }
     let snapshot_json = state.opencode.status_json()
     let copy: Vec<AgentListener> = []
@@ -1947,11 +1988,16 @@ pub fn dispatch_agent_event_listeners(mut state: HostState) {
     for l in copy {
         match unit_meta(state, l.owner_content) {
             .Some((gen, live)) if live && gen == l.generation => {
-                let _ = dispatch_script_command(mut state, l.owner_content, l.handler_export, snapshot_json, 0u64)
+                let _ = dispatch_script_command(mut state, l.owner_content, l.handler_export, snapshot_json, depth + 1u64)
             }
             _ => {}
         }
     }
+}
+
+/// Notify `@app/agent.onEvent` subscribers whenever OpenCode status/messages change.
+pub fn dispatch_agent_event_listeners(mut state: HostState) {
+    dispatch_agent_event_listeners_at_depth(mut state, 0u64)
 }
 
 /// Scan `--tool` directory on disk and hot-reload only when fingerprint changes.
