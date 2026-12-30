@@ -2155,8 +2155,11 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
             .Some(vv) => vv.encode()
             .None => "null"
         }
+        let prev_rev = b.workspace_bus.resource_revision
         let ok = b.workspace_bus.set_resource(key, val_s)
-        if ok { b.workspace_dirty = true }
+        if ok && b.workspace_bus.resource_revision != prev_rev {
+            b.workspace_dirty = true
+        }
         return .Value { value: ps.str(if ok { "true" } else { "false" }) }
     }
     if op == "workspace.watchResource" {
@@ -2185,7 +2188,16 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         }
         let .Some(app_id) = json_str(payload, "appId") else { return .Value { value: ps.str("false") } }
         if !is_valid_app_id(app_id) { return .Value { value: ps.str("false") } }
-        b.pending_app_removes.push(app_id)
+        if b.workspace_bus.find_app(app_id) is .None { return .Value { value: ps.str("false") } }
+        let already = for id in b.pending_app_removes {
+            if id == app_id { break true }
+        } else {
+            false
+        }
+        if !already {
+            if b.pending_app_removes.len() >= 64u64 { return .Value { value: ps.str("false") } }
+            b.pending_app_removes.push(app_id)
+        }
         b.workspace_dirty = true
         return .Value { value: ps.str("true") }
     }
@@ -2216,8 +2228,8 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
                     if rv.is_null() {
                         b.shapes.selected_region = .None
                     } else {
-                        let .Some(r) = parse_bounds_obj(rv) else { return .Value { value: ps.str("false") } }
-                        b.shapes.selected_region = .Some(Rectd.new(r.x.to_f64(), r.y.to_f64(), r.width.to_f64(), r.height.to_f64()))
+                        let .Some(r) = parse_bounds_obj_d(rv) else { return .Value { value: ps.str("false") } }
+                        b.shapes.selected_region = .Some(r)
                     }
                 }
                 .None => { b.shapes.selected_region = .None }
@@ -2227,9 +2239,15 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         if op == "shapes.select" {
             match payload.get_view("id") {
                 .Some(iv) => {
-                    if iv.is_null() { b.shapes.selected_shape = .None }
-                    else if iv.as_u64() is .Some(sid) { b.shapes.selected_shape = .Some(sid) }
-                    else { return .Value { value: ps.str("false") } }
+                    if iv.is_null() {
+                        b.shapes.selected_shape = .None
+                    } else if iv.as_u64() is .Some(sid) {
+                        if b.shapes.find_index(sid) is .None { return .Value { value: ps.str("false") } }
+                        b.shapes.selected_shape = .Some(sid)
+                        let _ = b.drawing.select_stroke(.None)
+                    } else {
+                        return .Value { value: ps.str("false") }
+                    }
                 }
                 .None => { b.shapes.selected_shape = .None }
             }
@@ -2243,7 +2261,7 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
                 let s = b.shapes.shapes[i]
                 buf.push_str("{\"id\":${s.id},\"kind\":")
                 buf.push_str(json_escape_str(s.kind.tag()))
-                buf.push_str(",\"x0\":${s.x0},\"y0\":${s.y0},\"x1\":${s.x1},\"y1\":${s.y1},\"role\":")
+                buf.push_str(",\"x0\":${finite_or_f64(s.x0, 0.0)},\"y0\":${finite_or_f64(s.y0, 0.0)},\"x1\":${finite_or_f64(s.x1, 0.0)},\"y1\":${finite_or_f64(s.y1, 0.0)},\"role\":")
                 buf.push_str(json_escape_str(s.role_hint))
                 buf.push_str(",\"label\":")
                 buf.push_str(json_escape_str(s.label))
@@ -2335,8 +2353,8 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
             let vr_f = b.camera.view_transform(b.viewport).visible_world_rect(0.0)
             let vr = Rectd.new(vr_f.x.to_f64(), vr_f.y.to_f64(), vr_f.width.to_f64(), vr_f.height.to_f64())
             let area_opt: Option<Rectd> = match payload.get_view("region") {
-                .Some(rv) if !rv.is_null() => match parse_bounds_obj(rv) {
-                    .Some(r) => .Some(Rectd.new(r.x.to_f64(), r.y.to_f64(), r.width.to_f64(), r.height.to_f64()))
+                .Some(rv) if !rv.is_null() => match parse_bounds_obj_d(rv) {
+                    .Some(r) => .Some(r)
                     .None => b.shapes.selected_region
                 }
                 _ => b.shapes.selected_region
@@ -2356,9 +2374,10 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
             if shape_ids.is_empty() && stroke_ids.is_empty() { return .Value { value: ps.str("null") } }
             let saved_shapes: Vec<CanvasShape> = []
             let saved_strokes: Vec<Stroke> = []
-            b.history.begin_tx("Archive Sketch", .None)
+            let tx_ok = b.history.begin_tx("Archive Sketch", .None)
             for sid in shape_ids {
                 if b.shapes.get(sid) is .Some(sh) { saved_shapes.push(clone_shape(sh)) }
+                if b.shapes.selected_shape == .Some(sid) { b.shapes.selected_shape = .None }
                 if b.shapes.remove_shape_op(sid) is .Some(sop) {
                     let _ = b.history.record_op("Archive Shape", b.now_ms, .None, .Shape { op: move sop })
                 }
@@ -2374,9 +2393,9 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
                     let _ = b.history.record_op("Archive Stroke", b.now_ms, .None, .Ink { op: move iop })
                 }
             }
-            let _ = b.history.commit_tx(b.now_ms)
+            if tx_ok { let _ = b.history.commit_tx(b.now_ms) }
             let aid = "sketch-${b.sketch_archive.next_seq}"
-            b.sketch_archive.next_seq += 1u64
+            if b.sketch_archive.next_seq < MAX_U64_ID { b.sketch_archive.next_seq += 1u64 }
             let lbl = json_str(payload, "label") ?? "Archived sketch"
             b.sketch_archive.push(ArchivedSketch {
                 id: aid.clone()
@@ -2388,7 +2407,6 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
                 shapes: move saved_shapes
             })
             b.shapes.selected_region = .None
-            b.shapes.selected_shape = .None
             b.workspace_dirty = true
             return .Value { value: ps.str(json_escape_str(aid)) }
         }
@@ -2423,9 +2441,15 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         }
         if op == "agent.prompt" {
             let raw_text = json_str(payload, "text") ?? ""
+            if std.text.trim(raw_text).is_empty() {
+                return .Value { value: ps.str("{\"ok\":false,\"error\":\"empty prompt\"}") }
+            }
             let full_text = ""
             if json_str(payload, "targetAppId") is .Some(tid) {
                 if !tid.is_empty() {
+                    if !is_valid_app_id(tid) {
+                        return .Value { value: ps.str("{\"ok\":false,\"error\":\"invalid targetAppId\"}") }
+                    }
                     full_text.push("Edit existing mini-app '$tid' using playground_create({ draftId, fromAppId: \"$tid\" }).\n\n")
                 }
             }
@@ -2433,8 +2457,8 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
                 let vr_f = b.camera.view_transform(b.viewport).visible_world_rect(0.0)
                 let vr = Rectd.new(vr_f.x.to_f64(), vr_f.y.to_f64(), vr_f.width.to_f64(), vr_f.height.to_f64())
                 let area_opt: Option<Rectd> = match payload.get_view("region") {
-                    .Some(rv) if !rv.is_null() => match parse_bounds_obj(rv) {
-                        .Some(r) => .Some(Rectd.new(r.x.to_f64(), r.y.to_f64(), r.width.to_f64(), r.height.to_f64()))
+                    .Some(rv) if !rv.is_null() => match parse_bounds_obj_d(rv) {
+                        .Some(r) => .Some(r)
                         .None => b.shapes.selected_region
                     }
                     _ => b.shapes.selected_region
@@ -2443,6 +2467,9 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
                 full_text.push("CANVAS SKETCH & CONTEXT (JSON):\n$bundle\n\n")
             }
             full_text.push(raw_text)
+            if full_text.len() > 65_536u64 {
+                return .Value { value: ps.str("{\"ok\":false,\"error\":\"prompt exceeds 64 KiB limit\"}") }
+            }
             match b.opencode.queue_prompt(full_text, b.now_ms) {
                 .Ok(()) => return .Value { value: ps.str("{\"ok\":true}") }
                 .Err(e) => return .Value { value: ps.str("{\"ok\":false,\"error\":${json_escape_str(e)}}") }
@@ -2468,6 +2495,7 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
                     kept.push(l.clone())
                 }
             }
+            if kept.len() >= 64u64 { return .Value { value: ps.str("false") } }
             kept.push(AgentListener { owner_content: content_id, generation, handler_export: handler })
             b.opencode.listeners = move kept
             return .Value { value: ps.str("true") }
@@ -2756,7 +2784,7 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
       });
       if (ok) {
         if (ser) __commitOverlayActions(id, ser.ids);
-        else __clearOverlaySurfaceActions(id);
+        else if (o.surface === null) __clearOverlaySurfaceActions(id);
         __clearOverlayOutsideAction(id);
         if (outsidePressActionId !== null) __overlayOutsideActionId[id] = outsidePressActionId;
       } else {

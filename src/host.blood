@@ -474,21 +474,22 @@ priv fn grid_resolved_colors(state: HostState) -> (ui.Color, ui.Color) {
     (minor, major)
 }
 
-/// Hit-test `RootScene` Elements at `world_point`; misses leave selection unchanged.
-pub fn HostState.select_at(mut state: HostState, world_point: Vec2) -> bool {
+/// Hit-test shapes and `RootScene` Elements at `world_point` in `f64` precision.
+pub fn HostState.select_at_d(mut state: HostState, world_point: Vec2d) -> bool {
     let hit_tol = 6.0 / state.view_transform().zoom_d()
-    if state.shapes.hit_test_d(world_point.x.to_f64(), world_point.y.to_f64(), hit_tol) is .Some(sid) {
+    if state.shapes.hit_test_d(world_point.x, world_point.y, hit_tol) is .Some(sid) {
         let _ = state.drawing.select_stroke(.None)
         let _ = state.tools.select_node(state.root_scene, .None)
         let changed = state.shapes.selected_shape != .Some(sid)
         state.shapes.selected_shape = .Some(sid)
-        return changed || true
+        return changed
     }
     let cleared_shape = state.shapes.selected_shape is .Some(_)
     if cleared_shape {
         state.shapes.selected_shape = .None
     }
-    let .Some(hit) = hit_test_element(state.root_scene, world_point) else {
+    let wp_f = Vec2.new(world_point.x.to_f32(), world_point.y.to_f32())
+    let .Some(hit) = hit_test_element(state.root_scene, wp_f) else {
         return cleared_shape
     }
     let _ = state.drawing.select_stroke(.None)
@@ -523,9 +524,10 @@ pub fn HostState.handle_click(mut state: HostState, button: BindingButton, scree
         return false
     }
     if !state.commands.contains(entry.command) { return false }
-    let world_point = state.view_transform().viewport_to_world(screen_point)
+    let world_point_d = state.view_transform().viewport_to_world_d(screen_point)
+    let world_point = Vec2.new(world_point_d.x.to_f32(), world_point_d.y.to_f32())
     if entry.command == CMD_SELECTION_SELECT {
-        return state.select_at(world_point)
+        return state.select_at_d(world_point_d)
     }
     let ctx = CommandCtx {
         id: entry.command.clone()
@@ -703,18 +705,25 @@ priv fn HostState.begin_active_drag(
                     state.input_state.begin_gesture(drag_trigger, CMD_INK_ERASE, now_ns / 1_000_000u64)
                     let erase_r = DEFAULT_ERASE_RADIUS.to_f64() / vt.zoom_d()
                     let changed = false
-                    if state.shapes.hit_test_d(start_world_d.x, start_world_d.y, erase_r) is .Some(sid) {
-                        if state.shapes.remove_shape_op(sid) is .Some(sop) {
-                            let _ = state.history.record_op("Erase Shape", now_ns / 1_000_000u64, .None, .Shape { op: move sop })
-                            if state.shapes.selected_shape == .Some(sid) { state.shapes.selected_shape = .None }
-                            state.pending_workspace_save = true
-                            changed = true
-                        }
+                    let pts: Vec<Vec2d> = [start_world_d]
+                    for rp in replay {
+                        pts.push(vt.viewport_to_world_d(rp))
                     }
-                    if state.drawing.hit_test_d(start_world_d.x, start_world_d.y, erase_r) is .Some(sid) {
-                        if state.drawing.remove_stroke_op(sid) is .Some(iop) {
-                            let _ = state.history.record_op("Erase Stroke", now_ns / 1_000_000u64, .None, .Ink { op: move iop })
-                            changed = true
+                    pts.push(cur_world_d)
+                    for pt in pts {
+                        if state.shapes.hit_test_d(pt.x, pt.y, erase_r) is .Some(sid) {
+                            if state.shapes.remove_shape_op(sid) is .Some(sop) {
+                                let _ = state.history.record_op("Erase Shape", now_ns / 1_000_000u64, .None, .Shape { op: move sop })
+                                if state.shapes.selected_shape == .Some(sid) { state.shapes.selected_shape = .None }
+                                state.pending_workspace_save = true
+                                changed = true
+                            }
+                        }
+                        if state.drawing.hit_test_d(pt.x, pt.y, erase_r) is .Some(sid) {
+                            if state.drawing.remove_stroke_op(sid) is .Some(iop) {
+                                let _ = state.history.record_op("Erase Stroke", now_ns / 1_000_000u64, .None, .Ink { op: move iop })
+                                changed = true
+                            }
                         }
                     }
                     if changed {
@@ -1048,6 +1057,9 @@ priv fn HostState.end_active_drag(
             }
         }
         .MoveShape { id, total_dx_d, total_dy_d } => {
+            if !is_finite_f64(total_dx_d) || !is_finite_f64(total_dy_d) {
+                return false
+            }
             if cancelled {
                 if state.shapes.translate_shape(id, -total_dx_d, -total_dy_d) {
                     changed = true
@@ -1067,36 +1079,40 @@ priv fn HostState.end_active_drag(
         .Erase => {}
         .DrawShape { kind, start_world_d, role_hint, .. } => {
             if !cancelled {
-                let vt = state.view_transform()
-                let end_w = vt.viewport_to_world_d(current_screen)
-                let eff_style = state.drawing.effective_style_at_zoom(state.system_dark, vt.zoom)
-                let col = eff_style.color
-                let sw = clamp_f32(state.drawing.default_width * 0.65, 1.5, 8.0)
-                let fill_col: Option<ui.Color> = if role_hint == "panel" {
-                    .Some(ui.Color { r: col.r, g: col.g, b: col.b, a: 0.09 })
-                } else if role_hint == "button" {
-                    .Some(ui.Color { r: col.r, g: col.g, b: col.b, a: 0.16 })
-                } else {
-                    .None
-                }
-                let shape = CanvasShape {
-                    id: 0u64
-                    kind
-                    x0: start_world_d.x
-                    y0: start_world_d.y
-                    x1: end_w.x
-                    y1: end_w.y
-                    stroke_color: col
-                    fill_color: fill_col
-                    stroke_width: sw
-                    role_hint
-                }
-                if state.shapes.add_shape(shape) is .Some(created) {
-                    let _ = state.history.record_op("Shape #${created.id}", now_ns / 1_000_000u64, .None, .Shape { op: .AddShape { shape: clone_shape(created) } })
-                    drain_history_effects(mut state)
-                    state.shapes.selected_shape = .Some(created.id)
-                    state.pending_workspace_save = true
-                    changed = true
+                let px_dx = std.f32.abs(current_screen.x - start_screen.x)
+                let px_dy = std.f32.abs(current_screen.y - start_screen.y)
+                if std.f32.hypot(px_dx, px_dy) >= 2.0 {
+                    let vt = state.view_transform()
+                    let end_w = vt.viewport_to_world_d(current_screen)
+                    let eff_style = state.drawing.effective_style_at_zoom(state.system_dark, vt.zoom)
+                    let col = eff_style.color
+                    let sw = clamp_f32(state.drawing.default_width * 0.65, 1.5, 8.0)
+                    let fill_col: Option<ui.Color> = if role_hint == "panel" {
+                        .Some(ui.Color { r: col.r, g: col.g, b: col.b, a: 0.09 })
+                    } else if role_hint == "button" {
+                        .Some(ui.Color { r: col.r, g: col.g, b: col.b, a: 0.16 })
+                    } else {
+                        .None
+                    }
+                    let shape = CanvasShape {
+                        id: 0u64
+                        kind
+                        x0: start_world_d.x
+                        y0: start_world_d.y
+                        x1: end_w.x
+                        y1: end_w.y
+                        stroke_color: col
+                        fill_color: fill_col
+                        stroke_width: sw
+                        role_hint
+                    }
+                    if state.shapes.add_shape(shape) is .Some(created) {
+                        let _ = state.history.record_op("Shape #${created.id}", now_ns / 1_000_000u64, .None, .Shape { op: .AddShape { shape: clone_shape(created) } })
+                        drain_history_effects(mut state)
+                        state.shapes.selected_shape = .Some(created.id)
+                        state.pending_workspace_save = true
+                        changed = true
+                    }
                 }
             }
         }
@@ -1107,7 +1123,9 @@ priv fn HostState.end_active_drag(
                 let y0 = if start_world_d.y <= end_w.y { start_world_d.y } else { end_w.y }
                 let x1 = if start_world_d.x >= end_w.x { start_world_d.x } else { end_w.x }
                 let y1 = if start_world_d.y >= end_w.y { start_world_d.y } else { end_w.y }
-                if x1 - x0 >= 4.0 && y1 - y0 >= 4.0 {
+                let px_w = std.f32.abs(current_screen.x - start_screen.x)
+                let px_h = std.f32.abs(current_screen.y - start_screen.y)
+                if px_w >= 4.0 && px_h >= 4.0 {
                     state.shapes.selected_region = .Some(Rectd.new(x0, y0, x1 - x0, y1 - y0))
                 } else {
                     state.shapes.selected_region = .None
@@ -1231,7 +1249,15 @@ pub fn HostState.handle_pointer_down_at(mut state: HostState, button: BindingBut
         if state.overlays.has_outside_press_targets() {
             let outside_targets = state.overlays.outside_press_targets()
             for pair in outside_targets {
-                let _ = invoke_overlay_action(mut state, pair.0, pair.1)
+                // Re-check active registration in case an earlier callback closed/reopened this overlay.
+                let still_active = for cur in state.overlays.outside_press_targets() {
+                    if cur.0 == pair.0 && cur.1 == pair.1 { break true }
+                } else {
+                    false
+                }
+                if still_active {
+                    let _ = invoke_overlay_action(mut state, pair.0, pair.1)
+                }
             }
         }
     }
@@ -1360,7 +1386,7 @@ pub fn HostState.poll_frame(mut state: HostState, now_ms: u64) -> bool needs { s
         false
     }
     let changed = leader_expired || bus_changed || unit_changed || node_changed || oc_changed
-    if bus_changed || unit_changed || node_changed {
+    if bus_changed || unit_changed || node_changed || oc_changed {
         let _ = resolve_element_runtimes(mut state, now_ms)
         refresh_element_surfaces(mut state, now_ms)
         state.sync_caches()
@@ -2084,12 +2110,12 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
         }
         return true
     } else if id == CMD_SELECTION_SELECT {
-        let world_point = if ctx.has_world || ctx.world_x != 0.0 || ctx.world_y != 0.0 {
-            Vec2.new(ctx.world_x, ctx.world_y)
+        let world_point_d = if ctx.has_world || ctx.world_x != 0.0 || ctx.world_y != 0.0 {
+            Vec2d.new(ctx.world_x.to_f64(), ctx.world_y.to_f64())
         } else {
-            state.view_transform().viewport_to_world(Vec2.new(ctx.x, ctx.y))
+            state.view_transform().viewport_to_world_d(Vec2.new(ctx.x, ctx.y))
         }
-        let _ = state.select_at(world_point)
+        let _ = state.select_at_d(world_point_d)
         return true
     } else if id == CMD_MENU_OPEN {
         let vt = state.view_transform()
@@ -2133,6 +2159,7 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
         let hit = state.drawing.hit_test_d(wp_d.x, wp_d.y, DEFAULT_ERASE_RADIUS.to_f64() / vt.zoom_d())
         let _ = state.drawing.select_stroke(hit)
         if hit is .Some(_) {
+            state.shapes.selected_shape = .None
             let _ = state.tools.select_node(state.root_scene, .None)
         }
         return true
@@ -2252,7 +2279,8 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
     } else if id == CMD_SHAPE_DELETE {
         if state.shapes.selected_shape is .Some(sid) {
             if state.shapes.remove_shape_op(sid) is .Some(sop) {
-                let _ = state.history.record_op("Delete Shape #$sid", 0u64, .None, .Shape { op: move sop })
+                let _ = state.history.record_op("Delete Shape #$sid", state.last_now_ms, .None, .Shape { op: move sop })
+                state.pending_workspace_save = true
                 drain_history_effects(mut state)
                 return true
             }
@@ -2278,6 +2306,7 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
         state.pending_workspace_save = true
         return true
     } else if id == CMD_EXTENSIONS_TOGGLE {
+        if state.pending_config_extensions_ops.len() >= 64u64 { return false }
         if (try std.json.Value.parse(ctx.args)).ok() is .Some(av) {
             if json_str(av, "id") is .Some(eid) {
                 let enabled_opt: Option<bool> = match av.get_view("enabled") {
@@ -2296,11 +2325,22 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
                         let cur: Option<bool> = .None
                         for sp in state.config_extensions.specs {
                             if sp.id == eid {
-                                cur = .Some(!sp.enabled)
+                                cur = .Some(sp.enabled)
                                 break
                             }
                         }
-                        cur
+                        for pop in state.pending_config_extensions_ops {
+                            match pop {
+                                .Add { spec } if spec.id == eid => { cur = .Some(spec.enabled) }
+                                .Toggle { id: pid, enabled: pen } if pid == eid => { cur = .Some(pen) }
+                                .Remove { id: pid } if pid == eid => { cur = .None }
+                                _ => {}
+                            }
+                        }
+                        match cur {
+                            .Some(b) => .Some(!b)
+                            .None => .None
+                        }
                     }
                 }
                 let .Some(enabled) = next_enabled else {
@@ -2313,14 +2353,17 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
         }
         return false
     } else if id == CMD_EXTENSIONS_REMOVE {
+        if state.pending_config_extensions_ops.len() >= 64u64 { return false }
         if (try std.json.Value.parse(ctx.args)).ok() is .Some(av) {
             if json_str(av, "id") is .Some(eid) {
+                if !is_valid_scene_node_id(eid) { return false }
                 state.pending_config_extensions_ops.push(ConfigExtensionOp.Remove { id: eid.clone() })
                 return true
             }
         }
         return false
     } else if id == CMD_EXTENSIONS_ADD {
+        if state.pending_config_extensions_ops.len() >= 64u64 { return false }
         if (try std.json.Value.parse(ctx.args)).ok() is .Some(av) {
             if json_str(av, "id") is .Some(eid) {
                 let path_opt = json_str(av, "path")
@@ -2361,6 +2404,10 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
                 let props_json = match av.get_view("props") {
                     .Some(pv) => pv.encode()
                     .None => "{}"
+                }
+                if props_json.len() > 65_536u64 {
+                    state.logs.push("hippocompass: extensions.add '$eid' props exceeds 64 KiB")
+                    return false
                 }
                 let bounds: Option<Rect> = match av.get_view("bounds") {
                     .Some(bv) => {
@@ -2439,7 +2486,7 @@ pub fn archive_sketch_region(
 
     let saved_shapes: Vec<CanvasShape> = []
     let saved_strokes: Vec<Stroke> = []
-    state.history.begin_tx("Archive Sketch", .None)
+    let tx_ok = state.history.begin_tx("Archive Sketch", .None)
     for sid in shape_ids {
         if state.shapes.get(sid) is .Some(sh) {
             saved_shapes.push(clone_shape(sh))
@@ -2459,7 +2506,7 @@ pub fn archive_sketch_region(
             let _ = state.history.record_op("Archive Stroke", now_ms, .None, .Ink { op: move iop })
         }
     }
-    let _ = state.history.commit_tx(now_ms)
+    if tx_ok { let _ = state.history.commit_tx(now_ms) }
     drain_history_effects(mut state)
 
     let aid = "sketch-${state.sketch_archive.next_seq}"
@@ -2490,21 +2537,25 @@ pub fn restore_archived_sketch_core(
 ) -> bool {
     let .Some(entry) = sketch_archive.find(archive_id) else { return false }
     if entry.strokes.is_empty() && entry.shapes.is_empty() { return false }
-    history.begin_tx("Restore Sketch ${entry.id}", .None)
+    let tx_ok = history.begin_tx("Restore Sketch ${entry.id}", .None)
+    let restored: u64 = 0u64
     for sh in entry.shapes {
         if shapes.add_shape(sh) is .Some(created) {
             let _ = history.record_op("Restore Shape", now_ms, .None, .Shape { op: .AddShape { shape: clone_shape(created) } })
+            restored += 1u64
         }
     }
     for st in entry.strokes {
+        if drawing.strokes.len() >= MAX_PERSISTED_STROKES || drawing.next_id == MAX_U64_ID { break }
         let copy = clone_stroke(st)
         copy.id = drawing.next_id
         drawing.next_id += 1u64
         drawing.apply_ink_op_forward(.CommitStroke { stroke: clone_stroke(copy) })
         let _ = history.record_op("Restore Stroke", now_ms, .None, .Ink { op: .CommitStroke { stroke: move copy } })
+        restored += 1u64
     }
-    let _ = history.commit_tx(now_ms)
-    true
+    if tx_ok { let _ = history.commit_tx(now_ms) }
+    restored > 0u64
 }
 
 /// Restore a previously archived sketch back onto the active canvas inside one undoable transaction.
@@ -3261,7 +3312,7 @@ test "batch 3 host regressions: selection clear, drag cancel, surrogates, text p
     })?
     let sid = draw_test_stroke(mut state, -10.0, -10.0, 10.0, 10.0)
     assert state.drawing.select_stroke(.Some(sid))
-    assert state.select_at(Vec2.new(0.0, 0.0))
+    assert state.select_at_d(Vec2d.new(0.0, 0.0))
     assert state.tools.session.selected_node == .Some(el)
     assert state.drawing.selected_stroke is .None
 

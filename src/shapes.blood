@@ -72,6 +72,75 @@ pub fn clone_shape(s: CanvasShape) -> CanvasShape {
     }
 }
 
+pub const MAX_SHAPE_LABEL_BYTES: u64 = 512u64
+pub const MAX_SHAPE_ROLE_BYTES: u64 = 64u64
+pub const MAX_SHAPE_TEXT_BYTES: u64 = 4096u64
+pub const MAX_BUNDLE_ITEMS: u64 = 256u64
+
+priv fn clamp_str_len(s: str, max_bytes: u64) -> str {
+    let b = std.bytes.of_str(s)
+    if b.len() <= max_bytes { return s.clone() }
+    let end = max_bytes
+    while end > 0u64 && (b[end] & 0xc0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..end { out.push_byte(b[i]) }
+    out.into_str_lossy()
+}
+
+priv fn sanitize_shape(s: CanvasShape) -> Option<CanvasShape> {
+    if !is_finite_f64(s.x0) || !is_finite_f64(s.y0) || !is_finite_f64(s.x1) || !is_finite_f64(s.y1) {
+        return .None
+    }
+    let min_x = if s.x0 <= s.x1 { s.x0 } else { s.x1 }
+    let max_x = if s.x0 >= s.x1 { s.x0 } else { s.x1 }
+    let min_y = if s.y0 <= s.y1 { s.y0 } else { s.y1 }
+    let max_y = if s.y0 >= s.y1 { s.y0 } else { s.y1 }
+    if !is_finite_f64(max_x - min_x) || !is_finite_f64(max_y - min_y) {
+        return .None
+    }
+    let kind: ShapeKind = match s.kind {
+        .Rect { radius } => {
+            let safe_rad = if is_finite_f64(radius) && radius >= 0.0 {
+                if radius > 10_000.0 { 10_000.0 } else { radius }
+            } else {
+                DEFAULT_SHAPE_RADIUS
+            }
+            .Rect { radius: safe_rad }
+        }
+        .Text { text, size } => {
+            let safe_sz = if is_finite_f32(size) && size > 0.0 {
+                clamp_f32(size, 4.0, 512.0)
+            } else {
+                DEFAULT_SHAPE_TEXT_SIZE
+            }
+            .Text { text: clamp_str_len(text, MAX_SHAPE_TEXT_BYTES), size: safe_sz }
+        }
+        .Ellipse => .Ellipse
+        .Line => .Line
+        .Arrow => .Arrow
+    }
+    let sw = if is_finite_f32(s.stroke_width) && s.stroke_width > 0.0 {
+        clamp_f32(s.stroke_width, 0.5, 1000.0)
+    } else {
+        DEFAULT_SHAPE_WIDTH
+    }
+    .Some(CanvasShape {
+        id: s.id
+        kind
+        x0: s.x0
+        y0: s.y0
+        x1: s.x1
+        y1: s.y1
+        stroke_color: s.stroke_color
+        fill_color: s.fill_color
+        stroke_width: sw
+        label: clamp_str_len(s.label, MAX_SHAPE_LABEL_BYTES)
+        role_hint: clamp_str_len(s.role_hint, MAX_SHAPE_ROLE_BYTES)
+    })
+}
+
 pub fn shape_bounds_d(s: CanvasShape) -> Rectd {
     let min_x = if s.x0 <= s.x1 { s.x0 } else { s.x1 }
     let max_x = if s.x0 >= s.x1 { s.x0 } else { s.x1 }
@@ -118,10 +187,13 @@ priv fn rectd_intersection_area(a: Rectd, b: Rectd) -> f64 {
 }
 
 priv fn rects_d_intersect(a: Rectd, b: Rectd) -> bool {
-    !(a.x + a.width < b.x || b.x + b.width < a.x || a.y + a.height < b.y || b.y + b.height < a.y)
+    a.intersects(b)
 }
 
 priv fn point_to_rectd_dist(px: f64, py: f64, r: Rectd) -> f64 {
+    if !is_finite_f64(px) || !is_finite_f64(py) || !r.is_valid() {
+        return 1.0e300
+    }
     let cx = if px < r.x { r.x } else if px > r.x + r.width { r.x + r.width } else { px }
     let cy = if py < r.y { r.y } else if py > r.y + r.height { r.y + r.height } else { py }
     std.f64.hypot(px - cx, py - cy)
@@ -247,8 +319,11 @@ pub fn ShapeDocument.rebuild_spatial(mut doc: ShapeDocument) {
 }
 
 pub fn ShapeDocument.add_shape_with_id(mut doc: ShapeDocument, shape: CanvasShape) -> CanvasShape {
-    let s = clone_shape(shape)
-    if s.id >= doc.next_id { doc.next_id = s.id + 1u64 }
+    let .Some(s) = sanitize_shape(shape) else { return clone_shape(shape) }
+    if s.id == 0u64 || s.id == MAX_U64_ID || doc.shapes.len() >= MAX_SHAPES || doc.find_index(s.id) is .Some(_) {
+        return s
+    }
+    if s.id >= doc.next_id && s.id < MAX_U64_ID { doc.next_id = s.id + 1u64 }
     sync_shape_spatial(mut doc, s)
     doc.shapes.push(clone_shape(s))
     doc.revision += 1u64
@@ -257,23 +332,22 @@ pub fn ShapeDocument.add_shape_with_id(mut doc: ShapeDocument, shape: CanvasShap
 
 pub fn ShapeDocument.add_shape(mut doc: ShapeDocument, shape: CanvasShape) -> Option<CanvasShape> {
     if doc.shapes.len() >= MAX_SHAPES { return .None }
-    if !is_finite_f64(shape.x0) || !is_finite_f64(shape.y0) || !is_finite_f64(shape.x1) || !is_finite_f64(shape.y1) {
-        return .None
-    }
+    let s = sanitize_shape(shape)?
     let id = doc.next_id
+    if id == MAX_U64_ID { return .None }
     doc.next_id += 1u64
     let created = CanvasShape {
         id
-        kind: shape.kind.clone_kind()
-        x0: shape.x0
-        y0: shape.y0
-        x1: shape.x1
-        y1: shape.y1
-        stroke_color: shape.stroke_color
-        fill_color: shape.fill_color
-        stroke_width: if is_finite_f32(shape.stroke_width) && shape.stroke_width > 0.0 { shape.stroke_width } else { DEFAULT_SHAPE_WIDTH }
-        label: shape.label.clone()
-        role_hint: shape.role_hint.clone()
+        kind: s.kind.clone_kind()
+        x0: s.x0
+        y0: s.y0
+        x1: s.x1
+        y1: s.y1
+        stroke_color: s.stroke_color
+        fill_color: s.fill_color
+        stroke_width: s.stroke_width
+        label: s.label.clone()
+        role_hint: s.role_hint.clone()
     }
     sync_shape_spatial(mut doc, created)
     doc.shapes.push(clone_shape(created))
@@ -310,17 +384,20 @@ pub fn ShapeDocument.remove_shape_op(mut doc: ShapeDocument, id: u64) -> Option<
 }
 
 pub fn ShapeDocument.insert_shape_at(mut doc: ShapeDocument, shape: CanvasShape, index: u64) {
-    if doc.find_index(shape.id) is .Some(_) { return }
+    let .Some(s) = sanitize_shape(shape) else { return }
+    if s.id == 0u64 || s.id == MAX_U64_ID || doc.shapes.len() >= MAX_SHAPES || doc.find_index(s.id) is .Some(_) {
+        return
+    }
     let at = if index > doc.shapes.len() { doc.shapes.len() } else { index }
     let next: Vec<CanvasShape> = []
     for i in 0u64..doc.shapes.len() {
-        if i == at { next.push(clone_shape(shape)) }
+        if i == at { next.push(clone_shape(s)) }
         next.push(clone_shape(doc.shapes[i]))
     }
-    if at == doc.shapes.len() { next.push(clone_shape(shape)) }
+    if at == doc.shapes.len() { next.push(clone_shape(s)) }
     doc.shapes = move next
-    if shape.id >= doc.next_id { doc.next_id = shape.id + 1u64 }
-    sync_shape_spatial(mut doc, shape)
+    if s.id >= doc.next_id && s.id < MAX_U64_ID { doc.next_id = s.id + 1u64 }
+    sync_shape_spatial(mut doc, s)
     doc.revision += 1u64
 }
 
@@ -332,19 +409,17 @@ pub fn ShapeDocument.translate_shape(mut doc: ShapeDocument, id: u64, dx: f64, d
     s.y0 += dy
     s.x1 += dx
     s.y1 += dy
-    doc.shapes[idx] = clone_shape(s)
-    sync_shape_spatial(mut doc, s)
+    let .Some(san) = sanitize_shape(s) else { return false }
+    doc.shapes[idx] = clone_shape(san)
+    sync_shape_spatial(mut doc, san)
     doc.revision += 1u64
     true
 }
 
 pub fn ShapeDocument.update_shape(mut doc: ShapeDocument, updated: CanvasShape) -> Option<ShapeOp> {
     let .Some(idx) = doc.find_index(updated.id) else { return .None }
-    if !is_finite_f64(updated.x0) || !is_finite_f64(updated.y0) || !is_finite_f64(updated.x1) || !is_finite_f64(updated.y1) {
-        return .None
-    }
+    let after = sanitize_shape(updated)?
     let before = clone_shape(doc.shapes[idx])
-    let after = clone_shape(updated)
     doc.shapes[idx] = clone_shape(after)
     sync_shape_spatial(mut doc, after)
     doc.revision += 1u64
@@ -363,13 +438,23 @@ pub fn ShapeDocument.clear_op(mut doc: ShapeDocument) -> Option<ShapeOp> {
 }
 
 pub fn ShapeDocument.restore_persisted(mut doc: ShapeDocument, move shapes: Vec<CanvasShape>) {
-    doc.shapes = move shapes
-    doc.selected_shape = .None
+    let seen: Set<u64> = Set.new()
+    let kept: Vec<CanvasShape> = []
     let max_id = 0u64
-    for i in 0u64..doc.shapes.len() {
-        if doc.shapes[i].id > max_id { max_id = doc.shapes[i].id }
+    for raw in move shapes {
+        if kept.len() >= MAX_SHAPES { break }
+        if sanitize_shape(raw) is .Some(s) {
+            if s.id == 0u64 || s.id == MAX_U64_ID { continue }
+            if seen.insert(s.id) {
+                if s.id > max_id { max_id = s.id }
+                kept.push(move s)
+            }
+        }
     }
-    doc.next_id = max_id + 1u64
+    doc.shapes = move kept
+    doc.selected_shape = .None
+    doc.selected_region = .None
+    doc.next_id = if max_id < MAX_U64_ID { max_id + 1u64 } else { MAX_U64_ID }
     doc.rebuild_spatial()
     doc.revision += 1u64
 }
@@ -388,7 +473,12 @@ pub fn ShapeDocument.hit_test_d(doc: ShapeDocument, wx: f64, wy: f64, tol: f64) 
         match s.kind {
             .Line | .Arrow => {
                 let d_sq = point_segment_dist_sq_d(Vec2d.new(wx, wy), Vec2d.new(s.x0, s.y0), Vec2d.new(s.x1, s.y1))
-                let lim = r + s.stroke_width.to_f64() * 0.5
+                let sw = if is_finite_f32(s.stroke_width) && s.stroke_width > 0.0 {
+                    s.stroke_width.to_f64()
+                } else {
+                    DEFAULT_SHAPE_WIDTH.to_f64()
+                }
+                let lim = r + sw * 0.5
                 if d_sq <= lim * lim { return .Some(s.id) }
             }
             _ => {
@@ -438,7 +528,9 @@ pub fn apply_shape_op_backward(mut doc: ShapeDocument, op: ShapeOp) -> bool {
         .UpdateShape { before, .. } => doc.update_shape(before) is .Some(_)
         .ClearShapes { shapes } => {
             for s in shapes {
-                let _ = doc.add_shape_with_id(s)
+                if doc.find_index(s.id) is .None && doc.shapes.len() < MAX_SHAPES {
+                    let _ = doc.add_shape_with_id(s)
+                }
             }
             true
         }
@@ -448,8 +540,12 @@ pub fn apply_shape_op_backward(mut doc: ShapeDocument, op: ShapeOp) -> bool {
 pub fn reapply_shape_op(mut doc: ShapeDocument, op: ShapeOp) -> Option<ShapeOp> {
     match op {
         .AddShape { shape } => {
-            let _ = doc.add_shape_with_id(shape)
-            .Some(.AddShape { shape: clone_shape(shape) })
+            if shape.id == 0u64 || shape.id == MAX_U64_ID || doc.find_index(shape.id) is .Some(_) || doc.shapes.len() >= MAX_SHAPES {
+                return .None
+            }
+            let s = sanitize_shape(shape)?
+            let _ = doc.add_shape_with_id(clone_shape(s))
+            .Some(.AddShape { shape: s })
         }
         .RemoveShape { shape, .. } => doc.remove_shape_op(shape.id)
         .TranslateShape { id, dx, dy } => {
@@ -576,7 +672,7 @@ pub fn SketchArchive.list_json(arch: SketchArchive) -> str {
         }
         buf.push_str(",\"label\":")
         buf.push_str(json_escape_str(a.label))
-        buf.push_str(",\"bounds\":{\"x\":${a.bounds.x},\"y\":${a.bounds.y},\"width\":${a.bounds.width},\"height\":${a.bounds.height}},\"strokeCount\":${a.strokes.len()},\"shapeCount\":${a.shapes.len()}}")
+        buf.push_str(",\"bounds\":{\"x\":${finite_or_f64(a.bounds.x, 0.0)},\"y\":${finite_or_f64(a.bounds.y, 0.0)},\"width\":${finite_or_f64(a.bounds.width, 0.0)},\"height\":${finite_or_f64(a.bounds.height, 0.0)}},\"strokeCount\":${a.strokes.len()},\"shapeCount\":${a.shapes.len()}}")
     }
     buf.push_byte(']')
     buf.to_str() catch { std.Malformed { .. } => "[]" }
@@ -586,16 +682,20 @@ priv fn push_shape_json(mut buf: std.bytes.Bytes, s: CanvasShape) {
     let b = shape_core_rect_d(s)
     buf.push_str("{\"id\":${s.id},\"kind\":")
     buf.push_str(json_escape_str(s.kind.tag()))
-    buf.push_str(",\"x0\":${s.x0},\"y0\":${s.y0},\"x1\":${s.x1},\"y1\":${s.y1},\"bounds\":{\"x\":${b.x},\"y\":${b.y},\"width\":${b.width},\"height\":${b.height}},\"strokeWidth\":${s.stroke_width},\"label\":")
+    buf.push_str(",\"x0\":${finite_or_f64(s.x0, 0.0)},\"y0\":${finite_or_f64(s.y0, 0.0)},\"x1\":${finite_or_f64(s.x1, 0.0)},\"y1\":${finite_or_f64(s.y1, 0.0)},\"bounds\":{\"x\":${finite_or_f64(b.x, 0.0)},\"y\":${finite_or_f64(b.y, 0.0)},\"width\":${finite_or_f64(b.width, 0.0)},\"height\":${finite_or_f64(b.height, 0.0)}},\"strokeWidth\":${if is_finite_f32(s.stroke_width) && s.stroke_width > 0.0 { s.stroke_width } else { DEFAULT_SHAPE_WIDTH }},\"label\":")
     buf.push_str(json_escape_str(s.label))
     buf.push_str(",\"roleHint\":")
     buf.push_str(json_escape_str(s.role_hint))
     match s.kind {
-        .Rect { radius } => { buf.push_str(",\"radius\":$radius") }
+        .Rect { radius } => {
+            let rad = if is_finite_f64(radius) && radius >= 0.0 { radius } else { DEFAULT_SHAPE_RADIUS }
+            buf.push_str(",\"radius\":$rad")
+        }
         .Text { text, size } => {
+            let sz = if is_finite_f32(size) && size > 0.0 { size } else { DEFAULT_SHAPE_TEXT_SIZE }
             buf.push_str(",\"text\":")
             buf.push_str(json_escape_str(text))
-            buf.push_str(",\"textSize\":$size")
+            buf.push_str(",\"textSize\":$sz")
         }
         _ => {}
     }
@@ -635,14 +735,17 @@ priv fn stroke_to_compact_svg_path(s: Stroke) -> str {
     let step: u64 = if pts.len() > 24u64 { pts.len() / 24u64 } else { 1u64 }
     let buf = std.bytes.Bytes.new()
     buf.push_str("M ${pts[0].x} ${pts[0].y}")
+    let last_idx = pts.len() - 1u64
     let i = step
+    let emitted_last = false
     while i < pts.len() {
-        buf.push_str(" L ${pts[i].x} ${pts[i].y}")
+        buf.push_str(" L ${finite_or_f64(pts[i].x, 0.0)} ${finite_or_f64(pts[i].y, 0.0)}")
+        if i == last_idx { emitted_last = true }
         i += step
     }
-    let last = pts[pts.len() - 1u64]
-    if pts.len() > 1u64 {
-        buf.push_str(" L ${last.x} ${last.y}")
+    if last_idx > 0u64 && !emitted_last {
+        let last = pts[last_idx]
+        buf.push_str(" L ${finite_or_f64(last.x, 0.0)} ${finite_or_f64(last.y, 0.0)}")
     }
     buf.to_str() catch { std.Malformed { .. } => "M 0 0" }
 }
@@ -654,29 +757,45 @@ priv fn find_arrow_endpoint_target(
     shapes: [CanvasShape],
     apps: [WorkspaceAppRecord],
 ) -> Option<str> {
-    let best_dist = ARROW_LINK_PROXIMITY_PX + 1.0
-    let best_area = 1.0e30
+    // Two-pass selection avoids upward distance drift when breaking ties by smallest area.
+    let min_dist = ARROW_LINK_PROXIMITY_PX + 1.0
+    for s in shapes {
+        if s.id == arrow_id { continue }
+        if s.kind is .Arrow || s.kind is .Line { continue }
+        let d = point_to_rectd_dist(px, py, shape_core_rect_d(s))
+        if d <= ARROW_LINK_PROXIMITY_PX && d < min_dist { min_dist = d }
+    }
+    for a in apps {
+        let ar = Rectd.new(a.bounds.x.to_f64(), a.bounds.y.to_f64(), a.bounds.width.to_f64(), a.bounds.height.to_f64())
+        let d = point_to_rectd_dist(px, py, ar)
+        if d <= ARROW_LINK_PROXIMITY_PX && d < min_dist { min_dist = d }
+    }
+    if min_dist > ARROW_LINK_PROXIMITY_PX { return .None }
+
+    let best_area = 1.0e300
     let best: Option<str> = .None
     for s in shapes {
         if s.id == arrow_id { continue }
         if s.kind is .Arrow || s.kind is .Line { continue }
         let r = shape_core_rect_d(s)
         let d = point_to_rectd_dist(px, py, r)
-        let area = r.width * r.height
-        if d <= ARROW_LINK_PROXIMITY_PX && (d + 0.5 < best_dist || (d <= best_dist + 0.5 && area < best_area)) {
-            best_dist = d
-            best_area = area
-            best = .Some("shape:${s.id}")
+        if d <= min_dist + 0.5 && d <= ARROW_LINK_PROXIMITY_PX {
+            let area = rectd_area(r)
+            if area < best_area {
+                best_area = area
+                best = .Some("shape:${s.id}")
+            }
         }
     }
     for a in apps {
         let ar = Rectd.new(a.bounds.x.to_f64(), a.bounds.y.to_f64(), a.bounds.width.to_f64(), a.bounds.height.to_f64())
         let d = point_to_rectd_dist(px, py, ar)
-        let area = ar.width * ar.height
-        if d <= ARROW_LINK_PROXIMITY_PX && (d + 0.5 < best_dist || (d <= best_dist + 0.5 && area < best_area)) {
-            best_dist = d
-            best_area = area
-            best = .Some("app:${a.id}")
+        if d <= min_dist + 0.5 && d <= ARROW_LINK_PROXIMITY_PX {
+            let area = rectd_area(ar)
+            if area < best_area {
+                best_area = area
+                best = .Some("app:${a.id}")
+            }
         }
     }
     best
@@ -699,10 +818,13 @@ pub fn build_semantic_sketch_bundle_json(
         }
     }
     let hit_shape_ids = shape_doc.query_region_d(area)
+    let shape_set: Set<u64> = Set.new()
+    for sid in hit_shape_ids { shape_set.insert(sid) }
     let matched_shapes: Vec<CanvasShape> = []
-    for sid in hit_shape_ids {
-        if shape_doc.get(sid) is .Some(s) {
-            matched_shapes.push(move s)
+    for s in shape_doc.shapes {
+        if matched_shapes.len() >= MAX_BUNDLE_ITEMS { break }
+        if shape_set.contains(s.id) {
+            matched_shapes.push(clone_shape(s))
         }
     }
     let hit_stroke_ids = drawing.spatial.query_rect_d(area, 0.0)
@@ -710,6 +832,7 @@ pub fn build_semantic_sketch_bundle_json(
     for id in hit_stroke_ids { stroke_set.insert(id) }
     let matched_strokes: Vec<Stroke> = []
     for st in drawing.strokes {
+        if matched_strokes.len() >= MAX_BUNDLE_ITEMS { break }
         if stroke_set.contains(st.id) {
             matched_strokes.push(clone_stroke(st))
         }
@@ -749,7 +872,7 @@ pub fn build_semantic_sketch_bundle_json(
     }
 
     let buf = std.bytes.Bytes.new()
-    buf.push_str("{\"region\":{\"x\":${area.x},\"y\":${area.y},\"width\":${area.width},\"height\":${area.height}},\"shapes\":[")
+    buf.push_str("{\"region\":{\"x\":${finite_or_f64(area.x, 0.0)},\"y\":${finite_or_f64(area.y, 0.0)},\"width\":${finite_or_f64(area.width, 0.0)},\"height\":${finite_or_f64(area.height, 0.0)}},\"shapes\":[")
     for i in 0u64..matched_shapes.len() {
         if i > 0u64 { buf.push_byte(',') }
         push_shape_json(mut buf, matched_shapes[i])
@@ -782,7 +905,7 @@ pub fn build_semantic_sketch_bundle_json(
         let st = matched_strokes[i]
         let (sx0, sy0, sx1, sy1) = stroke_padded_bounds_d(st) ?? (0.0, 0.0, 0.0, 0.0)
         let d_path = stroke_to_compact_svg_path(st)
-        buf.push_str("{\"id\":${st.id},\"bounds\":{\"x\":$sx0,\"y\":$sy0,\"width\":${sx1 - sx0},\"height\":${sy1 - sy0}},\"color\":\"${color_to_hex(st.style.color)}\",\"svgPath\":")
+        buf.push_str("{\"id\":${st.id},\"bounds\":{\"x\":${finite_or_f64(sx0, 0.0)},\"y\":${finite_or_f64(sy0, 0.0)},\"width\":${finite_or_f64(sx1 - sx0, 0.0)},\"height\":${finite_or_f64(sy1 - sy0, 0.0)}},\"color\":\"${color_to_hex(st.style.color)}\",\"svgPath\":")
         buf.push_str(json_escape_str(d_path))
         buf.push_byte('}')
     }
@@ -796,7 +919,7 @@ pub fn build_semantic_sketch_bundle_json(
             buf.push_str(json_escape_str(a.id))
             buf.push_str(",\"title\":")
             buf.push_str(json_escape_str(a.title))
-            buf.push_str(",\"bounds\":{\"x\":${a.bounds.x},\"y\":${a.bounds.y},\"width\":${a.bounds.width},\"height\":${a.bounds.height}}}")
+            buf.push_str(",\"bounds\":{\"x\":${finite_or_f32(a.bounds.x, 0.0)},\"y\":${finite_or_f32(a.bounds.y, 0.0)},\"width\":${finite_or_f32(a.bounds.width, 0.0)},\"height\":${finite_or_f32(a.bounds.height, 0.0)}}}")
             nearby_n += 1u64
         }
     }
@@ -907,9 +1030,9 @@ test "drawing board select, move, eraser, and shape delete undo/redo" {
         return
     }
     // select_at hits shape, clicking empty canvas clears it.
-    assert state.select_at(Vec2.new(-20.0, 0.0))
+    assert state.select_at_d(Vec2d.new(-20.0, 0.0))
     assert state.shapes.selected_shape == .Some(sh.id)
-    assert state.select_at(Vec2.new(300.0, 200.0))
+    assert state.select_at_d(Vec2d.new(300.0, 200.0))
     assert state.shapes.selected_shape is .None
 
     // TranslateShape undo/redo via HistorySession.

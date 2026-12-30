@@ -7,6 +7,7 @@ namespace hippocompass
 pub const MAX_BUS_RESOURCES: u64 = 256u64
 pub const MAX_BUS_RESOURCE_BYTES: u64 = 65_536u64
 pub const MAX_BUS_SUBSCRIPTIONS: u64 = 512u64
+pub const MAX_BUS_SUBS_PER_OWNER: u64 = 64u64
 pub const MAX_BUS_QUEUE: u64 = 256u64
 pub const MAX_BUS_KEY_LEN: u64 = 96u64
 pub const WORKSPACE_APP_KEY_PREFIX: str = "editor.app."
@@ -187,12 +188,14 @@ pub fn WorkspaceBus.subscribe(
 ) -> bool {
     if !is_valid_bus_name(topic) || handler_export.is_empty() { return false }
     let kept: Vec<TopicSubscription> = []
+    let owner_count: u64 = 0u64
     for s in bus.topic_subs {
         if !(s.owner_content == owner && s.topic == topic && s.generation == generation) {
+            if s.owner_content == owner { owner_count += 1u64 }
             kept.push(s.clone_sub())
         }
     }
-    if kept.len() >= MAX_BUS_SUBSCRIPTIONS { return false }
+    if kept.len() >= MAX_BUS_SUBSCRIPTIONS || owner_count >= MAX_BUS_SUBS_PER_OWNER { return false }
     kept.push(TopicSubscription {
         owner_content: owner
         generation
@@ -221,7 +224,7 @@ pub fn WorkspaceBus.unsubscribe(mut bus: WorkspaceBus, owner: NodeId, topic: str
 /// Enqueue a topic event to all matching subscribers (returns count enqueued).
 pub fn WorkspaceBus.publish(mut bus: WorkspaceBus, topic: str, payload_json: str) -> u64 {
     if !is_valid_bus_name(topic) { return 0u64 }
-    let valid_payload = validate_bus_json(payload_json) ?? "null"
+    let .Some(valid_payload) = validate_bus_json(payload_json) else { return 0u64 }
     let sent = 0u64
     for s in bus.topic_subs {
         if s.topic == topic {
@@ -263,15 +266,34 @@ pub fn WorkspaceBus.set_resource(mut bus: WorkspaceBus, key: str, value_json: st
         bus.resource_revision += 1u64
         for w in bus.resource_watchers {
             if w.key == key {
-                if bus.pending_deliveries.len() >= MAX_BUS_QUEUE { break }
-                bus.pending_deliveries.push(BusDelivery {
-                    target_owner: w.owner_content
-                    target_generation: w.generation
-                    handler_export: w.handler_export.clone()
-                    kind: .ResourceChanged { key: key.clone() }
-                    payload_json: valid_val.clone()
-                    wake_if_hibernated: false
-                })
+                // Coalesce pending ResourceChanged deliveries per (target_owner, key) so burst
+                // writes update the queued value in-place instead of exhausting MAX_BUS_QUEUE.
+                let coalesced = for i in 0u64..bus.pending_deliveries.len() {
+                    let same_key = match bus.pending_deliveries[i].kind {
+                        .ResourceChanged { key: dk } => dk == key
+                        .Topic { .. } => false
+                    }
+                    if bus.pending_deliveries[i].target_owner == w.owner_content
+                        && bus.pending_deliveries[i].target_generation == w.generation
+                        && same_key
+                    {
+                        bus.pending_deliveries[i].payload_json = valid_val.clone()
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !coalesced {
+                    if bus.pending_deliveries.len() >= MAX_BUS_QUEUE { break }
+                    bus.pending_deliveries.push(BusDelivery {
+                        target_owner: w.owner_content
+                        target_generation: w.generation
+                        handler_export: w.handler_export.clone()
+                        kind: .ResourceChanged { key: key.clone() }
+                        payload_json: valid_val.clone()
+                        wake_if_hibernated: false
+                    })
+                }
             }
         }
     }
@@ -288,12 +310,14 @@ pub fn WorkspaceBus.watch_resource(
 ) -> bool {
     if !is_valid_bus_name(key) || handler_export.is_empty() { return false }
     let kept: Vec<ResourceWatcher> = []
+    let owner_count: u64 = 0u64
     for w in bus.resource_watchers {
         if !(w.owner_content == owner && w.key == key && w.generation == generation) {
+            if w.owner_content == owner { owner_count += 1u64 }
             kept.push(w.clone_watch())
         }
     }
-    if kept.len() >= MAX_BUS_SUBSCRIPTIONS { return false }
+    if kept.len() >= MAX_BUS_SUBSCRIPTIONS || owner_count >= MAX_BUS_SUBS_PER_OWNER { return false }
     kept.push(ResourceWatcher {
         owner_content: owner
         generation
@@ -421,16 +445,22 @@ pub fn WorkspaceBus.remove_owned_for_hibernate(mut bus: WorkspaceBus, owner: Nod
 }
 
 pub fn WorkspaceBus.upsert_app(mut bus: WorkspaceBus, rec: WorkspaceAppRecord) {
+    if !is_valid_app_id(rec.id) || !rec.bounds.is_valid() { return }
+    let clean = rec.clone_rec()
+    if !is_finite_f64(clean.hibernate_ms) || clean.hibernate_ms < 0.0 {
+        clean.hibernate_ms = DEFAULT_HIBERNATE_MS
+    }
     let found = for i in 0u64..bus.apps.len() {
-        if bus.apps[i].id == rec.id {
-            bus.apps[i] = rec.clone_rec()
+        if bus.apps[i].id == clean.id {
+            bus.apps[i] = clean.clone_rec()
             break true
         }
     } else {
         false
     }
     if !found {
-        bus.apps.push(rec.clone_rec())
+        if bus.apps.len() >= MAX_PERSISTED_SCENES { return }
+        bus.apps.push(move clean)
     }
     bus.apps_revision += 1u64
 }
@@ -501,7 +531,7 @@ pub fn WorkspaceBus.apps_summary_json(bus: WorkspaceBus) -> str {
         buf.push_str(json_escape_str(a.id))
         buf.push_str(",\"title\":")
         buf.push_str(json_escape_str(a.title))
-        buf.push_str(",\"bounds\":{\"x\":${a.bounds.x},\"y\":${a.bounds.y},\"width\":${a.bounds.width},\"height\":${a.bounds.height}},\"groups\":[")
+        buf.push_str(",\"bounds\":{\"x\":${finite_or_f32(a.bounds.x, 0.0)},\"y\":${finite_or_f32(a.bounds.y, 0.0)},\"width\":${finite_or_f32(a.bounds.width, 0.0)},\"height\":${finite_or_f32(a.bounds.height, 0.0)}},\"groups\":[")
         for g in 0u64..a.groups.len() {
             if g > 0u64 { buf.push_byte(',') }
             buf.push_str(json_escape_str(a.groups[g]))

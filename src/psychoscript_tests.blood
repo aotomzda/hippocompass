@@ -110,7 +110,7 @@ module.exports = { enter, onTool, saveHotState, loadHotState, info };
         assert abs_f32(state.camera.camera.center.x - 7.5) < 0.01
 
         // Script-attached Element is selectable at world (0, 0).
-        assert state.select_at(Vec2.new(0.0, 0.0))
+        assert state.select_at_d(Vec2d.new(0.0, 0.0))
         let .Some(sel) = state.tools.session.selected_node else { assert false; return }
         assert state.root_scene.node_kind(sel) == .Some(.Element)
 
