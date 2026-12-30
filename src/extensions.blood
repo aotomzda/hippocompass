@@ -572,8 +572,8 @@ pub fn parse_config_extensions(config: std.json.Value) -> Vec<ConfigExtensionSpe
                 let .Some(b) = v.as_bool() else { fail ConfigExtensionParseError { message: "extensions[$i].suspended must be a boolean" } }
                 suspended = b
             } else if k == "hibernateMs" {
-                let .Some(hf) = v.as_f64() else { fail ConfigExtensionParseError { message: "extensions[$i].hibernateMs must be a non-negative number" } }
-                if hf < 0.0 { fail ConfigExtensionParseError { message: "extensions[$i].hibernateMs must be non-negative" } }
+                let .Some(hf) = v.as_f64() else { fail ConfigExtensionParseError { message: "extensions[$i].hibernateMs must be a non-negative finite number" } }
+                if !is_finite_f64(hf) || hf < 0.0 { fail ConfigExtensionParseError { message: "extensions[$i].hibernateMs must be a non-negative finite number" } }
                 hibernate_ms = hf
             } else {
                 fail ConfigExtensionParseError { message: "unknown field '$k' in extensions[$i]" }
@@ -660,10 +660,34 @@ priv fn sanitize_cache_name(s: str) -> str {
     match (try out.to_str()) { .Ok(v) => v, .Err(_) => "ext" }
 }
 
+@overflow(wrap)
+priv fn fnv1a64(s: str) -> u64 {
+    let b = std.bytes.of_str(s)
+    let h: u64 = 0xcbf29ce484222325u64
+    for i in 0u64..b.len() {
+        h = h ^ b[i].to_u64()
+        h = h * 0x100000001b3u64
+    }
+    h
+}
+
 priv fn ensure_github_extension(repo: str, ref_name: str, cache_root: str, mut logs: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    // Reject inputs that could be interpreted as git options or contain control chars.
+    if repo.is_empty() {
+        logs.push("hippocompass: github extension repo must not be empty")
+        return .None
+    }
+    if repo.contains("\n") || repo.contains("\r") {
+        logs.push("hippocompass: github extension repo contains invalid characters")
+        return .None
+    }
+    if ref_name.starts_with("-") || ref_name.contains("\n") || ref_name.contains("\r") {
+        logs.push("hippocompass: github extension ref must not start with '-' or contain control characters")
+        return .None
+    }
     let slug = sanitize_cache_name(repo)
     let ref_slug = sanitize_cache_name(ref_name)
-    let dir_name = "${slug}@${ref_slug}"
+    let dir_name = "${slug}@${ref_slug}@${fnv1a64(repo)}"
     let target = std.path.join(cache_root, dir_name)
     let init_path = std.path.join(target, "init.js")
     let exists_init = std.sys.Fs.exists(init_path) catch { std.sys.IoError { .. } => false }
@@ -689,6 +713,7 @@ priv fn ensure_github_extension(repo: str, ref_name: str, cache_root: str, mut l
     } else {
         "https://github.com/${repo}.git"
     }
+    argv.push("--")
     argv.push(url)
     argv.push(tmp.clone())
     let cmd = std.sys.argv_command(argv)
@@ -883,7 +908,7 @@ priv fn is_valid_config_extension_spec(sp: ConfigExtensionSpec) -> bool {
     } else {
         if sp.repo.is_empty() { return false }
     }
-    if sp.hibernate_ms < 0.0 { return false }
+    if !is_finite_f64(sp.hibernate_ms) || sp.hibernate_ms < 0.0 { return false }
     true
 }
 
@@ -896,4 +921,63 @@ pub fn HostState.config_extensions_add(mut state: HostState, move spec: ConfigEx
     state.config_extensions_persist()
     let _ = config_extensions_load_or_reload(mut state, now_ms)
     true
+}
+
+test "config extensions parser validates entries and rejects bad fields" {
+    let p = ConfigExtensionsPipeline.empty()
+    let logs: Vec<str> = []
+
+    // Omitted extensions yields [].
+    assert !p.apply_config(std.json.Value.parse("{}")?, mut logs)
+    assert p.specs.is_empty()
+
+    let valid_cfg = std.json.Value.parse("{\"extensions\":[{\"id\":\"local-ext\",\"source\":\"local\",\"path\":\"scripts/extensions/composer\",\"enabled\":true,\"props\":{\"a\":1},\"bounds\":{\"x\":1,\"y\":2,\"width\":3,\"height\":4},\"keepAlive\":true,\"hidden\":false,\"suspended\":true,\"hibernateMs\":250},{\"id\":\"gh-ext\",\"source\":\"github\",\"repo\":\"owner/repo\",\"ref\":\"v1\",\"enabled\":false}]}")?
+    assert p.apply_config(valid_cfg, mut logs)
+    assert p.specs.len() == 2u64
+    assert p.specs[0].id == "local-ext"
+    assert p.specs[0].source == "local"
+    assert p.specs[0].path == "scripts/extensions/composer"
+    assert p.specs[0].props_json.contains("\"a\":1")
+    assert p.specs[0].bounds == .Some(Rect.new(1.0, 2.0, 3.0, 4.0))
+    assert p.specs[0].keep_alive && p.specs[0].suspended
+    assert p.specs[0].hibernate_ms == 250.0
+    assert p.specs[1].id == "gh-ext"
+    assert p.specs[1].source == "github"
+    assert p.specs[1].repo == "owner/repo"
+    assert p.specs[1].ref_name == "v1"
+    assert !p.specs[1].enabled
+
+    // Source inference from path/repo.
+    let inferred = std.json.Value.parse("{\"extensions\":[{\"id\":\"x\",\"path\":\"scripts/extensions/x\"},{\"id\":\"y\",\"repo\":\"o/r\"}]}")?
+    let p2 = ConfigExtensionsPipeline.empty()
+    let logs2: Vec<str> = []
+    assert p2.apply_config(inferred, mut logs2)
+    assert p2.specs.len() == 2u64
+    assert p2.specs[0].source == "local"
+    assert p2.specs[1].source == "github"
+
+    // Invalid configs fail wholesale and keep previous specs.
+    let dup = std.json.Value.parse("{\"extensions\":[{\"id\":\"a\",\"path\":\"p\"},{\"id\":\"a\",\"path\":\"p2\"}]}")?
+    let bad_id = std.json.Value.parse("{\"extensions\":[{\"id\":\"bad id\",\"path\":\"p\"}]}")?
+    let traversal = std.json.Value.parse("{\"extensions\":[{\"id\":\"t\",\"path\":\"../escape\"}]}")?
+    let bad_hib = std.json.Value.parse("{\"extensions\":[{\"id\":\"h\",\"path\":\"p\",\"hibernateMs\":-1}]}")?
+    let unknown = std.json.Value.parse("{\"extensions\":[{\"id\":\"u\",\"path\":\"p\",\"foo\":1}]}")?
+    let logs_before = logs.len()
+    assert !p.apply_config(dup, mut logs)
+    assert !p.apply_config(bad_id, mut logs)
+    assert !p.apply_config(traversal, mut logs)
+    assert !p.apply_config(bad_hib, mut logs)
+    assert !p.apply_config(unknown, mut logs)
+    assert logs.len() == logs_before + 5u64
+    assert p.specs.len() == 2u64
+    assert p.specs[0].id == "local-ext"
+}
+
+test "ensure github extension rejects option-like refs" {
+    let cfg = std.json.Value.parse("{\"extensions\":[{\"id\":\"g\",\"source\":\"github\",\"repo\":\"o/r\",\"ref\":\"--evil\"}]}")?
+    let p = ConfigExtensionsPipeline.empty()
+    let logs: Vec<str> = []
+    assert p.apply_config(cfg, mut logs)
+    assert p.specs.len() == 1u64
+    assert p.specs[0].ref_name == "--evil"
 }

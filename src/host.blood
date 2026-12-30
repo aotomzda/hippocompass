@@ -2285,6 +2285,18 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
                 let repo = json_str(av, "repo") ?? ""
                 let ref_name = json_str(av, "ref") ?? "main"
                 let enabled = json_bool(av, "enabled") ?? true
+                let props_json = match av.get_view("props") {
+                    .Some(pv) => pv.encode()
+                    .None => "{}"
+                }
+                let bounds: Option<Rect> = match av.get_view("bounds") {
+                    .Some(bv) => parse_bounds_obj(bv)
+                    .None => .None
+                }
+                let keep_alive = json_bool(av, "keepAlive") ?? false
+                let hidden = json_bool(av, "hidden") ?? false
+                let suspended = json_bool(av, "suspended") ?? false
+                let hibernate_ms = json_f64(av, "hibernateMs") ?? DEFAULT_HIBERNATE_MS
                 let spec = ConfigExtensionSpec {
                     id: eid.clone()
                     source: source.clone()
@@ -2292,12 +2304,12 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
                     repo: repo.clone()
                     ref_name: ref_name.clone()
                     enabled
-                    props_json: "{}"
-                    bounds: .None
-                    keep_alive: false
-                    hidden: false
-                    suspended: false
-                    hibernate_ms: DEFAULT_HIBERNATE_MS
+                    props_json: props_json.clone()
+                    bounds
+                    keep_alive
+                    hidden
+                    suspended
+                    hibernate_ms
                 }
                 state.pending_config_extensions_ops.push(ConfigExtensionOp.Add { spec: move spec })
                 return true
