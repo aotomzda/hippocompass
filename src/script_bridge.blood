@@ -224,6 +224,7 @@ pub struct ScriptBridge {
     pub viewport: Viewport
     pub camera: CameraController
     pub config_json: str
+    pub extension_status_json: str = "{}"
     pub scene: RootScene
     pub tools: ToolLayer
     pub commands: CommandRegistry = CommandRegistry.new()
@@ -303,6 +304,7 @@ pub fn bridge_from_state(state: HostState, scope: ScriptScope, sources: Map<str,
             drag_active: false
         }
         config_json: state.config.encoded.clone()
+        extension_status_json: if allow_studio { state.config_extensions.status_json.clone() } else { "{}" }
         scene: state.root_scene.clone_scene()
         tools: state.tools.clone_tools()
         commands: state.commands.clone_registry()
@@ -351,6 +353,7 @@ pub fn bridge_take_from_state(mut state: HostState, scope: ScriptScope) -> Scrip
         viewport: state.viewport
         camera: move camera
         config_json: state.config.encoded.clone()
+        extension_status_json: if allow_studio { state.config_extensions.status_json.clone() } else { "{}" }
         scene: move scene
         tools: move tools
         commands: move commands
@@ -778,6 +781,12 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
     }
     if op == "config.get" {
         return .Value { value: ps.str(b.config_json) }
+    }
+    if op == "config.extensionStatus" {
+        if !(b.scope is .Content { .. }) || !b.allow_studio {
+            return .Value { value: ps.str("{}") }
+        }
+        return .Value { value: ps.str(b.extension_status_json) }
     }
     if op == "host.log" {
         let msg = json_str(payload, "message") ?? ""
@@ -1402,6 +1411,7 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         let restricted_cmd = id == CMD_EXTENSIONS_ADD
             || id == CMD_EXTENSIONS_REMOVE
             || id == CMD_EXTENSIONS_TOGGLE
+            || id == CMD_EXTENSIONS_RETRY
             || id == CMD_SHAPE_DELETE
             || id == CMD_SHAPE_CLEAR_REGION
             || id == CMD_SKETCH_ARCHIVE
@@ -2634,6 +2644,7 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
   };
   const __cfgMod = {
     get() { return __hc("config.get"); },
+    extensionStatus() { return __hc("config.extensionStatus"); },
     changed: __configChanged,
   };
   const __nodesMod = {
