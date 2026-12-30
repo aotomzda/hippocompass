@@ -357,6 +357,21 @@ pub fn WorkspaceBus.remove_owned_except(mut bus: WorkspaceBus, owner: NodeId, ke
     removed
 }
 
+/// Rebind `wake_on_event` subscriptions and pending `wake_if_hibernated` deliveries owned by
+/// `owner` to `new_gen` after a hibernated unit is rehydrated.
+pub fn WorkspaceBus.rebind_owner_generation(mut bus: WorkspaceBus, owner: NodeId, new_gen: u64) {
+    for i in 0u64..bus.topic_subs.len() {
+        if bus.topic_subs[i].owner_content == owner && bus.topic_subs[i].wake_on_event {
+            bus.topic_subs[i].generation = new_gen
+        }
+    }
+    for i in 0u64..bus.pending_deliveries.len() {
+        if bus.pending_deliveries[i].target_owner == owner && bus.pending_deliveries[i].wake_if_hibernated {
+            bus.pending_deliveries[i].target_generation = new_gen
+        }
+    }
+}
+
 /// Drop non-waking subscriptions, resource watchers, and pending deliveries when hibernating
 /// `owner` off-screen, while keeping `wake_on_event: true` topic subscriptions so Event Bus
 /// publishes can wake the hibernated mini-app.
