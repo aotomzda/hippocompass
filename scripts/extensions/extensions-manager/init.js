@@ -25,9 +25,52 @@ function readExtensions() {
   try {
     const raw = config.get();
     const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
-    if (parsed && Array.isArray(parsed.extensions)) return parsed.extensions;
+    if (parsed && Array.isArray(parsed.extensions)) {
+      return parsed.extensions.filter((e) => e && typeof e === "object");
+    }
   } catch (_e) {}
   return [];
+}
+
+function isValidExtId(id) {
+  return /^[A-Za-z0-9._-]+$/.test(id);
+}
+
+function isSafeLocalPath(p) {
+  if (!p || p.charAt(0) === "/" || p.charAt(0) === "\\") return false;
+  if (p.length >= 2 && p.charAt(1) === ":") return false;
+  const segs = p.split(/[\\/]/);
+  for (let i = 0; i < segs.length; i += 1) {
+    if (segs[i] === "." || segs[i] === "..") return false;
+  }
+  return true;
+}
+
+function isValidGithubRepo(repo) {
+  let raw = repo;
+  if (repo.indexOf("https://github.com/") === 0) {
+    raw = repo.slice(19);
+  } else if (repo.indexOf("://") >= 0 || repo.indexOf("git@") === 0 || repo.charAt(0) === "-" || repo.indexOf(":") >= 0) {
+    return false;
+  }
+  if (!raw || raw.indexOf("?") >= 0 || raw.indexOf("#") >= 0 || raw.indexOf("\\") >= 0) return false;
+  const parts = raw.split("/");
+  if (parts.length !== 2) return false;
+  const owner = parts[0];
+  let name = parts[1];
+  if (name.length > 4 && name.slice(name.length - 4) === ".git") name = name.slice(0, name.length - 4);
+  const segOk = (s) => s && s !== "." && s !== ".." && s.charAt(0) !== "-" && /^[A-Za-z0-9._-]+$/.test(s);
+  return segOk(owner) && segOk(name);
+}
+
+function isValidGithubRef(refName) {
+  if (!refName) return true;
+  if (refName.length > 128) return false;
+  if (refName.charAt(0) === "-" || refName.charAt(0) === "/" || refName.charAt(0) === ".") return false;
+  const last = refName.charAt(refName.length - 1);
+  if (last === "/" || last === ".") return false;
+  if (refName.indexOf("..") >= 0 || refName.indexOf("//") >= 0) return false;
+  return /^[A-Za-z0-9._/-]+$/.test(refName);
 }
 
 function cmdSucceeded(res) {
@@ -73,8 +116,9 @@ function closePanel() {
   overlays.close(OVERLAY_ID);
 }
 
-function buildRow(ext) {
+function buildRow(ext, idx) {
   const id = ext && typeof ext.id === "string" ? ext.id : "";
+  const rowKey = id ? id : "idx-" + idx;
   const enabled = !!(ext && ext.enabled);
   const srcLabel = ext && ext.source ? ext.source : "local";
   const detail =
@@ -83,7 +127,7 @@ function buildRow(ext) {
       : srcLabel + (ext && ext.path ? " · " + ext.path : "");
   return ui.row(
     {
-      key: "ext.row." + id,
+      key: "ext.row." + rowKey,
       w: "fill",
       gap: 6,
       align: "center",
@@ -96,27 +140,27 @@ function buildRow(ext) {
       borderWidth: 1,
     },
     [
-      ui.col({ key: "ext.info." + id, w: "fill", gap: 2 }, [
-        ui.text(id, { color: "$text", size: 12, face: "semibold" }),
+      ui.col({ key: "ext.info." + rowKey, w: "fill", gap: 2 }, [
+        ui.text(id || "(invalid entry)", { color: "$text", size: 12, face: "semibold" }),
         ui.text(detail, { color: "$muted", size: 10 }),
       ]),
-      ui.row({ key: "ext.actions." + id, gap: 4, align: "center" }, [
+      ui.row({ key: "ext.actions." + rowKey, gap: 4, align: "center" }, [
         ui.kitButton({
-          key: "ext.toggle." + id,
+          key: "ext.toggle." + rowKey,
           label: enabled ? "Disable" : "Enable",
           size: "sm",
           kind: enabled ? "secondary" : "primary",
           onPress: () => {
-            persistToggle(id, !enabled);
+            if (id) persistToggle(id, !enabled);
           },
         }),
         ui.kitButton({
-          key: "ext.remove." + id,
+          key: "ext.remove." + rowKey,
           label: "Remove",
           size: "sm",
           kind: "danger",
           onPress: () => {
-            persistRemove(id);
+            if (id) persistRemove(id);
           },
         }),
       ]),
@@ -215,11 +259,27 @@ function buildAddForm() {
             renderPanel();
             return;
           }
+          if (!isValidExtId(id)) {
+            addStatus = "Invalid id (use letters, digits, '.', '_', '-').";
+            renderPanel();
+            return;
+          }
+          const existing = readExtensions();
+          if (existing.some((e) => e && e.id === id)) {
+            addStatus = "Extension id already exists: " + id;
+            renderPanel();
+            return;
+          }
           const spec = { id, source: addSource, enabled: true };
           if (addSource === "local") {
             const p = addPath.trim();
             if (!p) {
               addStatus = "Enter a local script directory path.";
+              renderPanel();
+              return;
+            }
+            if (!isSafeLocalPath(p)) {
+              addStatus = "Local path must be relative with no '.' or '..' segments.";
               renderPanel();
               return;
             }
@@ -231,8 +291,19 @@ function buildAddForm() {
               renderPanel();
               return;
             }
+            if (!isValidGithubRepo(r)) {
+              addStatus = "Invalid GitHub repo (use owner/repo or https://github.com/owner/repo).";
+              renderPanel();
+              return;
+            }
+            const refVal = addRef.trim() || "main";
+            if (!isValidGithubRef(refVal)) {
+              addStatus = "Invalid git ref.";
+              renderPanel();
+              return;
+            }
             spec.repo = r;
-            spec.ref = addRef.trim() || "main";
+            spec.ref = refVal;
           }
           if (!persistAdd(spec)) return;
           addStatus = "Queued: " + spec.id;
@@ -254,10 +325,16 @@ function renderPanel() {
   const rows =
     exts.length === 0
       ? [ui.text("No configured extensions. Use the form below to add one.", { color: "$muted", size: 11 })]
-      : exts.map(buildRow);
+      : exts.map((ext, idx) => buildRow(ext, idx));
   const vp = camera.get() || {};
-  const left = Math.max(12, (vp.viewportWidth || 960) - PANEL_W - 12);
-  const top = Math.max(12, Math.round(((vp.viewportHeight || 640) - PANEL_H) * 0.5));
+  const vw = typeof vp.viewportWidth === "number" && vp.viewportWidth > 0 ? vp.viewportWidth : 960;
+  const vh = typeof vp.viewportHeight === "number" && vp.viewportHeight > 0 ? vp.viewportHeight : 640;
+  const panelW = Math.min(PANEL_W, Math.max(260, vw - 24));
+  const panelH = Math.min(480, Math.max(300, vh - 24));
+  const formReserve = addSource === "github" ? 290 : 256;
+  const listH = Math.max(80, Math.min(180, panelH - formReserve));
+  const left = Math.max(12, vw - panelW - 12);
+  const top = Math.max(12, Math.round((vh - panelH) * 0.5));
   overlays.open(OVERLAY_ID, {
     anchorX: left,
     anchorY: top,
@@ -268,8 +345,8 @@ function renderPanel() {
       {
         key: "ext.panel",
         pin: { left: 0, top: 0 },
-        w: PANEL_W,
-        h: PANEL_H,
+        w: panelW,
+        h: panelH,
         pad: 10,
         gap: 8,
         radius: 12,
@@ -284,7 +361,7 @@ function renderPanel() {
           ui.text("Extensions Manager", { color: "$text", size: 14, face: "semibold" }),
           ui.kitButton({ key: "ext.close", label: "×", size: "sm", kind: "ghost", onPress: () => closePanel() }),
         ]),
-        ui.scroll({ key: "ext.list", w: "fill", h: 180, gap: 6 }, rows),
+        ui.scroll({ key: "ext.list", w: "fill", h: listH, gap: 6 }, rows),
         ui.divider({ key: "ext.div", orientation: "horizontal" }),
         buildAddForm(),
       ]
@@ -310,6 +387,7 @@ exports.enter = function () {
   });
   if (config.changed && typeof config.changed.Connect === "function") {
     cfgConn = config.changed.Connect(() => {
+      addStatus = "";
       if (isOpen) renderPanel();
     });
   }

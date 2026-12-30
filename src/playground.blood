@@ -766,5 +766,34 @@ exports.render = function() {
 
         assert remove_workspace_app(mut state2, "counter")
         assert state2.workspace_bus.find_app("counter") is .None
+
+        // Depth > MAX_PLAYGROUND_DEPTH rejected so MAX_PLAYGROUND_FILES cannot be bypassed.
+        assert !is_valid_playground_rel_path("a/b/c/d/e.js")
+        assert is_valid_playground_rel_path("a/b/c/d.js")
+
+        // render() crash fails playground_validate even when enter() succeeds.
+        let render_crash = """
+const ui = require("@rune/ui");
+const nodes = require("@app/nodes");
+exports.enter = function(props) {
+  const me = nodes.list().nodes.find((n) => n.key === "editor.app." + props.appId);
+  if (me) nodes.attachElement(me.id, "render", {}, { key: props.appId + ".root", bounds: props.bounds });
+};
+exports.render = function() { throw new Error("render boom"); };
+"""
+        assert playground_create(state2, "d-crash", .None) is .Ok(_)
+        assert playground_write_file(state2, "d-crash", "init.js", render_crash) is .Ok(_)
+        let crash_val = playground_validate(state2, "d-crash", .Some(Rect.new(0.0, 0.0, 200.0, 120.0)))
+        assert !crash_val.ok && !crash_val.errors.is_empty()
+
+        // Hidden .stage-/.bak- dirs do not collide with live apps named foo.stage / foo.bak.
+        assert playground_create(state2, "d-stage", .None) is .Ok(_)
+        assert playground_write_file(state2, "d-stage", "init.js", good_src) is .Ok(_)
+        assert playground_publish(mut state2, "d-stage", "foo.stage", "Foo Stage", Rect.new(0.0, 0.0, 100.0, 100.0), [], .None, 40u64).ok
+        assert playground_publish(mut state2, "d-stage", "foo.bak", "Foo Bak", Rect.new(120.0, 0.0, 100.0, 100.0), [], .None, 41u64).ok
+        assert playground_publish(mut state2, "d-stage", "foo", "Foo", Rect.new(240.0, 0.0, 100.0, 100.0), [], .None, 42u64).ok
+        assert state2.workspace_bus.find_app("foo.stage") is .Some(_)
+        assert state2.workspace_bus.find_app("foo.bak") is .Some(_)
+        assert state2.workspace_bus.find_app("foo") is .Some(_)
     }
 }

@@ -1939,6 +1939,18 @@ priv fn find_surface_node_by_key(node: UiSurfaceNode, target_key: str) -> Option
     .None
 }
 
+priv fn surface_contains_text(node: UiSurfaceNode, needle: str) -> bool {
+    if node.text.contains(needle) || node.label.contains(needle) {
+        return true
+    }
+    for i in 0u64..node.children.len() {
+        if surface_contains_text(node.children[i], needle) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn find_panel_action_id(s: HostState, panel_id: str, key: str, is_change: bool) -> Option<u64> {
     let .Some(surf) = find_test_overlay_surface(s, panel_id) else { return .None }
     let .Some(node) = find_surface_node_by_key(surf, key) else { return .None }
@@ -2619,19 +2631,26 @@ const nodes = require("@app/nodes");
 const ws = require("@app/workspace");
 let lastMsg = "";
 let lastCount = 0;
+let elId = null;
+function syncEl() {
+  if (elId !== null) nodes.setElement(elId, { props: { msg: lastMsg, count: lastCount } });
+}
 exports.enter = function(props) {
   const me = nodes.list().nodes.find((n) => n.key === "editor.app." + props.appId);
-  if (me) nodes.attachElement(me.id, "render", {}, { key: props.appId + ".root", bounds: props.bounds });
+  if (me) elId = nodes.attachElement(me.id, "render", { msg: lastMsg, count: lastCount }, { key: props.appId + ".root", bounds: props.bounds });
   ws.subscribe("demo.ping", "onPing", { wakeOnEvent: true });
   ws.watchResource("shared.count", "onCount");
   const cur = ws.getResource("shared.count");
   if (cur && typeof cur.n === "number") lastCount = cur.n;
+  syncEl();
 };
 exports.onPing = function(ev) {
   if (ev && ev.payload && ev.payload.msg) lastMsg = ev.payload.msg;
+  syncEl();
 };
 exports.onCount = function(ev) {
   if (ev && ev.value && typeof ev.value.n === "number") lastCount = ev.value.n;
+  syncEl();
 };
 exports.render = function() {
   return ui.box({ key: "r", w: "fill", h: "fill" }, [ui.text(lastMsg + ":" + lastCount)]);
@@ -2665,22 +2684,81 @@ exports.state = function() { return { lastMsg, lastCount }; };
         assert dispatch_script_command(mut state, sender_cid, "fire", "[]", 0u64)
         assert state.workspace_bus.get_resource("shared.count") == .Some("{\"n\":42}")
         let _ = state.poll_frame(30u64)
+        // Verify rendered receiver text actually reflects delivered event + resource payloads.
+        let recv_el: Option<UiSurfaceNode> = for u in state.units {
+            if u.content_id == recv_cid {
+                let ids = scene_element_ids_preorder(state.root_scene, u.content_id)
+                if !ids.is_empty() {
+                    break match u.surfaces.get_view(ids[0].raw) {
+                        .Some(s) => Option.Some(s.to_owned())
+                        .None => Option.None
+                    }
+                }
+            }
+        } else { Option.None }
+        if recv_el is .Some(rs) {
+            assert surface_contains_text(rs, "hello:42")
+        } else {
+            std.test.fail_msg("receiver element surface missing after publish")
+            return
+        }
         assert state.save_workspace()
 
-        // Hibernate receiver, verify wake-on-event rehydrates it on a subsequent publish.
+        // Pan far off-screen, hibernate receiver, then verify wake_on_event rehydrates it
+        // and delivers ALL queued wake_if_hibernated events in a batch.
+        state.camera.camera = Camera { center: Vec2.new(50_000.0, 50_000.0), zoom: 1.0 }
         hibernate_script_unit(mut state, recv_cid)
         let recv_live_before = for u in state.units { if u.content_id == recv_cid { break u.live } } else { false }
         assert !recv_live_before
+        assert state.workspace_bus.publish("demo.ping", "{\"msg\":\"first\"}") >= 1u64
         assert state.workspace_bus.publish("demo.ping", "{\"msg\":\"woke\"}") >= 1u64
         let _ = state.poll_frame(40u64)
         let recv_live_after = for u in state.units { if u.content_id == recv_cid { break u.live } } else { false }
         assert recv_live_after
+        // Pan back on-screen so element is not render-culled when asserting rendered surface text.
+        state.camera.camera = Camera { center: Vec2.new(0.0, 0.0), zoom: 1.0 }
+        let _ = resolve_element_runtimes(mut state, 40u64)
+        refresh_element_surfaces(mut state, 40u64)
+        let recv_el2: Option<UiSurfaceNode> = for u in state.units {
+            if u.content_id == recv_cid {
+                let ids = scene_element_ids_preorder(state.root_scene, u.content_id)
+                if !ids.is_empty() {
+                    break match u.surfaces.get_view(ids[0].raw) {
+                        .Some(s) => Option.Some(s.to_owned())
+                        .None => Option.None
+                    }
+                }
+            }
+        } else { Option.None }
+        if recv_el2 is .Some(rs2) {
+            assert surface_contains_text(rs2, "woke:42")
+        } else {
+            std.test.fail_msg("receiver element surface missing after off-screen wake")
+            return
+        }
 
-        // Fresh reload preserves published workspaceApps and sharedResources.
+        // Save after wake, then verify fresh reload mounts each app ONCE as .WorkspaceApp (never .SceneNode)
+        // and preserves hotState.
+        assert state.save_workspace()
         let reloaded = HostState.load(Paths.for_root("."), Viewport.new(1280.0, 800.0))
         assert reloaded.workspace_bus.find_app("sender") is .Some(_)
         assert reloaded.workspace_bus.find_app("receiver") is .Some(_)
         assert reloaded.workspace_bus.get_resource("shared.count") == .Some("{\"n\":42}")
+        assert reloaded.unit_count(.WorkspaceApp) == 2u64
+        assert reloaded.unit_count(.SceneNode) == 0u64
+        assert reloaded.root_scene.node_id_by_key("editor.scene.receiver") is .None
+        assert reloaded.root_scene.node_id_by_key("editor.app.receiver") is .Some(_)
+        // Absolute workspace path round-trip also succeeds without quarantining workspace.json.
+        let abs_paths = Paths.for_root("/abs-ws-test")
+        let abs_state = HostState.load(move abs_paths, Viewport.new(1280.0, 800.0))
+        assert playground_create(abs_state, "d-abs", .None) is .Ok(_)
+        assert playground_write_file(abs_state, "d-abs", "init.js", sender_js) is .Ok(_)
+        assert playground_publish(mut abs_state, "d-abs", "abs-app", "Abs App", Rect.new(0.0, 0.0, 200.0, 100.0), [], .None, 50u64).ok
+        assert abs_state.save_workspace()
+        let abs_reload = HostState.load(Paths.for_root("/abs-ws-test"), Viewport.new(1280.0, 800.0))
+        assert abs_reload.workspace_bus.find_app("abs-app") is .Some(_)
+        assert abs_reload.unit_count(.WorkspaceApp) == 1u64
+        assert abs_reload.unit_count(.SceneNode) == 0u64
     }
 }
 
@@ -2795,21 +2873,29 @@ test "help-button toggles concise Quick Help panel and preserves open hot state 
         std.sys.Fs.make_dir_all("scripts/nodes/help-button")?
         std.sys.write_text("scripts/nodes/help-button/init.js", help_src)?
         std.sys.write_text("config.json", """
-{"scene":{"nodes":[{"id":"help-button","script":"scripts/nodes/help-button","enabled":true}]}}
+{"scene":{"nodes":[{"id":"help-button","script":"scripts/nodes/help-button","enabled":true,"props":{"overlayId":"custom.help"}}]}}
 """)?
         let state = HostState.load(Paths.for_root("."), Viewport.new(960.0, 640.0))
-        assert find_test_overlay_surface(state, "scene.help-button.panel") is .None
+        assert find_test_overlay_surface(state, "custom.help.panel") is .None
+        assert find_test_overlay_surface(state, "scene.help-button") is .None
         assert state.execute_command("help.toggle", CommandCtx {})
-        assert find_test_overlay_surface(state, "scene.help-button.panel") is .Some(_)
+        let .Some(panel_surf) = find_test_overlay_surface(state, "custom.help.panel") else {
+            assert false
+            return
+        }
+        assert find_surface_node_by_key(panel_surf, "help.hdr") is .Some(hh) && hh.justify == .SpaceBetween
+        assert find_surface_node_by_key(panel_surf, "help.r.0.0") is .Some(hr) && hr.justify == .SpaceBetween
 
-        // Reload preserves open state via saveHotState/loadHotState.
+        // Reload preserves open state without leaking default scene.help-button* ghost overlays.
         std.sys.write_text("scripts/nodes/help-button/init.js", "${help_src}\n// touch\n")?
         assert state.poll_watch_at(250u64)
-        assert find_test_overlay_surface(state, "scene.help-button.panel") is .Some(_)
+        assert find_test_overlay_surface(state, "custom.help.panel") is .Some(_)
+        assert find_test_overlay_surface(state, "scene.help-button") is .None
+        assert find_test_overlay_surface(state, "scene.help-button.panel") is .None
 
         // Second toggle closes cleanly.
         assert state.execute_command("help.toggle", CommandCtx {})
-        assert find_test_overlay_surface(state, "scene.help-button.panel") is .None
+        assert find_test_overlay_surface(state, "custom.help.panel") is .None
     }
 }
 
@@ -2818,12 +2904,19 @@ test "WorkspaceApp cannot invoke extension management commands" {
         let app_js = """
 const cmds = require("@app/commands");
 exports.enter = function() {
-  const rAdd = cmds.run("extensions.add", { id: "pwn", source: "local", path: "exts/pwn", enabled: true });
-  const rRem = cmds.run("extensions.remove", { id: "pwn" });
-  const rTog = cmds.run("extensions.toggle", { id: "pwn", enabled: true });
-  if (rAdd.ok || rRem.ok || rTog.ok) throw new Error("expected forbidden");
-  if (rAdd.error !== "forbidden" || rRem.error !== "forbidden" || rTog.error !== "forbidden") {
-    throw new Error("unexpected error: " + JSON.stringify([rAdd, rRem, rTog]));
+  const blocked = [
+    cmds.run("extensions.add", { id: "pwn", source: "local", path: "exts/pwn", enabled: true }),
+    cmds.run("extensions.remove", { id: "pwn" }),
+    cmds.run("extensions.toggle", { id: "pwn", enabled: true }),
+    cmds.run("shape.delete", {}),
+    cmds.run("sketch.archive", {}),
+    cmds.run("ink.clear", {}),
+    cmds.run("history.clear", {}),
+  ];
+  for (let i = 0; i < blocked.length; i += 1) {
+    if (blocked[i].ok || blocked[i].error !== "forbidden") {
+      throw new Error("expected forbidden at " + i + ": " + JSON.stringify(blocked[i]));
+    }
   }
 };
 """

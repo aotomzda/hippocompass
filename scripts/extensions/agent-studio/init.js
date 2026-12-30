@@ -214,11 +214,17 @@ function statusLabel(st) {
   return "No daemon";
 }
 
+function linearToSrgbByte(c) {
+  const clamped = c <= 0 ? 0 : c >= 1 ? 1 : c;
+  const srgb = clamped <= 0.0031308 ? clamped * 12.92 : 1.055 * Math.pow(clamped, 1 / 2.4) - 0.055;
+  return Math.max(0, Math.min(255, Math.round(srgb * 255)));
+}
+
 function normalizeHex(col) {
   if (typeof col === "string") return col.toLowerCase();
   if (col && typeof col.r === "number") {
     const toH = (v) => {
-      const n = Math.max(0, Math.min(255, Math.round(v > 1 ? v : v * 255)));
+      const n = v > 1 ? Math.max(0, Math.min(255, Math.round(v))) : linearToSrgbByte(v);
       return (n < 16 ? "0" : "") + n.toString(16);
     };
     return "#" + toH(col.r) + toH(col.g) + toH(col.b);
@@ -246,7 +252,7 @@ function buildToolbarSurface(vw) {
   const dockW = dockWidthFor(vw);
   const availLeft = 60;
   const availRight = state.dockOpen ? vw - dockW - 18 : vw - 176;
-  const maxBarW = Math.max(420, availRight - availLeft);
+  const maxBarW = Math.max(240, availRight - availLeft);
   const compact = maxBarW < 620;
 
   // Row 1: tools only (plenty of breathing room even at 960x640 with dock open)
@@ -306,7 +312,6 @@ function buildToolbarSurface(vw) {
       studioBtn("w." + wp.id, wp.label, {
         kind: isW ? "active" : "ghost",
         padX: 6,
-        padY: 2,
         h: 20,
         size: 10,
         onPress: () => {
@@ -382,7 +387,6 @@ function buildToolbarSurface(vw) {
       studioBtn("ctx.archive", "Archive", {
         kind: "subtle",
         padX: 7,
-        padY: 2,
         h: 22,
         size: 10,
         onPress: () => {
@@ -396,7 +400,6 @@ function buildToolbarSurface(vw) {
       studioBtn("ctx.clear-sel", "×", {
         kind: "ghost",
         padX: 5,
-        padY: 2,
         h: 22,
         size: 11,
         onPress: () => {
@@ -411,7 +414,6 @@ function buildToolbarSurface(vw) {
       studioBtn("ctx.fill", found && found.filled ? "Unfill" : "Fill", {
         kind: "subtle",
         padX: 7,
-        padY: 2,
         h: 22,
         size: 10,
         onPress: () => {
@@ -424,7 +426,6 @@ function buildToolbarSurface(vw) {
       studioBtn("ctx.del-sh", "Delete", {
         kind: "danger",
         padX: 7,
-        padY: 2,
         h: 22,
         size: 10,
         onPress: () => {
@@ -443,7 +444,7 @@ function buildToolbarSurface(vw) {
     );
   }
 
-  const approxW = compact ? Math.min(maxBarW, 548) : 640;
+  const approxW = compact ? Math.min(maxBarW, 548) : Math.min(maxBarW, 640);
   const center = availLeft + (availRight - availLeft) * 0.5;
   const left = Math.max(availLeft, Math.round(center - approxW * 0.5));
 
@@ -464,7 +465,7 @@ function buildToolbarSurface(vw) {
     },
     [
     ui.row({ key: "tb.row1", w: "fill", gap: compact ? 2 : 3, align: "center", justify: "center" }, toolRow),
-    ui.row({ key: "tb.row2", w: "fill", gap: 6, align: "center", justify: "space-between" }, [
+    ui.row({ key: "tb.row2", w: "fill", gap: 6, align: "center", justify: "between" }, [
       ui.row({ key: "tb.left", gap: 4, align: "center" }, leftStyle),
       ui.row({ key: "tb.right", gap: 4, align: "center" }, rightCtx),
     ]),
@@ -543,7 +544,6 @@ function buildChatTab(st, dockH) {
         studioBtn("sp." + sp.key, sp.label, {
           kind: sp.key === "sketch" && region ? "primary" : "subtle",
           padX: 8,
-          padY: 4,
           h: 24,
           size: 10,
           onPress: () => {
@@ -640,7 +640,7 @@ function buildChatTab(st, dockH) {
           w: "fill",
           gap: 6,
           align: "center",
-          justify: "space-between",
+          justify: "between",
           padX: 8,
           padY: 4,
           radius: 6,
@@ -653,7 +653,6 @@ function buildChatTab(st, dockH) {
           studioBtn("edit-clear", "Clear", {
             kind: "ghost",
             padX: 5,
-            padY: 1,
             h: 18,
             size: 10,
             onPress: () => {
@@ -670,11 +669,10 @@ function buildChatTab(st, dockH) {
     ? "Region " + Math.round(region.width) + "×" + Math.round(region.height)
     : shapeList.length + " shapes · " + appList.length + " apps";
   controls.push(
-    ui.row({ key: "ctx-bar", w: "fill", gap: 6, align: "center", justify: "space-between" }, [
+    ui.row({ key: "ctx-bar", w: "fill", gap: 6, align: "center", justify: "between" }, [
       studioBtn("inc-sketch", state.includeSketch ? "✓ Sketch Context" : "Sketch Context", {
         kind: state.includeSketch ? "active" : "subtle",
         padX: 7,
-        padY: 2,
         h: 22,
         size: 10,
         onPress: () => {
@@ -736,7 +734,7 @@ function buildChatTab(st, dockH) {
       })
     );
   }
-  controls.push(ui.row({ key: "actions", w: "fill", gap: 6, align: "center", justify: "space-between" }, actionRow));
+  controls.push(ui.row({ key: "actions", w: "fill", gap: 6, align: "center", justify: "between" }, actionRow));
 
   return ui.col({ key: "tab.chat", w: "fill", gap: 6 }, [
     ui.scroll({ key: "transcript", w: "fill", h: transcriptH, pad: 1, gap: 6 }, rows),
@@ -766,7 +764,7 @@ function buildAppsTab(dockH) {
         ui.col(
           { key: "app." + a.id, w: "fill", pad: 9, gap: 5, radius: 9, fill: "$surface.raised", border: "$border", borderWidth: 1 },
           [
-            ui.row({ w: "fill", gap: 8, justify: "space-between", align: "center" }, [
+            ui.row({ w: "fill", gap: 8, justify: "between", align: "center" }, [
               ui.text(a.title || a.id, { color: "$text", size: 12, face: "semibold" }),
               ui.row({ padX: 6, padY: 2, radius: 8, fill: "#0f172a", border: "$border", borderWidth: 1, align: "center" }, [
                 ui.text(a.id, { color: "$muted", size: 9, face: "mono" }),
@@ -801,8 +799,10 @@ function buildAppsTab(dockH) {
                 size: 10,
                 onPress: () => {
                   ws.removeApp(a.id);
+                  if (state.editingAppId === a.id) state.editingAppId = null;
                   state.statusMsg = "Queued removal of " + a.id;
                   refreshAll();
+                  if (typeof setTimeout === "function") setTimeout(refreshAll, 260);
                 },
               }),
             ]),
@@ -826,7 +826,7 @@ function buildAppsTab(dockH) {
       }
       if (val.length > 48) val = val.slice(0, 45) + "…";
       resRows.push(
-        ui.row({ key: "res." + i, w: "fill", gap: 8, justify: "space-between", align: "center" }, [
+        ui.row({ key: "res." + i, w: "fill", gap: 8, justify: "between", align: "center" }, [
           ui.text(k, { color: "#93c5fd", size: 10, face: "mono" }),
           ui.text(val, { color: "$text", size: 10, face: "mono" }),
         ])
@@ -862,7 +862,7 @@ function buildSketchesTab(dockH) {
         ui.col(
           { key: "arch." + ar.id, w: "fill", pad: 9, gap: 5, radius: 9, fill: "$surface.raised", border: "$border", borderWidth: 1 },
           [
-            ui.row({ w: "fill", gap: 8, justify: "space-between", align: "center" }, [
+            ui.row({ w: "fill", gap: 8, justify: "between", align: "center" }, [
               ui.text(ar.label || ar.id, { color: "$text", size: 12, face: "semibold" }),
               ui.row({ padX: 6, padY: 2, radius: 8, fill: "#0f172a", border: "$border", borderWidth: 1, align: "center" }, [
                 ui.text(ar.appId || "sketch", { color: "$muted", size: 9, face: "mono" }),
@@ -895,9 +895,12 @@ function buildDockSurface(vw, vh) {
   const apps = safeCall(() => ws.listApps(), []);
   const archives = safeCall(() => shapes.listArchives(), []);
   const dockW = dockWidthFor(vw);
-  const dockH = Math.max(360, vh - 76); // Leave room for bottom-right help button
+  const dockH = Math.max(220, vh - 76); // Leave room for bottom-right help button
   const left = Math.max(12, vw - dockW - 12);
   const isIceman = st.model === "iceman-contributor-free";
+  if (!isIceman && (st.variant === "low" || st.variant === "medium" || st.variant === "high")) {
+    state.beamVariant = st.variant;
+  }
 
   const modelControls = [
     ui.row({ key: "model-pair", gap: 3, align: "center" }, [
@@ -938,8 +941,9 @@ function buildDockSurface(vw, vh) {
           h: 20,
           size: 10,
           onPress: () => {
-            state.beamVariant = "low";
-            agent.setModel("beam-contributor", "low");
+            const res = agent.setModel("beam-contributor", "low");
+            if (res && res.ok) { state.beamVariant = "low"; state.lastError = null; }
+            else { state.lastError = (res && res.error) || "Failed to set variant"; }
             refreshAll();
           },
         }),
@@ -949,8 +953,9 @@ function buildDockSurface(vw, vh) {
           h: 20,
           size: 10,
           onPress: () => {
-            state.beamVariant = "medium";
-            agent.setModel("beam-contributor", "medium");
+            const res = agent.setModel("beam-contributor", "medium");
+            if (res && res.ok) { state.beamVariant = "medium"; state.lastError = null; }
+            else { state.lastError = (res && res.error) || "Failed to set variant"; }
             refreshAll();
           },
         }),
@@ -960,8 +965,9 @@ function buildDockSurface(vw, vh) {
           h: 20,
           size: 10,
           onPress: () => {
-            state.beamVariant = "high";
-            agent.setModel("beam-contributor", "high");
+            const res = agent.setModel("beam-contributor", "high");
+            if (res && res.ok) { state.beamVariant = "high"; state.lastError = null; }
+            else { state.lastError = (res && res.error) || "Failed to set variant"; }
             refreshAll();
           },
         }),
@@ -990,7 +996,7 @@ function buildDockSurface(vw, vh) {
       shadow: { blur: 18, dy: 6, alpha: 0.36 },
     },
     [
-      ui.row({ key: "hdr", w: "fill", justify: "space-between", align: "center" }, [
+      ui.row({ key: "hdr", w: "fill", justify: "between", align: "center" }, [
         ui.row({ gap: 6, align: "center" }, [
           ui.box({ key: "dot", w: 8, h: 8, radius: 4, fill: statusDotColor(st) }, []),
           ui.text("Agent Studio", { color: "$text", size: 13, face: "semibold" }),
@@ -1021,7 +1027,7 @@ function buildDockSurface(vw, vh) {
           }),
         ]),
       ]),
-      ui.row({ key: "model-row", w: "fill", gap: 6, align: "center", justify: "space-between" }, modelControls),
+      ui.row({ key: "model-row", w: "fill", gap: 6, align: "center", justify: "between" }, modelControls),
       ui.row({ key: "tab-bar", w: "fill", gap: 4, align: "center" }, [
         studioBtn("tab.0", "Build", {
           kind: state.tab === 0 ? "active" : "subtle",
@@ -1060,6 +1066,8 @@ function buildDockSurface(vw, vh) {
 }
 
 function sendPrompt() {
+  const st = safeCall(() => agent.status(), {});
+  if (!st.enabled || st.busy) return;
   const txt = String(state.prompt || "").trim();
   if (!txt) return;
   state.lastError = null;
@@ -1136,6 +1144,29 @@ exports.onAgentEvent = function() {
 
 exports.onHistoryChange = function() {
   refreshAll();
+};
+
+exports.saveHotState = function() {
+  return {
+    dockOpen: state.dockOpen,
+    tab: state.tab,
+    prompt: state.prompt,
+    includeSketch: state.includeSketch,
+    editingAppId: state.editingAppId,
+    beamVariant: state.beamVariant,
+  };
+};
+
+exports.loadHotState = function(saved) {
+  if (!saved || typeof saved !== "object") return;
+  if (typeof saved.dockOpen === "boolean") state.dockOpen = saved.dockOpen;
+  if (typeof saved.tab === "number" && saved.tab >= 0 && saved.tab <= 2) state.tab = saved.tab;
+  if (typeof saved.prompt === "string") state.prompt = saved.prompt;
+  if (typeof saved.includeSketch === "boolean") state.includeSketch = saved.includeSketch;
+  if (saved.editingAppId === null || typeof saved.editingAppId === "string") state.editingAppId = saved.editingAppId;
+  if (saved.beamVariant === "low" || saved.beamVariant === "medium" || saved.beamVariant === "high") {
+    state.beamVariant = saved.beamVariant;
+  }
 };
 
 exports.getState = function() {

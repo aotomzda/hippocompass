@@ -1689,6 +1689,7 @@ test "opencode loopback MCP server enforces Bearer auth and serves JSON-RPC" {
                 let (ch, eof) = recv_available(c1)
                 if !ch.is_empty() { rx1.push(ch) }
                 if rx1.contains("401 Unauthorized") || eof { break }
+                opencode_live_poll_wait_ms(1i64)
             }
         }
         std.sys.Net.close_quiet(move c1)
@@ -1705,6 +1706,7 @@ test "opencode loopback MCP server enforces Bearer auth and serves JSON-RPC" {
                 let (ch, eof) = recv_available(c2)
                 if !ch.is_empty() { rx2.push(ch) }
                 if rx2.contains("\"result\":{}") || eof { break }
+                opencode_live_poll_wait_ms(1i64)
             }
         }
         std.sys.Net.close_quiet(move c2)
@@ -1714,6 +1716,63 @@ test "opencode loopback MCP server enforces Bearer auth and serves JSON-RPC" {
 
 priv fn opencode_live_poll_wait_ms(ms: i64) needs { std.sys.Clock } {
     std.time.sleep(std.time.millis(ms))
+}
+
+test "opencode security & framing regressions: strict permission.asked, outbox order, safe ids, chunked SSE" {
+    assert is_safe_opencode_id("sess_abc-1.2")
+    assert !is_safe_opencode_id("")
+    assert !is_safe_opencode_id("../etc")
+    assert !is_safe_opencode_id("a\r\nX-Evil: 1")
+    assert !is_safe_opencode_id("a/b")
+
+    let oc = OpenCodeBridgeState.new()
+    oc.enabled = true
+    oc.session_id = .Some("sess-1")
+    // Non-MCP bash permission mentioning hippocompass MUST NOT be auto-approved.
+    opencode_apply_sse_event(mut oc, "{\"type\":\"permission.asked\",\"properties\":{\"id\":\"req1\",\"action\":\"bash\",\"resource\":\"rm -rf /content/hippocompass\"}}", 1u64)
+    assert oc.outbox.is_empty()
+    // Exact MCP permission for our server IS auto-approved.
+    opencode_apply_sse_event(mut oc, "{\"type\":\"permission.asked\",\"properties\":{\"id\":\"req2\",\"action\":\"mcp\",\"resource\":\"hippocompass_playground_publish\"}}", 2u64)
+    assert oc.outbox.len() == 1u64 && oc.outbox[0].tag == "perm_reply"
+    // Malformed req_id rejected.
+    opencode_apply_sse_event(mut oc, "{\"type\":\"permission.asked\",\"properties\":{\"id\":\"../bad\",\"action\":\"mcp\",\"resource\":\"hippocompass_ping\"}}", 3u64)
+    assert oc.outbox.len() == 1u64
+
+    // create_session places set_instructions BEFORE patched prompt_pending; error drops prompt_pending.
+    let oc2 = OpenCodeBridgeState.new()
+    oc2.enabled = true
+    oc2.mcp_registered = true
+    assert oc2.queue_prompt("build a clock", 10u64) is .Ok(_)
+    assert oc2.queue_prompt("overlapping prompt", 11u64) is .Err(_)
+    assert oc2.outbox.len() == 2u64 && oc2.outbox[0].tag == "create_session"
+    // Simulate pump() popping create_session off the outbox before HTTP response arrives.
+    let rem_oc2: Vec<OpenCodeHttpJob> = []
+    for i in 1u64..oc2.outbox.len() { rem_oc2.push(oc2.outbox[i].clone()) }
+    oc2.outbox = move rem_oc2
+    oc2.handle_http_response("create_session", 200u16, "{\"id\":\"sess-42\"}", 12u64)
+    assert oc2.outbox.len() == 2u64
+    assert oc2.outbox[0].tag == "set_instructions"
+    assert oc2.outbox[1].tag == "prompt" && oc2.outbox[1].path == "/api/session/sess-42/prompt"
+
+    let oc3 = OpenCodeBridgeState.new()
+    oc3.enabled = true
+    oc3.mcp_registered = true
+    assert oc3.queue_prompt("hello", 20u64) is .Ok(_)
+    oc3.handle_http_response("create_session", 500u16, "boom", 21u64)
+    assert !oc3.busy
+    for j in oc3.outbox { assert j.tag != "prompt_pending" }
+
+    // Incremental chunked SSE decoder handles split chunks across UTF-8 multibyte bytes.
+    let rx = std.bytes.Bytes.new()
+    let dec = std.bytes.Bytes.new()
+    let rem: Option<u64> = .None
+    let skip_crlf = false
+    rx.push_str("10\r\ndata: {\"a\":\"é")
+    drain_sse_chunked(mut rx, mut dec, mut rem, mut skip_crlf)
+    rx.push_str("\"}\r\n0\r\n\r\n")
+    drain_sse_chunked(mut rx, mut dec, mut rem, mut skip_crlf)
+    let got = match (try dec.to_str()) { .Ok(s) => s, .Err(_) => "" }
+    assert got == "data: {\"a\":\"é\"}"
 }
 
 test "opencode_live_smoke end-to-end playground publish with local daemon" {
