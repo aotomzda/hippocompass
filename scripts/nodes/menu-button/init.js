@@ -22,6 +22,8 @@ const DEFAULT_PROPS = {
   slot: "menu.main",
   panelWidth: 280,
   maxHeight: 560,
+  autoCloseNarrow: true,
+  autoCloseWidth: 900,
 };
 
 const WIDTH_PRESETS = [2, 4, 8];
@@ -37,10 +39,13 @@ const COLOR_PRESETS = [
 let activeCfg = DEFAULT_PROPS;
 let isOpen = false;
 let restoredOpen = null;
+let autoCloseNarrow = DEFAULT_PROPS.autoCloseNarrow;
+let restoredAutoCloseNarrow = null;
 let entered = false;
 let statusMsg = "";
 let lastZoomLabel = "";
 let lastMaxH = 0;
+let lastNarrow = false;
 
 function formatZoomLabel(zoom) {
   const z = typeof zoom === "number" && isFinite(zoom) && zoom > 0 ? zoom : 1;
@@ -80,7 +85,27 @@ function normalizeProps(raw) {
     typeof rawMaxH === "number" && isFinite(rawMaxH) && rawMaxH >= 240
       ? rawMaxH
       : DEFAULT_PROPS.maxHeight;
-  return { overlayId, anchor, margin, size, title, command, slot, panelWidth, maxHeight };
+  const autoCloseNarrow =
+    typeof src.autoCloseNarrow === "boolean"
+      ? src.autoCloseNarrow
+      : DEFAULT_PROPS.autoCloseNarrow;
+  const autoCloseWidth =
+    typeof src.autoCloseWidth === "number" && isFinite(src.autoCloseWidth) && src.autoCloseWidth > 0
+      ? src.autoCloseWidth
+      : DEFAULT_PROPS.autoCloseWidth;
+  return {
+    overlayId,
+    anchor,
+    margin,
+    size,
+    title,
+    command,
+    slot,
+    panelWidth,
+    maxHeight,
+    autoCloseNarrow,
+    autoCloseWidth,
+  };
 }
 
 function closestWidthIndex(width) {
@@ -210,7 +235,17 @@ function buildMenuBody(cfg, cam) {
           },
         }),
       ]
-    )
+    ),
+    ui.switch({
+      key: "menu.view.autoClose",
+      label: "Auto-close (<" + Math.round(cfg.autoCloseWidth) + "px)",
+      compact: true,
+      checked: Boolean(autoCloseNarrow),
+      onChange: () => {
+        autoCloseNarrow = !autoCloseNarrow;
+        renderOverlay();
+      },
+    })
   );
 
   // History
@@ -395,10 +430,13 @@ function buildMenuBody(cfg, cam) {
 
 function renderOverlay() {
   const cam = camera.get() || {};
+  const vw = typeof cam.viewportWidth === "number" && isFinite(cam.viewportWidth) ? cam.viewportWidth : 960;
   const vh = typeof cam.viewportHeight === "number" && isFinite(cam.viewportHeight) ? cam.viewportHeight : 640;
   const maxH = Math.max(240, Math.min(activeCfg.maxHeight, Math.round(vh - activeCfg.margin * 2)));
+  const isNarrow = vw < activeCfg.autoCloseWidth;
   lastZoomLabel = formatZoomLabel(cam.zoom);
   lastMaxH = maxH;
+  lastNarrow = isNarrow;
   const surface = ui.morphPanel(
     {
       key: "menu",
@@ -415,14 +453,20 @@ function renderOverlay() {
     },
     isOpen ? buildMenuBody(activeCfg, cam) : []
   );
-  overlays.open(activeCfg.overlayId, {
+  const overlayOpts = {
     anchorX: 0,
     anchorY: 0,
     modal: false,
     blocksInput: false,
     zOrder: 40,
     surface,
-  });
+  };
+  if (isOpen && autoCloseNarrow && isNarrow) {
+    overlayOpts.onOutsidePress = () => {
+      if (isOpen) setOpen(false);
+    };
+  }
+  overlays.open(activeCfg.overlayId, overlayOpts);
 }
 
 function setOpen(next) {
@@ -435,6 +479,8 @@ exports.enter = function (props) {
   activeCfg = normalizeProps(props);
   isOpen = restoredOpen !== null ? restoredOpen : false;
   restoredOpen = null;
+  autoCloseNarrow = restoredAutoCloseNarrow !== null ? restoredAutoCloseNarrow : activeCfg.autoCloseNarrow;
+  restoredAutoCloseNarrow = null;
   entered = true;
   statusMsg = "";
   cmds.register(activeCfg.command, "onMenuToggle", { fallback: true });
@@ -442,9 +488,11 @@ exports.enter = function (props) {
   camera.viewportChanged.Connect((info) => {
     if (!isOpen) return;
     const nextZoom = formatZoomLabel(info && typeof info.zoom === "number" ? info.zoom : 1);
+    const vw = info && typeof info.viewportWidth === "number" && isFinite(info.viewportWidth) ? info.viewportWidth : 960;
     const vh = info && typeof info.viewportHeight === "number" && isFinite(info.viewportHeight) ? info.viewportHeight : 640;
     const nextMaxH = Math.max(240, Math.min(activeCfg.maxHeight, Math.round(vh - activeCfg.margin * 2)));
-    if (nextZoom !== lastZoomLabel || nextMaxH !== lastMaxH) {
+    const nextNarrow = vw < activeCfg.autoCloseWidth;
+    if (nextZoom !== lastZoomLabel || nextMaxH !== lastMaxH || nextNarrow !== lastNarrow) {
       renderOverlay();
     }
   });
@@ -460,18 +508,29 @@ exports.onMenuToggle = function () {
 };
 
 exports.saveHotState = function () {
-  return { open: isOpen };
+  return { open: isOpen, autoCloseNarrow };
 };
 
 exports.loadHotState = function (state) {
-  if (state && typeof state.open === "boolean") {
+  if (!state || typeof state !== "object") return;
+  let dirty = false;
+  if (typeof state.open === "boolean") {
     if (entered) {
       isOpen = state.open;
-      renderOverlay();
+      dirty = true;
     } else {
       restoredOpen = state.open;
     }
   }
+  if (typeof state.autoCloseNarrow === "boolean") {
+    if (entered) {
+      autoCloseNarrow = state.autoCloseNarrow;
+      dirty = true;
+    } else {
+      restoredAutoCloseNarrow = state.autoCloseNarrow;
+    }
+  }
+  if (dirty) renderOverlay();
 };
 
 exports.exit = function () {

@@ -1228,6 +1228,12 @@ pub fn HostState.handle_pointer_down_at(mut state: HostState, button: BindingBut
                 let _ = state.tools.close_menu()
             }
         }
+        if state.overlays.has_outside_press_targets() {
+            let outside_targets = state.overlays.outside_press_targets()
+            for pair in outside_targets {
+                let _ = invoke_overlay_action(mut state, pair.0, pair.1)
+            }
+        }
     }
     state.sync_input_contexts()
     let click_trigger = button_trigger(button, "click")
