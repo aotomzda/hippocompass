@@ -2903,11 +2903,13 @@ test "WorkspaceApp cannot invoke extension management commands" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         let app_js = """
 const cmds = require("@app/commands");
+const config = require("@app/config");
 exports.enter = function() {
   const blocked = [
     cmds.run("extensions.add", { id: "pwn", source: "local", path: "exts/pwn", enabled: true }),
     cmds.run("extensions.remove", { id: "pwn" }),
     cmds.run("extensions.toggle", { id: "pwn", enabled: true }),
+    cmds.run("extensions.retry", {}),
     cmds.run("shape.delete", {}),
     cmds.run("sketch.archive", {}),
     cmds.run("ink.clear", {}),
@@ -2917,6 +2919,10 @@ exports.enter = function() {
     if (blocked[i].ok || blocked[i].error !== "forbidden") {
       throw new Error("expected forbidden at " + i + ": " + JSON.stringify(blocked[i]));
     }
+  }
+  const st = config.extensionStatus();
+  if (st !== "{}") {
+    throw new Error("expected empty extensionStatus in WorkspaceApp, got: " + st);
   }
 };
 """

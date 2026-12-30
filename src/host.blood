@@ -149,7 +149,7 @@ pub fn HostState.new_in_memory(viewport: Viewport) -> HostState {
 
 /// Load host state from `paths`, reading config + `input.keymap`, persisted camera pose,
 /// optional mounted content (`paths.tool`), and optional extensions (`paths.extensions`).
-pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
     let state = HostState.new_in_memory(viewport)
     let logs: Vec<str> = []
     let config = ConfigStore.load(paths.config, mut logs)
@@ -1397,7 +1397,7 @@ pub fn HostState.poll_frame(mut state: HostState, now_ms: u64) -> bool needs { s
 }
 
 /// Scan config, mounted content sources, and hook sources on the 200 ms watch cadence at `now_ms`.
-pub fn HostState.poll_watch_at(mut state: HostState, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+pub fn HostState.poll_watch_at(mut state: HostState, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
     state.last_now_ms = now_ms
     let changed = false
     let prev_leader_rev = state.leader_revision
@@ -1437,6 +1437,11 @@ pub fn HostState.poll_watch_at(mut state: HostState, now_ms: u64) -> bool needs 
                         ext_cfg_changed = true
                     }
                 }
+                .Retry { id } => {
+                    if state.config_extensions_retry(id, now_ms) {
+                        ext_cfg_changed = true
+                    }
+                }
             }
         }
         if ext_cfg_changed {
@@ -1450,7 +1455,12 @@ pub fn HostState.poll_watch_at(mut state: HostState, now_ms: u64) -> bool needs 
     if extensions_load_or_reload(mut state, now_ms) {
         changed = true
     }
+    let prev_ext_status_rev = state.config_extensions.status_revision
     if config_extensions_load_or_reload(mut state, now_ms) {
+        changed = true
+    }
+    if state.config_extensions.status_revision != prev_ext_status_rev {
+        units_fire_config_changed(mut state, now_ms)
         changed = true
     }
     if scene_nodes_reconcile(mut state, now_ms) {
@@ -1473,7 +1483,7 @@ pub fn HostState.poll_watch_at(mut state: HostState, now_ms: u64) -> bool needs 
 }
 
 /// Scan config, mounted content sources, and hook sources on the 200 ms watch cadence.
-pub fn HostState.poll_watch(mut state: HostState) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+pub fn HostState.poll_watch(mut state: HostState) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
     state.poll_watch_at(host_clock_ms())
 }
 
@@ -2463,6 +2473,29 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
             }
         }
         return false
+    } else if id == CMD_EXTENSIONS_RETRY {
+        if state.pending_config_extensions_ops.len() >= 64u64 { return false }
+        let id_opt: Option<str> = if ctx.args.is_empty() {
+            .None
+        } else {
+            let .Some(av) = (try std.json.Value.parse(ctx.args)).ok() else {
+                return false
+            }
+            match av.get_view("id") {
+                .Some(iv) => {
+                    if iv.is_null() {
+                        .None
+                    } else {
+                        let .Some(eid) = iv.as_str() else { return false }
+                        if !is_valid_scene_node_id(eid) { return false }
+                        .Some(eid.clone())
+                    }
+                }
+                .None => .None
+            }
+        }
+        state.pending_config_extensions_ops.push(ConfigExtensionOp.Retry { id: id_opt })
+        return true
     }
     false
 }

@@ -20,6 +20,8 @@ pub fn main() -> u8 {
         defer runner.close()
         let oc_rt = OpenCodeRuntime.start(mut state)
         defer oc_rt.close()
+        let fetch_rt = GithubFetchRuntime.new()
+        defer fetch_rt.close()
         let opened = false
         while runner.next(
             mut state,
@@ -149,6 +151,11 @@ pub fn main() -> u8 {
         ) {
             if state.opencode.enabled {
                 if oc_rt.pump(mut state, host_clock_ms()) {
+                    runner.invalidate(ui.app.MAIN)
+                }
+            }
+            if state.config_extensions.has_pending_or_active_fetches() || fetch_rt.running_count() > 0u64 {
+                if fetch_rt.pump(mut state, host_clock_ms()) {
                     runner.invalidate(ui.app.MAIN)
                 }
             }

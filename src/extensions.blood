@@ -479,6 +479,99 @@ test "scene.nodes parser validates entries, rejects traversal/duplicates, and pr
 pub const CONFIG_EXTENSION_NODE_KEY_PREFIX: str = "editor.cfgext."
 pub const EXTENSION_READY_MARKER: str = ".hippocompass-ready"
 pub const GITHUB_CLONE_TIMEOUT_NS: u64 = 15_000_000_000u64
+pub const MAX_CONCURRENT_GITHUB_FETCHES: u64 = 4u64
+pub const GITHUB_FETCH_BACKOFF_BASE_MS: u64 = 10_000u64
+pub const GITHUB_FETCH_BACKOFF_MAX_MS: u64 = 120_000u64
+priv const MAX_FETCH_DIAG_BYTES: u64 = 512u64
+
+@derive(Copy, Eq, Show)
+pub enum GithubFetchStage {
+    BranchClone
+    ShaInit
+    ShaRemoteAdd
+    ShaFetch
+    ShaCheckout
+}
+
+priv fn github_fetch_stage_label(stage: GithubFetchStage) -> str {
+    match stage {
+        .BranchClone => "cloning"
+        .ShaInit => "init"
+        .ShaRemoteAdd => "remote"
+        .ShaFetch => "fetching"
+        .ShaCheckout => "checkout"
+    }
+}
+
+priv fn github_next_sha_stage(stage: GithubFetchStage) -> Option<GithubFetchStage> {
+    match stage {
+        .ShaInit => .Some(.ShaRemoteAdd)
+        .ShaRemoteAdd => .Some(.ShaFetch)
+        .ShaFetch => .Some(.ShaCheckout)
+        .ShaCheckout => .None
+        .BranchClone => .None
+    }
+}
+
+@derive(Eq, Show)
+pub enum GithubFetchStatus {
+    Ready
+    Queued
+    Fetching { stage: str }
+    Failed { error: str, attempts: u64, retry_after_ms: u64 }
+}
+
+/// Plain (`Discard`) fetch request stored inside `ConfigExtensionsPipeline`.
+/// Live linear `std.sys.IoChild` handles live separately in `GithubFetchRuntime`.
+@derive(Eq, Show)
+pub struct GithubFetchRequest {
+    pub job_id: u64
+    pub cache_key: str
+    pub norm_repo: str
+    pub ref_name: str
+    pub cache_root: str
+    pub dir_name: str
+    pub target_dir: str
+    pub tmp_dir: str
+    pub init_stage: GithubFetchStage
+}
+
+priv linear struct RunningGithubFetch {
+    job_id: u64
+    cache_key: str
+    norm_repo: str
+    ref_name: str
+    cache_root: str
+    dir_name: str
+    target_dir: str
+    tmp_dir: str
+    stage: GithubFetchStage
+    started_ms: u64
+    stderr_tail: str
+    child: std.sys.IoChild
+}
+
+/// Owns up to `MAX_CONCURRENT_GITHUB_FETCHES` (4) live linear `IoChild` subprocess handles
+/// outside `HostState`, mirroring `OpenCodeRuntime`.
+pub linear struct GithubFetchRuntime {
+    slot0: Option<RunningGithubFetch>
+    slot1: Option<RunningGithubFetch>
+    slot2: Option<RunningGithubFetch>
+    slot3: Option<RunningGithubFetch>
+}
+
+pub fn GithubFetchRuntime.new() -> GithubFetchRuntime {
+    GithubFetchRuntime { slot0: .None, slot1: .None, slot2: .None, slot3: .None }
+}
+
+pub fn GithubFetchRuntime.running_count(rt: GithubFetchRuntime) -> u64 {
+    let n = 0u64
+    if rt.slot0 is .Some(_) { n += 1u64 }
+    if rt.slot1 is .Some(_) { n += 1u64 }
+    if rt.slot2 is .Some(_) { n += 1u64 }
+    if rt.slot3 is .Some(_) { n += 1u64 }
+    n
+}
 
 @derive(Eq, Show)
 pub struct ConfigExtensionSpec {
@@ -505,8 +598,15 @@ pub struct ConfigExtensionParseError {
 pub struct ConfigExtensionsPipeline {
     pub specs: Vec<ConfigExtensionSpec> = []
     pub last_fingerprint: str = ""
+    pub status_json: str = "{}"
+    pub status_revision: u64 = 0u64
     priv logged_invalid: Set<str> = Set.new()
-    priv clone_backoff: Map<str, u64> = Map.new()
+    priv fetch_states: Map<str, GithubFetchStatus> = Map.new()
+    priv pending_fetches: Vec<GithubFetchRequest> = []
+    priv inflight_keys: Set<str> = Set.new()
+    priv active_tmp_dirs: Set<str> = Set.new()
+    priv next_job_id: u64 = 1u64
+    priv swept_cache_roots: Set<str> = Set.new()
 }
 
 pub fn ConfigExtensionsPipeline.empty() -> ConfigExtensionsPipeline { ConfigExtensionsPipeline {} }
@@ -516,6 +616,7 @@ pub enum ConfigExtensionOp {
     Toggle { id: str, enabled: bool }
     Remove { id: str }
     Add { spec: ConfigExtensionSpec }
+    Retry { id: Option<str> }
 }
 
 pub fn parse_config_extensions(config: std.json.Value) -> Vec<ConfigExtensionSpec> fails { ConfigExtensionParseError } {
@@ -814,7 +915,70 @@ priv fn is_hex_sha(ref_name: str) -> bool {
     true
 }
 
-priv fn run_hardened_git(args_tail: Vec<str>, cwd_opt: Option<str>, env_list: Vec<str>) -> bool needs { std.sys.Process } {
+priv fn sanitize_diag_fragment(raw: str) -> str {
+    let b = std.bytes.of_str(raw)
+    let out = std.bytes.Bytes.new()
+    let prev_space = false
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < 32u8 || c == 127u8 {
+            if !prev_space && out.len() > 0u64 {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(c)
+            prev_space = c == ' '
+        }
+    }
+    match (try out.to_str()) { .Ok(s) => s, .Err(_) => "" }
+}
+
+priv fn append_stderr_tail(mut tail: str, chunk: str) {
+    let cleaned = sanitize_diag_fragment(chunk)
+    if cleaned.is_empty() { return }
+    if !tail.is_empty() {
+        tail.push(" ")
+    }
+    tail.push(cleaned)
+    let tb = std.bytes.of_str(tail)
+    if tb.len() > MAX_FETCH_DIAG_BYTES {
+        let start = tb.len() - MAX_FETCH_DIAG_BYTES
+        while start < tb.len() && (tb[start] & 0xC0u8) == 0x80u8 {
+            start += 1u64
+        }
+        let clipped = std.bytes.Bytes.new()
+        for i in start..tb.len() { clipped.push_byte(tb[i]) }
+        tail = match (try clipped.to_str()) { .Ok(s) => s, .Err(_) => "" }
+    }
+}
+
+priv fn drain_child_stderr_tail(mut child: std.sys.IoChild, mut tail: str) {
+    for _i in 0u64..8u64 {
+        let buf = std.bytes.Bytes.new()
+        let n = std.sys.IoChild.read_stderr_within(mut child, mut buf, 0u64) catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 || buf.len() == 0u64 { break }
+        let txt = match (try buf.to_str()) { .Ok(s) => s, .Err(_) => "" }
+        append_stderr_tail(mut tail, txt)
+    }
+}
+
+priv fn compute_fetch_backoff_ms(attempts: u64) -> u64 {
+    let ms = if attempts <= 1u64 {
+        GITHUB_FETCH_BACKOFF_BASE_MS
+    } else if attempts == 2u64 {
+        30_000u64
+    } else if attempts == 3u64 {
+        60_000u64
+    } else {
+        GITHUB_FETCH_BACKOFF_MAX_MS
+    }
+    if ms > GITHUB_FETCH_BACKOFF_MAX_MS { GITHUB_FETCH_BACKOFF_MAX_MS } else { ms }
+}
+
+priv fn spawn_hardened_git_async(args_tail: Vec<str>, cwd_opt: Option<str>, env_list: Vec<str>) -> Result<std.sys.IoChild, std.sys.IoError> needs { std.sys.Process } {
     let argv: Vec<str> = []
     push_hardened_git_prefix(mut argv)
     for a in args_tail { argv.push(a.clone()) }
@@ -823,8 +987,35 @@ priv fn run_hardened_git(args_tail: Vec<str>, cwd_opt: Option<str>, env_list: Ve
         std.sys.in_dir(mut cmd, cwd)
     }
     cmd.env = .Some(env_list.clone())
-    std.sys.timeout(mut cmd, GITHUB_CLONE_TIMEOUT_NS)
-    (try std.sys.Process.run(cmd)).ok() is .Some(_)
+    try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Null
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: true
+        detached: false
+    })
+}
+
+priv fn github_stage_args_and_cwd(stage: GithubFetchStage, norm_repo: str, ref_name: str, tmp_dir: str) -> (Vec<str>, Option<str>) {
+    let url = "https://github.com/${norm_repo}.git"
+    match stage {
+        .BranchClone => {
+            let tail: Vec<str> = ["clone", "--quiet", "--depth", "1", "--no-tags", "--single-branch"]
+            if !ref_name.is_empty() {
+                tail.push("--branch")
+                tail.push(ref_name.clone())
+            }
+            tail.push("--")
+            tail.push(url)
+            tail.push(tmp_dir.clone())
+            (tail, .None)
+        }
+        .ShaInit => (["init", "--quiet"], .Some(tmp_dir.clone()))
+        .ShaRemoteAdd => (["remote", "add", "origin", url], .Some(tmp_dir.clone()))
+        .ShaFetch => (["fetch", "--quiet", "--depth", "1", "--no-tags", "origin", ref_name.clone()], .Some(tmp_dir.clone()))
+        .ShaCheckout => (["checkout", "--quiet", "--detach", "FETCH_HEAD"], .Some(tmp_dir.clone()))
+    }
 }
 
 priv fn remove_tree_if_exists(path: str, mut logs: Vec<str>) needs { std.sys.Fs } {
@@ -878,112 +1069,569 @@ priv fn push_hardened_git_prefix(mut argv: Vec<str>) {
     argv.push("credential.interactive=never")
 }
 
-priv fn ensure_github_extension(repo: str, ref_name: str, cache_root: str, mut logs: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    let .Some(norm_repo) = normalize_github_repo_slug(repo) else {
-        logs.push("hippocompass: invalid github extension repo '$repo'")
-        return .None
+priv fn finalize_github_staging(tmp_dir: str, target_dir: str, norm_repo: str, mut logs: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+    if !has_extension_entry_file(tmp_dir) {
+        remove_tree_if_exists(tmp_dir, mut logs)
+        return .Err("cloned github extension '$norm_repo' has no init.js or init.ts")
     }
-    if !is_valid_github_ref(ref_name) {
-        logs.push("hippocompass: invalid github extension ref '$ref_name'")
-        return .None
-    }
-    let dir_name = github_cache_dir_name(norm_repo, ref_name)
-    let target = std.path.join(cache_root, dir_name)
-    if is_github_cache_ready(target) {
-        return .Some(target)
-    }
-    let _ = std.sys.Fs.make_dir_all(cache_root) catch {
+    let marker_path = std.path.join(tmp_dir, EXTENSION_READY_MARKER)
+    let _ = std.sys.write_text(marker_path, "ready\n") catch {
         err => {
-            logs.push("hippocompass: could not create extension cache '$cache_root': $err")
+            remove_tree_if_exists(tmp_dir, mut logs)
+            return .Err("failed to write ready marker for '$norm_repo': $err")
+        }
+    }
+    remove_tree_if_exists(target_dir, mut logs)
+    std.sys.Fs.rename(tmp_dir, target_dir) catch {
+        err => {
+            remove_tree_if_exists(tmp_dir, mut logs)
+            return .Err("failed to finalize github extension '$norm_repo': $err")
+        }
+    }
+    if !is_github_cache_ready(target_dir) {
+        return .Err("failed to verify github extension '$norm_repo'")
+    }
+    .Ok(())
+}
+
+priv fn github_spec_cache_key(sp: ConfigExtensionSpec) -> str {
+    let norm = normalize_github_repo_slug(sp.repo) ?? sp.repo.clone()
+    "${norm}@${sp.ref_name}"
+}
+
+priv fn ConfigExtensionsPipeline.record_fetch_failure(
+    mut p: ConfigExtensionsPipeline,
+    cache_key: str,
+    error: str,
+    now_ms: u64,
+    mut logs: Vec<str>,
+) {
+    let prev_attempts = match p.fetch_states.get_view(cache_key) {
+        .Some(.Failed { attempts, .. }) => attempts
+        _ => 0u64
+    }
+    let attempts = prev_attempts + 1u64
+    let backoff_ms = compute_fetch_backoff_ms(attempts)
+    let clean_err = sanitize_diag_fragment(error)
+    let final_err = if clean_err.is_empty() { "git fetch failed" } else { clean_err }
+    p.fetch_states.insert(
+        cache_key.clone(),
+        GithubFetchStatus.Failed {
+            error: final_err.clone()
+            attempts
+            retry_after_ms: now_ms + backoff_ms
+        },
+    )
+    logs.push("hippocompass: github extension '$cache_key' fetch failed (attempt $attempts): $final_err")
+}
+
+priv fn ConfigExtensionsPipeline.sweep_orphan_tmp_dirs(
+    mut p: ConfigExtensionsPipeline,
+    cache_root: str,
+    mut logs: Vec<str>,
+) needs { std.sys.Fs } {
+    if !p.swept_cache_roots.insert(cache_root.clone()) {
+        return
+    }
+    let exists = std.sys.Fs.exists(cache_root) catch { std.sys.IoError { .. } => false }
+    if !exists { return }
+    let entries = std.sys.Fs.list(cache_root) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.name.starts_with(".tmp-") {
+            let full = std.path.join(cache_root, e.name)
+            if !p.active_tmp_dirs.contains(full) {
+                remove_tree_if_exists(full, mut logs)
+            }
+        }
+    }
+}
+
+pub fn ConfigExtensionsPipeline.has_pending_or_active_fetches(p: ConfigExtensionsPipeline) -> bool {
+    !p.pending_fetches.is_empty() || !p.inflight_keys.is_empty()
+}
+
+priv fn abort_running_fetch(move job: RunningGithubFetch, mut logs: Vec<str>) needs { std.sys.Fs, std.sys.Process } {
+    let RunningGithubFetch { child, tmp_dir, .. } = move job
+    std.sys.IoChild.abort(move child)
+    remove_tree_if_exists(tmp_dir, mut logs)
+}
+
+pub fn GithubFetchRuntime.close(move rt: GithubFetchRuntime) needs { std.sys.Fs, std.sys.Process } {
+    let GithubFetchRuntime { slot0, slot1, slot2, slot3 } = move rt
+    let logs: Vec<str> = []
+    match move slot0 { .Some(j) => abort_running_fetch(move j, mut logs), .None => {} }
+    match move slot1 { .Some(j) => abort_running_fetch(move j, mut logs), .None => {} }
+    match move slot2 { .Some(j) => abort_running_fetch(move j, mut logs), .None => {} }
+    match move slot3 { .Some(j) => abort_running_fetch(move j, mut logs), .None => {} }
+}
+
+pub fn ConfigExtensionsPipeline.retry_extension(
+    mut p: ConfigExtensionsPipeline,
+    id_opt: Option<str>,
+) -> bool {
+    let to_clear: Vec<str> = []
+    match id_opt {
+        .Some(target_id) => {
+            for sp in p.specs {
+                if sp.id == target_id && sp.source == "github" {
+                    let key = github_spec_cache_key(sp)
+                    if p.fetch_states.get_view(key) is .Some(.Failed { .. }) {
+                        to_clear.push(key)
+                    }
+                }
+            }
+        }
+        .None => {
+            p.fetch_states.for_each { k, st =>
+                if st is .Failed { .. } {
+                    to_clear.push(k.clone())
+                }
+            }
+        }
+    }
+    if to_clear.is_empty() { return false }
+    for k in to_clear {
+        let _ = p.fetch_states.remove(k)
+    }
+    true
+}
+
+pub fn ConfigExtensionsPipeline.rebuild_status_json(
+    mut p: ConfigExtensionsPipeline,
+    cache_root: str,
+) needs { std.sys.Fs } {
+    let root = std.json.object()
+    for sp in p.specs {
+        let obj = std.json.object()
+        obj.push("source", std.json.Value.Str { value: sp.source.clone() })
+        if !sp.enabled {
+            obj.push("state", std.json.Value.Str { value: "disabled" })
+        } else if sp.source == "local" {
+            obj.push("state", std.json.Value.Str { value: "ready" })
+        } else {
+            let key = github_spec_cache_key(sp)
+            let st_opt: Option<GithubFetchStatus> = match p.fetch_states.get_view(key) {
+                .Some(s) => Option.Some(s.to_owned())
+                .None => Option.None
+            }
+            match st_opt {
+                .Some(.Ready) => {
+                    obj.push("state", std.json.Value.Str { value: "ready" })
+                }
+                .Some(.Queued) => {
+                    obj.push("state", std.json.Value.Str { value: "queued" })
+                }
+                .Some(.Fetching { stage }) => {
+                    obj.push("state", std.json.Value.Str { value: "fetching" })
+                    obj.push("stage", std.json.Value.Str { value: stage })
+                }
+                .Some(.Failed { error, attempts, retry_after_ms }) => {
+                    obj.push("state", std.json.Value.Str { value: "failed" })
+                    obj.push("error", std.json.Value.Str { value: error })
+                    obj.push("attempts", std.json.Value.Number { value: std.json.Number { text: "$attempts" } })
+                    obj.push("retryAfterMs", std.json.Value.Number { value: std.json.Number { text: "$retry_after_ms" } })
+                }
+                .None => {
+                    let ready = match normalize_github_repo_slug(sp.repo) {
+                        .Some(norm) => is_github_cache_ready(std.path.join(cache_root, github_cache_dir_name(norm, sp.ref_name)))
+                        .None => false
+                    }
+                    obj.push("state", std.json.Value.Str { value: if ready { "ready" } else { "queued" } })
+                }
+            }
+        }
+        root.push(sp.id, std.json.ObjectBuilder.finish(obj))
+    }
+    let encoded = std.json.ObjectBuilder.finish(root).encode()
+    if encoded != p.status_json {
+        p.status_json = move encoded
+        p.status_revision += 1u64
+    }
+}
+
+priv fn collect_enabled_github_keys(specs: Vec<ConfigExtensionSpec>) -> Set<str> {
+    let needed: Set<str> = Set.new()
+    for sp in specs {
+        if sp.enabled && sp.source == "github" {
+            needed.insert(github_spec_cache_key(sp))
+        }
+    }
+    needed
+}
+
+priv fn ConfigExtensionsPipeline.reconcile_fetch_queue(
+    mut p: ConfigExtensionsPipeline,
+    enabled_specs: Vec<ConfigExtensionSpec>,
+    cache_root: str,
+    now_ms: u64,
+    mut logs: Vec<str>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let clock_ms = host_clock_ms()
+    let check_ms = if clock_ms > now_ms { clock_ms } else { now_ms }
+
+    let needed_keys: Set<str> = Set.new()
+    for sp in enabled_specs {
+        if sp.source == "github" {
+            needed_keys.insert(github_spec_cache_key(sp))
+        }
+    }
+    let configured_keys: Set<str> = Set.new()
+    for sp0 in p.specs {
+        if sp0.source == "github" {
+            configured_keys.insert(github_spec_cache_key(sp0))
+        }
+    }
+    let stale_state_keys: Vec<str> = []
+    p.fetch_states.for_each { k, _v =>
+        if !configured_keys.contains(k) { stale_state_keys.push(k.clone()) }
+    }
+    for sk in stale_state_keys {
+        let _ = p.fetch_states.remove(sk)
+    }
+
+    // Prune pending requests for disabled/removed/already-inflight keys.
+    let prev_pending = std.mem.take(mut p.pending_fetches)
+    let kept_pending: Vec<GithubFetchRequest> = []
+    let queued_keys: Set<str> = Set.new()
+    for req in move prev_pending {
+        if needed_keys.contains(req.cache_key) && !p.inflight_keys.contains(req.cache_key) && queued_keys.insert(req.cache_key.clone()) {
+            kept_pending.push(move req)
+        }
+    }
+
+    // Enqueue missing uncached enabled GitHub extensions (single-flight per cache_key).
+    for sp in enabled_specs {
+        if sp.source != "github" { continue }
+        let .Some(norm_repo) = normalize_github_repo_slug(sp.repo) else {
+            let bad_key = github_spec_cache_key(sp)
+            if p.fetch_states.get_view(bad_key) is .None {
+                p.record_fetch_failure(bad_key, "invalid github extension repo '${sp.repo}'", check_ms, mut logs)
+            }
+            continue
+        }
+        let cache_key = "${norm_repo}@${sp.ref_name}"
+        if !is_valid_github_ref(sp.ref_name) {
+            if p.fetch_states.get_view(cache_key) is .None {
+                p.record_fetch_failure(cache_key, "invalid github extension ref '${sp.ref_name}'", check_ms, mut logs)
+            }
+            continue
+        }
+        let dir_name = github_cache_dir_name(norm_repo, sp.ref_name)
+        let target_dir = std.path.join(cache_root, dir_name)
+        if is_github_cache_ready(target_dir) {
+            p.fetch_states.insert(cache_key, GithubFetchStatus.Ready)
+            continue
+        }
+        if p.inflight_keys.contains(cache_key) || queued_keys.contains(cache_key) {
+            continue
+        }
+        let in_backoff = match p.fetch_states.get_view(cache_key) {
+            .Some(.Failed { retry_after_ms, .. }) => check_ms < retry_after_ms
+            _ => false
+        }
+        if in_backoff { continue }
+        let jid = p.next_job_id
+        p.next_job_id += 1u64
+        let tmp_dir = std.path.join(cache_root, ".tmp-${dir_name}-${jid}")
+        let init_stage = if is_hex_sha(sp.ref_name) { GithubFetchStage.ShaInit } else { GithubFetchStage.BranchClone }
+        queued_keys.insert(cache_key.clone())
+        p.fetch_states.insert(cache_key.clone(), GithubFetchStatus.Queued)
+        kept_pending.push(GithubFetchRequest {
+            job_id: jid
+            cache_key
+            norm_repo
+            ref_name: sp.ref_name.clone()
+            cache_root: cache_root.clone()
+            dir_name
+            target_dir
+            tmp_dir
+            init_stage
+        })
+    }
+    p.pending_fetches = move kept_pending
+    p.rebuild_status_json(cache_root)
+}
+
+priv fn pump_fetch_slot(
+    move slot: Option<RunningGithubFetch>,
+    needed_keys: Set<str>,
+    check_ms: u64,
+    timeout_ms: u64,
+    mut git_env: Option<Vec<str>>,
+    mut state: HostState,
+    mut any_ready: bool,
+) -> Option<RunningGithubFetch> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let .Some(job) = move slot else { return .None }
+    let RunningGithubFetch {
+        job_id, cache_key, norm_repo, ref_name, cache_root, dir_name, target_dir, tmp_dir, stage, started_ms, stderr_tail, child
+    } = move job
+    if !needed_keys.contains(cache_key) {
+        std.sys.IoChild.abort(move child)
+        remove_tree_if_exists(tmp_dir, mut state.logs)
+        return .None
+    }
+    drain_child_stderr_tail(mut child, mut stderr_tail)
+    if check_ms >= started_ms + timeout_ms {
+        std.sys.IoChild.abort(move child)
+        remove_tree_if_exists(tmp_dir, mut state.logs)
+        let msg = if stderr_tail.is_empty() {
+            "timed out after ${timeout_ms}ms during ${github_fetch_stage_label(stage)}"
+        } else {
+            "timed out during ${github_fetch_stage_label(stage)}: $stderr_tail"
+        }
+        state.config_extensions.record_fetch_failure(cache_key, msg, check_ms, mut state.logs)
+        return .None
+    }
+    let wait_res = std.sys.IoChild.try_wait(mut child) catch {
+        err => {
+            std.sys.IoChild.abort(move child)
+            remove_tree_if_exists(tmp_dir, mut state.logs)
+            state.config_extensions.record_fetch_failure(cache_key, "wait error: $err", check_ms, mut state.logs)
             return .None
         }
     }
-    let tmp = std.path.join(cache_root, ".tmp-${dir_name}")
-    remove_tree_if_exists(tmp, mut logs)
-    let url = "https://github.com/${norm_repo}.git"
-    let git_env = build_safe_git_env()
-    let ok = if is_hex_sha(ref_name) {
-        let _ = std.sys.Fs.make_dir_all(tmp) catch {
+    match wait_res {
+        .None => {
+            .Some(RunningGithubFetch {
+                job_id, cache_key, norm_repo, ref_name, cache_root, dir_name, target_dir, tmp_dir, stage, started_ms, stderr_tail, child: move child
+            })
+        }
+        .Some(exit) => {
+            let _exit_reaped = std.sys.IoChild.close_exit(move child) catch {
+                err => {
+                    state.logs.push("hippocompass: git close_exit '$cache_key' failed: $err")
+                    exit
+                }
+            }
+            let ok = exit is .Code { code: 0u8 }
+            if !ok {
+                remove_tree_if_exists(tmp_dir, mut state.logs)
+                let msg = if stderr_tail.is_empty() {
+                    "git ${github_fetch_stage_label(stage)} failed ($exit)"
+                } else {
+                    stderr_tail
+                }
+                state.config_extensions.record_fetch_failure(cache_key, msg, check_ms, mut state.logs)
+                return .None
+            }
+            match github_next_sha_stage(stage) {
+                .Some(next_stage) => {
+                    let env_val = match git_env {
+                        .Some(e) => e
+                        .None => {
+                            let built = build_safe_git_env()
+                            git_env = .Some(built.clone())
+                            built
+                        }
+                    }
+                    let (tail, cwd_opt) = github_stage_args_and_cwd(next_stage, norm_repo, ref_name, tmp_dir)
+                    match spawn_hardened_git_async(tail, cwd_opt, env_val) {
+                        .Ok(next_child) => {
+                            state.config_extensions.fetch_states.insert(
+                                cache_key.clone(),
+                                GithubFetchStatus.Fetching { stage: github_fetch_stage_label(next_stage) },
+                            )
+                            .Some(RunningGithubFetch {
+                                job_id, cache_key, norm_repo, ref_name, cache_root, dir_name, target_dir, tmp_dir,
+                                stage: next_stage, started_ms: check_ms, stderr_tail: "", child: move next_child
+                            })
+                        }
+                        .Err(err) => {
+                            remove_tree_if_exists(tmp_dir, mut state.logs)
+                            state.config_extensions.record_fetch_failure(cache_key, "failed to spawn git ${github_fetch_stage_label(next_stage)}: $err", check_ms, mut state.logs)
+                            .None
+                        }
+                    }
+                }
+                .None => {
+                    match finalize_github_staging(tmp_dir, target_dir, norm_repo, mut state.logs) {
+                        .Ok(()) => {
+                            state.config_extensions.fetch_states.insert(cache_key, GithubFetchStatus.Ready)
+                            any_ready = true
+                        }
+                        .Err(msg) => {
+                            state.config_extensions.record_fetch_failure(cache_key, msg, check_ms, mut state.logs)
+                        }
+                    }
+                    .None
+                }
+            }
+        }
+    }
+}
+
+priv fn try_fill_fetch_slot(
+    move slot: Option<RunningGithubFetch>,
+    needed_keys: Set<str>,
+    check_ms: u64,
+    mut git_env: Option<Vec<str>>,
+    mut state: HostState,
+) -> Option<RunningGithubFetch> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    match move slot {
+        .Some(j) => return .Some(move j)
+        .None => {}
+    }
+    let prev = std.mem.take(mut state.config_extensions.pending_fetches)
+    let picked: Option<GithubFetchRequest> = .None
+    let rest: Vec<GithubFetchRequest> = []
+    for req in move prev {
+        if !needed_keys.contains(req.cache_key) || state.config_extensions.inflight_keys.contains(req.cache_key) {
+            continue
+        }
+        if picked is .None {
+            picked = .Some(move req)
+        } else {
+            rest.push(move req)
+        }
+    }
+    state.config_extensions.pending_fetches = move rest
+    let .Some(req) = picked else { return .None }
+    state.config_extensions.sweep_orphan_tmp_dirs(req.cache_root, mut state.logs)
+    let mk_ok = std.sys.Fs.make_dir_all(req.cache_root) catch {
+        err => {
+            state.config_extensions.record_fetch_failure(req.cache_key, "could not create extension cache '${req.cache_root}': $err", check_ms, mut state.logs)
+            return .None
+        }
+    }
+    let _ = mk_ok
+    remove_tree_if_exists(req.tmp_dir, mut state.logs)
+    if req.init_stage == .ShaInit {
+        let tmp_ok = std.sys.Fs.make_dir_all(req.tmp_dir) catch {
             err => {
-                logs.push("hippocompass: could not create temp dir '$tmp': $err")
+                state.config_extensions.record_fetch_failure(req.cache_key, "could not create temp dir '${req.tmp_dir}': $err", check_ms, mut state.logs)
                 return .None
             }
         }
-        let init_ok = run_hardened_git(["init"], .Some(tmp.clone()), git_env)
-        let remote_ok = init_ok && run_hardened_git(["remote", "add", "origin", url], .Some(tmp.clone()), git_env)
-        let fetch_ok = remote_ok && run_hardened_git(["fetch", "--depth", "1", "origin", ref_name.clone()], .Some(tmp.clone()), git_env)
-        fetch_ok && run_hardened_git(["checkout", "--detach", "FETCH_HEAD"], .Some(tmp.clone()), git_env)
-    } else {
-        let tail: Vec<str> = ["clone", "--depth", "1"]
-        if !ref_name.is_empty() {
-            tail.push("--branch")
-            tail.push(ref_name.clone())
-        }
-        tail.push("--")
-        tail.push(url)
-        tail.push(tmp.clone())
-        run_hardened_git(tail, .None, git_env)
+        let _ = tmp_ok
     }
-    if !ok {
-        logs.push("hippocompass: failed to clone github extension '$norm_repo'")
-        remove_tree_if_exists(tmp, mut logs)
-        return .None
-    }
-    if !has_extension_entry_file(tmp) {
-        logs.push("hippocompass: cloned github extension '$norm_repo' has no init.js or init.ts")
-        remove_tree_if_exists(tmp, mut logs)
-        return .None
-    }
-    let marker_path = std.path.join(tmp, EXTENSION_READY_MARKER)
-    let marker_ok = std.sys.write_text(marker_path, "ready\n") catch {
-        err => {
-            logs.push("hippocompass: failed to write ready marker for '$norm_repo': $err")
-            remove_tree_if_exists(tmp, mut logs)
-            return .None
+    let env_val = match git_env {
+        .Some(e) => e
+        .None => {
+            let built = build_safe_git_env()
+            git_env = .Some(built.clone())
+            built
         }
     }
-    let _ = marker_ok
-    remove_tree_if_exists(target, mut logs)
-    std.sys.Fs.rename(tmp, target) catch {
-        err => {
-            logs.push("hippocompass: failed to finalize github extension '$norm_repo': $err")
-            remove_tree_if_exists(tmp, mut logs)
-            return .None
+    let (tail, cwd_opt) = github_stage_args_and_cwd(req.init_stage, req.norm_repo, req.ref_name, req.tmp_dir)
+    match spawn_hardened_git_async(tail, cwd_opt, env_val) {
+        .Ok(child) => {
+            state.config_extensions.inflight_keys.insert(req.cache_key.clone())
+            state.config_extensions.active_tmp_dirs.insert(req.tmp_dir.clone())
+            state.config_extensions.fetch_states.insert(
+                req.cache_key.clone(),
+                GithubFetchStatus.Fetching { stage: github_fetch_stage_label(req.init_stage) },
+            )
+            .Some(RunningGithubFetch {
+                job_id: req.job_id
+                cache_key: req.cache_key
+                norm_repo: req.norm_repo
+                ref_name: req.ref_name
+                cache_root: req.cache_root
+                dir_name: req.dir_name
+                target_dir: req.target_dir
+                tmp_dir: req.tmp_dir
+                stage: req.init_stage
+                started_ms: check_ms
+                stderr_tail: ""
+                child: move child
+            })
+        }
+        .Err(err) => {
+            remove_tree_if_exists(req.tmp_dir, mut state.logs)
+            state.config_extensions.record_fetch_failure(req.cache_key, "failed to spawn git: $err", check_ms, mut state.logs)
+            .None
         }
     }
-    if !is_github_cache_ready(target) {
-        logs.push("hippocompass: failed to verify github extension '$norm_repo'")
-        return .None
-    }
-    .Some(target)
 }
 
-pub fn config_extensions_load_or_reload(mut state: HostState, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+priv fn sync_inflight_from_slot(slot: Option<RunningGithubFetch>, mut keys: Set<str>, mut tmps: Set<str>) {
+    if slot is .Some(j) {
+        let _ = keys.insert(j.cache_key.clone())
+        let _ = tmps.insert(j.tmp_dir.clone())
+    }
+}
+
+priv fn drop_slot(move slot: Option<RunningGithubFetch>) needs { std.sys.Fs, std.sys.Process } {
+    let logs: Vec<str> = []
+    match move slot { .Some(j) => abort_running_fetch(move j, mut logs), .None => {} }
+}
+
+pub fn GithubFetchRuntime.pump(
+    mut rt: GithubFetchRuntime,
+    mut state: HostState,
+    now_ms: u64,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let clock_ms = host_clock_ms()
+    let check_ms = if clock_ms > now_ms { clock_ms } else { now_ms }
+    let timeout_ms = GITHUB_CLONE_TIMEOUT_NS / 1_000_000u64
+    let needed_keys = collect_enabled_github_keys(state.config_extensions.specs)
+    let prev_rev = state.config_extensions.status_revision
+    let git_env: Option<Vec<str>> = .None
+    let any_ready = false
+
+    let s0 = std.mem.replace(mut rt.slot0, .None)
+    let n0 = pump_fetch_slot(move s0, needed_keys, check_ms, timeout_ms, mut git_env, mut state, mut any_ready)
+    drop_slot(std.mem.replace(mut rt.slot0, move n0))
+    let s1 = std.mem.replace(mut rt.slot1, .None)
+    let n1 = pump_fetch_slot(move s1, needed_keys, check_ms, timeout_ms, mut git_env, mut state, mut any_ready)
+    drop_slot(std.mem.replace(mut rt.slot1, move n1))
+    let s2 = std.mem.replace(mut rt.slot2, .None)
+    let n2 = pump_fetch_slot(move s2, needed_keys, check_ms, timeout_ms, mut git_env, mut state, mut any_ready)
+    drop_slot(std.mem.replace(mut rt.slot2, move n2))
+    let s3 = std.mem.replace(mut rt.slot3, .None)
+    let n3 = pump_fetch_slot(move s3, needed_keys, check_ms, timeout_ms, mut git_env, mut state, mut any_ready)
+    drop_slot(std.mem.replace(mut rt.slot3, move n3))
+
+    // Rebuild inflight sets from surviving active slots before filling empty slots.
+    let keys: Set<str> = Set.new()
+    let tmps: Set<str> = Set.new()
+    sync_inflight_from_slot(rt.slot0, mut keys, mut tmps)
+    sync_inflight_from_slot(rt.slot1, mut keys, mut tmps)
+    sync_inflight_from_slot(rt.slot2, mut keys, mut tmps)
+    sync_inflight_from_slot(rt.slot3, mut keys, mut tmps)
+    state.config_extensions.inflight_keys = move keys
+    state.config_extensions.active_tmp_dirs = move tmps
+
+    let f0 = std.mem.replace(mut rt.slot0, .None)
+    let m0 = try_fill_fetch_slot(move f0, needed_keys, check_ms, mut git_env, mut state)
+    drop_slot(std.mem.replace(mut rt.slot0, move m0))
+    let f1 = std.mem.replace(mut rt.slot1, .None)
+    let m1 = try_fill_fetch_slot(move f1, needed_keys, check_ms, mut git_env, mut state)
+    drop_slot(std.mem.replace(mut rt.slot1, move m1))
+    let f2 = std.mem.replace(mut rt.slot2, .None)
+    let m2 = try_fill_fetch_slot(move f2, needed_keys, check_ms, mut git_env, mut state)
+    drop_slot(std.mem.replace(mut rt.slot2, move m2))
+    let f3 = std.mem.replace(mut rt.slot3, .None)
+    let m3 = try_fill_fetch_slot(move f3, needed_keys, check_ms, mut git_env, mut state)
+    drop_slot(std.mem.replace(mut rt.slot3, move m3))
+
+    let cache_root = config_extension_cache_root(state)
+    state.config_extensions.rebuild_status_json(cache_root)
+    if any_ready {
+        let _ = config_extensions_load_or_reload(mut state, now_ms)
+        let _ = resolve_element_runtimes(mut state, now_ms)
+        refresh_element_surfaces(mut state, now_ms)
+        state.sync_caches()
+    }
+    let status_changed = state.config_extensions.status_revision != prev_rev
+    if status_changed {
+        units_fire_config_changed(mut state, now_ms)
+    }
+    any_ready || status_changed
+}
+
+pub fn config_extensions_load_or_reload(mut state: HostState, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
     let specs = state.config_extensions.specs.clone()
     let enabled: Vec<ConfigExtensionSpec> = []
     for sp in specs {
         if sp.enabled { enabled.push(sp.clone()) }
     }
-    if enabled.is_empty() && state.unit_count(.ConfigExtension) == 0u64 {
+    let cache_root = config_extension_cache_root(state)
+    if enabled.is_empty() && state.unit_count(.ConfigExtension) == 0u64 && !state.config_extensions.has_pending_or_active_fetches() {
+        state.config_extensions.rebuild_status_json(cache_root)
         return false
     }
-    // Prune clone_backoff keys that no longer match any configured GitHub extension.
-    let active_bkeys: Set<str> = Set.new()
-    for sp0 in specs {
-        if sp0.source == "github" {
-            let norm = normalize_github_repo_slug(sp0.repo) ?? sp0.repo.clone()
-            active_bkeys.insert("${norm}@${sp0.ref_name}")
-        }
-    }
-    let stale_bkeys: Vec<str> = []
-    state.config_extensions.clone_backoff.for_each { k, _v =>
-        if !active_bkeys.contains(k) { stale_bkeys.push(k.clone()) }
-    }
-    for sk in stale_bkeys {
-        let _ = state.config_extensions.clone_backoff.remove(sk)
-    }
-
-    let cache_root = config_extension_cache_root(state)
+    state.config_extensions.reconcile_fetch_queue(enabled, cache_root, now_ms, mut state.logs)
     let fp_buf = std.bytes.Bytes.new()
     let desired: Vec<UnitSpec> = []
     for sp0 in enabled {
@@ -992,24 +1640,12 @@ pub fn config_extensions_load_or_reload(mut state: HostState, now_ms: u64) -> bo
             let resolved = resolve_scene_script_dir(state.paths.config, sp.path)
             .Some(resolved)
         } else {
-            let norm = normalize_github_repo_slug(sp.repo) ?? sp.repo.clone()
-            let backoff_key = "${norm}@${sp.ref_name}"
-            let next_allowed = state.config_extensions.clone_backoff.get(backoff_key.clone()) ?? 0u64
-            let clock_ms = host_clock_ms()
-            let check_ms = if clock_ms > now_ms { clock_ms } else { now_ms }
-            if check_ms < next_allowed {
-                .None
-            } else {
-                let res = ensure_github_extension(sp.repo, sp.ref_name, cache_root, mut state.logs)
-                if res is .None {
-                    // Use post-clone clock so a 15s timeout never puts backoff in the past.
-                    let post_ms = host_clock_ms()
-                    let base_ms = if post_ms > now_ms { post_ms } else { now_ms }
-                    state.config_extensions.clone_backoff.insert(backoff_key, base_ms + 30_000u64)
-                } else {
-                    let _ = state.config_extensions.clone_backoff.remove(backoff_key)
+            match normalize_github_repo_slug(sp.repo) {
+                .Some(norm) => {
+                    let target = std.path.join(cache_root, github_cache_dir_name(norm, sp.ref_name))
+                    if is_github_cache_ready(target) { .Some(target) } else { .None }
                 }
-                res
+                .None => .None
             }
         }
         let (dir, srcs, ufp) = match dir_opt {
@@ -1018,7 +1654,7 @@ pub fn config_extensions_load_or_reload(mut state: HostState, now_ms: u64) -> bo
                 (d, move s, f)
             }
             .None => {
-                // Preserve an already-live unit on transient clone failure/backoff instead of unmounting it.
+                // Preserve an already-live unit while fetching or on transient failure instead of unmounting it.
                 let kept_live: Option<(str, Map<str, str>, str)> = for u in state.units {
                     if u.origin == .ConfigExtension && u.id == sp.id && u.live {
                         break .Some((u.dir.clone(), u.sources.clone(), u.last_fingerprint.clone()))
@@ -1135,7 +1771,7 @@ pub fn HostState.config_extensions_persist(mut state: HostState) -> bool needs {
     state.config.persist_value(move newval, mut state.logs)
 }
 
-pub fn HostState.config_extensions_toggle(mut state: HostState, id: str, enabled: bool, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+pub fn HostState.config_extensions_toggle(mut state: HostState, id: str, enabled: bool, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
     let prev = state.config_extensions.specs.clone()
     let found = false
     for i in 0u64..state.config_extensions.specs.len() {
@@ -1153,7 +1789,7 @@ pub fn HostState.config_extensions_toggle(mut state: HostState, id: str, enabled
     true
 }
 
-pub fn HostState.config_extensions_remove(mut state: HostState, id: str, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+pub fn HostState.config_extensions_remove(mut state: HostState, id: str, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
     let prev = state.config_extensions.specs.clone()
     let found = false
     let kept: Vec<ConfigExtensionSpec> = []
@@ -1189,7 +1825,7 @@ priv fn is_valid_config_extension_spec(sp: ConfigExtensionSpec) -> bool {
     true
 }
 
-pub fn HostState.config_extensions_add(mut state: HostState, move spec: ConfigExtensionSpec, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+pub fn HostState.config_extensions_add(mut state: HostState, move spec: ConfigExtensionSpec, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
     if !is_valid_config_extension_spec(spec) {
         state.logs.push("hippocompass: rejected invalid config extension spec '${spec.id}'")
         return false
@@ -1208,6 +1844,12 @@ pub fn HostState.config_extensions_add(mut state: HostState, move spec: ConfigEx
     }
     let _ = config_extensions_load_or_reload(mut state, now_ms)
     true
+}
+
+pub fn HostState.config_extensions_retry(mut state: HostState, id_opt: Option<str>, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let cleared = state.config_extensions.retry_extension(id_opt)
+    let reloaded = config_extensions_load_or_reload(mut state, now_ms)
+    cleared || reloaded
 }
 
 test "config extensions parser validates entries and rejects bad fields" {
@@ -1294,11 +1936,18 @@ test "github extension validation rejects unsafe repos/refs and hashes ref into 
     assert p.specs.is_empty()
     assert logs.len() == 2u64
 
-    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let ep = ConfigExtensionsPipeline.empty()
         let elogs: Vec<str> = []
-        assert ensure_github_extension("o/r", "--evil", "state/extensions-cache", mut elogs) is .None
-        assert ensure_github_extension("ext::id", "main", "state/extensions-cache", mut elogs) is .None
+        let bad_specs: Vec<ConfigExtensionSpec> = [
+            ConfigExtensionSpec { id: "g1", source: "github", repo: "o/r", ref_name: "--evil" },
+            ConfigExtensionSpec { id: "g2", source: "github", repo: "ext::id", ref_name: "main" },
+        ]
+        ep.specs = bad_specs.clone()
+        ep.reconcile_fetch_queue(bad_specs, "state/extensions-cache", 0u64, mut elogs)
+        assert !ep.has_pending_or_active_fetches()
         assert elogs.len() == 2u64
+        assert ep.status_json.contains("\"failed\"")
 
         // Cache readiness requires BOTH .hippocompass-ready and init.js/init.ts.
         std.sys.Fs.make_dir_all("cache-a")?
@@ -1390,5 +2039,138 @@ test "extensions hardening: skip _template, reject dot/drive paths, bound cache 
         assert state.unit_count(.Extension) == 1u64
         assert state.root_scene.node_id_by_key("editor.ext._template") is .None
         assert state.root_scene.node_id_by_key("editor.ext.real") is .Some(_)
+    }
+}
+
+test "async github fetch state machine: cache-first, backoff, retry, orphan sweep, status JSON" {
+    assert compute_fetch_backoff_ms(1u64) == 10_000u64
+    assert compute_fetch_backoff_ms(2u64) == 30_000u64
+    assert compute_fetch_backoff_ms(3u64) == 60_000u64
+    assert compute_fetch_backoff_ms(4u64) == 120_000u64
+    assert compute_fetch_backoff_ms(9u64) == 120_000u64
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let cache_root = "state/extensions-cache"
+        let dir_name = github_cache_dir_name("owner/demo", "main")
+        let target = std.path.join(cache_root, dir_name)
+        std.sys.Fs.make_dir_all(target)?
+        std.sys.write_text(std.path.join(target, "init.js"), "exports.enter = function() {};")?
+        std.sys.write_text(std.path.join(target, ".hippocompass-ready"), "ready\n")?
+
+        let orphan = std.path.join(cache_root, ".tmp-stale-99")
+        std.sys.Fs.make_dir_all(orphan)?
+        std.sys.write_text(std.path.join(orphan, "partial"), "x")?
+
+        std.sys.write_text("config.json", "{\"extensions\":[{\"id\":\"cached-gh\",\"source\":\"github\",\"repo\":\"owner/demo\",\"ref\":\"main\",\"enabled\":true}]}")?
+        let state = HostState.load(Paths.for_root("."), Viewport.new(960.0, 640.0))
+        // Cached GitHub extension mounts immediately with zero active fetch jobs.
+        assert state.unit_count(.ConfigExtension) == 1u64
+        assert state.root_scene.node_id_by_key("editor.cfgext.cached-gh") is .Some(_)
+        assert !state.config_extensions.has_pending_or_active_fetches()
+        assert state.config_extensions.status_json.contains("\"cached-gh\"")
+        assert state.config_extensions.status_json.contains("\"ready\"")
+
+        // Single-flight dedup: two enabled specs pointing at the same repo@ref queue ONE job.
+        let dup_ep = ConfigExtensionsPipeline.empty()
+        let dup_specs: Vec<ConfigExtensionSpec> = [
+            ConfigExtensionSpec { id: "d1", source: "github", repo: "owner/same", ref_name: "main", enabled: true },
+            ConfigExtensionSpec { id: "d2", source: "github", repo: "https://github.com/owner/same.git", ref_name: "main", enabled: true },
+        ]
+        dup_ep.specs = dup_specs.clone()
+        let dlogs: Vec<str> = []
+        dup_ep.reconcile_fetch_queue(dup_specs, cache_root, 10u64, mut dlogs)
+        assert dup_ep.pending_fetches.len() == 1u64
+        // Disabling/removing clears pending requests immediately.
+        dup_ep.reconcile_fetch_queue([], cache_root, 11u64, mut dlogs)
+        assert dup_ep.pending_fetches.is_empty()
+
+        // Orphan sweep deletes stale .tmp-* dirs once per cache_root.
+        let slogs: Vec<str> = []
+        state.config_extensions.sweep_orphan_tmp_dirs(cache_root, mut slogs)
+        let orphan_exists = std.sys.Fs.exists(orphan) catch { std.sys.IoError { .. } => false }
+        assert !orphan_exists
+
+        // Exponential backoff + retry_extension + CMD_EXTENSIONS_RETRY validation.
+        state.config_extensions.specs.push(ConfigExtensionSpec {
+            id: "broken-gh", source: "github", repo: "owner/broken", ref_name: "main", enabled: true
+        })
+        let rlogs: Vec<str> = []
+        state.config_extensions.record_fetch_failure("owner/broken@main", "network down", 100u64, mut rlogs)
+        state.config_extensions.rebuild_status_json(cache_root)
+        assert state.config_extensions.status_json.contains("\"failed\"")
+        assert state.config_extensions.status_json.contains("network down")
+        assert !state.execute_command(CMD_EXTENSIONS_RETRY, CommandCtx { args: "{\"id\":\"../bad\"}" })
+        assert state.config_extensions.retry_extension(.Some("broken-gh"))
+        state.config_extensions.rebuild_status_json(cache_root)
+        assert !state.config_extensions.status_json.contains("network down")
+    }
+}
+
+test "async github subprocess primitives: non-blocking spawn_io, abort, stderr drain, and atomic staging" {
+    provide { std.sys.Host } {
+        let stamp = std.sys.Clock.now()
+        let base = "/tmp/hippo-async-ext-test-$stamp"
+        std.sys.Fs.make_dir_all(base)?
+        defer {
+            let _ = std.sys.Fs.remove_tree(base) catch {
+                err => std.sys.Stdio.eprintln("hippocompass test cleanup '$base' failed: $err")
+            }
+        }
+
+        // 1. IoChild.abort kills a long-running subprocess group promptly without blocking.
+        let sleep_cmd = std.sys.argv_command(["sh", "-c", "sleep 30"])
+        let sleep_child = std.sys.spawn_io(sleep_cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: false
+        })?
+        let sleep_was_running = (try std.sys.IoChild.try_wait(mut sleep_child)) is .Ok(.None)
+        std.sys.IoChild.abort(move sleep_child)
+        assert sleep_was_running
+
+        // 2. Non-blocking stderr drain captures diagnostic text from a failing subprocess.
+        let err_cmd = std.sys.argv_command(["sh", "-c", "echo simulated-git-error >&2; exit 1"])
+        let err_child = std.sys.spawn_io(err_cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: false
+        })?
+        let exit_res = try std.sys.IoChild.wait_within(mut err_child, 5_000_000_000u64)
+        let tail = ""
+        drain_child_stderr_tail(mut err_child, mut tail)
+        let _ = try std.sys.IoChild.close_exit(move err_child)
+        assert exit_res is .Ok(.Some(std.sys.Exit.Code { code: 1u8 }))
+        assert tail.contains("simulated-git-error")
+
+        // 3. finalize_github_staging rejects missing entry file and atomically promotes valid staging dir.
+        let logs: Vec<str> = []
+        let bad_tmp = std.path.join(base, ".tmp-bad")
+        let bad_target = std.path.join(base, "bad-target")
+        std.sys.Fs.make_dir_all(bad_tmp)?
+        assert finalize_github_staging(bad_tmp, bad_target, "o/bad", mut logs) is .Err(_)
+        assert !(std.sys.Fs.exists(bad_tmp)?)
+        assert !is_github_cache_ready(bad_target)
+
+        let good_tmp = std.path.join(base, ".tmp-good")
+        let good_target = std.path.join(base, "good-target")
+        std.sys.Fs.make_dir_all(good_tmp)?
+        std.sys.write_text(std.path.join(good_tmp, "init.js"), "exports.enter = function() {};")?
+        assert finalize_github_staging(good_tmp, good_target, "o/good", mut logs) is .Ok(())
+        assert !(std.sys.Fs.exists(good_tmp)?)
+        assert is_github_cache_ready(good_target)
+
+        // 4. GithubFetchRuntime.close aborts an active RunningGithubFetch slot and removes its tmp_dir.
+        let rt_tmp = std.path.join(base, ".tmp-rt-slot")
+        std.sys.Fs.make_dir_all(rt_tmp)?
+        let rt_child = std.sys.spawn_io(std.sys.argv_command(["sh", "-c", "sleep 30"]), std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: false
+        })?
+        let rt = GithubFetchRuntime {
+            slot0: .Some(RunningGithubFetch {
+                job_id: 1u64, cache_key: "o/r@main", norm_repo: "o/r", ref_name: "main",
+                cache_root: base.clone(), dir_name: "o-r", target_dir: std.path.join(base, "o-r"),
+                tmp_dir: rt_tmp.clone(), stage: .BranchClone, started_ms: 0u64, stderr_tail: "", child: move rt_child
+            })
+            slot1: .None, slot2: .None, slot3: .None
+        }
+        assert rt.running_count() == 1u64
+        rt.close()
+        assert !(std.sys.Fs.exists(rt_tmp)?)
     }
 }
