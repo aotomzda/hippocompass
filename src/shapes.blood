@@ -527,6 +527,40 @@ pub fn SketchArchive.find(arch: SketchArchive, id: str) -> Option<ArchivedSketch
     .None
 }
 
+priv fn parse_sketch_seq(id: str) -> Option<u64> {
+    let prefix = "sketch-"
+    if !id.starts_with(prefix) { return .None }
+    let bs = std.bytes.of_str(id)
+    if bs.len() <= prefix.len() { return .None }
+    let acc: u64 = 0u64
+    for i in prefix.len()..bs.len() {
+        let b = bs[i]
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (MAX_U64_ID - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+pub fn SketchArchive.restore_persisted(mut arch: SketchArchive, move items: Vec<ArchivedSketch>) {
+    let max_seq: u64 = 0u64
+    let seen: Set<str> = Set.new()
+    let kept: Vec<ArchivedSketch> = []
+    for a in move items {
+        if kept.len() >= MAX_ARCHIVED_SKETCHES { break }
+        if !seen.insert(a.id.clone()) { continue }
+        if parse_sketch_seq(a.id) is .Some(n) {
+            if n > max_seq { max_seq = n }
+        }
+        kept.push(move a)
+    }
+    let min_seq = if kept.len() > max_seq { kept.len() } else { max_seq }
+    arch.next_seq = if min_seq < MAX_U64_ID { min_seq + 1u64 } else { MAX_U64_ID }
+    arch.items = move kept
+    arch.revision += 1u64
+}
+
 pub fn SketchArchive.list_json(arch: SketchArchive) -> str {
     let buf = std.bytes.Bytes.new()
     buf.push_byte('[')

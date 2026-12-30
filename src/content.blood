@@ -92,7 +92,7 @@ priv fn scan_dir_walk(root: str, rel: str, depth: u32, mut total_bytes: u64, mut
         let child_rel = if rel.is_empty() { name.clone() } else { "$rel/$name" }
         if entry.kind is std.sys.FileKind.Dir {
             scan_dir_walk(root, child_rel, depth + 1u32, mut total_bytes, mut out)
-        } else if is_script_source_file(name) {
+        } else if (entry.kind is std.sys.FileKind.File) && is_script_source_file(name) {
             let child_full = std.path.join(root, child_rel)
             if (try std.sys.Fs.read_text(child_full)).ok() is .Some(text) {
                 let sz = text.len()

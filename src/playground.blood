@@ -408,8 +408,9 @@ pub fn playground_publish(
     }
     let draft_dir = std.path.join(state.paths.resolved_playground_dir(), draft_id)
     let (sources, _) = scan_source_dir(draft_dir)
-    let app_dir = std.path.join(state.paths.resolved_apps_dir(), app_id)
-    let stage_dir = "${app_dir}.stage"
+    let apps_dir = state.paths.resolved_apps_dir()
+    let app_dir = std.path.join(apps_dir, app_id)
+    let stage_dir = std.path.join(apps_dir, ".stage-${app_id}")
     remove_dir_recursive(stage_dir)
     match (try std.sys.Fs.make_dir_all(stage_dir)) {
         .Ok(_) => {}
@@ -435,8 +436,9 @@ pub fn playground_publish(
             }
         }
     }
-    // Swap old app dir out cleanly via backup dir so live files are never half-written.
-    let backup_dir = "${app_dir}.bak"
+    // Swap old app dir out cleanly via hidden backup dir so live files are never half-written
+    // and IDs like "<id>.bak" / "<id>.stage" cannot collide with staging paths.
+    let backup_dir = std.path.join(apps_dir, ".bak-${app_id}")
     remove_dir_recursive(backup_dir)
     let app_existed = std.sys.Fs.exists(app_dir) catch { std.sys.IoError { .. } => false }
     if app_existed {

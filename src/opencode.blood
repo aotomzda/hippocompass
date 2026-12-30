@@ -96,10 +96,10 @@ pub fn base64_encode(raw: str) -> str {
     out.to_str() catch { std.Malformed { .. } => "base64-utf8-error" }
 }
 
-priv fn random_hex_token() -> str needs { std.sys.Random } {
+priv fn random_hex_token() -> Result<str, str> needs { std.sys.Random } {
     let raw = match (try std.sys.Random.bytes(24u64)) {
         .Ok(bs) => bs
-        .Err(e) => return "hippo-fallback-$e"
+        .Err(e) => return .Err("CSPRNG failure generating MCP token: $e")
     }
     let digits = std.bytes.of_str("0123456789abcdef")
     let out = std.bytes.Bytes.new()
@@ -108,7 +108,30 @@ priv fn random_hex_token() -> str needs { std.sys.Random } {
         out.push_byte(digits[(v >> 4u64) & 15u64])
         out.push_byte(digits[v & 15u64])
     }
-    out.to_str() catch { std.Malformed { .. } => "hippo-fallback-local-token-0123456789abcdef" }
+    match (try out.to_str()) {
+        .Ok(s) => .Ok(s)
+        .Err(std.Malformed { .. }) => .Err("failed encoding MCP token as UTF-8")
+    }
+}
+
+/// Strict identifier check for OpenCode session IDs and permission request IDs interpolated into HTTP paths.
+pub fn is_safe_opencode_id(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    if bs.len() == 0u64 || bs.len() > 128u64 { return false }
+    let prev_dot = false
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        if !ok { return false }
+        if b == '.' && prev_dot { return false }
+        prev_dot = b == '.'
+    }
+    true
 }
 
 priv fn const_time_eq(a: str, b: str) -> bool {
@@ -578,6 +601,10 @@ pub fn OpenCodeBridgeState.handle_http_response(mut oc: OpenCodeBridgeState, tag
                 }
             }
             if sid_opt is .Some(sid) {
+                if !is_safe_opencode_id(sid) {
+                    oc.last_error = .Some("rejected unsafe session ID from OpenCode server")
+                    return
+                }
                 oc.session_id = .Some(sid.clone())
                 oc.instructions_ready = false
                 oc.queue_instructions(sid)
@@ -715,8 +742,12 @@ pub fn opencode_apply_sse_event(mut oc: OpenCodeBridgeState, data_json: str, now
                 .None => ""
             }
         }
-        let is_ours = res_s.contains(OPENCODE_MCP_SERVER_NAME) || act_s.contains(OPENCODE_MCP_SERVER_NAME)
-        if is_ours && !req_id.is_empty() && !sid_s.is_empty() {
+        let is_ours = act_s == "mcp"
+            && (res_s == OPENCODE_MCP_SERVER_NAME
+                || res_s.starts_with("${OPENCODE_MCP_SERVER_NAME}_")
+                || res_s.starts_with("${OPENCODE_MCP_SERVER_NAME}:")
+                || res_s.starts_with("${OPENCODE_MCP_SERVER_NAME}."))
+        if is_ours && is_safe_opencode_id(req_id) && is_safe_opencode_id(sid_s) {
             oc.outbox.push(OpenCodeHttpJob {
                 tag: "perm_reply"
                 method: "POST"
@@ -993,12 +1024,21 @@ pub fn OpenCodeRuntime.start(mut state: HostState) -> OpenCodeRuntime needs { st
             return OpenCodeRuntime.inactive()
         }
     }
+    let token = match random_hex_token() {
+        .Ok(t) => t
+        .Err(msg) => {
+            state.opencode.last_error = .Some(msg.clone())
+            state.opencode.push_item("error", msg, host_clock_ms())
+            std.sys.Net.close_quiet(move listener)
+            return OpenCodeRuntime.inactive()
+        }
+    }
     state.opencode.server_host = host
     state.opencode.server_port = port
     state.opencode.server_url = url
     state.opencode.auth_header = auth_hdr
     state.opencode.mcp_port = bound_port
-    state.opencode.mcp_token = random_hex_token()
+    state.opencode.mcp_token = token
     state.opencode.queue_register_mcp()
     OpenCodeRuntime {
         mcp_listener: .Some(move listener)
