@@ -2,6 +2,18 @@
 
 Forward-going changelog for Hippocompass. Entries record landed changes; completed milestone detail lives in [History](history.md) and rationale/alternatives live in `.agents/notes/`. Existing entries below are backfilled from actual git commits and dates in this repository.
 
+## 2026-12-30
+- **Config-driven extensions (`config.json` `extensions` array, local + GitHub)** (host + tests + docs): implemented [config-driven extensions](../../.agents/notes/implemented/feature/2026-12-30-config-extensions.md):
+  - Added `extensions` array to `config.json` with entries `{id, source: "local"|"github", path?, repo?, ref?, enabled, props, bounds, keepAlive, hidden, suspended, hibernateMs}`.
+  - Reused existing deterministic reload: `ConfigExtensionsPipeline` + `config_extensions_load_or_reload` reconcile `UnitOrigin.ConfigExtension` units via `reconcile_origin_units` on the 200 ms watch cadence, keeping CLI `--extensions` and config entries isolated by origin.
+  - GitHub entries are shallow-cloned into `state/extensions-cache/<slug>@<ref>/` (git via `std.sys.Process`) with atomic temp+rename finalization and ready-marker gating; local entries resolve like scene scripts.
+  - Added `.Process` capability to `package.blood`; synced [README.md](../../README.md), [docs/guides/development.md](../guides/development.md), [docs/specs/scripting.md](../specs/scripting.md), and [docs/references/opencode-plugin-system.md](../references/opencode-plugin-system.md).
+  - Verified with `blood check .`, `blood lint .` (0 findings in `src/*.blood`), `blood test 'hippocompass.' --engine native` (153/153), and `blood build --dev`.
+- **Extensions manager panel (list, toggle, add, remove)** (host + extension + docs): implemented [extensions manager panel](../../.agents/notes/implemented/feature/2026-12-30-extensions-manager-panel.md):
+  - Added built-in commands `extensions.toggle`, `extensions.remove`, `extensions.add` and host functions that mutate specs, persist `config.json` atomically, and reconcile via the existing pipeline (pending ops applied in `poll_watch_at`).
+  - Added `scripts/extensions/extensions-manager/init.js` overlay panel with list, toggle, remove, and add form, contributed to `menu.main`.
+  - Verified with `blood check .`, `blood lint .` (0 findings in `src/*.blood`), `blood test 'hippocompass.' --engine native` (153/153), and `blood build --dev`.
+
 ## 2026-12-29
 - **Experimental OpenCode infinite-canvas mini-app studio (`exp/opencode-canvas-studio`)** (host + extension + research + tests + docs): implemented [opencode infinite-canvas mini-app studio](../../.agents/notes/implemented/architecture/2026-12-29-opencode-canvas-studio.md) (research in [docs/references/agent-canvas-research.md](../references/agent-canvas-research.md)):
   - Added Godot-inspired `WorkspaceBus` (`src/workspace_bus.blood`: Event Bus pub/sub with `wake_on_event` hibernation wake + durable Shared Resources JSON + `WorkspaceApp` metadata), `UnitOrigin.WorkspaceApp` (`editor.app.<id>`, `src/content.blood`), isolated `state/playground/<draft>/` validate-before-publish staging (`src/playground.blood`), Hex-plus premade shapes (`Rect`/`Ellipse`/`Line`/`Arrow`/`Text`), region selection, `ShapeOp` undo/redo, `SketchArchive` (remove-on-publish + one-click restore), and text-native semantic sketch bundles with smallest-area tie-broken arrow-to-shape/app linking (`src/shapes.blood`, `src/history.blood`, `src/tools.blood`, `src/view.blood`), plus additive schema-v1 `state/workspace.json` persistence (`src/workspace_store.blood`).

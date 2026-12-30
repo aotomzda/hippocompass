@@ -346,7 +346,7 @@ pub fn scene_nodes_reconcile(mut state: HostState, now_ms: u64) -> bool needs { 
 }
 
 test "multi-extension loader isolates VMs, exposes @app/commands/@app/slots/@app/input, and rolls back failed reloads" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         std.sys.Fs.make_dir_all("exts/alpha")?
         std.sys.Fs.make_dir_all("exts/beta")?
         std.sys.write_text("exts/alpha/init.js", """
@@ -466,4 +466,434 @@ test "scene.nodes parser validates entries, rejects traversal/duplicates, and pr
     assert logs.len() == logs_before + 6u64
     assert p.specs.len() == 2u64
     assert p.specs[0].id == "help-button"
+}
+
+/// Config-driven extensions (`config.json` top-level `extensions` array). One entry per extension,
+/// local directory or GitHub repository, reconciled as `UnitOrigin.ConfigExtension`.
+@derive(Eq, Show)
+pub struct ConfigExtensionSpec {
+    pub id: str
+    pub source: str
+    pub path: str = ""
+    pub repo: str = ""
+    pub ref_name: str = "main"
+    pub enabled: bool = true
+    pub props_json: str = "{}"
+    pub bounds: Option<Rect> = .None
+    pub keep_alive: bool = false
+    pub hidden: bool = false
+    pub suspended: bool = false
+    pub hibernate_ms: f64 = DEFAULT_HIBERNATE_MS
+}
+
+/// Error returned when validating `extensions` in `config.json`.
+@derive(Eq, Show)
+pub struct ConfigExtensionParseError {
+    pub message: str
+}
+
+pub struct ConfigExtensionsPipeline {
+    pub specs: Vec<ConfigExtensionSpec> = []
+    pub last_fingerprint: str = ""
+    priv logged_invalid: Set<str> = Set.new()
+    priv clone_backoff: Map<str, u64> = Map.new()
+}
+
+pub fn ConfigExtensionsPipeline.empty() -> ConfigExtensionsPipeline { ConfigExtensionsPipeline {} }
+
+@derive(Eq, Show)
+pub enum ConfigExtensionOp {
+    Toggle { id: str, enabled: bool }
+    Remove { id: str }
+    Add { spec: ConfigExtensionSpec }
+}
+
+pub fn parse_config_extensions(config: std.json.Value) -> Vec<ConfigExtensionSpec> fails { ConfigExtensionParseError } {
+    let .Some(exts_val) = config.get_view("extensions") else {
+        return []
+    }
+    let std.json.Value.List { items } = exts_val else {
+        fail ConfigExtensionParseError { message: "extensions must be an array" }
+    }
+    let out: Vec<ConfigExtensionSpec> = []
+    let seen: Set<str> = Set.new()
+    for i in 0u64..items.len() {
+        let item = items[i]
+        let std.json.Value.Object { keys, values } = item else {
+            fail ConfigExtensionParseError { message: "extensions[$i] must be an object" }
+        }
+        let id_opt: Option<str> = .None
+        let source_opt: Option<str> = .None
+        let path_opt: Option<str> = .None
+        let repo_opt: Option<str> = .None
+        let ref_name = "main"
+        let enabled = true
+        let props_json = "{}"
+        let bounds: Option<Rect> = .None
+        let keep_alive = false
+        let hidden = false
+        let suspended = false
+        let hibernate_ms: f64 = DEFAULT_HIBERNATE_MS
+        for j in 0u64..keys.len() {
+            let k = keys[j]
+            let v = values[j]
+            if k == "id" {
+                let .Some(s) = v.as_str() else { fail ConfigExtensionParseError { message: "extensions[$i].id must be a string" } }
+                id_opt = .Some(s.clone())
+            } else if k == "source" {
+                let .Some(s) = v.as_str() else { fail ConfigExtensionParseError { message: "extensions[$i].source must be a string" } }
+                source_opt = .Some(s.clone())
+            } else if k == "path" {
+                let .Some(s) = v.as_str() else { fail ConfigExtensionParseError { message: "extensions[$i].path must be a string" } }
+                path_opt = .Some(s.clone())
+            } else if k == "repo" {
+                let .Some(s) = v.as_str() else { fail ConfigExtensionParseError { message: "extensions[$i].repo must be a string" } }
+                repo_opt = .Some(s.clone())
+            } else if k == "ref" {
+                let .Some(s) = v.as_str() else { fail ConfigExtensionParseError { message: "extensions[$i].ref must be a string" } }
+                ref_name = s.clone()
+            } else if k == "enabled" {
+                let .Some(b) = v.as_bool() else { fail ConfigExtensionParseError { message: "extensions[$i].enabled must be a boolean" } }
+                enabled = b
+            } else if k == "props" {
+                props_json = v.encode()
+            } else if k == "bounds" {
+                if !v.is_null() {
+                    let .Some(r) = parse_bounds_obj(v) else { fail ConfigExtensionParseError { message: "extensions[$i].bounds must be {x,y,width,height}" } }
+                    bounds = .Some(r)
+                }
+            } else if k == "keepAlive" {
+                let .Some(b) = v.as_bool() else { fail ConfigExtensionParseError { message: "extensions[$i].keepAlive must be a boolean" } }
+                keep_alive = b
+            } else if k == "hidden" {
+                let .Some(b) = v.as_bool() else { fail ConfigExtensionParseError { message: "extensions[$i].hidden must be a boolean" } }
+                hidden = b
+            } else if k == "suspended" {
+                let .Some(b) = v.as_bool() else { fail ConfigExtensionParseError { message: "extensions[$i].suspended must be a boolean" } }
+                suspended = b
+            } else if k == "hibernateMs" {
+                let .Some(hf) = v.as_f64() else { fail ConfigExtensionParseError { message: "extensions[$i].hibernateMs must be a non-negative number" } }
+                if hf < 0.0 { fail ConfigExtensionParseError { message: "extensions[$i].hibernateMs must be non-negative" } }
+                hibernate_ms = hf
+            } else {
+                fail ConfigExtensionParseError { message: "unknown field '$k' in extensions[$i]" }
+            }
+        }
+        let .Some(id) = id_opt else { fail ConfigExtensionParseError { message: "extensions[$i] missing required 'id'" } }
+        if !is_valid_scene_node_id(id) {
+            fail ConfigExtensionParseError { message: "invalid id '$id' in extensions[$i]" }
+        }
+        if !seen.insert(id.clone()) {
+            fail ConfigExtensionParseError { message: "duplicate id '$id' in extensions" }
+        }
+        let source = match source_opt {
+            .Some(s) => s
+            .None => {
+                if path_opt is .Some(_) { "local" }
+                else if repo_opt is .Some(_) { "github" }
+                else { fail ConfigExtensionParseError { message: "extensions[$i] missing source/path/repo" } }
+            }
+        }
+        if source != "local" && source != "github" {
+            fail ConfigExtensionParseError { message: "unknown source '$source' in extensions[$i]" }
+        }
+        let spec = if source == "local" {
+            let .Some(p) = path_opt else { fail ConfigExtensionParseError { message: "extensions[$i] (local) missing path" } }
+            if !is_safe_scene_script_path(p) { fail ConfigExtensionParseError { message: "invalid path '$p' in extensions[$i]" } }
+            ConfigExtensionSpec {
+                id: id.clone(), source: "local", path: p.clone(), repo: "", ref_name: ref_name.clone(),
+                enabled, props_json: props_json.clone(), bounds, keep_alive, hidden, suspended, hibernate_ms
+            }
+        } else {
+            let .Some(r) = repo_opt else { fail ConfigExtensionParseError { message: "extensions[$i] (github) missing repo" } }
+            ConfigExtensionSpec {
+                id: id.clone(), source: "github", path: "", repo: r.clone(), ref_name: ref_name.clone(),
+                enabled, props_json: props_json.clone(), bounds, keep_alive, hidden, suspended, hibernate_ms
+            }
+        }
+        out.push(spec)
+    }
+    out
+}
+
+pub fn ConfigExtensionsPipeline.apply_config(mut p: ConfigExtensionsPipeline, config: std.json.Value, mut logs: Vec<str>) -> bool {
+    let next = parse_config_extensions(config) catch {
+        err => {
+            let snap = match config.get_view("extensions") { .Some(v) => v.encode(), .None => "null" }
+            if p.logged_invalid.len() < MAX_LOGGED_INVALID_SCENE_NODES && p.logged_invalid.insert(move snap) {
+                logs.push("hippocompass: invalid extensions: ${err.message}; keeping previous")
+            }
+            return false
+        }
+    }
+    let changed = next != p.specs
+    p.specs = move next
+    changed
+}
+
+priv fn config_extension_cache_root(state: HostState) -> str needs { std.sys.Env } {
+    // env override
+    let env_val = std.sys.Env.var("HIPPOCOMPASS_EXTENSION_CACHE")
+    if env_val is .Some(v) && !v.is_empty() {
+        return v
+    }
+    let ws = state.paths.resolved_workspace_path()
+    if (try std.path.parent(ws)).ok() is .Some(parent) {
+        if !parent.is_empty() && parent != "." {
+            return std.path.join(parent, "extensions-cache")
+        }
+    }
+    "extensions-cache"
+}
+
+priv fn sanitize_cache_name(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('-')
+        }
+    }
+    match (try out.to_str()) { .Ok(v) => v, .Err(_) => "ext" }
+}
+
+priv fn ensure_github_extension(repo: str, ref_name: str, cache_root: str, mut logs: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let slug = sanitize_cache_name(repo)
+    let ref_slug = sanitize_cache_name(ref_name)
+    let dir_name = "${slug}@${ref_slug}"
+    let target = std.path.join(cache_root, dir_name)
+    let init_path = std.path.join(target, "init.js")
+    let exists_init = std.sys.Fs.exists(init_path) catch { std.sys.IoError { .. } => false }
+    if exists_init {
+        return .Some(target)
+    }
+    // clone
+    let _ = std.sys.Fs.make_dir_all(cache_root) catch { std.sys.IoError { .. } => { logs.push("hippocompass: could not create extension cache") } }
+    let tmp = std.path.join(cache_root, ".tmp-${dir_name}")
+    let _ = std.sys.Fs.remove_tree(tmp) catch { std.sys.IoError { .. } => { logs.push("hippocompass: io error") } }
+    let argv: Vec<str> = []
+    argv.push("git")
+    argv.push("clone")
+    argv.push("--depth")
+    argv.push("1")
+    if !ref_name.is_empty() {
+        argv.push("--branch")
+        argv.push(ref_name.clone())
+    }
+    // normalize repo url
+    let url = if repo.contains("://") || repo.starts_with("git@") {
+        repo.clone()
+    } else {
+        "https://github.com/${repo}.git"
+    }
+    argv.push(url)
+    argv.push(tmp.clone())
+    let cmd = std.sys.argv_command(argv)
+    let ok = (try std.sys.Process.run(cmd)).ok() is .Some(_)
+    if !ok {
+        logs.push("hippocompass: failed to clone github extension '$repo'")
+        let _ = std.sys.Fs.remove_tree(tmp) catch { std.sys.IoError { .. } => { logs.push("hippocompass: io error") } }
+        return .None
+    }
+    // rename tmp -> target (remove target first if partial)
+    let _ = std.sys.Fs.remove_tree(target) catch { std.sys.IoError { .. } => { logs.push("hippocompass: io error") } }
+    let _ = std.sys.Fs.rename(tmp, target) catch { std.sys.IoError { .. } => { logs.push("hippocompass: io error") } }
+    let target_ok = std.sys.Fs.exists(std.path.join(target, "init.js")) catch { std.sys.IoError { .. } => false }
+    if !target_ok {
+        logs.push("hippocompass: failed to finalize github extension '$repo'")
+        let _ = std.sys.Fs.remove_tree(tmp) catch { std.sys.IoError { .. } => { logs.push("hippocompass: io error") } }
+        return .None
+    }
+    let ready_init = std.sys.Fs.exists(std.path.join(target, "init.js")) catch { std.sys.IoError { .. } => false }
+    if !ready_init {
+        logs.push("hippocompass: cloned github extension '$repo' has no init.js")
+        return .None
+    }
+    .Some(target)
+}
+
+pub fn config_extensions_load_or_reload(mut state: HostState, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let specs = state.config_extensions.specs.clone()
+    let enabled: Vec<ConfigExtensionSpec> = []
+    for sp in specs {
+        if sp.enabled { enabled.push(sp.clone()) }
+    }
+    if enabled.is_empty() && state.unit_count(.ConfigExtension) == 0u64 {
+        return false
+    }
+    let cache_root = config_extension_cache_root(state)
+    let fp_buf = std.bytes.Bytes.new()
+    let desired: Vec<UnitSpec> = []
+    for sp0 in enabled {
+        let sp = sp0.clone()
+        let dir_opt: Option<str> = if sp.source == "local" {
+            let resolved = resolve_scene_script_dir(state.paths.config, sp.path)
+            .Some(resolved)
+        } else {
+            let next_allowed = state.config_extensions.clone_backoff.get(sp.repo.clone()) ?? 0u64
+            if now_ms < next_allowed {
+                .None
+            } else {
+                let res = ensure_github_extension(sp.repo, sp.ref_name, cache_root, mut state.logs)
+                if res is .None {
+                    state.config_extensions.clone_backoff.insert(sp.repo.clone(), now_ms + 10000u64)
+                }
+                res
+            }
+        }
+        let .Some(dir) = dir_opt else { continue }
+        let (srcs, ufp) = scan_source_dir(dir)
+        fp_buf.push_str(sp.id)
+        fp_buf.push_byte('|')
+        fp_buf.push_str(dir)
+        fp_buf.push_byte('|')
+        fp_buf.push_str(sp.props_json)
+        fp_buf.push_byte('|')
+        if sp.bounds is .Some(rb) {
+            fp_buf.push_str("${rb.x},${rb.y},${rb.width},${rb.height}")
+        }
+        fp_buf.push_byte('|')
+        fp_buf.push_str(if sp.keep_alive { "1" } else { "0" })
+        fp_buf.push_str(if sp.hidden { "1" } else { "0" })
+        fp_buf.push_str(if sp.suspended { "1" } else { "0" })
+        fp_buf.push_str("|${sp.hibernate_ms}|")
+        fp_buf.push_str(ufp)
+        fp_buf.push_str(";\n")
+        desired.push(UnitSpec {
+            origin: .ConfigExtension
+            id: sp.id
+            node_key: "editor.ext.${sp.id}"
+            dir: dir
+            props_json: sp.props_json
+            pass_props_to_enter: true
+            sources: move srcs
+            fingerprint: ufp
+            bounds: sp.bounds
+            keep_alive: sp.keep_alive
+            hidden: sp.hidden
+            suspended: sp.suspended
+            hibernate_ms: sp.hibernate_ms
+        })
+    }
+    let combined_fp = match (try fp_buf.to_str()) {
+        .Ok(s) => s
+        .Err(_) => "invalid-utf8-fingerprint"
+    }
+    if combined_fp == state.config_extensions.last_fingerprint && state.unit_count(.ConfigExtension) == desired.len() {
+        return false
+    }
+    let changed = reconcile_origin_units(mut state, .ConfigExtension, move desired, now_ms)
+    state.config_extensions.last_fingerprint = combined_fp
+    changed
+}
+
+priv fn config_extension_spec_to_json(move sp: ConfigExtensionSpec) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", std.json.Value.Str { value: sp.id })
+    let is_local = sp.source == "local"
+    o.push("source", std.json.Value.Str { value: sp.source })
+    if is_local {
+        o.push("path", std.json.Value.Str { value: sp.path })
+    } else {
+        o.push("repo", std.json.Value.Str { value: sp.repo })
+        o.push("ref", std.json.Value.Str { value: sp.ref_name })
+    }
+    o.push("enabled", std.json.Value.Bool { value: sp.enabled })
+    let props_val = std.json.Value.parse(sp.props_json) catch { std.json.Bad { .. } => std.json.Value.Null }
+    o.push("props", props_val)
+    if sp.bounds is .Some(rb) {
+        let bo = std.json.object()
+        bo.push("x", std.json.Value.parse("${rb.x}") catch { std.json.Bad { .. } => std.json.Value.Null })
+        bo.push("y", std.json.Value.parse("${rb.y}") catch { std.json.Bad { .. } => std.json.Value.Null })
+        bo.push("width", std.json.Value.parse("${rb.width}") catch { std.json.Bad { .. } => std.json.Value.Null })
+        bo.push("height", std.json.Value.parse("${rb.height}") catch { std.json.Bad { .. } => std.json.Value.Null })
+        o.push("bounds", std.json.ObjectBuilder.finish(bo))
+    }
+    o.push("keepAlive", std.json.Value.Bool { value: sp.keep_alive })
+    o.push("hidden", std.json.Value.Bool { value: sp.hidden })
+    o.push("suspended", std.json.Value.Bool { value: sp.suspended })
+    o.push("hibernateMs", std.json.Value.parse("${sp.hibernate_ms}") catch { std.json.Bad { .. } => std.json.Value.Null })
+    std.json.ObjectBuilder.finish(o)
+}
+
+pub fn HostState.config_extensions_persist(mut state: HostState) needs { std.sys.Fs } {
+    let old = state.config.value
+    let o = std.json.object()
+    match old {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys.get(i) == "extensions" { continue }
+                o.push(keys.get(i).clone(), values.get(i).clone())
+            }
+        }
+        _ => {}
+    }
+    let items = std.buf.new<std.json.Value>()
+    for sp0 in state.config_extensions.specs {
+        let sp = sp0.clone()
+        items.push(config_extension_spec_to_json(move sp))
+    }
+    o.push("extensions", std.json.Value.List { items })
+    let newval = std.json.ObjectBuilder.finish(o)
+    state.config.value = newval.clone()
+    state.config.encoded = newval.encode()
+    let _ = std.sys.write_text(state.config.path, state.config.encoded) catch { std.sys.IoError { .. } => { state.logs.push("hippocompass: could not persist config") } }
+}
+
+pub fn HostState.config_extensions_toggle(mut state: HostState, id: str, enabled: bool, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let found = false
+    for i in 0u64..state.config_extensions.specs.len() {
+        if state.config_extensions.specs[i].id == id {
+            state.config_extensions.specs[i].enabled = enabled
+            found = true
+        }
+    }
+    if !found { return false }
+    state.config_extensions_persist()
+    let _ = config_extensions_load_or_reload(mut state, now_ms)
+    true
+}
+
+pub fn HostState.config_extensions_remove(mut state: HostState, id: str, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let found = false
+    let kept: Vec<ConfigExtensionSpec> = []
+    for sp in state.config_extensions.specs {
+        if sp.id == id {
+            found = true
+        } else {
+            kept.push(sp.clone())
+        }
+    }
+    if !found { return false }
+    state.config_extensions.specs = move kept
+    state.config_extensions_persist()
+    let _ = config_extensions_load_or_reload(mut state, now_ms)
+    true
+}
+
+priv fn is_valid_config_extension_spec(sp: ConfigExtensionSpec) -> bool {
+    if !is_valid_scene_node_id(sp.id) { return false }
+    if sp.source != "local" && sp.source != "github" { return false }
+    if sp.source == "local" {
+        if sp.path.is_empty() { return false }
+        if !is_safe_scene_script_path(sp.path) { return false }
+    } else {
+        if sp.repo.is_empty() { return false }
+    }
+    if sp.hibernate_ms < 0.0 { return false }
+    true
+}
+
+pub fn HostState.config_extensions_add(mut state: HostState, move spec: ConfigExtensionSpec, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    if !is_valid_config_extension_spec(spec) { return false }
+    for sp in state.config_extensions.specs {
+        if sp.id == spec.id { return false }
+    }
+    state.config_extensions.specs.push(move spec)
+    state.config_extensions_persist()
+    let _ = config_extensions_load_or_reload(mut state, now_ms)
+    true
 }

@@ -493,6 +493,9 @@ pub const CMD_HISTORY_SWITCH_BRANCH: str = "history.switchBranch"
 pub const CMD_HISTORY_CLEAR: str = "history.clear"
 pub const CMD_SELECTION_SELECT: str = "selection.select"
 pub const CMD_MENU_OPEN: str = "menu.open"
+pub const CMD_EXTENSIONS_TOGGLE: str = "extensions.toggle"
+pub const CMD_EXTENSIONS_REMOVE: str = "extensions.remove"
+pub const CMD_EXTENSIONS_ADD: str = "extensions.add"
 
 @derive(Copy, Eq, Show)
 pub enum CommandShape {
@@ -603,6 +606,9 @@ priv fn command_registry_initial() -> Vec<CommandEntry> {
         CommandEntry { id: CMD_HISTORY_CLEAR, shape: .Instant },
         CommandEntry { id: CMD_SELECTION_SELECT, shape: .Instant },
         CommandEntry { id: CMD_MENU_OPEN, shape: .Instant },
+        CommandEntry { id: CMD_EXTENSIONS_TOGGLE, shape: .Instant },
+        CommandEntry { id: CMD_EXTENSIONS_REMOVE, shape: .Instant },
+        CommandEntry { id: CMD_EXTENSIONS_ADD, shape: .Instant },
     ]
 }
 

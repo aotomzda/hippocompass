@@ -1384,7 +1384,7 @@ test "opencode allowlist, base64, loopback URL, and chunked decoding" {
 }
 
 test "opencode MCP JSON-RPC initialize, tools/list, and full playground-to-canvas lifecycle" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
         let state = HostState.load(Paths.for_root("."), Viewport.new(1280.0, 800.0))
         let init_r = mcp_handle_jsonrpc(mut state, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
         assert init_r is .Some(ir) && ir.contains("hippocompass") && ir.contains("2025-03-26")

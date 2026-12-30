@@ -20,6 +20,7 @@ Documentation map for Hippocompass (native Blood host with embedded pure-Blood P
 - [README](../README.md): overview, quick start, build/test commands, credits, and license.
 - [Development, diagnostics, and profiling](guides/development.md): Linux GUI (`wgpu-native`) setup, desktop launcher, env/CLI flags, `HIPPOCOMPASS_DRAW_LOG`, `HIPPOCOMPASS_PERF_PROBE`, and `HIPPOCOMPASS_SEED_STROKES`.
 - [Upstream updates](guides/upstream-updates.md): Blood and PsychoScript pins, update checks, upgrade steps, minimal `vendor/psychoscript/` patches, and verification gate.
+- [Extension development](guides/extensions.md): authoring, testing (headless render + playground staging), hot reload, and common pitfalls for PsychoScript extensions.
 - [AGENTS.md](../AGENTS.md) and [docs/AGENTS.md](AGENTS.md): agent-agnostic workflow rules and docs editing conventions.
 
 ## Planning
@@ -41,7 +42,7 @@ Documentation map for Hippocompass (native Blood host with embedded pure-Blood P
 - [Code Mode](references/codemode.md): agent tool-execution reference.
 - [OpenCode Reloaded](references/opencode-reloaded.md): hot-reloading plugins and registries via composable `State` transformations.
 - [Agent canvas research](references/agent-canvas-research.md): Hex Annotate, OpenCode v2.6.7 loopback/MCP/free-model specs, and Godot inter-scene communication patterns.
-
+- [OpenCode plugin system](references/opencode-plugin-system.md): OpenCode's config-driven plugin model (local dirs, npm, git specs, cache, load order, hooks, approval, hot reload) and its mapping to Hippocompass extensions.
 ## Decision log (`.agents/notes/`)
 
 Dated, categorized engineering decision log under `.agents/notes/<status>/<category>/yyyy-mm-dd-topic.md` (`proposed/`, `implemented/`, `rejected/`). There is no global note index; frontmatter `scope` and topic are the retrieval index (see `.agents/skills/agent-notes/SKILL.md`).
