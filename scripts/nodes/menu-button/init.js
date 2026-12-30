@@ -41,6 +41,8 @@ let isOpen = false;
 let restoredOpen = null;
 let autoCloseNarrow = DEFAULT_PROPS.autoCloseNarrow;
 let restoredAutoCloseNarrow = null;
+let restoredPropAutoCloseNarrow = null;
+let vpConn = null;
 let entered = false;
 let statusMsg = "";
 let lastZoomLabel = "";
@@ -479,23 +481,29 @@ exports.enter = function (props) {
   activeCfg = normalizeProps(props);
   isOpen = restoredOpen !== null ? restoredOpen : false;
   restoredOpen = null;
-  autoCloseNarrow = restoredAutoCloseNarrow !== null ? restoredAutoCloseNarrow : activeCfg.autoCloseNarrow;
+  autoCloseNarrow =
+    restoredAutoCloseNarrow !== null && restoredPropAutoCloseNarrow === activeCfg.autoCloseNarrow
+      ? restoredAutoCloseNarrow
+      : activeCfg.autoCloseNarrow;
   restoredAutoCloseNarrow = null;
+  restoredPropAutoCloseNarrow = null;
   entered = true;
   statusMsg = "";
   cmds.register(activeCfg.command, "onMenuToggle", { fallback: true });
   history.onChange("onHistoryChange");
-  camera.viewportChanged.Connect((info) => {
-    if (!isOpen) return;
-    const nextZoom = formatZoomLabel(info && typeof info.zoom === "number" ? info.zoom : 1);
-    const vw = info && typeof info.viewportWidth === "number" && isFinite(info.viewportWidth) ? info.viewportWidth : 960;
-    const vh = info && typeof info.viewportHeight === "number" && isFinite(info.viewportHeight) ? info.viewportHeight : 640;
-    const nextMaxH = Math.max(240, Math.min(activeCfg.maxHeight, Math.round(vh - activeCfg.margin * 2)));
-    const nextNarrow = vw < activeCfg.autoCloseWidth;
-    if (nextZoom !== lastZoomLabel || nextMaxH !== lastMaxH || nextNarrow !== lastNarrow) {
-      renderOverlay();
-    }
-  });
+  if (camera.viewportChanged && typeof camera.viewportChanged.Connect === "function") {
+    vpConn = camera.viewportChanged.Connect((info) => {
+      if (!isOpen) return;
+      const nextZoom = formatZoomLabel(info && typeof info.zoom === "number" ? info.zoom : 1);
+      const vw = info && typeof info.viewportWidth === "number" && isFinite(info.viewportWidth) ? info.viewportWidth : 960;
+      const vh = info && typeof info.viewportHeight === "number" && isFinite(info.viewportHeight) ? info.viewportHeight : 640;
+      const nextMaxH = Math.max(240, Math.min(activeCfg.maxHeight, Math.round(vh - activeCfg.margin * 2)));
+      const nextNarrow = vw < activeCfg.autoCloseWidth;
+      if (nextZoom !== lastZoomLabel || nextMaxH !== lastMaxH || nextNarrow !== lastNarrow) {
+        renderOverlay();
+      }
+    });
+  }
   renderOverlay();
 };
 
@@ -508,7 +516,7 @@ exports.onMenuToggle = function () {
 };
 
 exports.saveHotState = function () {
-  return { open: isOpen, autoCloseNarrow };
+  return { open: isOpen, autoCloseNarrow, propAutoCloseNarrow: activeCfg.autoCloseNarrow };
 };
 
 exports.loadHotState = function (state) {
@@ -528,11 +536,15 @@ exports.loadHotState = function (state) {
       dirty = true;
     } else {
       restoredAutoCloseNarrow = state.autoCloseNarrow;
+      restoredPropAutoCloseNarrow =
+        typeof state.propAutoCloseNarrow === "boolean" ? state.propAutoCloseNarrow : null;
     }
   }
   if (dirty) renderOverlay();
 };
 
 exports.exit = function () {
+  if (vpConn && typeof vpConn.Disconnect === "function") vpConn.Disconnect();
+  vpConn = null;
   overlays.close(activeCfg.overlayId);
 };

@@ -1051,3 +1051,39 @@ test "drawing board select, move, eraser, and shape delete undo/redo" {
     assert state.execute_command(CMD_HISTORY_UNDO, CommandCtx {})
     assert state.shapes.shapes.len() == 1u64
 }
+
+test "shapes NaN/Inf, negative stroke width, duplicate/MAX_U64_ID guards, and SketchArchive FIFO reload" {
+    let nan = 0.0 / 0.0
+    assert !rects_d_intersect(Rectd.new(nan, 0.0, 10.0, 10.0), Rectd.new(0.0, 0.0, 10.0, 10.0))
+    assert point_to_rectd_dist(nan, 0.0, Rectd.new(0.0, 0.0, 10.0, 10.0)) > 1.0e100
+    assert point_to_rectd_dist(0.0, 0.0, Rectd.new(nan, 0.0, 10.0, 10.0)) > 1.0e100
+
+    let sdoc = ShapeDocument.new()
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    // Negative stroke_width is sanitized and does not inflate hit radius.
+    let .Some(ln) = sdoc.add_shape(CanvasShape {
+        id: 0u64, kind: .Line, x0: 0.0, y0: 0.0, x1: 100.0, y1: 0.0, stroke_color: white, stroke_width: -100.0
+    }) else { assert false; return }
+    assert ln.stroke_width == DEFAULT_SHAPE_WIDTH
+    assert sdoc.hit_test_d(50.0, 40.0, 4.0) is .None
+
+    // Duplicate ID in reapply_shape_op and MAX_U64_ID in restore_persisted are safely rejected.
+    assert reapply_shape_op(mut sdoc, .AddShape { shape: clone_shape(ln) }) is .None
+    assert sdoc.shapes.len() == 1u64
+    let bad_list: Vec<CanvasShape> = [
+        CanvasShape { id: 0u64, kind: .Ellipse, x0: 0.0, y0: 0.0, x1: 10.0, y1: 10.0, stroke_color: white },
+        CanvasShape { id: MAX_U64_ID, kind: .Ellipse, x0: 0.0, y0: 0.0, x1: 10.0, y1: 10.0, stroke_color: white },
+        CanvasShape { id: 5u64, kind: .Ellipse, x0: 0.0, y0: 0.0, x1: 10.0, y1: 10.0, stroke_color: white },
+        CanvasShape { id: 5u64, kind: .Ellipse, x0: 1.0, y0: 1.0, x1: 11.0, y1: 11.0, stroke_color: white },
+    ]
+    sdoc.restore_persisted(move bad_list)
+    assert sdoc.shapes.len() == 1u64 && sdoc.shapes[0].id == 5u64 && sdoc.next_id == 6u64
+
+    // SketchArchive.restore_persisted sets next_seq beyond max suffix after FIFO eviction.
+    let arch = SketchArchive.new()
+    arch.restore_persisted([
+        ArchivedSketch { id: "sketch-2", created_ms: 1u64, bounds: Rectd.new(0.0, 0.0, 10.0, 10.0) },
+        ArchivedSketch { id: "sketch-129", created_ms: 2u64, bounds: Rectd.new(0.0, 0.0, 10.0, 10.0) },
+    ])
+    assert arch.next_seq == 130u64
+}

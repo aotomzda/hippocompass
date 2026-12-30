@@ -18,9 +18,9 @@ Guide for authoring, testing, and shipping PsychoScript extensions for Hippocomp
 
 ## Testing before claiming it works
 
-1. **Syntax/load smoke**: mount the extension with `--extensions <dir>` or a config entry and run headless:
+1. **Syntax/load smoke**: check syntax with `node --check <path>/init.js`, mount with `--tool <single-ext-dir>` (or `--extensions <parent-dir>` / a `config.json` entry), and run headless:
    ```bash
-   HIPPOCOMPASS_CONFIG=./config.json blood run --release -- --headless-render /tmp/out.png --frames 10
+   HIPPOCOMPASS_CONFIG=./config.json blood run --release -- --tool scripts/extensions/<name> --headless-render /tmp/out.png --frames 10
    ```
    Check the PNG (and `Content error` in the image) before assuming success.
 2. **Playground staging**: for agent-authored extensions, stage under `state/playground/<draft>/` and validate before publishing (see `src/playground.blood` and the canvas studio note). Do not publish unvalidated scripts.
@@ -35,7 +35,7 @@ Guide for authoring, testing, and shipping PsychoScript extensions for Hippocomp
 
 ## Common pitfalls
 
-- Script paths in `scene.nodes` must be **relative** and safe (absolute paths are rejected).
+- Script paths in `scene.nodes` and local `extensions` must be **relative** and safe (absolute paths, drive prefixes, `.`, and `..` segments are rejected).
 - `exports.onToggle` is a function expression, not hoisted; call `exports.onToggle()` (or define a local function) inside `enter`.
 - Do not leave trailing shell artifacts (`EOF`, `echo`) in script files.
 - `ui.box` with `w: "fill"` may collapse inside `ui.morphPanel` bodies; use a derived width (`panelWidth - 2 * padX`) instead.
@@ -43,9 +43,9 @@ Guide for authoring, testing, and shipping PsychoScript extensions for Hippocomp
 
 ## DX checklist for new agents
 
-1. Copy `scripts/extensions/_template/` to start.
+1. Copy `scripts/extensions/_template/` (automatically skipped by `--extensions`) to start.
 2. Run `node --check scripts/extensions/<name>/init.js`.
-3. Render with `scripts/dev/render-extension.sh scripts/extensions/<name>` and inspect the PNG.
+3. Render with `scripts/dev/render-extension.sh scripts/extensions/<name>` (auto-selects `--tool` for single extensions, `--extensions` for parent dirs) and inspect the PNG.
 4. Stage agent-authored scripts under `state/playground/<draft>/` before publishing.
 5. Prefer service-free host entry points (pending-operation queues) to avoid invasive `provide` changes.
 6. Record verification evidence before flipping a note to `implemented`.

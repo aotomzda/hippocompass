@@ -1468,4 +1468,20 @@ test "workspace snapshot encode/decode round-trip and atomic MemFs store" {
     assert (try WorkspaceSnapshot.decode("{\"schema_version\":1,\"ink\":{\"strokes\":[{\"id\":0,\"style\":{\"color\":{\"r\":0,\"g\":0,\"b\":0,\"a\":1}},\"points\":[[0,0]]}]}}")).is_err()
     assert (try WorkspaceSnapshot.decode("{\"schema_version\":1,\"ink\":{\"strokes\":[{\"id\":1,\"style\":{\"color\":{\"r\":0,\"g\":0,\"b\":0,\"a\":1}},\"points\":[]}]}}")).is_err()
     assert (try WorkspaceSnapshot.decode("{\"schema_version\":1,\"ink\":{\"strokes\":[{\"id\":1,\"style\":{\"color\":{\"r\":0,\"g\":0,\"b\":0,\"a\":1}},\"points\":[[0,0]]},{\"id\":1,\"style\":{\"color\":{\"r\":0,\"g\":0,\"b\":0,\"a\":1}},\"points\":[[1,1]]}]}}")).is_err()
+
+    // Shape decode rejects id=0, id=MAX_U64_ID, and deduplicates duplicate IDs.
+    let shaped = WorkspaceSnapshot.decode("{\"schema_version\":1,\"shapes\":[{\"id\":0,\"kind\":\"ellipse\",\"x0\":0,\"y0\":0,\"x1\":1,\"y1\":1},{\"id\":18446744073709551615,\"kind\":\"ellipse\",\"x0\":0,\"y0\":0,\"x1\":1,\"y1\":1},{\"id\":7,\"kind\":\"ellipse\",\"x0\":0,\"y0\":0,\"x1\":10,\"y1\":10},{\"id\":7,\"kind\":\"ellipse\",\"x0\":1,\"y0\":1,\"x1\":11,\"y1\":11}]}")?
+    assert shaped.shapes.len() == 1u64 && shaped.shapes[0].id == 7u64
+
+    // WorkspaceApp hotState round-trips on workspaceApps without leaking into scenes[].
+    let app_hs: Map<str, str> = Map.new()
+    app_hs.insert("demo", "{\"count\":9}")
+    let app_snap = WorkspaceSnapshot {
+        workspace_apps: [WorkspaceAppRecord { id: "demo", title: "Demo", bounds: Rect.new(0.0, 0.0, 100.0, 80.0) }]
+        app_hot_states: app_hs
+    }
+    let .Some(app_enc) = app_snap.encode() else { assert false; return }
+    let app_dec = WorkspaceSnapshot.decode(app_enc)?
+    assert app_dec.scenes.is_empty()
+    assert app_dec.workspace_apps.len() == 1u64 && app_dec.app_hot_states.get_view("demo") == .Some("{\"count\":9}")
 }

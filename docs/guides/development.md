@@ -33,7 +33,8 @@ Explicit CLI flags (`--tool DIR`, `--tool=DIR`, `--extensions DIR`, `--extension
 - `HIPPOCOMPASS_STATE`: path to persisted view state JSON (default: `./state/workspace-view.json`, gitignored, atomic writes, `center` + `zoom` only).
 - `HIPPOCOMPASS_WORKSPACE`: path to durable schema-v1 workspace store JSON (default: `./state/workspace.json`, gitignored, atomic writes; ink strokes + pen defaults, host-owned `Element` nodes, and `ScriptUnit` bounds/lifecycle/hot-state snapshots; Day-0 blank invariant).
 - `HIPPOCOMPASS_TOOL` / `--tool DIR`: optional mounted PsychoScript content directory (default: none).
-- `HIPPOCOMPASS_EXTENSIONS` / `--extensions DIR`: optional multi-extension directory loading immediate subdirectories in sorted order (default: none).
+- `HIPPOCOMPASS_EXTENSIONS` / `--extensions DIR`: optional multi-extension directory loading immediate non-dot/non-underscore subdirectories in sorted order (default: none).
+- `HIPPOCOMPASS_EXTENSION_CACHE`: optional directory override for cloned GitHub extensions (default: `<workspace-dir>/extensions-cache`).
 - `HIPPOCOMPASS_OPENCODE` / `--opencode`: opt-in loopback bridge to a running local OpenCode v2.6.7 server (`service.json` Basic auth, restricted strictly to free Go-subscription models `opencode-go/beam-contributor` and `opencode-go/iceman-contributor-free`). Launch cleanly with just the Drawing Board toolbar & Agent Studio dock (or use `--extensions scripts/extensions` to mount all reference extensions):
   ```bash
   blood run --release -- --opencode --tool scripts/extensions/agent-studio

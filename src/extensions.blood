@@ -1365,3 +1365,30 @@ test "config extensions isolate node keys from CLI extensions and support atomic
         assert !disk_cfg2.contains("\"added\"")
     }
 }
+
+test "extensions hardening: skip _template, reject dot/drive paths, bound cache dir name, validate bounds" {
+    assert !is_safe_scene_script_path(".")
+    assert !is_safe_scene_script_path("./foo")
+    assert !is_safe_scene_script_path("C:/evil")
+    assert is_safe_scene_script_path("scripts/extensions/composer")
+
+    let long_dir = github_cache_dir_name("a-very-long-owner-name-0123456789/a-very-long-repo-name-0123456789-abcdef0123456789", "feature/very-long-branch-name-0123456789-abcdef0123456789-ghijklmnop")
+    assert long_dir.len() + 5u64 < 255u64
+
+    assert !is_valid_config_extension_spec(ConfigExtensionSpec {
+        id: "bad-bounds", source: "local", path: "exts/a", bounds: .Some(Rect.new(0.0, 0.0, -5.0, 10.0))
+    })
+
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
+        std.sys.Fs.make_dir_all("exts/_template")?
+        std.sys.write_text("exts/_template/init.js", "exports.enter = function() {};")?
+        std.sys.Fs.make_dir_all("exts/real")?
+        std.sys.write_text("exts/real/init.js", "exports.enter = function() {};")?
+        let p = Paths.for_root(".")
+        p.extensions = .Some("exts")
+        let state = HostState.load(move p, Viewport.new(960.0, 640.0))
+        assert state.unit_count(.Extension) == 1u64
+        assert state.root_scene.node_id_by_key("editor.ext._template") is .None
+        assert state.root_scene.node_id_by_key("editor.ext.real") is .Some(_)
+    }
+}

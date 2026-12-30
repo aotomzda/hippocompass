@@ -50,6 +50,9 @@ const SECTIONS = [
 
 let cfg = Object.assign({}, DEFAULT_PROPS);
 let panelOpen = false;
+let entered = false;
+let restoredOpen = null;
+let vpConn = null;
 
 function panelOverlayId() {
   return cfg.overlayId + ".panel";
@@ -144,9 +147,8 @@ function buildPanelSurface() {
   const top = Math.max(12, Math.min(vp.h - PANEL_H - 12, Math.round(rawTop)));
 
   const children = [
-    ui.row({ key: "help.hdr", w: "fill", align: "center", justify: "space-between" }, [
+    ui.row({ key: "help.hdr", w: "fill", align: "center", justify: "between" }, [
       ui.text("Quick Help", { color: "$text", size: 13, face: "semibold" }),
-      ui.box({ w: 150, h: 1 }, []),
       ui.box(
         {
           key: "help.close",
@@ -175,7 +177,7 @@ function buildPanelSurface() {
     for (let r = 0; r < sec.rows.length; r += 1) {
       const item = sec.rows[r];
       secRows.push(
-        ui.row({ key: "help.r." + s + "." + r, w: "fill", gap: 8, align: "center", justify: "space-between" }, [
+        ui.row({ key: "help.r." + s + "." + r, w: "fill", gap: 8, align: "center", justify: "between" }, [
           ui.row(
             {
               padX: 6,
@@ -239,15 +241,23 @@ function syncOverlays() {
 
 exports.enter = function (props) {
   cfg = normalizeProps(props);
+  panelOpen = restoredOpen !== null ? restoredOpen : false;
+  restoredOpen = null;
+  entered = true;
   cmds.register(cfg.command, "onHelpToggle", { fallback: true });
-  camera.viewportChanged.Connect(() => {
-    if (panelOpen) syncOverlays();
-  });
+  if (camera.viewportChanged && typeof camera.viewportChanged.Connect === "function") {
+    vpConn = camera.viewportChanged.Connect(() => {
+      if (panelOpen) syncOverlays();
+    });
+  }
   syncOverlays();
 };
 
 exports.exit = function () {
+  if (vpConn && typeof vpConn.Disconnect === "function") vpConn.Disconnect();
+  vpConn = null;
   overlays.close(panelOverlayId());
+  overlays.close(cfg.overlayId);
 };
 
 exports.saveHotState = function () {
@@ -256,8 +266,12 @@ exports.saveHotState = function () {
 
 exports.loadHotState = function (saved) {
   if (saved && typeof saved.open === "boolean") {
-    panelOpen = saved.open;
-    syncOverlays();
+    if (entered) {
+      panelOpen = saved.open;
+      syncOverlays();
+    } else {
+      restoredOpen = saved.open;
+    }
   }
 };
 
