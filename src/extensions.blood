@@ -1099,7 +1099,7 @@ priv fn github_spec_cache_key(sp: ConfigExtensionSpec) -> str {
     "${norm}@${sp.ref_name}"
 }
 
-priv fn ConfigExtensionsPipeline.record_fetch_failure(
+pub fn ConfigExtensionsPipeline.record_fetch_failure(
     mut p: ConfigExtensionsPipeline,
     cache_key: str,
     error: str,

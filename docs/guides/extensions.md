@@ -5,7 +5,7 @@ Guide for authoring, testing, and shipping PsychoScript extensions for Hippocomp
 ## Where extensions live
 
 - Opt-in reference extensions: `scripts/extensions/<name>/init.js`.
-- Config-driven extensions: declared in `config.json` under the top-level `extensions` array (local directory or GitHub repo).
+- Config-driven extensions: declared in `config.json` under the top-level `extensions` array (local directory or GitHub repo). GitHub entries fetch asynchronously in the background (up to 4 concurrent `git` clones via `GithubFetchRuntime`), mount cached entries immediately, back off exponentially on failure (`10 s` -> `30 s` -> `60 s` -> `120 s`), and expose status + `Retry` inside Extensions Manager (`config.extensionStatus()` / `extensions.retry`).
 - Scene nodes (`scene.nodes`) are separate: each entry is its own `Content` node with an isolated VM.
 
 ## Authoring rules

@@ -2998,6 +2998,50 @@ test "extensions-manager contributes menu.main slot, uses justify between, reloa
     }
 }
 
+test "extensions-manager surfaces async GitHub fetch status and dispatches extensions.retry" {
+    let mgr_src = provide { std.sys.Host } {
+        std.sys.Fs.read_text("scripts/extensions/extensions-manager/init.js")?
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
+        std.sys.Fs.make_dir_all("exts/extensions-manager")?
+        std.sys.write_text("exts/extensions-manager/init.js", mgr_src)?
+        let cache_dir = std.path.join("state/extensions-cache", github_cache_dir_name("owner/ready-ext", "main"))
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.write_text(std.path.join(cache_dir, "init.js"), "exports.enter = function() {};")?
+        std.sys.write_text(std.path.join(cache_dir, ".hippocompass-ready"), "ready\n")?
+        std.sys.write_text("config.json", "{\"extensions\":[{\"id\":\"ready-gh\",\"source\":\"github\",\"repo\":\"owner/ready-ext\",\"ref\":\"main\",\"enabled\":true},{\"id\":\"fail-gh\",\"source\":\"github\",\"repo\":\"owner/fail-ext\",\"ref\":\"main\",\"enabled\":true}]}")?
+        let p = Paths.for_root(".")
+        p.extensions = .Some("exts")
+        let state = HostState.load(move p, Viewport.new(960.0, 640.0))
+
+        // Seed a failed status on fail-gh and notify config.changed so panel renders Retry.
+        let rlogs: Vec<str> = []
+        state.config_extensions.record_fetch_failure("owner/fail-ext@main", "offline", 10u64, mut rlogs)
+        state.config_extensions.rebuild_status_json("state/extensions-cache")
+        assert state.execute_command("extensions.manager.toggle", CommandCtx {})
+
+        let .Some(surf) = find_test_overlay_surface(state, "ext.extensions-manager") else {
+            assert false
+            return
+        }
+        assert surface_contains_text(surf, "ready")
+        assert surface_contains_text(surf, "failed: offline")
+        assert find_surface_node_by_key(surf, "ext.retry.fail-gh") is .Some(_)
+        assert find_surface_node_by_key(surf, "ext.retry.ready-gh") is .None
+
+        // Pressing Retry dispatches extensions.retry and clears the failed status.
+        let .Some(retry_aid) = find_panel_action_id(state, "ext.extensions-manager", "ext.retry.fail-gh", false) else {
+            assert false
+            return
+        }
+        let owner = for u in state.units { if u.origin == .Extension { break u.content_id } } else { NodeId.new(0u64) }
+        assert owner.raw != 0u64
+        assert invoke_overlay_action(mut state, owner, retry_aid)
+        assert state.poll_watch_at(20u64)
+        assert !state.config_extensions.status_json.contains("offline")
+    }
+}
+
 priv fn find_menu_overlay_entry(s: HostState, id: str) -> Option<(NodeId, Option<u64>, Option<UiSurfaceNode>)> {
     for ov in s.overlays.sorted_entries() {
         if ov.id == id {
