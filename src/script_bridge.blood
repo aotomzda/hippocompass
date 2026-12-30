@@ -259,12 +259,24 @@ priv fn unit_allows_studio(state: HostState, scope: ScriptScope) -> bool {
         .Content { content_id, .. } => {
             for u in state.units {
                 if u.content_id == content_id {
-                    return u.origin != .WorkspaceApp
+                    return match u.origin {
+                        .WorkspaceApp => false
+                        .ConfigExtension => {
+                            for sp in state.config_extensions.specs {
+                                if sp.id == u.id {
+                                    break sp.source == "local"
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        .Tool | .Extension | .SceneNode => true
+                    }
                 }
             }
             match state.root_scene.node_key(content_id) {
-                .Some(k) => !k.starts_with(WORKSPACE_APP_KEY_PREFIX)
-                .None => true
+                .Some(k) => !k.starts_with(WORKSPACE_APP_KEY_PREFIX) && !k.starts_with(CONFIG_EXTENSION_NODE_KEY_PREFIX)
+                .None => false
             }
         }
     }
@@ -510,6 +522,18 @@ priv fn json_bool(v: std.json.Value, key: str) -> Option<bool> {
         .Some(inner) => inner.as_bool()
         .None => .None
     }
+}
+
+priv fn parse_bounds_obj_d(v: std.json.Value) -> Option<Rectd> {
+    if !v.is_object() { return .None }
+    let .Some(x) = json_f64(v, "x") else { return .None }
+    let .Some(y) = json_f64(v, "y") else { return .None }
+    let .Some(w) = json_f64(v, "width") else { return .None }
+    let .Some(h) = json_f64(v, "height") else { return .None }
+    if !is_finite_f64(x) || !is_finite_f64(y) || !is_finite_f64(w) || !is_finite_f64(h) { return .None }
+    if w < 0.0 || h < 0.0 { return .None }
+    if !is_finite_f64(x + w) || !is_finite_f64(y + h) { return .None }
+    .Some(Rectd.new(x, y, w, h))
 }
 
 priv fn parse_bounds_obj(v: std.json.Value) -> Option<Rect> {
@@ -1375,7 +1399,17 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         let .Some(id) = json_str(payload, "id") else {
             return .Value { value: ps.str("{\"ok\":false,\"error\":\"missing command id\"}") }
         }
-        if (id == CMD_EXTENSIONS_ADD || id == CMD_EXTENSIONS_REMOVE || id == CMD_EXTENSIONS_TOGGLE) && !b.allow_studio {
+        let restricted_cmd = id == CMD_EXTENSIONS_ADD
+            || id == CMD_EXTENSIONS_REMOVE
+            || id == CMD_EXTENSIONS_TOGGLE
+            || id == CMD_SHAPE_DELETE
+            || id == CMD_SHAPE_CLEAR_REGION
+            || id == CMD_SKETCH_ARCHIVE
+            || id == CMD_SKETCH_RESTORE
+            || id == CMD_INK_DELETE
+            || id == CMD_INK_CLEAR
+            || id == CMD_HISTORY_CLEAR
+        if restricted_cmd && !b.allow_studio {
             return .Value { value: ps.str("{\"ok\":false,\"error\":\"forbidden\"}") }
         }
         let .Some(entry) = b.commands.find(id) else {
@@ -2094,6 +2128,7 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         return .Value { value: ps.str("$n") }
     }
     if op == "workspace.subscribe" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
         let .Some(topic) = json_str(payload, "topic") else { return .Value { value: ps.str("false") } }
         let .Some(raw_h) = json_str(payload, "handler") else { return .Value { value: ps.str("false") } }
         let .Some(handler) = valid_export_name(raw_h) else { return .Value { value: ps.str("false") } }
@@ -2102,6 +2137,7 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         return .Value { value: ps.str(if ok { "true" } else { "false" }) }
     }
     if op == "workspace.unsubscribe" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
         let .Some(topic) = json_str(payload, "topic") else { return .Value { value: ps.str("false") } }
         let ok = b.workspace_bus.unsubscribe(content_id, topic)
         return .Value { value: ps.str(if ok { "true" } else { "false" }) }
@@ -2124,6 +2160,7 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         return .Value { value: ps.str(if ok { "true" } else { "false" }) }
     }
     if op == "workspace.watchResource" {
+        if !is_content_vm { return .Value { value: ps.str("false") } }
         let .Some(key) = json_str(payload, "key") else { return .Value { value: ps.str("false") } }
         let .Some(raw_h) = json_str(payload, "handler") else { return .Value { value: ps.str("false") } }
         let .Some(handler) = valid_export_name(raw_h) else { return .Value { value: ps.str("false") } }

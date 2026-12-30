@@ -58,6 +58,8 @@ priv fn is_safe_scene_script_path(path: str) -> bool {
     let bytes = std.bytes.of_str(path)
     if bytes.len() == 0u64 { return false }
     if bytes[0u64] == '/' || bytes[0u64] == '\\' { return false }
+    // Reject Windows drive-letter prefixes (e.g. "C:/foo").
+    if bytes.len() >= 2u64 && bytes[1u64] == ':' { return false }
     let seg_start = 0u64
     let n = bytes.len()
     for i in 0u64..=n {
@@ -65,7 +67,11 @@ priv fn is_safe_scene_script_path(path: str) -> bool {
         let b: u8 = if is_end { '/' } else { bytes[i] }
         if !is_end && b == 0u8 { return false }
         if b == '/' || b == '\\' {
-            if i - seg_start == 2u64 && bytes[seg_start] == '.' && bytes[seg_start + 1u64] == '.' {
+            let seg_len = i - seg_start
+            if seg_len == 1u64 && bytes[seg_start] == '.' {
+                return false
+            }
+            if seg_len == 2u64 && bytes[seg_start] == '.' && bytes[seg_start + 1u64] == '.' {
                 return false
             }
             seg_start = i + 1u64
@@ -244,7 +250,7 @@ pub fn extensions_load_or_reload(mut state: HostState, now_ms: u64) -> bool need
     }
     let subdirs: Vec<str> = []
     for e in entries {
-        if (e.kind is std.sys.FileKind.Dir) && !e.name.starts_with(".") {
+        if (e.kind is std.sys.FileKind.Dir) && !e.name.starts_with(".") && !e.name.starts_with("_") {
             subdirs.push(e.name.clone())
         }
     }
@@ -798,7 +804,49 @@ priv fn remove_tree_if_exists(path: str, mut logs: Vec<str>) needs { std.sys.Fs 
     }
 }
 
-priv fn ensure_github_extension(repo: str, ref_name: str, cache_root: str, mut logs: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+priv fn build_safe_git_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    let passthrough = ["PATH", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "LANG", "LC_ALL"]
+    for key in passthrough {
+        if std.sys.Env.var(key) is .Some(val) {
+            env.push("$key=$val")
+        }
+    }
+    env.push("GIT_CONFIG_NOSYSTEM=1")
+    env.push("GIT_CONFIG_GLOBAL=/dev/null")
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env
+}
+
+priv fn push_hardened_git_prefix(mut argv: Vec<str>) {
+    argv.push("git")
+    argv.push("-c")
+    argv.push("core.askPass=")
+    argv.push("-c")
+    argv.push("core.symlinks=false")
+    argv.push("-c")
+    argv.push("core.hooksPath=/dev/null")
+    argv.push("-c")
+    argv.push("core.fsmonitor=false")
+    argv.push("-c")
+    argv.push("submodule.recurse=false")
+    argv.push("-c")
+    argv.push("protocol.allow=never")
+    argv.push("-c")
+    argv.push("protocol.https.allow=always")
+    argv.push("-c")
+    argv.push("filter.lfs.smudge=")
+    argv.push("-c")
+    argv.push("filter.lfs.process=")
+    argv.push("-c")
+    argv.push("filter.lfs.required=false")
+    argv.push("-c")
+    argv.push("credential.helper=")
+    argv.push("-c")
+    argv.push("credential.interactive=never")
+}
+
+priv fn ensure_github_extension(repo: str, ref_name: str, cache_root: str, mut logs: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let .Some(norm_repo) = normalize_github_repo_slug(repo) else {
         logs.push("hippocompass: invalid github extension repo '$repo'")
         return .None
@@ -821,13 +869,7 @@ priv fn ensure_github_extension(repo: str, ref_name: str, cache_root: str, mut l
     let tmp = std.path.join(cache_root, ".tmp-${dir_name}")
     remove_tree_if_exists(tmp, mut logs)
     let argv: Vec<str> = []
-    argv.push("git")
-    argv.push("-c")
-    argv.push("core.askPass=")
-    argv.push("-c")
-    argv.push("credential.helper=")
-    argv.push("-c")
-    argv.push("credential.interactive=never")
+    push_hardened_git_prefix(mut argv)
     argv.push("clone")
     argv.push("--depth")
     argv.push("1")
@@ -840,6 +882,7 @@ priv fn ensure_github_extension(repo: str, ref_name: str, cache_root: str, mut l
     argv.push(url)
     argv.push(tmp.clone())
     let cmd = std.sys.argv_command(argv)
+    cmd.env = .Some(build_safe_git_env())
     std.sys.timeout(mut cmd, GITHUB_CLONE_TIMEOUT_NS)
     let ok = (try std.sys.Process.run(cmd)).ok() is .Some(_)
     if !ok {
@@ -1171,7 +1214,7 @@ test "github extension validation rejects unsafe repos/refs and hashes ref into 
     assert p.specs.is_empty()
     assert logs.len() == 2u64
 
-    provide { std.sys.MemFs, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
         let elogs: Vec<str> = []
         assert ensure_github_extension("o/r", "--evil", "state/extensions-cache", mut elogs) is .None
         assert ensure_github_extension("ext::id", "main", "state/extensions-cache", mut elogs) is .None
