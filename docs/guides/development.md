@@ -69,7 +69,7 @@ Extensions are PsychoScript directories mounted via `--extensions DIR`, `HIPPOCO
 - **Fingerprint stability**: the host reloads only when the source fingerprint changes; to avoid churn on in-progress edits, prefer saving in complete, coherent steps.
 - **Transactional safety**: `mount_or_reload_unit` builds a candidate VM in isolation and rolls back to the last-good unit on any failure; a bad edit never replaces the running extension (it surfaces as an error card/log).
 - **Hot state**: implement `saveHotState`/`loadHotState` so UI state survives reloads.
-- **Mid-clone safety (GitHub/remote)**: clone into a temp dir, then atomically rename into the cache; only load when a ready marker and `init.js` are present.
+- **Mid-clone safety (GitHub/remote)**: clone into a temp dir, then atomically rename into the cache; only load when `.hippocompass-ready` and `init.js`/`init.ts` are present.
 - **Heavy refactors**: temporarily set `enabled: false` in config or test with `--tool` in isolation, then re-enable.
 - **CLI vs config**: `--extensions` and config `extensions` use distinct origins; they do not clobber each other.
 

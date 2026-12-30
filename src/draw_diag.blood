@@ -700,7 +700,7 @@ test "draw_diag disabled path is zero-work and in_memory records commit, cancel,
 }
 
 test "draw_diag file append sink and missing parent open failure" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, std.sys.SystemEnv } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let (bad, warn) = DrawDiag.from_spec(.File { path: "/no-such-dir/draw.log" })
         assert !bad.enabled
         assert warn is .Some(_)
@@ -763,7 +763,7 @@ test "HostState draw_diag integration records commit, pan cache hits, and keeps 
 test "draw_diag bounds fmt_rate_hz and clears monitor on file write failure" {
     let rate_s = fmt_rate_hz(1_000_000_000u64, 1u64)
     assert rate_s == ">1000000000000.00"
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.SystemProcess, std.sys.SystemEnv } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let (d, warn) = DrawDiag.from_spec(.File { path: "/diag-fail.log" })
         assert d.enabled && warn is .None
         d.stroke_begin(1u64, 0u64)
