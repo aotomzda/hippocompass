@@ -630,3 +630,4 @@ test "camera reset checks log_zoom_f64, focus_point preserves zoom_d and inf cla
     assert !ctrl.drag_to(vp, -1.0e38, 0.0)
     assert ctrl.last_drag_delta == Vec2.zero()
 }
+
