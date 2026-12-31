@@ -35,7 +35,7 @@ Empirical results from the [opt-in thorough scroll-wheel zoom-sweep circle ink t
 4. **Causal fixed-alpha Stage-1 shrinkage:** `STREAMLINE_ALPHA = 0.45` pulled 128-pt circles inward by `~0.45 px` and fast 32-pt circles by **`6.815 px`**.
 5. **`f32` remnants capped scale and precision:** `Camera.zoom` was `f32` clamped to `[0.001, 1000.0]`, `grid_geometry` used `f32` bounds, and `SpatialIndex`/`DrawingDocument.hit_test` used `f32` `Rect`/points—breaking hit-testing far off-origin at deep zoom.
 
-This implements Stage 2 of [unlimited zoom, screen-size tree LOD, and togglable pen width mode](../../proposed/architecture/2026-12-28-unlimited-zoom-and-screen-size-lod.md) while keeping Stage 3 (nested local coordinate frames and camera rebasing) orthogonal.
+This implements Stage 2 of [unlimited zoom, screen-size tree LOD, and togglable pen width mode](../../rejected/architecture/2026-12-28-unlimited-zoom-and-screen-size-lod.md) while keeping Stage 3 (nested local coordinate frames and camera rebasing) orthogonal.
 
 ## Decision
 
