@@ -25,6 +25,7 @@
 - **Specs:** [Architecture](docs/specs/architecture.md)
 - **Guides:** [Development](docs/guides/development.md)
 - **Planning & history:** [Roadmap](docs/planning/roadmap.md) · [Open problems](docs/planning/problems.md) · [Changelog](docs/history/changelog.md)
+- **References (research):** Add external design/reference notes under `docs/references/` and link them here.
 - **Agent workflow:** [AGENTS.md](AGENTS.md) · [docs/AGENTS.md](docs/AGENTS.md) · immutable decision log under `.agents/notes/<status>/<category>/yyyy-mm-dd-topic.md`.
 
 ## License
