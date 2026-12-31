@@ -466,6 +466,7 @@ pub const CMD_CAMERA_PAN: str = "camera.pan"
 pub const CMD_CAMERA_ZOOM: str = "camera.zoom"
 pub const CMD_CAMERA_RESET: str = "camera.reset"
 pub const CMD_CAMERA_ZOOM_TO_FIT: str = "camera.zoomToFit"
+pub const CMD_CAMERA_ZOOM_TO_SELECTION: str = "camera.zoomToSelection"
 pub const CMD_CAMERA_JUMP_TO_ROOT: str = "camera.jumpToRoot"
 pub const CMD_INK_DRAW: str = "ink.draw"
 pub const CMD_INK_SELECT: str = "ink.select"
@@ -582,6 +583,7 @@ priv fn command_registry_initial() -> Vec<CommandEntry> {
         CommandEntry { id: CMD_CAMERA_ZOOM, shape: .Gesture },
         CommandEntry { id: CMD_CAMERA_RESET, shape: .Instant },
         CommandEntry { id: CMD_CAMERA_ZOOM_TO_FIT, shape: .Instant },
+        CommandEntry { id: CMD_CAMERA_ZOOM_TO_SELECTION, shape: .Instant },
         CommandEntry { id: CMD_CAMERA_JUMP_TO_ROOT, shape: .Instant },
         CommandEntry { id: CMD_INK_DRAW, shape: .Gesture },
         CommandEntry { id: CMD_INK_SELECT, shape: .Instant },

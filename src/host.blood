@@ -2170,6 +2170,30 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
             state.notify_viewport_changed()
         }
         return true
+    } else if id == CMD_CAMERA_ZOOM_TO_SELECTION {
+        let pad = 64.0
+        let target: Option<Rect> = if state.shapes.selected_shape is .Some(sid) {
+            let found: Option<Rect> = .None
+            for sh in state.shapes.shapes {
+                if sh.id == sid {
+                    let sb = shape_bounds_d(sh)
+                    found = .Some(Rect { x: sb.x.to_f32(), y: sb.y.to_f32(), width: sb.width.to_f32(), height: sb.height.to_f32() })
+                    break
+                }
+            }
+            found
+        } else {
+            state.drawing.selected_stroke_bounds()
+        }
+        let changed = match target {
+            .Some(r) if r.is_valid() && r.width > 0.0 && r.height > 0.0 => state.camera.fit_bounds(state.viewport, r, pad)
+            _ => false
+        }
+        if changed {
+            state.sync_caches()
+            state.notify_viewport_changed()
+        }
+        return true
     } else if id == CMD_CAMERA_JUMP_TO_ROOT {
         // No nested coordinate frames yet; jump-to-root is equivalent to reset.
         if state.camera.reset() {
@@ -3472,6 +3496,29 @@ test "batch 3 host regressions: selection clear, drag cancel, surrogates, text p
     }
 
     // history_drop_core at MAX_HISTORY_NODES preserves replayed nodes by deferring prune.
+
+    // camera.zoomToFit fits to ink bounds and jumpToRoot resets.
+    let zf = HostState.new_in_memory(Viewport.new(800.0, 600.0))
+    assert zf.execute_command(CMD_INK_DRAW, CommandCtx { world_x: 100.0, world_y: 100.0, phase: "begin" })
+    assert zf.execute_command(CMD_INK_DRAW, CommandCtx { world_x: 200.0, world_y: 150.0, phase: "update" })
+    assert zf.execute_command(CMD_INK_DRAW, CommandCtx { phase: "end" })
+    zf.camera.camera.set_center_d(Vec2d.new(5000.0, 5000.0))
+    zf.camera.camera.set_zoom_d(0.01)
+    assert zf.execute_command(CMD_CAMERA_ZOOM_TO_FIT, CommandCtx {})
+    let c = zf.camera.camera.center_d()
+    assert c.x > 50.0 && c.x < 300.0
+    assert c.y > 50.0 && c.y < 250.0
+    assert zf.camera.camera.zoom_d() > 0.5
+
+    // zoomToSelection falls back to no-op when nothing selected.
+    let before_z = zf.camera.camera.zoom_d()
+    assert zf.execute_command(CMD_CAMERA_ZOOM_TO_SELECTION, CommandCtx {})
+    assert std.f64.abs(zf.camera.camera.zoom_d() - before_z) < 1.0e-9
+
+    assert zf.execute_command(CMD_CAMERA_JUMP_TO_ROOT, CommandCtx {})
+    assert std.f64.abs(zf.camera.camera.center_d().x) < 0.001
+    assert std.f64.abs(zf.camera.camera.center_d().y) < 0.001
+    assert std.f64.abs(zf.camera.camera.zoom_d() - 1.0) < 0.001
     let ddoc = DrawingDocument.new()
     let dscene = RootScene.new(FIRST_WORLD_ID)
     let dhist = HistorySession.new()
