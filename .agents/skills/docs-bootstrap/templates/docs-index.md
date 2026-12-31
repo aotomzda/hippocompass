@@ -25,6 +25,10 @@ Documentation map for {{PROJECT_NAME}}. `docs/` holds living current-state docum
 
 - [Changelog](history/changelog.md): forward-going changelog.
 
+## References
+
+- Add external design references and research notes under `docs/references/` and link them here.
+
 ## Decision log (`.agents/notes/`)
 
 Dated, categorized engineering decision log under `.agents/notes/<status>/<category>/yyyy-mm-dd-topic.md` (`proposed/`, `implemented/`, `rejected/`). There is no global note index; frontmatter `scope` and topic are the retrieval index (see `.agents/skills/agent-notes/SKILL.md`).
