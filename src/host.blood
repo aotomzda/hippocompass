@@ -2119,6 +2119,64 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
             state.notify_viewport_changed()
         }
         return true
+    } else if id == CMD_CAMERA_ZOOM_TO_FIT {
+        let pad = 64.0
+        let has_bounds = false
+        let bx = 0.0f64
+        let by = 0.0f64
+        let br = 0.0f64
+        let bb = 0.0f64
+        // Union ink bounds.
+        if state.drawing.strokes.len() > 0u64 {
+            for st in state.drawing.strokes {
+                if stroke_padded_bounds_d(st) is .Some((sx0, sy0, sx1, sy1)) {
+                    if !sx0.is_finite() || !sy0.is_finite() || !sx1.is_finite() || !sy1.is_finite() { continue }
+                    if !has_bounds {
+                        bx = sx0; by = sy0; br = sx1; bb = sy1; has_bounds = true
+                    } else {
+                        if sx0 < bx { bx = sx0 }
+                        if sy0 < by { by = sy0 }
+                        if sx1 > br { br = sx1 }
+                        if sy1 > bb { bb = sy1 }
+                    }
+                }
+            }
+        }
+        // Union shape bounds.
+        for sh in state.shapes.shapes {
+            let sb = shape_bounds_d(sh)
+            let sx0 = sb.x
+            let sy0 = sb.y
+            let sx1 = sb.x + sb.width
+            let sy1 = sb.y + sb.height
+            if !sx0.is_finite() || !sy0.is_finite() || !sx1.is_finite() || !sy1.is_finite() { continue }
+            if !has_bounds {
+                bx = sx0; by = sy0; br = sx1; bb = sy1; has_bounds = true
+            } else {
+                if sx0 < bx { bx = sx0 }
+                if sy0 < by { by = sy0 }
+                if sx1 > br { br = sx1 }
+                if sy1 > bb { bb = sy1 }
+            }
+        }
+        let changed = if has_bounds && br > bx && bb > by {
+            let rect = Rect { x: bx.to_f32(), y: by.to_f32(), width: (br - bx).to_f32(), height: (bb - by).to_f32() }
+            state.camera.fit_bounds(state.viewport, rect, pad)
+        } else {
+            state.camera.reset()
+        }
+        if changed {
+            state.sync_caches()
+            state.notify_viewport_changed()
+        }
+        return true
+    } else if id == CMD_CAMERA_JUMP_TO_ROOT {
+        // No nested coordinate frames yet; jump-to-root is equivalent to reset.
+        if state.camera.reset() {
+            state.sync_caches()
+            state.notify_viewport_changed()
+        }
+        return true
     } else if id == CMD_SELECTION_SELECT {
         let world_point_d = if ctx.has_world || ctx.world_x != 0.0 || ctx.world_y != 0.0 {
             Vec2d.new(ctx.world_x.to_f64(), ctx.world_y.to_f64())
