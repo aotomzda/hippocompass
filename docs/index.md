@@ -44,6 +44,8 @@ Documentation map for Hippocompass (native Blood host with embedded pure-Blood P
 - [Agent canvas research](references/agent-canvas-research.md): Hex Annotate, OpenCode v2.6.7 loopback/MCP/free-model specs, and Godot inter-scene communication patterns.
 - [OpenCode plugin system](references/opencode-plugin-system.md): OpenCode's config-driven plugin model (local dirs, npm, git specs, cache, load order, hooks, approval, hot reload) and its mapping to Hippocompass extensions.
 - [Async extension fetching research](references/async-extension-fetching-research.md): non-blocking remote plugin/extension fetching across OpenCode, LazyVim/`lazy.nvim`, Zed, VS Code, and Neovim `vim.pack`, mapped to Blood's `std.sys.spawn_io` (`IoChild`).
+- [Stage 3 ZUI rebasing research](references/stage3-zui-rebasing-research.md): nested local coordinate frames, camera anchor rebasing, and desert-fog navigation safeguards for the remaining Stage 3 proposal.
+
 ## Decision log (`.agents/notes/`)
 
 Dated, categorized engineering decision log under `.agents/notes/<status>/<category>/yyyy-mm-dd-topic.md` (`proposed/`, `implemented/`, `rejected/`). There is no global note index; frontmatter `scope` and topic are the retrieval index (see `.agents/skills/agent-notes/SKILL.md`).

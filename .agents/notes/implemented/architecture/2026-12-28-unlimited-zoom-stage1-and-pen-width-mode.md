@@ -21,7 +21,7 @@ supersedes: []
 
 ## Problem
 
-This implements Stage 1 plus the togglable pen-width mode from [unlimited zoom, screen-size tree LOD, and togglable pen width mode](../../proposed/architecture/2026-12-28-unlimited-zoom-and-screen-size-lod.md): widen camera zoom well beyond `[0.1, 8.0]` with `f64` camera-relative projection, prune/simplify nested `Element` subtrees by projected screen size with hysteresis, and allow toggling pen width between fixed world units and capture-time screen-relative sizing. Stages 2 (multi-scale ink tile pyramid) and 3 (nested local coordinate frames with camera anchor rebasing) remain proposed.
+This implements Stage 1 plus the togglable pen-width mode from [unlimited zoom, screen-size tree LOD, and togglable pen width mode](../../rejected/architecture/2026-12-28-unlimited-zoom-and-screen-size-lod.md): widen camera zoom well beyond `[0.1, 8.0]` with `f64` camera-relative projection, prune/simplify nested `Element` subtrees by projected screen size with hysteresis, and allow toggling pen width between fixed world units and capture-time screen-relative sizing. Stages 2 (multi-scale ink tile pyramid) and 3 (nested local coordinate frames with camera anchor rebasing) remain proposed.
 
 ## Decision
 
