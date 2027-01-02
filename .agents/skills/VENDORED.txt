@@ -1,0 +1,5 @@
+source: https://github.com/aotomzda/agent-dx
+ref: v0.1.0
+commit: 448c89ebbabc1a3d39060c561eeb9966aba2ce7e
+synced: 2027-01-02
+skills: docs-bootstrap, agent-notes, repo-checks

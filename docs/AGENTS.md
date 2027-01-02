@@ -15,3 +15,4 @@ Applies to `docs/` and documentation Markdown edits.
 - Update `docs/index.md` and affected relative links when adding, moving, or removing docs.
 - Mechanical alignment to an already-approved change (changelog entry, current-fact sync, link/anchor repair, note transition) is authorized by that change's approval; substantive doc changes require separate approval.
 - Before finishing docs edits, validate with `python3 .agents/skills/repo-checks/scripts/check_repo.py --root . --notes --diff-check`.
+- `.agents/skills/{docs-bootstrap,agent-notes,repo-checks}` are vendored from `agent-dx` (provenance pinned in `.agents/skills/VENDORED.txt`); do not edit them ad hoc here without syncing back to `agent-dx`.

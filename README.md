@@ -45,7 +45,7 @@ blood build --release
 - **Guides:** [Development, diagnostics, and profiling](docs/guides/development.md) · [Upstream updates](docs/guides/upstream-updates.md)
 - **Planning & history:** [Roadmap](docs/planning/roadmap.md) · [Open problems](docs/planning/problems.md) · [Changelog](docs/history/changelog.md) · [History](docs/history/history.md)
 - **References (research):** [Code Mode](docs/references/codemode.md) · [OpenCode Reloaded](docs/references/opencode-reloaded.md) · [Agent canvas research](docs/references/agent-canvas-research.md) · [OpenCode plugin system](docs/references/opencode-plugin-system.md) · [Stage 3 ZUI rebasing research](docs/references/stage3-zui-rebasing-research.md)
-- **Agent workflow:** [AGENTS.md](AGENTS.md) · [docs/AGENTS.md](docs/AGENTS.md) · immutable decision log under `.agents/notes/<status>/<category>/yyyy-mm-dd-topic.md`.
+- **Agent workflow:** [AGENTS.md](AGENTS.md) · [docs/AGENTS.md](docs/AGENTS.md) · immutable decision log under `.agents/notes/<status>/<category>/yyyy-mm-dd-topic.md` · skills vendored from `agent-dx` (see [.agents/skills/VENDORED.txt](.agents/skills/VENDORED.txt)).
 
 ## Credits
 
