@@ -48,7 +48,7 @@ blood build --release
 
 ## Credits
 
-- **Dependencies:** [Blood](https://github.com/anomalyco/blood) (`v0.0.30`), [PsychoScript](https://github.com/anomalyco/psychoscript) (`v0.22.0`, `aebf7d67`, MIT), Clang 16+ (Clang 19+ for native Linux GUI windows).
+- **Dependencies:** [Blood](https://github.com/anomalyco/blood) (`v0.0.30`), [PsychoScript](https://github.com/anomalyco/psychoscript) (`main`, `1a770354`, post-`v0.23.0`, MIT), Clang 16+ (Clang 19+ for native Linux GUI windows).
 - **Design references:** [Godot Engine](https://github.com/godotengine/godot-docs) (node tree, groups, subtree pause), [Excalidraw](https://github.com/excalidraw/excalidraw) (stroke data model), [Hex](https://github.com/anomalyco/hex) (ink smoothing), [Code Mode](docs/references/codemode.md) (agent tool composition).
 
 ## License

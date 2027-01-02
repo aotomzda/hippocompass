@@ -1248,6 +1248,8 @@ priv fn bi_core_list_from_iterable(mut vm: Vm, s: Slot) -> Option<Vec<Slot>> nee
     let got: Option<Slot> = iter_get(mut vm, s)
     if got is .None { return .None }
     let cur: Slot = if got is .Some(inner) { inner } else { SLOT_UNDEF }
+    let rmark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(cur)
     let out: Vec<Slot> = Vec.new<Slot>()
     let running: bool = true
     while running {
@@ -1258,16 +1260,23 @@ priv fn bi_core_list_from_iterable(mut vm: Vm, s: Slot) -> Option<Vec<Slot>> nee
                 running = false
             } else {
                 out.push(val)
-                if !vm_check_limits(mut vm, 4u64) { return .None }
+                vm.temp_roots.push(val)
+                if !vm_check_limits(mut vm, 4u64) {
+                    vm.temp_roots.truncate(rmark)
+                    return .None
+                }
                 if out.len() > vm.limits.max_array_length {
+                    vm.temp_roots.truncate(rmark)
                     vm_throw_range(mut vm, "Too many entries in the iterable.")
                     return .None
                 }
             }
         } else {
+            vm.temp_roots.truncate(rmark)
             return .None
         }
     }
+    vm.temp_roots.truncate(rmark)
     .Some(out)
 }
 
@@ -1468,6 +1477,10 @@ priv fn bi_core_keys_plain(mut vm: Vm, src: Slot) -> Option<Slot> {
         if (p.flags & PROP_ENUM) != 0u8 { vm.heap.arrays[out].push(val_str(p.key)) }
         i = i + 1u64
     }
+    if vm.limits.has_max_heap_bytes {
+        let count: u64 = vm.heap.arrays[out].len()
+        let _: bool = gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES + count * HEAP_ELEMENT_BYTES)
+    }
     .Some(val_obj(arr))
 }
 
@@ -1486,6 +1499,10 @@ priv fn bi_core_values_plain(mut vm: Vm, src: Slot) -> Option<Slot> {
         let p: Prop = vm.heap.objs[oid.to_u64()].props[i]
         if (p.flags & PROP_ENUM) != 0u8 { vm.heap.arrays[out].push(p.val) }
         i = i + 1u64
+    }
+    if vm.limits.has_max_heap_bytes {
+        let count: u64 = vm.heap.arrays[out].len()
+        let _: bool = gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES + count * HEAP_ELEMENT_BYTES)
     }
     .Some(val_obj(arr))
 }
@@ -1512,6 +1529,10 @@ priv fn bi_core_entries_plain(mut vm: Vm, src: Slot) -> Option<Slot> {
             vm.heap.arrays[out].push(val_obj(pair))
         }
         i = i + 1u64
+    }
+    if vm.limits.has_max_heap_bytes {
+        let count: u64 = vm.heap.arrays[out].len()
+        let _: bool = gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES + count * (HEAP_OBJECT_BYTES + 3u64 * HEAP_ELEMENT_BYTES))
     }
     .Some(val_obj(arr))
 }
@@ -1562,23 +1583,43 @@ priv fn bi_core_assign_plain(mut vm: Vm, target: Slot, src: Slot) -> Option<bool
         if (sp.flags & PROP_ENUM) != 0u8 { keys.push(sp.key) }
         s = s + 1u64
     }
+    let rmark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(target)
+    vm.temp_roots.push(src)
     let i: u64 = 0u64
     while i < keys.len() {
+        if !vm_budget_point(mut vm, i) {
+            vm.temp_roots.truncate(rmark)
+            return .Some(false)
+        }
         let k: u32 = keys[i]
         let got: Option<Slot> = bi_core_assign_value(mut vm, src, sid, i, k)
         if !(got is .Some(_)) {
-            if vm.has_exception { return .Some(false) }
+            if vm.has_exception || vm.has_fatal {
+                vm.temp_roots.truncate(rmark)
+                return .Some(false)
+            }
         } else {
             let v: Slot = if got is .Some(x) { x } else { SLOT_UNDEF }
-            if val_is_obj(v) && ops_check_cycle(mut vm, target, v, "Object.assign result") { return .Some(false) }
+            if val_is_obj(v) && ops_check_cycle(mut vm, target, v, "Object.assign result") {
+                vm.temp_roots.truncate(rmark)
+                return .Some(false)
+            }
             let ok: bool = ops_set_prop(mut vm, target, k, false, v)
             if ok == false {
-                vm_throw_type(mut vm, "Cannot assign to a read-only property.")
+                if !vm.has_exception && !vm.has_fatal {
+                    vm_throw_type(mut vm, "Cannot assign to a read-only property.")
+                }
+                vm.temp_roots.truncate(rmark)
                 return .Some(false)
+            }
+            if vm.limits.has_max_heap_bytes {
+                let _: bool = gc_meter_charge(mut vm.meter, HEAP_PROPERTY_BYTES)
             }
         }
         i = i + 1u64
     }
+    vm.temp_roots.truncate(rmark)
     .Some(true)
 }
 
@@ -1587,7 +1628,10 @@ priv fn bi_core_object_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot need
     if op == BI_OS_KEYS {
         let src: Slot = bi_core_arg(args, 0u64)
         let fast: Option<Slot> = bi_core_keys_plain(mut vm, src)
-        if fast is .Some(out) { return out }
+        if fast is .Some(out) {
+            if vm.limits.has_max_heap_bytes && !vm_heap_point_slot(mut vm, out) { return SLOT_UNDEF }
+            return out
+        }
         if !ops_enumerable_source(mut vm, "Object.keys(...)", src, true) { return SLOT_UNDEF }
         let list: Option<Vec<PropKey>> = bi_core_own_keys_vec(mut vm, src, false, false)
         return bi_core_keys_array(mut vm, list)
@@ -1677,7 +1721,15 @@ priv fn bi_core_object_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot need
         return val_bool(bi_core_same_value(vm, bi_core_arg(args, 0u64), bi_core_arg(args, 1u64)))
     }
     if op == BI_OS_ASSIGN {
-        return bi_core_object_assign(mut vm, args)
+        let rmark: u64 = vm.temp_roots.len()
+        let ai: u64 = 0u64
+        while ai < args.len() {
+            vm.temp_roots.push(args[ai])
+            ai = ai + 1u64
+        }
+        let out: Slot = bi_core_object_assign(mut vm, args)
+        vm.temp_roots.truncate(rmark)
+        return out
     }
     if op == BI_OS_FREEZE {
         return bi_core_integrity(mut vm, 2u64, bi_core_arg(args, 0u64))
@@ -1759,6 +1811,11 @@ priv fn bi_core_object_static(mut vm: Vm, op: u64, args: Vec<Slot>) -> Slot need
                 let k: PropKey = keys[i]
                 if k.is_sym { bi_core_array_push(mut vm, arr, val_sym(k.key)) }
                 i = i + 1u64
+            }
+            if vm.limits.has_max_heap_bytes {
+                let count: u64 = vm.heap.arrays[bi_core_array_store(vm, arr)].len()
+                let _: bool = gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES + count * HEAP_ELEMENT_BYTES)
+                if !vm_heap_point_slot(mut vm, val_obj(arr)) { return SLOT_UNDEF }
             }
             return val_obj(arr)
         }
@@ -2283,13 +2340,15 @@ priv fn bi_core_set_array_length(mut vm: Vm, oid: u32, value: Slot) -> bool need
         vm.heap.arrays[idx].truncate(want)
         return true
     }
-    if want > cur {
-        if vm.limits.has_max_heap_bytes && want > vm.limits.max_heap_bytes / 16u64 {
+    if want > cur && vm.limits.has_max_heap_bytes {
+        if want > vm.limits.max_heap_bytes / HEAP_ELEMENT_BYTES {
             vm_set_heap_fatal(mut vm)
             return false
         }
-        if gc_meter_charge(mut vm.meter, (want - cur) * 8u64) {
+        let bytes: u64 = (want - cur) * HEAP_ELEMENT_BYTES
+        if gc_meter_charge(mut vm.meter, bytes) {
             if !vm_check_heap_limit(mut vm) { return false }
+            let _: bool = gc_meter_charge(mut vm.meter, bytes)
         }
     }
     let i: u64 = cur
@@ -2537,14 +2596,28 @@ priv fn bi_core_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
         vm_throw_type(mut vm, "Object.groupBy expects an iterable collection.")
         return SLOT_UNDEF
     }
-    let list: Option<Vec<Slot>> = bi_core_list_from_iterable(mut vm, arg0)
-    if list is .None { return SLOT_UNDEF }
-    let items: Vec<Slot> = if list is .Some(v) { v } else { Vec.new<Slot>() }
     let cb: Slot = bi_core_arg(args, 1u64)
+    let rmark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(cb)
+    let list: Option<Vec<Slot>> = bi_core_list_from_iterable(mut vm, arg0)
+    if list is .None {
+        vm.temp_roots.truncate(rmark)
+        return SLOT_UNDEF
+    }
+    let items: Vec<Slot> = if list is .Some(v) { v } else { Vec.new<Slot>() }
     if !ops_is_callable(vm, cb) {
+        vm.temp_roots.truncate(rmark)
         vm_throw_type(mut vm, "Object.groupBy callback must be a function.")
         return SLOT_UNDEF
     }
+    let ri: u64 = 0u64
+    while ri < items.len() {
+        vm.temp_roots.push(items[ri])
+        ri = ri + 1u64
+    }
+    let keyv_slot: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(SLOT_UNDEF)
+    let measures_before: u64 = vm.meter.measures
     let out: u32 = bi_core_new_object(mut vm, -1i32)
     let group_keys: Vec<PropKey> = Vec.new<PropKey>()
     let group_arrs: Vec<u32> = Vec.new<u32>()
@@ -2573,15 +2646,19 @@ priv fn bi_core_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
             bi_core_release_groups(mut vm, group_arrs, group_pins)
             bi_core_drop(mut vm, val_obj(out), keep_out)
             bi_core_drop(mut vm, cb, keep_cb)
+            vm.temp_roots.truncate(rmark)
             return SLOT_UNDEF
         }
         let keyv: Slot = if r is .Some(v) { v } else { SLOT_UNDEF }
+        vm.temp_roots[keyv_slot] = keyv
         let ko: Option<PropKey> = bi_core_to_key(mut vm, keyv)
+        vm.temp_roots[keyv_slot] = SLOT_UNDEF
         if ko is .None {
             bi_core_drop(mut vm, item, keep_item)
             bi_core_release_groups(mut vm, group_arrs, group_pins)
             bi_core_drop(mut vm, val_obj(out), keep_out)
             bi_core_drop(mut vm, cb, keep_cb)
+            vm.temp_roots.truncate(rmark)
             return SLOT_UNDEF
         }
         let k: PropKey = if ko is .Some(v) { v } else { PropKey { key: ATOM_EMPTY, is_sym: false } }
@@ -2594,10 +2671,17 @@ priv fn bi_core_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
             group_arrs.push(arr)
             group_pins.push(keep_arr)
             group_keys.push(k)
+            if !k.is_sym { vm.temp_roots.push(val_str(k.key)) }
             bi_core_array_push(mut vm, arr, item)
+            if vm.limits.has_max_heap_bytes {
+                let _: bool = gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES + HEAP_PROPERTY_BYTES + HEAP_ELEMENT_BYTES)
+            }
         } else {
             let at: u64 = found.to_u64()
             bi_core_array_push(mut vm, group_arrs[at], item)
+            if vm.limits.has_max_heap_bytes {
+                let _: bool = gc_meter_charge(mut vm.meter, HEAP_ELEMENT_BYTES)
+            }
         }
         bi_core_drop(mut vm, item, keep_item)
         i = i + 1u64
@@ -2611,6 +2695,12 @@ priv fn bi_core_group_by(mut vm: Vm, args: Vec<Slot>) -> Slot needs { ps.Host, p
     bi_core_release_groups(mut vm, group_arrs, group_pins)
     bi_core_drop(mut vm, val_obj(out), keep_out)
     bi_core_drop(mut vm, cb, keep_cb)
+    vm.temp_roots.truncate(rmark)
+    if vm.limits.has_max_heap_bytes && vm.meter.measures != measures_before {
+        let extra: u64 = items.len() * HEAP_ELEMENT_BYTES + group_keys.len() * HEAP_PROPERTY_BYTES
+        let _: bool = gc_meter_charge(mut vm.meter, extra)
+    }
+    if !vm_heap_point_slot(mut vm, val_obj(out)) { return SLOT_UNDEF }
     val_obj(out)
 }
 
@@ -3933,6 +4023,10 @@ priv fn bi_core_aggregate_error_with_proto(mut vm: Vm, proto: u32, args: Vec<Slo
     obj_define_prop(mut vm.heap, oid, ATOM_ERRORS, false, val_obj(errs), 2u8)
     vm_capture_stack(mut vm, oid)
     bi_core_apply_cause(mut vm, oid, bi_core_arg(args, 2u64))
+    if vm.limits.has_max_heap_bytes {
+        let _: bool = gc_meter_charge(mut vm.meter, HEAP_OBJECT_BYTES + items.len() * HEAP_ELEMENT_BYTES)
+        if !vm_heap_point_slot(mut vm, val_obj(oid)) { return SLOT_UNDEF }
+    }
     val_obj(oid)
 }
 

@@ -727,12 +727,18 @@ priv fn prom_resolver_call(mut vm: Vm, data: i64, this_val: Slot, args: Vec<Slot
         if args.len() > 0u64 { value = args[0u64] }
     }
     let pid: u32 = ((data >> 1i64) & 0xffff_ffffi64).to_u32()
+    // Claim before resolving for re-entrancy, while keeping `pid` and `value` rooted across any
+    // user JS (such as a `then` getter) because claiming stops `gc_trace_kind` from marking `pid`.
     prom_claim_data(mut vm, data)
+    let rmark: u64 = vm.temp_roots.len()
+    vm.temp_roots.push(val_obj(pid))
+    vm.temp_roots.push(value)
     if is_reject {
         prom_reject(mut vm, pid, value)
     } else {
         prom_resolve(mut vm, pid, value)
     }
+    vm.temp_roots.truncate(rmark)
     SLOT_UNDEF
 }
 
@@ -859,7 +865,11 @@ priv fn prom_resolve(mut vm: Vm, pid: u32, val: Slot) needs { ps.Host, ps.Secret
             return
         }
         if prom_is_thenable(vm, inner) {
+            let rmark: u64 = vm.temp_roots.len()
+            vm.temp_roots.push(val_obj(pid))
+            vm.temp_roots.push(val)
             let then_fn: Slot = prom_read_then(mut vm, inner)
+            vm.temp_roots.truncate(rmark)
             if vm.has_exception {
                 let err: Slot = vm.exception
                 vm.has_exception = false
@@ -871,7 +881,12 @@ priv fn prom_resolve(mut vm: Vm, pid: u32, val: Slot) needs { ps.Host, ps.Secret
             if ops_is_callable(vm, plain_then) {
                 let tset: u32 = lbl_set_of(vm, then_fn)
                 let cset: u32 = lbl_union(mut vm, lset, tset)
+                let lmark: u64 = vm.temp_roots.len()
+                vm.temp_roots.push(val_obj(pid))
+                vm.temp_roots.push(val)
+                vm.temp_roots.push(plain_then)
                 let _ = lbl_decide(mut vm, DEC_CALLEE, cset, "then")
+                vm.temp_roots.truncate(lmark)
                 if vm.has_exception {
                     let err: Slot = vm.exception
                     vm.has_exception = false
@@ -924,7 +939,11 @@ priv fn prom_resolve(mut vm: Vm, pid: u32, val: Slot) needs { ps.Host, ps.Secret
         return
     }
     if prom_is_thenable(vm, val) {
+        let rmark: u64 = vm.temp_roots.len()
+        vm.temp_roots.push(val_obj(pid))
+        vm.temp_roots.push(val)
         let then_fn: Slot = prom_read_then(mut vm, val)
+        vm.temp_roots.truncate(rmark)
         if vm.has_exception {
             let err: Slot = vm.exception
             vm.has_exception = false
@@ -1547,6 +1566,7 @@ priv fn prom_run_comb(mut vm: Vm, kind: u8, aux: u32, index: u32, is_reject: boo
     if kind == REACT_COMB_ALL {
         if is_reject {
             vm.heap.combinators[at].done = true
+            vm.heap.combinators[at].results = Vec.new<Slot>()
             prom_reject(mut vm, out, value)
             return
         }
@@ -1566,6 +1586,7 @@ priv fn prom_run_comb(mut vm: Vm, kind: u8, aux: u32, index: u32, is_reject: boo
     if kind == REACT_COMB_ANY {
         if !is_reject {
             vm.heap.combinators[at].done = true
+            vm.heap.combinators[at].results = Vec.new<Slot>()
             prom_resolve(mut vm, out, value)
             return
         }
@@ -1577,6 +1598,7 @@ priv fn prom_run_comb(mut vm: Vm, kind: u8, aux: u32, index: u32, is_reject: boo
         if vm.heap.combinators[now].remaining == 0u32 {
             vm.heap.combinators[now].done = true
             let agg: Slot = prom_aggregate_error(mut vm, aux)
+            vm.heap.combinators[now].results = Vec.new<Slot>()
             prom_reject(mut vm, out, agg)
         }
     }
@@ -1592,6 +1614,7 @@ priv fn prom_comb_done_one(mut vm: Vm, aux: u32, out: u32) needs { ps.Host, ps.S
     if vm.heap.combinators[at].remaining != 0u32 { return }
     vm.heap.combinators[at].done = true
     let arr: Slot = prom_results_array(mut vm, aux)
+    vm.heap.combinators[at].results = Vec.new<Slot>()
     prom_resolve(mut vm, out, arr)
 }
 
@@ -1608,6 +1631,9 @@ priv fn prom_results_array(mut vm: Vm, aux: u32) -> Slot {
     // filling a fan-out's 5000 elements. The array could not have been observed yet, so replacing
     // its (empty) element vector keeps it identical to the pushed one.
     vm.heap.arrays[payload] = vm.heap.combinators[at].results.clone()
+    if vm.limits.has_max_heap_bytes {
+        let _: bool = gc_meter_charge(mut vm.meter, vm.heap.arrays[payload].len() * HEAP_ELEMENT_BYTES)
+    }
     val_obj(id)
 }
 

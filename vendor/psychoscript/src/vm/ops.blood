@@ -271,6 +271,14 @@ priv fn ops_dense_write(mut vm: Vm, id: u32, idx: u64, val: Slot) -> bool {
     let n: u64 = vm.heap.arrays[store].len()
     if idx >= n {
         if idx - n > OPS_SPARSE_GAP { return false }
+        let want: u64 = idx + 1u64
+        if vm.limits.has_max_heap_bytes {
+            if want > vm.limits.max_heap_bytes / HEAP_ELEMENT_BYTES {
+                vm_set_heap_fatal(mut vm)
+                return false
+            }
+            let _: bool = gc_meter_charge(mut vm.meter, (want - n) * HEAP_ELEMENT_BYTES)
+        }
         let i: u64 = n
         while i < idx {
             vm.heap.arrays[store].push(SLOT_UNINIT)
@@ -305,6 +313,14 @@ priv fn ops_dense_push(mut vm: Vm, id: u32, val: Slot) needs { ps.Host, ps.Secre
     }
     let store: u64 = ops_elem_store(vm, id)
     if store >= vm.heap.arrays.len() { return }
+    if vm.limits.has_max_heap_bytes {
+        let want: u64 = vm.heap.arrays[store].len() + 1u64
+        if want > vm.limits.max_heap_bytes / HEAP_ELEMENT_BYTES {
+            vm_set_heap_fatal(mut vm)
+            return
+        }
+        let _: bool = gc_meter_charge(mut vm.meter, HEAP_ELEMENT_BYTES)
+    }
     vm.heap.arrays[store].push(val)
 }
 
@@ -316,6 +332,13 @@ priv fn ops_dense_set_len(mut vm: Vm, id: u32, want: u64) -> bool {
     if want <= n {
         vm.heap.arrays[store].truncate(want)
         return true
+    }
+    if vm.limits.has_max_heap_bytes {
+        if want > vm.limits.max_heap_bytes / HEAP_ELEMENT_BYTES {
+            vm_set_heap_fatal(mut vm)
+            return false
+        }
+        let _: bool = gc_meter_charge(mut vm.meter, (want - n) * HEAP_ELEMENT_BYTES)
     }
     let i: u64 = n
     while i < want {
@@ -2128,7 +2151,7 @@ priv fn ops_set_prop_ic(mut vm: Vm, target: Slot, key: u32, is_sym: bool, val: S
     let _ = strict
     if !val_is_obj(target) { return ops_set_prop(mut vm, target, key, is_sym, val) }
     let id: u32 = val_as_id(target)
-    if !ops_obj_live(vm, id) { return ops_set_prop(mut vm, target, key, is_sym, val) }
+    if id == vm.global_obj || !ops_obj_live(vm, id) { return ops_set_prop(mut vm, target, key, is_sym, val) }
     let at: u64 = id.to_u64()
     if vm.heap.objs[at].kind != KIND_ORDINARY { return ops_set_prop(mut vm, target, key, is_sym, val) }
     if (vm.heap.objs[at].flags & OBJ_FROZEN) != 0u8 { return ops_set_prop(mut vm, target, key, is_sym, val) }
@@ -3449,8 +3472,11 @@ priv fn ops_array_spread(mut vm: Vm, arr: Slot, iterable: Slot) -> bool needs { 
                     vm_throw_range(mut vm, "Invalid array length")
                     return false
                 }
-                if vm.limits.has_max_heap_bytes { gc_meter_charge(mut vm.meter, HEAP_ELEMENT_BYTES) }
                 ops_dense_push(mut vm, aid, val)
+                if vm.has_fatal {
+                    vm.stack.truncate(root_mark)
+                    return false
+                }
             }
         }
     }
