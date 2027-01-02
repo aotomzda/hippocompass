@@ -872,6 +872,20 @@ pub fn DrawingDocument.select_stroke(mut doc: DrawingDocument, id: Option<u64>) 
     true
 }
 
+/// Padded `f64` world bounds of the currently selected stroke, if any.
+pub fn DrawingDocument.selected_stroke_bounds_d(doc: DrawingDocument) -> Option<Rectd> {
+    let .Some(sid) = doc.selected_stroke else { return .None }
+    for s in doc.strokes {
+        if s.id == sid {
+            if stroke_padded_bounds_d(s) is .Some((x0, y0, x1, y1)) {
+                return .Some(Rectd.new(x0, y0, x1 - x0, y1 - y0))
+            }
+            return .None
+        }
+    }
+    .None
+}
+
 /// Padded world bounds of the currently selected stroke, if any.
 pub fn DrawingDocument.selected_stroke_bounds(doc: DrawingDocument) -> Option<Rect> {
     let .Some(sid) = doc.selected_stroke else { return .None }

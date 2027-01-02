@@ -401,6 +401,34 @@ pub fn CameraController.zoom_at_screen(mut ctrl: CameraController, viewport: Vie
     ctrl.zoom_by_log_delta_at_screen(viewport, anchor, std.f64.ln(factor.to_f64()))
 }
 
+/// Center on `f64` `bounds` and fit them within `viewport` leaving `padding` screen points per side.
+/// Zero-width or zero-height line bounds fit along the non-zero axis; single-point bounds center at the current zoom.
+pub fn CameraController.fit_bounds_d(mut ctrl: CameraController, viewport: Viewport, bounds: Rectd, padding: f32) -> bool {
+    if !bounds.is_valid() { return false }
+    let cx = bounds.x + bounds.width * 0.5
+    let cy = bounds.y + bounds.height * 0.5
+    if !is_finite_f64(cx) || !is_finite_f64(cy) { return false }
+    if !is_finite_f32(cx.to_f32()) || !is_finite_f32(cy.to_f32()) { return false }
+    let pad = if is_finite_f32(padding) && padding > 0.0 { padding } else { 0.0 }
+    let avail_w = viewport.width - 2.0 * pad
+    let avail_h = viewport.height - 2.0 * pad
+    let cur_zoom_d = ctrl.camera.zoom_d()
+    let next_zoom_d = if avail_w > 0.0 && avail_h > 0.0 && (bounds.width > 0.0 || bounds.height > 0.0) {
+        let zx = if bounds.width > 0.0 { avail_w.to_f64() / bounds.width } else { MAX_ZOOM_F64 }
+        let zy = if bounds.height > 0.0 { avail_h.to_f64() / bounds.height } else { MAX_ZOOM_F64 }
+        let chosen = if zx < zy { zx } else { zy }
+        if chosen > MAX_ZOOM_F64 { MAX_ZOOM_F64 } else { sanitize_zoom_d(chosen) }
+    } else {
+        cur_zoom_d
+    }
+    let cur_c = ctrl.camera.center_d()
+    if cx == cur_c.x && cy == cur_c.y && next_zoom_d == cur_zoom_d { return false }
+    ctrl.camera.set_center_d(Vec2d.new(cx, cy))
+    ctrl.camera.set_zoom_d(next_zoom_d)
+    ctrl.mark_changed()
+    true
+}
+
 /// Center on `bounds` and fit them within `viewport` leaving `padding` screen points per side.
 pub fn CameraController.fit_bounds(mut ctrl: CameraController, viewport: Viewport, bounds: Rect, padding: f32) -> bool {
     if !bounds.is_valid() { return false }
@@ -631,3 +659,30 @@ test "camera reset checks log_zoom_f64, focus_point preserves zoom_d and inf cla
     assert ctrl.last_drag_delta == Vec2.zero()
 }
 
+test "camera fit_bounds_d preserves f64 off-origin precision and handles lines and points" {
+    let vp = Viewport.new(800.0, 600.0)
+    let ctrl = CameraController.new(Camera.new(), .None)
+    ctrl.camera.set_zoom_d(2.0)
+
+    // Single point centers while preserving current zoom.
+    assert ctrl.fit_bounds_d(vp, Rectd.new(1_000_000.25, -500_000.5, 0.0, 0.0), 64.0)
+    let c0 = ctrl.camera.center_d()
+    assert std.f64.abs(c0.x - 1_000_000.25) < 1.0e-9
+    assert std.f64.abs(c0.y - (-500_000.5)) < 1.0e-9
+    assert std.f64.abs(ctrl.camera.zoom_d() - 2.0) < 1.0e-9
+    // Repeating identical fit is a no-op.
+    assert !ctrl.fit_bounds_d(vp, Rectd.new(1_000_000.25, -500_000.5, 0.0, 0.0), 64.0)
+
+    // Zero-width vertical line fits height within viewport minus padding.
+    assert ctrl.fit_bounds_d(vp, Rectd.new(1_000_000.0, 100.0, 0.0, 236.0), 64.0)
+    let expected_z = (600.0 - 128.0) / 236.0
+    assert std.f64.abs(ctrl.camera.zoom_d() - expected_z) < 1.0e-9
+    assert std.f64.abs(ctrl.camera.center_d().x - 1_000_000.0) < 1.0e-9
+    assert std.f64.abs(ctrl.camera.center_d().y - 218.0) < 1.0e-9
+
+    // Off-origin micro bounds keep full f64 center precision.
+    assert ctrl.fit_bounds_d(vp, Rectd.new(1_000_000.000125, 2_000_000.00025, 0.0005, 0.0005), 50.0)
+    assert std.f64.abs(ctrl.camera.center_d().x - 1_000_000.000375) < 1.0e-9
+    assert std.f64.abs(ctrl.camera.center_d().y - 2_000_000.0005) < 1.0e-9
+    assert std.f64.abs(ctrl.camera.zoom_d() - MAX_ZOOM_F64) < 1.0e-6
+}

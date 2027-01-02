@@ -2054,6 +2054,72 @@ pub fn RootScene.render_nodes(scene: RootScene) -> Vec<RenderNode> {
     out
 }
 
+/// Union of finite world-space bounds across all effectively visible `Element` nodes in `scene`.
+/// Skips `Hidden`/`Suspended` `Content` subtrees and hidden/culled/hibernated `Element` subtrees.
+pub fn RootScene.visible_element_world_bounds_d(scene: RootScene) -> Option<Rectd> {
+    let has_bounds = false
+    let bx = 0.0f64
+    let by = 0.0f64
+    let br = 0.0f64
+    let bb = 0.0f64
+    scene.union_visible_element_bounds_d(scene.root, mut has_bounds, mut bx, mut by, mut br, mut bb)
+    if has_bounds {
+        .Some(Rectd.new(bx, by, br - bx, bb - by))
+    } else {
+        .None
+    }
+}
+
+priv fn RootScene.union_visible_element_bounds_d(
+    scene: RootScene,
+    id: NodeId,
+    mut has_bounds: bool,
+    mut bx: f64,
+    mut by: f64,
+    mut br: f64,
+    mut bb: f64,
+) {
+    let .Some(node) = scene.nodes.get_view(id.raw) else { return }
+    let recurse = match node.state {
+        .RootScene => true
+        .Camera => true
+        .Background { .. } => true
+        .Grid { .. } => true
+        .Controller { .. } => false
+        .Content { lifecycle, .. } => !(lifecycle is .Hidden || lifecycle is .Suspended)
+        .Element { state } => {
+            if state.runtime.render_culled || state.runtime.hibernated || state.pause.manual is .Render || state.pause.manual is .Full {
+                false
+            } else {
+                if node.bounds is .Some(b) {
+                    if b.is_valid() {
+                        let x0 = b.x.to_f64()
+                        let y0 = b.y.to_f64()
+                        let x1 = x0 + b.width.to_f64()
+                        let y1 = y0 + b.height.to_f64()
+                        if is_finite_f64(x0) && is_finite_f64(y0) && is_finite_f64(x1) && is_finite_f64(y1) {
+                            if !has_bounds {
+                                bx = x0; by = y0; br = x1; bb = y1; has_bounds = true
+                            } else {
+                                if x0 < bx { bx = x0 }
+                                if y0 < by { by = y0 }
+                                if x1 > br { br = x1 }
+                                if y1 > bb { bb = y1 }
+                            }
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
+    if recurse {
+        for cid in node.children {
+            scene.union_visible_element_bounds_d(cid, mut has_bounds, mut bx, mut by, mut br, mut bb)
+        }
+    }
+}
+
 priv fn RootScene.collect_render_nodes(scene: RootScene, id: NodeId, mut out: Vec<RenderNode>) -> (bool, Option<Rect>) {
     let .Some(node) = scene.nodes.get_view(id.raw) else { return (true, .None) }
     let elem_idx: Option<u64> = .None

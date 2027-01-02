@@ -1371,7 +1371,7 @@ priv fn pump_fetch_slot(
         return .None
     }
     drain_child_stderr_tail(mut child, mut stderr_tail)
-    if check_ms >= started_ms + timeout_ms {
+    if check_ms >= started_ms && check_ms - started_ms >= timeout_ms {
         std.sys.IoChild.abort(move child)
         remove_tree_if_exists(tmp_dir, mut state.logs)
         let msg = if stderr_tail.is_empty() {
@@ -1397,6 +1397,7 @@ priv fn pump_fetch_slot(
             })
         }
         .Some(exit) => {
+            drain_child_stderr_tail(mut child, mut stderr_tail)
             let _exit_reaped = std.sys.IoChild.close_exit(move child) catch {
                 err => {
                     state.logs.push("hippocompass: git close_exit '$cache_key' failed: $err")
