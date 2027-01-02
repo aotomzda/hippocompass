@@ -86,6 +86,9 @@ pub struct ViewState {
     pub zoom: f32 = DEFAULT_ZOOM
     pub zoom_f64: Option<f64> = .None
     pub anchor_key: Option<str> = .None
+    pub world_id: u64 = 1u64
+    pub frame_id: u64 = 1u64
+    pub depth_exp: i64 = 0i64
 }
 
 pub fn ViewState.center_d(state: ViewState) -> Vec2d {
@@ -112,7 +115,10 @@ pub fn ViewState.encode(state: ViewState) -> str {
         .Some(k) if !k.is_empty() => ",\"anchor_key\":${json_escape_str(k)}"
         _ => ""
     }
-    let raw = "{\"schema_version\":${VIEW_STATE_SCHEMA_VERSION},\"center\":[$cx,$cy],\"zoom\":$z$anchor_field}"
+    let world_field = if state.world_id != FIRST_WORLD_ID.raw { ",\"world_id\":${state.world_id}" } else { "" }
+    let frame_field = if state.frame_id != ROOT_FRAME_ID.raw { ",\"frame_id\":${state.frame_id}" } else { "" }
+    let depth_field = if state.depth_exp != 0i64 { ",\"depth_exp\":${state.depth_exp}" } else { "" }
+    let raw = "{\"schema_version\":${VIEW_STATE_SCHEMA_VERSION},\"center\":[$cx,$cy],\"zoom\":$z$anchor_field$world_field$frame_field$depth_field}"
     let pretty = std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
     let out = pretty
     out.push("\n")
@@ -195,6 +201,18 @@ pub fn ViewState.decode(text: str) -> ViewState fails { ViewStateDecodeError } {
             message: "view state values must be finite with a positive zoom"
         }
     }
+    let world_id = match root.get_view("world_id") {
+        .Some(wv) => wv.as_u64() ?? FIRST_WORLD_ID.raw
+        .None => FIRST_WORLD_ID.raw
+    }
+    let frame_id = match root.get_view("frame_id") {
+        .Some(fv) => fv.as_u64() ?? ROOT_FRAME_ID.raw
+        .None => ROOT_FRAME_ID.raw
+    }
+    let depth_exp = match root.get_view("depth_exp") {
+        .Some(dv) => dv.as_i64() ?? 0i64
+        .None => 0i64
+    }
     let z64 = sanitize_zoom_d(zoom64)
     ViewState {
         schema_version: VIEW_STATE_SCHEMA_VERSION
@@ -203,6 +221,9 @@ pub fn ViewState.decode(text: str) -> ViewState fails { ViewStateDecodeError } {
         zoom: z64.to_f32()
         zoom_f64: opt_zoom_f64(z64)
         anchor_key
+        world_id: if world_id == 0u64 { FIRST_WORLD_ID.raw } else { world_id }
+        frame_id: if frame_id == 0u64 { ROOT_FRAME_ID.raw } else { frame_id }
+        depth_exp
     }
 }
 
@@ -330,6 +351,10 @@ pub struct CameraController {
     pub camera: Camera = Camera {}
     pub anchor: Option<CameraAnchor> = .None
     pub pending_anchor_key: Option<str> = .None
+    pub portal_stack: Vec<PortalHop> = []
+    pub world_id: u64 = 1u64
+    pub frame_id: u64 = 1u64
+    pub depth_exp: i64 = 0i64
     pub store: Option<ViewStore> = .None
     pub dirty: bool = false
     pub drag_active: bool = false
@@ -348,7 +373,14 @@ pub fn CameraController.from_store(store: Option<ViewStore>, mut logs: Vec<str>)
             let vs = s.load(mut logs)
             let pending = vs.anchor_key.clone()
             let cam = Camera.from_view_state(vs)
-            CameraController { camera: cam, pending_anchor_key: pending, store: store.clone() }
+            CameraController {
+                camera: cam
+                pending_anchor_key: pending
+                world_id: vs.world_id
+                frame_id: vs.frame_id
+                depth_exp: vs.depth_exp
+                store: store.clone()
+            }
         }
         .None => CameraController.new(Camera.new(), .None)
     }
@@ -361,6 +393,9 @@ pub fn CameraController.to_view_state(ctrl: CameraController) -> ViewState {
         .None => ctrl.pending_anchor_key.clone()
     }
     vs.anchor_key = ak
+    vs.world_id = ctrl.world_id
+    vs.frame_id = ctrl.frame_id
+    vs.depth_exp = ctrl.depth_exp
     vs
 }
 
@@ -556,6 +591,32 @@ pub fn CameraController.pan_by_screen_delta(mut ctrl: CameraController, viewport
     ctrl.camera.set_center_d(Vec2d.new(next_x, next_y))
     ctrl.mark_changed()
     true
+}
+
+/// Compute exact `f64` post-zoom `(next_center, next_log_zoom)` without clamping
+/// `[MIN_LOG_ZOOM, MAX_LOG_ZOOM]` so telescoping `SpaceFrame` transitions can rebase seamlessly.
+pub fn CameraController.zoom_by_log_delta_unclamped_preview(
+    ctrl: CameraController,
+    viewport: Viewport,
+    anchor: Vec2,
+    d_log: f64,
+) -> Option<(Vec2d, f64)> {
+    if !is_finite_f64(d_log) || d_log == 0.0 { return .None }
+    let cur_lz = ctrl.camera.log_zoom_d()
+    let next_lz = cur_lz + d_log
+    if !is_finite_f64(next_lz) { return .None }
+    let vt = ctrl.view_transform(viewport)
+    let next_zoom = std.f64.exp(next_lz)
+    if !is_finite_f64(next_zoom) || next_zoom <= 0.0 { return .None }
+    let safe_anchor = Vec2 {
+        x: finite_or_f32(anchor.x, vt.viewport_width * 0.5)
+        y: finite_or_f32(anchor.y, vt.viewport_height * 0.5)
+    }
+    let world_anchor = vt.viewport_to_world_d(safe_anchor)
+    let next_cx = world_anchor.x - (safe_anchor.x.to_f64() - vt.viewport_width.to_f64() * 0.5) / next_zoom
+    let next_cy = world_anchor.y - (safe_anchor.y.to_f64() - vt.viewport_height.to_f64() * 0.5) / next_zoom
+    if !is_finite_f64(next_cx) || !is_finite_f64(next_cy) { return .None }
+    .Some((Vec2d.new(next_cx, next_cy), next_lz))
 }
 
 /// Zoom by an additive `log_zoom` delta `d_log` (`zoom *= exp(d_log)`) while keeping the world

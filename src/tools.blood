@@ -488,6 +488,12 @@ pub const CMD_SHAPE_CLEAR_REGION: str = "shape.clearRegion"
 pub const CMD_SKETCH_ARCHIVE: str = "sketch.archive"
 pub const CMD_SKETCH_RESTORE: str = "sketch.restore"
 pub const CMD_WORKSPACE_SAVE: str = "workspace.save"
+pub const CMD_WORLD_CREATE: str = "world.create"
+pub const CMD_WORLD_SWITCH: str = "world.switch"
+pub const CMD_WORLD_LIST: str = "world.list"
+pub const CMD_WORLD_CREATE_PORTAL: str = "world.createPortal"
+pub const CMD_WORLD_ENTER_PORTAL: str = "world.enterPortal"
+pub const CMD_WORLD_EXIT_PORTAL: str = "world.exitPortal"
 pub const CMD_HISTORY_UNDO: str = "history.undo"
 pub const CMD_HISTORY_REDO: str = "history.redo"
 pub const CMD_HISTORY_GOTO: str = "history.goto"
@@ -607,6 +613,12 @@ priv fn command_registry_initial() -> Vec<CommandEntry> {
         CommandEntry { id: CMD_SKETCH_ARCHIVE, shape: .Instant },
         CommandEntry { id: CMD_SKETCH_RESTORE, shape: .Instant },
         CommandEntry { id: CMD_WORKSPACE_SAVE, shape: .Instant },
+        CommandEntry { id: CMD_WORLD_CREATE, shape: .Instant },
+        CommandEntry { id: CMD_WORLD_SWITCH, shape: .Instant },
+        CommandEntry { id: CMD_WORLD_LIST, shape: .Instant },
+        CommandEntry { id: CMD_WORLD_CREATE_PORTAL, shape: .Instant },
+        CommandEntry { id: CMD_WORLD_ENTER_PORTAL, shape: .Instant },
+        CommandEntry { id: CMD_WORLD_EXIT_PORTAL, shape: .Instant },
         CommandEntry { id: CMD_HISTORY_UNDO, shape: .Instant },
         CommandEntry { id: CMD_HISTORY_REDO, shape: .Instant },
         CommandEntry { id: CMD_HISTORY_GOTO, shape: .Instant },

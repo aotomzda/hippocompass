@@ -11,15 +11,18 @@ Implementation details of `host_draw`, O(1) world-space transforms, primitive ca
    - `.Grid`: adaptive grid lines (`draw_grid_node`).
    - `.Content`: screen-space error card (`editor.content.error`) when `!live` and `error` is present.
    - `.Element`: gated by `ElementScreenLod` (`classify_element_screen_lod` using `HostState.element_lod_cache`, keyed on `element_lod_key = (TransformKey, root_scene.revision)` and reused directly in `host_draw`): `.Culled` (`< 2 px` or off-screen) skips the subtree, `.Proxy` (`< 16 px`) draws a micro-rect, `.Summary` (`< 36 px`) draws a bordered card with optional label, and `.Full` renders either a scripted `@rune/ui` surface (memoizing non-animated `ui.canvas` prim emission with `View.begin_memo("prims", memo_stamp)`) or a plain fill box and recurses.
-2. **`editor.ink`** (`draw_ink_overlay`, omitted when `!s.drawing.has_ink()`):
+2. **`editor.ink`** (`draw_ink_overlay`, omitted when `!s.drawing.has_ink() && s.space.frames.len() <= 1u64`):
+   - `editor.ink.ancestors` (`draw_ancestor_frames_superzoom`): up to `MAX_ANCESTOR_SUPERZOOM_HOPS = 4` coarser telescoping frames clipped via step-by-step `superzoom` with early stop on opaque cover.
    - `editor.ink.superzoom`: viewport-clipped `f64 → f32` path for `rel_zoom > 16.0` coarse strokes with Euclidean cover/tangent guards, painted oldest-to-newest with opaque cover occlusion behind newer fine detail.
    - `editor.ink.completed` (`emit_world_ink_octaves`): visible hash-keyed `[0, 256]` `ScaleTile`s across intrinsic `ScaleOctave`s (lazy `Full`/`Mid`/`Low` tiers, per-tier `max_seg_overhang_w` probe pad, O(1) `< 1.5 px` sub-pixel cull), culled in `f64` against `vt.visible_world_bounds_f64(0.0)`.
+   - Descendant telescoping frames (`draw_descendant_frames_rec`): up to `MAX_DESCENDANT_RENDER_DEPTH = 4` visible children; `< 36 px` emits cached `<= 16`-prim `FrameImpostor` proxies, dormant caches evicted LRU past `MAX_SPACE_LRU_CACHES = 16`.
    - `editor.ink.moving`: transient O(1) drag layer emitted during `ActiveDrag.MoveStroke` while the dragged stroke is excluded from its single octave.
    - `editor.ink.active` (`emit_world_ink_layer`): in-progress stroke primitives at native octave `Full` LOD when non-empty.
    - Visible shape `.Line`/`.Arrow` primitives batch into a single `emit_chunked_canvas` (`"sh.lines"`) using `ShapeDocument.find_index` without cloning shapes.
-3. **`editor.selection`** (`draw_selection_outline`): non-interactive 2 px accent outline around the selected `Element` or selected ink stroke.
-4. **`editor.overlays`** (`draw_overlays`): screen-space script overlays from `OverlayRegistry`, sorted by `z_order` (with optional `blocks_input` event capture).
-5. **`editor.menu`** (`draw_host_menu`): topmost world-anchored placeholder menu when open.
+3. **`editor.portals`** (`draw_world_portals`): renders nested `WorldPortal` child worlds (clipped by default), skipping `< 2 px`/off-screen portals, drawing O(1) bordered impostors below `36 px` or at `MAX_PORTAL_DEPTH = 4` / recursive self-portal guard, and otherwise borrowing dormant `WorldRecord`s read-only.
+4. **`editor.selection`** (`draw_selection_outline`): non-interactive 2 px accent outline around the selected `Element` or selected ink stroke.
+5. **`editor.overlays`** (`draw_overlays`): screen-space script overlays from `OverlayRegistry`, sorted by `z_order` (with optional `blocks_input` event capture).
+6. **`editor.menu`** (`draw_host_menu`): topmost world-anchored placeholder menu when open.
 
 ## O(1) world-space ink transform & memoization
 

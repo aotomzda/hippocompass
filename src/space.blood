@@ -1,0 +1,403 @@
+/// Unified spatial engine for telescoping infinite-zoom `SpaceFrame`s,
+/// cached `< 36 px` frame impostors, LRU cache eviction, multi-world records,
+/// and nested `WorldPortal` child-world references.
+namespace hippocompass
+
+pub const SPACE_TIER_STEP_EXP: i64 = 20i64
+pub const SPACE_TIER_SCALE_IN: f64 = 1.0 / 1_048_576.0
+pub const SPACE_TIER_SCALE_OUT: f64 = 1_048_576.0
+pub const SPACE_TIER_LOG_STEP: f64 = 13.862943611198906
+pub const SPACE_LN2: f64 = 0.6931471805599453
+pub const SPACE_LOG10_OF_2: f64 = 0.3010299956639812
+
+pub const MAX_FRAME_IMPOSTOR_PRIMS: u64 = 16u64
+pub const MAX_SPACE_LRU_CACHES: u64 = 16u64
+pub const MAX_PORTAL_DEPTH: u32 = 4u32
+pub const MAX_PORTAL_STACK_DEPTH: u64 = 16u64
+pub const MAX_ANCESTOR_SUPERZOOM_HOPS: u64 = 4u64
+pub const MAX_DESCENDANT_RENDER_DEPTH: u32 = 4u32
+pub const PORTAL_ENTER_COVERAGE: f64 = 0.85
+pub const PORTAL_EXIT_COVERAGE: f64 = 0.55
+
+/// Monotonic, never-reused identifier for a `SpaceFrame` within a world.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct FrameId {
+    pub raw: u64
+}
+
+pub const ROOT_FRAME_ID: FrameId = FrameId { raw: 1u64 }
+
+pub fn FrameId.new(raw: u64) -> FrameId { FrameId { raw } }
+
+/// Compact cached summary and <= 16 proxy primitives for a frame or dormant world.
+/// Rendered in O(1) whenever projected screen size is `< 36 px` or at portal depth cap.
+pub struct FrameImpostor {
+    pub bounds_d: Option<Rectd> = .None
+    pub stroke_count: u64 = 0u64
+    pub shape_count: u64 = 0u64
+    pub portal_count: u64 = 0u64
+    pub child_count: u64 = 0u64
+    pub dominant_color: Option<ui.Color> = .None
+    pub proxy_prims: Vec<CanvasPrim> = []
+    pub rev: u64 = 0u64
+    pub dirty: bool = true
+}
+
+pub fn FrameImpostor.new() -> FrameImpostor { FrameImpostor {} }
+
+priv fn union_rectd_opt(acc: Option<Rectd>, r: Rectd) -> Option<Rectd> {
+    if !r.is_valid() { return acc }
+    match acc {
+        .None => .Some(r)
+        .Some(a) => {
+            let x0 = if a.x < r.x { a.x } else { r.x }
+            let y0 = if a.y < r.y { a.y } else { r.y }
+            let ax1 = a.x + a.width
+            let ay1 = a.y + a.height
+            let rx1 = r.x + r.width
+            let ry1 = r.y + r.height
+            let x1 = if ax1 > rx1 { ax1 } else { rx1 }
+            let y1 = if ay1 > ry1 { ay1 } else { ry1 }
+            .Some(Rectd.new(x0, y0, x1 - x0, y1 - y0))
+        }
+    }
+}
+
+/// Build a bounded `FrameImpostor` summarizing `drawing`, `shapes`, `portals`, and `child_bounds`.
+pub fn build_frame_impostor(
+    drawing: DrawingDocument,
+    shapes: ShapeDocument,
+    frame_id: FrameId,
+    portals: [WorldPortal],
+    child_bounds: [Rectd],
+    prev_rev: u64,
+) -> FrameImpostor {
+    let bounds: Option<Rectd> = .None
+    if drawing.total_bounds_d() is .Some((bx0, by0, bx1, by1)) {
+        bounds = union_rectd_opt(bounds, Rectd.new(bx0, by0, bx1 - bx0, by1 - by0))
+    }
+    let dominant: Option<ui.Color> = .None
+    let prims: Vec<CanvasPrim> = []
+    let n_strokes = drawing.strokes.len()
+    if n_strokes > 0u64 {
+        dominant = .Some(drawing.strokes[0u64].style.effective_color())
+        let budget = if MAX_FRAME_IMPOSTOR_PRIMS > 4u64 { MAX_FRAME_IMPOSTOR_PRIMS - 4u64 } else { MAX_FRAME_IMPOSTOR_PRIMS }
+        let stride = if n_strokes > budget { (n_strokes + budget - 1u64) / budget } else { 1u64 }
+        let i: u64 = 0u64
+        while i < n_strokes && prims.len() < budget {
+            let st = drawing.strokes[i]
+            let npts = st.points_f64.len()
+            if npts >= 2u64 {
+                let p0 = st.points_f64[0u64]
+                let p1 = st.points_f64[npts - 1u64]
+                let pst = ui.canvas.StrokeStyle {
+                    width: if st.style.width > 0.0 { st.style.width } else { 1.0 }
+                    ink: st.style.effective_color()
+                    caps: ui.CAP_ROUND
+                }
+                prims.push(.Line {
+                    a: ui.canvas.Pt.new(p0.x.to_f32(), p0.y.to_f32())
+                    b: ui.canvas.Pt.new(p1.x.to_f32(), p1.y.to_f32())
+                    style: pst
+                })
+            } else if npts == 1u64 {
+                let p0 = st.points_f64[0u64]
+                let pst = ui.canvas.StrokeStyle {
+                    width: if st.style.width > 0.0 { st.style.width } else { 1.0 }
+                    ink: st.style.effective_color()
+                    caps: ui.CAP_ROUND
+                }
+                let pt = ui.canvas.Pt.new(p0.x.to_f32(), p0.y.to_f32())
+                prims.push(.Line { a: pt, b: pt, style: pst })
+            }
+            i += stride
+        }
+    }
+    let n_shapes = shapes.shapes.len()
+    for si in 0u64..n_shapes {
+        let sh = shapes.shapes[si]
+        bounds = union_rectd_opt(bounds, shape_bounds_d(sh))
+        if dominant is .None {
+            dominant = .Some(sh.stroke_color)
+        }
+        if prims.len() < MAX_FRAME_IMPOSTOR_PRIMS {
+            let pst = ui.canvas.StrokeStyle {
+                width: if sh.stroke_width > 0.0 { sh.stroke_width } else { 1.0 }
+                ink: sh.stroke_color
+                caps: ui.CAP_ROUND
+            }
+            prims.push(.Line {
+                a: ui.canvas.Pt.new(sh.x0.to_f32(), sh.y0.to_f32())
+                b: ui.canvas.Pt.new(sh.x1.to_f32(), sh.y1.to_f32())
+                style: pst
+            })
+        }
+    }
+    let pcount: u64 = 0u64
+    for pi in 0u64..portals.len() {
+        if portals[pi].frame_id == frame_id {
+            pcount += 1u64
+            bounds = union_rectd_opt(bounds, portals[pi].bounds)
+        }
+    }
+    for cb in child_bounds {
+        bounds = union_rectd_opt(bounds, cb)
+    }
+    FrameImpostor {
+        bounds_d: bounds
+        stroke_count: n_strokes
+        shape_count: n_shapes
+        portal_count: pcount
+        child_count: child_bounds.len()
+        dominant_color: dominant
+        proxy_prims: move prims
+        rev: prev_rev + 1u64
+        dirty: false
+    }
+}
+
+/// One local-coordinate spatial tier inside a `SpaceTree`.
+/// `offset_in_parent` and `scale_in_parent` map frame-local points to parent-local points:
+/// `p_parent = offset_in_parent + p_local * scale_in_parent`, `z_local = z_parent * scale_in_parent`.
+/// `effective_zoom = local_zoom * 2^depth_exp`.
+pub struct SpaceFrame {
+    pub id: FrameId
+    pub parent: Option<FrameId> = .None
+    pub children: Vec<FrameId> = []
+    pub depth_exp: i64 = 0i64
+    pub offset_in_parent: Vec2d = Vec2d.zero()
+    pub scale_in_parent: f64 = 1.0
+    pub drawing: DrawingDocument = DrawingDocument.new()
+    pub shapes: ShapeDocument = ShapeDocument.new()
+    pub ink_prim_cache: Option<InkPrimCache> = .None
+    pub last_used_tick: u64 = 0u64
+    pub impostor: FrameImpostor = FrameImpostor.new()
+}
+
+pub fn SpaceFrame.new(id: FrameId, parent: Option<FrameId>, depth_exp: i64, offset_in_parent: Vec2d, scale_in_parent: f64) -> SpaceFrame {
+    SpaceFrame {
+        id
+        parent
+        depth_exp
+        offset_in_parent
+        scale_in_parent
+    }
+}
+
+/// A nested portal embedding `(target_world, target_frame)` inside a host `frame_id`.
+/// Coordinate mapping:
+/// `target_world_pt = target_center + (host_pt - portal_center_host) * target_scale`
+/// `target_zoom = host_zoom / target_scale`
+pub struct WorldPortal {
+    pub id: u64
+    pub key: str
+    pub frame_id: FrameId
+    pub bounds: Rectd
+    pub target_world: WorldId
+    pub target_frame: FrameId = ROOT_FRAME_ID
+    pub target_center: Vec2d = Vec2d.zero()
+    pub target_scale: f64 = 1.0
+    pub clip: bool = true
+    pub interactive: bool = true
+    pub label: str = ""
+}
+
+pub fn WorldPortal.center(p: WorldPortal) -> Vec2d {
+    Vec2d.new(p.bounds.x + p.bounds.width * 0.5, p.bounds.y + p.bounds.height * 0.5)
+}
+
+pub fn clone_portal(p: WorldPortal) -> WorldPortal {
+    WorldPortal {
+        id: p.id
+        key: p.key.clone()
+        frame_id: p.frame_id
+        bounds: p.bounds
+        target_world: p.target_world
+        target_frame: p.target_frame
+        target_center: p.target_center
+        target_scale: p.target_scale
+        clip: p.clip
+        interactive: p.interactive
+        label: p.label.clone()
+    }
+}
+
+/// Saved breadcrumb frame pushed when seamlessly zooming into or entering a `WorldPortal`.
+pub struct PortalHop {
+    pub parent_world: WorldId
+    pub parent_frame: FrameId
+    pub portal_id: u64
+    pub portal_key: str
+    pub parent_bounds: Rectd
+    pub target_center: Vec2d
+    pub target_scale: f64
+}
+
+/// Sparse telescoping frame tree and portal registry owned by a single world.
+pub struct SpaceTree {
+    pub root_frame: FrameId = ROOT_FRAME_ID
+    pub active_frame: FrameId = ROOT_FRAME_ID
+    pub next_frame_id: u64 = 2u64
+    pub frames: Map<u64, SpaceFrame> = Map.new()
+    pub portals: Vec<WorldPortal> = []
+    pub next_portal_id: u64 = 1u64
+    pub lru_tick: u64 = 0u64
+    pub revision: u64 = 0u64
+}
+
+pub fn SpaceTree.new() -> SpaceTree {
+    let frames: Map<u64, SpaceFrame> = Map.new()
+    frames.insert(ROOT_FRAME_ID.raw, SpaceFrame.new(ROOT_FRAME_ID, .None, 0i64, Vec2d.zero(), 1.0))
+    SpaceTree {
+        root_frame: ROOT_FRAME_ID
+        active_frame: ROOT_FRAME_ID
+        next_frame_id: 2u64
+        frames
+    }
+}
+
+pub fn SpaceTree.active_depth_exp(t: SpaceTree) -> i64 {
+    match t.frames.get_view(t.active_frame.raw) {
+        .Some(f) => f.depth_exp
+        .None => 0i64
+    }
+}
+
+pub fn SpaceTree.total_log2_zoom(t: SpaceTree, local_log_zoom: f64) -> f64 {
+    t.active_depth_exp().to_f64() + local_log_zoom / SPACE_LN2
+}
+
+/// Format an unbounded scale label (e.g. `100%`, `10^12x`, `10^-24x`) without overflowing `f64`.
+pub fn format_scale_label(total_log2: f64) -> str {
+    if !is_finite_f64(total_log2) { return "100%" }
+    let log10 = total_log2 * SPACE_LOG10_OF_2
+    if log10 >= -4.0 && log10 <= 5.0 {
+        let pct = std.f64.exp2(total_log2) * 100.0
+        let rounded = std.f64.floor(pct * 10.0 + 0.5) / 10.0
+        if rounded == std.f64.floor(rounded) {
+            return "${rounded.to_i64()}%"
+        }
+        return "${rounded}%"
+    }
+    let exp10 = std.f64.floor(log10 + 0.5).to_i64()
+    "10^${exp10}x"
+}
+
+pub fn SpaceTree.bump_tick(mut t: SpaceTree) -> u64 {
+    t.lru_tick += 1u64
+    t.lru_tick
+}
+
+pub fn SpaceTree.has_portals_in_frame(t: SpaceTree, frame_id: FrameId) -> bool {
+    for p in t.portals {
+        if p.frame_id == frame_id { return true }
+    }
+    false
+}
+
+pub fn SpaceTree.find_portal(t: SpaceTree, portal_id: u64) -> Option<u64> {
+    for i in 0u64..t.portals.len() {
+        if t.portals[i].id == portal_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn SpaceTree.find_portal_by_key(t: SpaceTree, key: str) -> Option<u64> {
+    for i in 0u64..t.portals.len() {
+        if t.portals[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+pub fn SpaceTree.add_portal(mut t: SpaceTree, portal: WorldPortal) -> u64 {
+    let pid = t.next_portal_id
+    t.next_portal_id += 1u64
+    let p = clone_portal(portal)
+    p.id = pid
+    if p.key.is_empty() {
+        p.key = "portal.$pid"
+    }
+    t.portals.push(move p)
+    t.revision += 1u64
+    pid
+}
+
+/// Drop `ink_prim_cache` from the least-recently-used non-active frames when cached count
+/// exceeds `MAX_SPACE_LRU_CACHES`.
+pub fn SpaceTree.evict_lru_caches(mut t: SpaceTree) {
+    if t.cached_frame_count() <= MAX_SPACE_LRU_CACHES { return }
+    let cached: Vec<(u64, u64)> = []
+    t.frames.for_each { fid, fr =>
+        if fid != t.active_frame.raw && (fr.ink_prim_cache is .Some(_)) {
+            cached.push((fr.last_used_tick, fid))
+        }
+    }
+    if cached.len() <= MAX_SPACE_LRU_CACHES { return }
+    // Insertion sort ascending by tick (oldest first).
+    let n = cached.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = cached[i]
+        let j = i
+        while j > 0u64 && cached[j - 1u64].0 > cur.0 {
+            cached[j] = cached[j - 1u64]
+            j -= 1u64
+        }
+        cached[j] = cur
+        i += 1u64
+    }
+    let to_drop = n - MAX_SPACE_LRU_CACHES
+    for di in 0u64..to_drop {
+        let fid = cached[di].1
+        if t.frames.remove(fid) is .Some(fr) {
+            let f = fr
+            f.ink_prim_cache = .None
+            t.frames.insert(fid, move f)
+        }
+    }
+}
+
+pub fn SpaceTree.cached_frame_count(t: SpaceTree) -> u64 {
+    let count: u64 = 0u64
+    t.frames.for_each { _fid, fr =>
+        if fr.ink_prim_cache is .Some(_) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Lightweight world manifest entry for UI listing and persistence.
+@derive(Eq, Show)
+pub struct WorldMeta {
+    pub id: WorldId
+    pub name: str
+    pub store_path: Option<str> = .None
+}
+
+/// Dormant per-world state parked inside `HostState.worlds` when another world is active.
+pub struct WorldRecord {
+    pub id: WorldId
+    pub name: str
+    pub camera: CameraController
+    pub root_scene: RootScene
+    pub drawing: DrawingDocument
+    pub shapes: ShapeDocument
+    pub sketch_archive: SketchArchive
+    pub history: HistorySession
+    pub ink_prim_cache: InkPrimCache
+    pub render_plan_cache: RenderPlanCache
+    pub element_lod_cache: Map<u64, ElementScreenLod>
+    pub element_lod_key: Option<(TransformKey, u64)>
+    pub space: SpaceTree
+    pub workspace_store: Option<WorkspaceStore>
+    pub workspace_last_saved_ink_rev: u64
+    pub workspace_last_saved_scene_rev: u64
+    pub workspace_last_saved_defaults_rev: u64
+    pub workspace_last_saved_shapes_rev: u64
+    pub workspace_last_saved_archive_rev: u64
+    pub workspace_ever_saved: bool
+    pub pending_workspace_save: bool
+    pub workspace_dirty_since_ms: Option<u64>
+    pub root_impostor: FrameImpostor
+}

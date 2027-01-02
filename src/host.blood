@@ -57,7 +57,12 @@ pub struct HostState {
     pub viewport: Viewport
     pub camera: CameraController
     pub world: World
+    pub world_name: str = "Main"
     pub root_scene: RootScene
+    pub space: SpaceTree = SpaceTree.new()
+    pub worlds: Map<u64, WorldRecord> = Map.new()
+    pub world_meta: Map<u64, WorldMeta> = Map.new()
+    pub next_world_id: u64 = 2u64
     pub tools: ToolLayer
     pub config: ConfigStore
     pub keymap: KeymapState = KeymapState.new()
@@ -132,12 +137,15 @@ pub fn HostState.push_log(mut state: HostState, msg: str) {
 pub fn HostState.new_in_memory(viewport: Viewport) -> HostState {
     let world = World.empty()
     let root_scene = RootScene.new(world.id)
+    let world_meta: Map<u64, WorldMeta> = Map.new()
+    world_meta.insert(world.id.raw, WorldMeta { id: world.id, name: "Main" })
     let state = HostState {
         paths: Paths.for_root(".")
         viewport
         camera: CameraController.new(Camera.new(), .None)
         world
         root_scene
+        world_meta
         tools: ToolLayer.new()
         config: ConfigStore {
             path: "config.json"
@@ -185,6 +193,26 @@ pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs 
     if ws_snap_opt is .Some(ws_snap) {
         state.workspace_ever_saved = true
         apply_workspace_snapshot_base(mut state, move ws_snap)
+        // Load any secondary worlds referenced by the manifest.
+        if !state.worlds.is_empty() {
+            let base_dir = match (try std.path.parent(state.paths.resolved_workspace_path())).ok() {
+                .Some(p) if !p.is_empty() => p
+                _ => "."
+            }
+            let wids: Vec<u64> = []
+            state.worlds.for_each { wid, _w => wids.push(wid) }
+            for wid in wids {
+                let wpath = std.path.join(std.path.join(base_dir, "worlds"), "world-${wid}.json")
+                let wstore = WorkspaceStore.new(wpath)
+                if wstore.load(mut state.logs) is .Some(ws2) {
+                    if state.worlds.remove(wid) is .Some(rec) {
+                        let mut_rec = rec
+                        apply_snapshot_to_world_record(mut mut_rec, move ws2)
+                        state.worlds.insert(wid, move mut_rec)
+                    }
+                }
+            }
+        }
     }
     if tool_opt is .Some(dir) {
         let (sources, fp) = scan_source_dir(dir)
@@ -316,13 +344,17 @@ priv fn HostState.sync_scene_and_grid_caches(mut state: HostState, vt: ViewTrans
     }
 }
 
-/// Synchronize host-owned render-plan, grid, grid-prim, ink-prim, and SVG texture caches.
+/// Synchronize host-owned render-plan, grid, grid-prim, ink-prim, SVG texture caches,
+/// and lazily refresh any dormant target world referenced by a portal in the active frame.
 pub fn HostState.sync_caches(mut state: HostState) {
     let _ = state.camera.resolve_pending_anchor(state.root_scene)
     let vt = state.view_transform()
     state.sync_scene_and_grid_caches(vt)
     state.ink_prim_cache.sync(state.drawing, vt)
     state.sync_svg_surfaces(state.last_now_ms)
+    if !state.space.portals.is_empty() {
+        state.sync_portal_target_worlds(vt)
+    }
 }
 
 /// Compact directional cue pointing toward an off-screen or sub-proxy content cluster (desert-fog safeguard).
@@ -461,7 +493,13 @@ pub fn HostState.compute_zui_landmarks(state: HostState, max_items: u64) -> Vec<
 /// Build the full `@app/camera.get()` / `viewportChanged` JSON payload for `state`.
 pub fn HostState.camera_state_json(state: HostState) -> str {
     let lms = state.compute_zui_landmarks(8u64)
-    camera_state_json_with_landmarks(state.camera, state.viewport, state.root_scene, lms)
+    let base = camera_state_json_with_landmarks(state.camera, state.viewport, state.root_scene, lms)
+    let total_log2 = state.space.total_log2_zoom(state.camera.camera.log_zoom_d())
+    let scale_label = format_scale_label(total_log2)
+    let depth_exp = state.space.active_depth_exp()
+    let worlds_count = 1u64 + state.worlds.len()
+    let trimmed = if base.ends_with("}") { (base[0u64..(base.len() - 1u64)]).clone() } else { return base }
+    "${trimmed},\"worldId\":${state.world.id.raw},\"worldName\":${json_escape_str(state.world_name)},\"frameId\":${state.space.active_frame.raw},\"depthExp\":$depth_exp,\"totalLog2Zoom\":$total_log2,\"scaleLabel\":${json_escape_str(scale_label)},\"portalDepth\":${state.camera.portal_stack.len()},\"worldsCount\":$worlds_count}"
 }
 
 /// Build the full `@app/camera.get()` / `viewportChanged` JSON payload including additive Stage 3 fields.
@@ -763,13 +801,28 @@ pub fn HostState.handle_wheel(mut state: HostState, event: WheelInput) -> bool {
     let .Some(entry) = resolved else { return false }
     if !state.commands.contains(entry.command) { return false }
     if entry.command == CMD_CAMERA_ZOOM {
-        let changed = apply_wheel_default(mut state.camera, state.viewport, event)
+        let is_pan = event.touch || event.precise || event.shift || event.alt || abs_f32(event.dx) > abs_f32(event.dy)
+        let changed = if is_pan {
+            apply_wheel_default(mut state.camera, state.viewport, event)
+        } else {
+            let d_log = wheel_zoom_log_delta(event.dy)
+            let anchor = Vec2 {
+                x: finite_or_f32(event.x, state.viewport.width * 0.5)
+                y: finite_or_f32(event.y, state.viewport.height * 0.5)
+            }
+            if event.cancelled { false } else { state.zoom_infinite_at_screen(anchor, d_log) }
+        }
         let rebased = state.camera.auto_rebase(state.root_scene, state.viewport, .Some(Vec2.new(event.x, event.y)))
-        if changed || rebased {
+        let portaled = if !state.space.portals.is_empty() || !state.camera.portal_stack.is_empty() {
+            state.auto_portal_rebase(.Some(Vec2.new(event.x, event.y)))
+        } else {
+            false
+        }
+        if changed || rebased || portaled {
             state.sync_caches()
             state.notify_viewport_changed()
         }
-        return changed || rebased
+        return changed || rebased || portaled
     }
     let wp = state.view_transform().viewport_to_world(Vec2.new(event.x, event.y))
     let ctx = CommandCtx {
@@ -1724,17 +1777,78 @@ pub fn HostState.flush_camera(mut state: HostState, force: bool) needs { std.sys
     state.camera.flush(force, mut state.logs)
 }
 
-/// Immediately persist the living workspace snapshot (ink, placed nodes, scenes, hot states).
+/// Immediately persist the living workspace snapshot (ink, placed nodes, scenes, hot states,
+/// telescoping frames, portals, and secondary worlds under `<workspace_dir>/worlds/`).
 pub fn HostState.save_workspace(mut state: HostState) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let .Some(store) = state.workspace_store.clone() else { return false }
-    let .Some(encoded) = encode_live_workspace_json(mut state) else {
-        state.logs.push("hippocompass: could not encode workspace state at ${store.path}")
-        return false
+    let main_store_path = state.paths.resolved_workspace_path()
+    let store = match state.workspace_store.clone() {
+        .Some(s) => s
+        .None => match state.worlds.get_view(FIRST_WORLD_ID.raw) {
+            .Some(rw) => match rw.workspace_store.clone() {
+                .Some(rs) => rs
+                .None => return false
+            }
+            .None => return false
+        }
     }
-    store.save_encoded(encoded) catch {
-        err => {
-            state.logs.push("hippocompass: could not save workspace state at ${store.path}: $err")
+    let root_store = if state.world.id == FIRST_WORLD_ID {
+        store.clone()
+    } else {
+        WorkspaceStore.new(main_store_path.clone())
+    }
+    let base_dir = match (try std.path.parent(root_store.path)).ok() {
+        .Some(p) if !p.is_empty() => p
+        _ => "."
+    }
+    let worlds_dir = std.path.join(base_dir, "worlds")
+
+    if state.world.id == FIRST_WORLD_ID {
+        let .Some(encoded) = encode_live_workspace_json(mut state) else {
+            state.logs.push("hippocompass: could not encode workspace state at ${root_store.path}")
             return false
+        }
+        root_store.save_encoded(encoded) catch {
+            err => {
+                state.logs.push("hippocompass: could not save workspace state at ${root_store.path}: $err")
+                return false
+            }
+        }
+        state.worlds.for_each { wid, w =>
+            if wid == FIRST_WORLD_ID.raw { return }
+            if encode_world_record_json(w, []) is .Some(wenc) {
+                let ws2 = WorkspaceStore.new(std.path.join(worlds_dir, "world-${wid}.json"))
+                ws2.save_encoded(wenc) catch {
+                    err => state.logs.push("hippocompass: could not save world $wid: $err")
+                }
+            }
+        }
+    } else {
+        // Active world is secondary: save active world to `worlds/world-<id>.json` and root world
+        // from `state.worlds[FIRST_WORLD_ID]` to `state/workspace.json` so root is never overwritten.
+        let active_wid = state.world.id.raw
+        if encode_live_workspace_json(mut state) is .Some(aenc) {
+            let aws = WorkspaceStore.new(std.path.join(worlds_dir, "world-${active_wid}.json"))
+            aws.save_encoded(aenc) catch {
+                err => state.logs.push("hippocompass: could not save active world $active_wid: $err")
+            }
+        }
+        let manifest: Vec<PersistedWorldEntry> = [PersistedWorldEntry { id: active_wid, name: state.world_name.clone() }]
+        state.worlds.for_each { wid, w =>
+            if wid == FIRST_WORLD_ID.raw { return }
+            manifest.push(PersistedWorldEntry { id: wid, name: w.name.clone() })
+            if encode_world_record_json(w, []) is .Some(wenc) {
+                let ws2 = WorkspaceStore.new(std.path.join(worlds_dir, "world-${wid}.json"))
+                ws2.save_encoded(wenc) catch {
+                    err => state.logs.push("hippocompass: could not save world $wid: $err")
+                }
+            }
+        }
+        if state.worlds.get_view(FIRST_WORLD_ID.raw) is .Some(rw) {
+            if encode_world_record_json(rw, manifest) is .Some(renc) {
+                root_store.save_encoded(renc) catch {
+                    err => state.logs.push("hippocompass: could not save root workspace state: $err")
+                }
+            }
         }
     }
     state.workspace_ever_saved = true
@@ -1779,6 +1893,9 @@ pub fn HostState.flush_workspace(mut state: HostState, force: bool) needs { std.
             && state.workspace_bus.apps.is_empty()
             && state.workspace_bus.resources.is_empty()
             && state.units.is_empty()
+            && state.space.portals.is_empty()
+            && state.worlds.is_empty()
+            && state.space.frames.len() <= 1u64
         if snap_empty {
             state.workspace_dirty_since_ms = .None
             return
@@ -2542,6 +2659,84 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
             state.notify_viewport_changed()
         }
         return true
+    } else if id == CMD_WORLD_CREATE {
+        let name = "World ${state.next_world_id}"
+        if !ctx.args.is_empty() {
+            if (try std.json.Value.parse(ctx.args)).ok() is .Some(av) {
+                if av.get_view("name") is .Some(nv) {
+                    if nv.as_str() is .Some(ns) {
+                        if !ns.is_empty() { name = ns.clone() }
+                    }
+                }
+            }
+        }
+        let _wid = state.create_world(name)
+        return true
+    } else if id == CMD_WORLD_SWITCH {
+        let target_opt: Option<WorldId> = .None
+        if !ctx.args.is_empty() {
+            if (try std.json.Value.parse(ctx.args)).ok() is .Some(av) {
+                if av.get_view("id") is .Some(iv) {
+                    if iv.as_u64() is .Some(raw) { target_opt = .Some(WorldId { raw }) }
+                } else if av.get_view("worldId") is .Some(iv) {
+                    if iv.as_u64() is .Some(raw) { target_opt = .Some(WorldId { raw }) }
+                }
+            }
+        }
+        let .Some(wid) = target_opt else { return false }
+        return state.switch_world(wid)
+    } else if id == CMD_WORLD_LIST {
+        state.push_log(state.list_worlds_json())
+        return true
+    } else if id == CMD_WORLD_CREATE_PORTAL {
+        let target_world: Option<WorldId> = .None
+        let x: f64 = 100.0
+        let y: f64 = -100.0
+        let w: f64 = 240.0
+        let h: f64 = 180.0
+        let tcx: f64 = 0.0
+        let tcy: f64 = 0.0
+        let tsc: f64 = 1.0
+        let clip = true
+        let label = ""
+        if !ctx.args.is_empty() {
+            if (try std.json.Value.parse(ctx.args)).ok() is .Some(av) {
+                if av.get_view("targetWorldId") is .Some(wv) {
+                    if wv.as_u64() is .Some(raw) { target_world = .Some(WorldId { raw }) }
+                }
+                if av.get_view("x") is .Some(v) { if v.as_f64() is .Some(n) { x = n } }
+                if av.get_view("y") is .Some(v) { if v.as_f64() is .Some(n) { y = n } }
+                if av.get_view("width") is .Some(v) { if v.as_f64() is .Some(n) { w = n } }
+                if av.get_view("height") is .Some(v) { if v.as_f64() is .Some(n) { h = n } }
+                if av.get_view("targetCenterX") is .Some(v) { if v.as_f64() is .Some(n) { tcx = n } }
+                if av.get_view("targetCenterY") is .Some(v) { if v.as_f64() is .Some(n) { tcy = n } }
+                if av.get_view("targetScale") is .Some(v) { if v.as_f64() is .Some(n) { tsc = n } }
+                if av.get_view("clip") is .Some(v) { if v.as_bool() is .Some(b) { clip = b } }
+                if av.get_view("label") is .Some(v) { if v.as_str() is .Some(s) { label = s.clone() } }
+            }
+        }
+        return state.create_portal(target_world, Rectd.new(x, y, w, h), Vec2d.new(tcx, tcy), tsc, clip, label) is .Some(_)
+    } else if id == CMD_WORLD_ENTER_PORTAL {
+        let pid_opt: Option<u64> = .None
+        if !ctx.args.is_empty() {
+            if (try std.json.Value.parse(ctx.args)).ok() is .Some(av) {
+                if av.get_view("portalId") is .Some(pv) {
+                    if pv.as_u64() is .Some(raw) { pid_opt = .Some(raw) }
+                } else if av.get_view("id") is .Some(pv) {
+                    if pv.as_u64() is .Some(raw) { pid_opt = .Some(raw) }
+                } else if av.get_view("key") is .Some(kv) {
+                    if kv.as_str() is .Some(ks) {
+                        if state.space.find_portal_by_key(ks) is .Some(pi) {
+                            pid_opt = .Some(state.space.portals[pi].id)
+                        }
+                    }
+                }
+            }
+        }
+        let .Some(pid) = pid_opt else { return false }
+        return state.enter_portal_at(pid, .None)
+    } else if id == CMD_WORLD_EXIT_PORTAL {
+        return state.exit_portal(.None)
     } else if id == CMD_SELECTION_SELECT {
         let world_point_d = if ctx.has_world || ctx.world_x != 0.0 || ctx.world_y != 0.0 {
             Vec2d.new(ctx.world_x.to_f64(), ctx.world_y.to_f64())
@@ -4014,5 +4209,893 @@ test "flush_workspace_debounced preserves Day-0 blank invariant, coalesces edits
         state.flush_workspace_debounced(3001u64, false)
         assert !state.pending_workspace_save
         assert !state.is_workspace_dirty()
+    }
+}
+
+priv fn collect_frame_child_bounds(space: SpaceTree, frame_id: FrameId) -> Vec<Rectd> {
+    let out: Vec<Rectd> = []
+    let .Some(fr) = space.frames.get_view(frame_id.raw) else { return out }
+    for cid in fr.children {
+        if space.frames.get_view(cid.raw) is .Some(cf) {
+            if cf.impostor.bounds_d is .Some(cb) {
+                let px0 = cf.offset_in_parent.x + cb.x * cf.scale_in_parent
+                let py0 = cf.offset_in_parent.y + cb.y * cf.scale_in_parent
+                out.push(Rectd.new(px0, py0, cb.width * cf.scale_in_parent, cb.height * cf.scale_in_parent))
+            }
+        }
+    }
+    out
+}
+
+priv fn HostState.mark_ancestors_impostor_dirty(mut state: HostState, start_id: FrameId) {
+    let cur_opt: Option<FrameId> = match state.space.frames.get_view(start_id.raw) {
+        .Some(f) => f.parent
+        .None => .None
+    }
+    let steps: u64 = 0u64
+    while cur_opt is .Some(pid) && steps < 128u64 {
+        steps += 1u64
+        let next_parent: Option<FrameId> = .None
+        if state.space.frames.remove(pid.raw) is .Some(pf) {
+            let mut_pf = pf
+            mut_pf.impostor.dirty = true
+            next_parent = mut_pf.parent
+            state.space.frames.insert(pid.raw, move mut_pf)
+        }
+        cur_opt = next_parent
+    }
+}
+
+priv fn HostState.update_active_frame_impostor(mut state: HostState) {
+    let aid = state.space.active_frame
+    let child_bounds = collect_frame_child_bounds(state.space, aid)
+    let prev_rev: u64 = match state.space.frames.get_view(aid.raw) {
+        .Some(f) => f.impostor.rev
+        .None => 0u64
+    }
+    let imp = build_frame_impostor(state.drawing, state.shapes, aid, state.space.portals, child_bounds, prev_rev)
+    if state.space.frames.remove(aid.raw) is .Some(fr) {
+        let mut_fr = fr
+        mut_fr.impostor = move imp
+        state.space.frames.insert(aid.raw, move mut_fr)
+    }
+    state.mark_ancestors_impostor_dirty(aid)
+}
+
+priv fn remove_frame_child_id(mut children: Vec<FrameId>, target: FrameId) {
+    let n = children.len()
+    let i: u64 = 0u64
+    while i < n {
+        if children[i] == target {
+            let j = i
+            while j + 1u64 < n {
+                children[j] = children[j + 1u64]
+                j += 1u64
+            }
+            children.truncate(n - 1u64)
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Zero-clone hot-swap between `SpaceFrame`s inside the active world.
+/// Updates the outgoing frame's `FrameImpostor`, prunes empty non-root leaf frames,
+/// and enforces LRU cache eviction across dormant frames.
+pub fn HostState.switch_space_frame(mut state: HostState, target_id: FrameId) -> bool {
+    let cur_id = state.space.active_frame
+    if cur_id == target_id { return false }
+    if !state.space.frames.contains(target_id.raw) { return false }
+    let tick = state.space.bump_tick()
+
+    // Park active drawing/shapes/ink_prim_cache back into `cur_id`.
+    let out_drawing = std.mem.replace(mut state.drawing, DrawingDocument.new())
+    let out_shapes = std.mem.replace(mut state.shapes, ShapeDocument.new())
+    let out_cache = std.mem.replace(mut state.ink_prim_cache, InkPrimCache.new())
+    let out_child_bounds = collect_frame_child_bounds(state.space, cur_id)
+    let out_parent: Option<FrameId> = .None
+    let should_prune = false
+    if state.space.frames.remove(cur_id.raw) is .Some(cf) {
+        let mut_cf = cf
+        out_parent = mut_cf.parent
+        let has_portals = state.space.has_portals_in_frame(cur_id)
+        if cur_id != state.space.root_frame && !out_drawing.has_ink() && out_shapes.shapes.is_empty() && mut_cf.children.is_empty() && !has_portals {
+            should_prune = true
+        } else {
+            mut_cf.impostor = build_frame_impostor(out_drawing, out_shapes, cur_id, state.space.portals, out_child_bounds, mut_cf.impostor.rev)
+            mut_cf.drawing = move out_drawing
+            mut_cf.shapes = move out_shapes
+            mut_cf.ink_prim_cache = .Some(move out_cache)
+            mut_cf.last_used_tick = tick
+            state.space.frames.insert(cur_id.raw, move mut_cf)
+        }
+    }
+    if should_prune {
+        if out_parent is .Some(pid) {
+            if state.space.frames.remove(pid.raw) is .Some(pf) {
+                let mut_pf = pf
+                remove_frame_child_id(mut mut_pf.children, cur_id)
+                mut_pf.impostor.dirty = true
+                state.space.frames.insert(pid.raw, move mut_pf)
+            }
+        }
+    } else {
+        state.mark_ancestors_impostor_dirty(cur_id)
+    }
+
+    // Load target frame onto HostState.
+    if state.space.frames.remove(target_id.raw) is .Some(tf) {
+        let mut_tf = tf
+        state.drawing = std.mem.replace(mut mut_tf.drawing, DrawingDocument.new())
+        state.shapes = std.mem.replace(mut mut_tf.shapes, ShapeDocument.new())
+        state.ink_prim_cache = match std.mem.take(mut mut_tf.ink_prim_cache) {
+            .Some(c) => c
+            .None => InkPrimCache.new()
+        }
+        mut_tf.last_used_tick = tick
+        state.camera.frame_id = target_id.raw
+        state.camera.depth_exp = mut_tf.depth_exp
+        state.space.frames.insert(target_id.raw, move mut_tf)
+    }
+    state.space.active_frame = target_id
+    state.space.revision += 1u64
+    state.element_lod_key = .None
+    state.space.evict_lru_caches()
+    true
+}
+
+priv fn find_reusable_child_frame(space: SpaceTree, parent_id: FrameId, world_anchor: Vec2d) -> Option<FrameId> {
+    let .Some(pf) = space.frames.get_view(parent_id.raw) else { return .None }
+    for cid in pf.children {
+        if space.frames.get_view(cid.raw) is .Some(cf) {
+            if cf.scale_in_parent > 0.0 && cf.depth_exp == pf.depth_exp + SPACE_TIER_STEP_EXP {
+                let dx = world_anchor.x - cf.offset_in_parent.x
+                let dy = world_anchor.y - cf.offset_in_parent.y
+                if std.f64.hypot(dx, dy) / cf.scale_in_parent <= 1.0e7 {
+                    return .Some(cid)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// True infinite zoom across power-of-2 (`2^20`) telescoping `SpaceFrame` tiers.
+/// Keeps `local_zoom` well-conditioned inside `[1e-6, 1e6]` while preserving the world point
+/// under `anchor` seamlessly across tier transitions in both directions.
+pub fn HostState.zoom_infinite_at_screen(mut state: HostState, anchor: Vec2, d_log: f64) -> bool {
+    let .Some((next_c_init, next_lz_init)) = state.camera.zoom_by_log_delta_unclamped_preview(state.viewport, anchor, d_log) else {
+        return false
+    }
+    let cur_vt = state.view_transform()
+    let safe_anchor = Vec2 {
+        x: finite_or_f32(anchor.x, cur_vt.viewport_width * 0.5)
+        y: finite_or_f32(anchor.y, cur_vt.viewport_height * 0.5)
+    }
+    let world_anchor = cur_vt.viewport_to_world_d(safe_anchor)
+    let next_c = next_c_init
+    let next_lz = next_lz_init
+
+    // Zooming IN past MAX_LOG_ZOOM: enter (or allocate) a finer child frame (`scale = 2^-20`).
+    let hops: u64 = 0u64
+    while next_lz > MAX_LOG_ZOOM && hops < 8u64 {
+        hops += 1u64
+        let cur_id = state.space.active_frame
+        let cur_depth_exp = state.space.active_depth_exp()
+        let child_id = match find_reusable_child_frame(state.space, cur_id, world_anchor) {
+            .Some(existing) => existing
+            .None => {
+                let nid = FrameId.new(state.space.next_frame_id)
+                state.space.next_frame_id += 1u64
+                let cf = SpaceFrame.new(nid, .Some(cur_id), cur_depth_exp + SPACE_TIER_STEP_EXP, world_anchor, SPACE_TIER_SCALE_IN)
+                state.space.frames.insert(nid.raw, move cf)
+                if state.space.frames.remove(cur_id.raw) is .Some(pf) {
+                    let mut_pf = pf
+                    mut_pf.children.push(nid)
+                    mut_pf.impostor.dirty = true
+                    state.space.frames.insert(cur_id.raw, move mut_pf)
+                }
+                nid
+            }
+        }
+        let (off, sc) = match state.space.frames.get_view(child_id.raw) {
+            .Some(cf) => (cf.offset_in_parent, cf.scale_in_parent)
+            .None => break
+        }
+        if sc <= 0.0 { break }
+        next_c = Vec2d.new((next_c.x - off.x) / sc, (next_c.y - off.y) / sc)
+        world_anchor = Vec2d.new((world_anchor.x - off.x) / sc, (world_anchor.y - off.y) / sc)
+        next_lz -= SPACE_TIER_LOG_STEP
+        let _ = state.switch_space_frame(child_id)
+    }
+
+    // Zooming OUT past MIN_LOG_ZOOM: exit to parent, shift empty root in-place, or wrap root.
+    while next_lz < MIN_LOG_ZOOM && hops < 8u64 {
+        hops += 1u64
+        let cur_id = state.space.active_frame
+        let (parent_opt, off, sc, cur_depth_exp, has_children) = match state.space.frames.get_view(cur_id.raw) {
+            .Some(cf) => (cf.parent, cf.offset_in_parent, cf.scale_in_parent, cf.depth_exp, !cf.children.is_empty())
+            .None => break
+        }
+        if parent_opt is .Some(pid) {
+            next_c = Vec2d.new(off.x + next_c.x * sc, off.y + next_c.y * sc)
+            world_anchor = Vec2d.new(off.x + world_anchor.x * sc, off.y + world_anchor.y * sc)
+            next_lz += SPACE_TIER_LOG_STEP
+            let _ = state.switch_space_frame(pid)
+        } else {
+            let is_empty = !state.drawing.has_ink() && state.shapes.shapes.is_empty() && !has_children && !state.space.has_portals_in_frame(cur_id)
+            if is_empty {
+                // Empty root: adjust depth_exp in place with zero allocation!
+                let new_exp = cur_depth_exp - SPACE_TIER_STEP_EXP
+                if state.space.frames.remove(cur_id.raw) is .Some(rf) {
+                    let mut_rf = rf
+                    mut_rf.depth_exp = new_exp
+                    state.space.frames.insert(cur_id.raw, move mut_rf)
+                }
+                state.camera.depth_exp = new_exp
+                next_c = Vec2d.new(next_c.x * SPACE_TIER_SCALE_IN, next_c.y * SPACE_TIER_SCALE_IN)
+                world_anchor = Vec2d.new(world_anchor.x * SPACE_TIER_SCALE_IN, world_anchor.y * SPACE_TIER_SCALE_IN)
+                next_lz += SPACE_TIER_LOG_STEP
+            } else {
+                // Non-empty root: wrap old root as a tiny child (`scale = 2^-20`) of a new coarser root.
+                let new_root_id = FrameId.new(state.space.next_frame_id)
+                state.space.next_frame_id += 1u64
+                let new_exp = cur_depth_exp - SPACE_TIER_STEP_EXP
+                let new_root = SpaceFrame.new(new_root_id, .None, new_exp, Vec2d.zero(), 1.0)
+                new_root.children.push(cur_id)
+                if state.space.frames.remove(cur_id.raw) is .Some(old_r) {
+                    let mut_old = old_r
+                    mut_old.parent = .Some(new_root_id)
+                    mut_old.offset_in_parent = Vec2d.zero()
+                    mut_old.scale_in_parent = SPACE_TIER_SCALE_IN
+                    state.space.frames.insert(cur_id.raw, move mut_old)
+                }
+                state.space.frames.insert(new_root_id.raw, move new_root)
+                state.space.root_frame = new_root_id
+                next_c = Vec2d.new(next_c.x * SPACE_TIER_SCALE_IN, next_c.y * SPACE_TIER_SCALE_IN)
+                world_anchor = Vec2d.new(world_anchor.x * SPACE_TIER_SCALE_IN, world_anchor.y * SPACE_TIER_SCALE_IN)
+                next_lz += SPACE_TIER_LOG_STEP
+                let _ = state.switch_space_frame(new_root_id)
+            }
+        }
+    }
+
+    if !is_finite_f64(next_c.x) || !is_finite_f64(next_c.y) { return false }
+    if !is_finite_f32(next_c.x.to_f32()) || !is_finite_f32(next_c.y.to_f32()) { return false }
+    state.camera.camera.set_center_d(next_c)
+    state.camera.camera.set_log_zoom_d(next_lz)
+    state.camera.frame_id = state.space.active_frame.raw
+    state.camera.depth_exp = state.space.active_depth_exp()
+    state.camera.dirty = true
+    true
+}
+
+/// Create a new independent dormant world and return its `WorldId`.
+pub fn HostState.create_world(mut state: HostState, name: str) -> WorldId {
+    let wid = WorldId { raw: state.next_world_id }
+    state.next_world_id += 1u64
+    let safe_name = if name.is_empty() { "World ${wid.raw}" } else { name.clone() }
+    let meta = WorldMeta { id: wid, name: safe_name.clone() }
+    let rec = WorldRecord {
+        id: wid
+        name: safe_name
+        camera: {
+            let c = CameraController.new(Camera.new(), .None)
+            c.world_id = wid.raw
+            c
+        }
+        root_scene: RootScene.new(wid)
+        drawing: DrawingDocument.new()
+        shapes: ShapeDocument.new()
+        sketch_archive: SketchArchive.new()
+        history: HistorySession.new()
+        ink_prim_cache: InkPrimCache.new()
+        render_plan_cache: RenderPlanCache.new()
+        element_lod_cache: Map.new()
+        element_lod_key: .None
+        space: SpaceTree.new()
+        workspace_store: .None
+        workspace_last_saved_ink_rev: 0u64
+        workspace_last_saved_scene_rev: 0u64
+        workspace_last_saved_defaults_rev: 0u64
+        workspace_last_saved_shapes_rev: 0u64
+        workspace_last_saved_archive_rev: 0u64
+        workspace_ever_saved: false
+        pending_workspace_save: false
+        workspace_dirty_since_ms: .None
+        root_impostor: FrameImpostor.new()
+    }
+    state.world_meta.insert(wid.raw, move meta)
+    state.worlds.insert(wid.raw, move rec)
+    wid
+}
+
+/// Zero-clone hot-swap to `target_id`. When `preserve_portal_stack` is true (portal enter/exit),
+/// the camera's `portal_stack` transfers across the world boundary.
+pub fn HostState.switch_world_internal(mut state: HostState, target_id: WorldId, preserve_portal_stack: bool) -> bool {
+    if state.world.id == target_id { return false }
+    let .Some(incoming) = state.worlds.remove(target_id.raw) else { return false }
+
+    // Clear transient gesture/focus state before swapping worlds.
+    state.active_drag = .None
+    state.focused_widget = .None
+    let saved_stack: Vec<PortalHop> = if preserve_portal_stack {
+        std.mem.take(mut state.camera.portal_stack)
+    } else {
+        state.camera.portal_stack.clear()
+        []
+    }
+
+    // Refresh outgoing world's root impostor so portals viewing it stay accurate.
+    state.update_active_frame_impostor()
+    let out_root_imp = match state.space.frames.get_view(state.space.root_frame.raw) {
+        .Some(rf) => {
+            if state.space.active_frame == state.space.root_frame {
+                let cbs = collect_frame_child_bounds(state.space, state.space.root_frame)
+                build_frame_impostor(state.drawing, state.shapes, state.space.root_frame, state.space.portals, cbs, rf.impostor.rev)
+            } else {
+                let cbs = collect_frame_child_bounds(state.space, state.space.root_frame)
+                build_frame_impostor(rf.drawing, rf.shapes, state.space.root_frame, state.space.portals, cbs, rf.impostor.rev)
+            }
+        }
+        .None => FrameImpostor.new()
+    }
+
+    // Park active world into `state.worlds` via `std.mem.replace` (zero clones).
+    let out_id = state.world.id
+    let out_name = std.mem.replace(mut state.world_name, "")
+    let out_cam = std.mem.replace(mut state.camera, CameraController.new(Camera.new(), .None))
+    let out_scene = std.mem.replace(mut state.root_scene, RootScene.empty_placeholder(target_id))
+    let out_drawing = std.mem.replace(mut state.drawing, DrawingDocument.new())
+    let out_shapes = std.mem.replace(mut state.shapes, ShapeDocument.new())
+    let out_archive = std.mem.replace(mut state.sketch_archive, SketchArchive.new())
+    let out_history = std.mem.replace(mut state.history, HistorySession.new())
+    let out_ipc = std.mem.replace(mut state.ink_prim_cache, InkPrimCache.new())
+    let out_rpc = std.mem.replace(mut state.render_plan_cache, RenderPlanCache.new())
+    let out_elod = std.mem.replace(mut state.element_lod_cache, Map.new())
+    let out_ekey = std.mem.replace(mut state.element_lod_key, .None)
+    let out_space = std.mem.replace(mut state.space, SpaceTree.new())
+    let parked = WorldRecord {
+        id: out_id
+        name: out_name
+        camera: out_cam
+        root_scene: out_scene
+        drawing: out_drawing
+        shapes: out_shapes
+        sketch_archive: out_archive
+        history: out_history
+        ink_prim_cache: out_ipc
+        render_plan_cache: out_rpc
+        element_lod_cache: out_elod
+        element_lod_key: out_ekey
+        space: out_space
+        workspace_store: .None
+        workspace_last_saved_ink_rev: state.workspace_last_saved_ink_rev
+        workspace_last_saved_scene_rev: state.workspace_last_saved_scene_rev
+        workspace_last_saved_defaults_rev: state.workspace_last_saved_defaults_rev
+        workspace_last_saved_shapes_rev: state.workspace_last_saved_shapes_rev
+        workspace_last_saved_archive_rev: state.workspace_last_saved_archive_rev
+        workspace_ever_saved: state.workspace_ever_saved
+        pending_workspace_save: state.pending_workspace_save
+        workspace_dirty_since_ms: state.workspace_dirty_since_ms
+        root_impostor: out_root_imp
+    }
+    state.worlds.insert(out_id.raw, move parked)
+
+    // Activate incoming world.
+    let inc = incoming
+    state.world = World.with_id(inc.id)
+    state.world_name = inc.name
+    state.camera = inc.camera
+    state.camera.world_id = inc.id.raw
+    state.camera.portal_stack = move saved_stack
+    state.root_scene = inc.root_scene
+    state.drawing = inc.drawing
+    state.shapes = inc.shapes
+    state.sketch_archive = inc.sketch_archive
+    state.history = inc.history
+    state.ink_prim_cache = inc.ink_prim_cache
+    state.render_plan_cache = inc.render_plan_cache
+    state.element_lod_cache = inc.element_lod_cache
+    state.element_lod_key = .None
+    state.space = inc.space
+    state.camera.frame_id = state.space.active_frame.raw
+    state.camera.depth_exp = state.space.active_depth_exp()
+    state.workspace_last_saved_ink_rev = inc.workspace_last_saved_ink_rev
+    state.workspace_last_saved_scene_rev = inc.workspace_last_saved_scene_rev
+    state.workspace_last_saved_defaults_rev = inc.workspace_last_saved_defaults_rev
+    state.workspace_last_saved_shapes_rev = inc.workspace_last_saved_shapes_rev
+    state.workspace_last_saved_archive_rev = inc.workspace_last_saved_archive_rev
+    state.workspace_ever_saved = inc.workspace_ever_saved
+    state.pending_workspace_save = inc.pending_workspace_save
+    state.workspace_dirty_since_ms = inc.workspace_dirty_since_ms
+    state.grid_cache = GridCache.new()
+    state.sync_caches()
+    state.notify_viewport_changed()
+    true
+}
+
+/// Switch active world (clearing any portal breadcrumb stack).
+pub fn HostState.switch_world(mut state: HostState, target_id: WorldId) -> bool {
+    state.switch_world_internal(target_id, false)
+}
+
+/// JSON summary of all worlds (active + dormant).
+pub fn HostState.list_worlds_json(state: HostState) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("[{\"id\":${state.world.id.raw},\"name\":${json_escape_str(state.world_name)},\"active\":true,\"strokes\":${state.drawing.strokes.len()},\"shapes\":${state.shapes.shapes.len()},\"portals\":${state.space.portals.len()}}")
+    state.worlds.for_each { _wid, w =>
+        buf.push_str(",{\"id\":${w.id.raw},\"name\":${json_escape_str(w.name)},\"active\":false,\"strokes\":${w.drawing.strokes.len()},\"shapes\":${w.shapes.shapes.len()},\"portals\":${w.space.portals.len()}}")
+    }
+    buf.push_str("]")
+    buf.to_str() catch { std.Malformed { .. } => "[]" }
+}
+
+/// Place a nested `WorldPortal` in the active frame. Auto-creates a new child world when
+/// `target_world is .None`.
+pub fn HostState.create_portal(
+    mut state: HostState,
+    target_world: Option<WorldId>,
+    bounds: Rectd,
+    target_center: Vec2d,
+    target_scale: f64,
+    clip: bool,
+    label: str,
+) -> Option<WorldPortal> {
+    if !bounds.is_valid() || bounds.width <= 0.0 || bounds.height <= 0.0 { return .None }
+    if !is_finite_f64(target_scale) || target_scale <= 0.0 { return .None }
+    if !target_center.is_finite() { return .None }
+    let wid = match target_world {
+        .Some(existing) => {
+            if existing != state.world.id && !state.worlds.contains(existing.raw) {
+                return .None
+            }
+            existing
+        }
+        .None => {
+            let nm = if label.is_empty() { "Subworld ${state.next_world_id}" } else { label.clone() }
+            state.create_world(nm)
+        }
+    }
+    let portal = WorldPortal {
+        id: 0u64
+        key: ""
+        frame_id: state.space.active_frame
+        bounds
+        target_world: wid
+        target_frame: ROOT_FRAME_ID
+        target_center
+        target_scale
+        clip
+        interactive: true
+        label: label.clone()
+    }
+    let pid = state.space.add_portal(clone_portal(portal))
+    portal.id = pid
+    portal.key = "portal.$pid"
+    state.update_active_frame_impostor()
+    state.pending_workspace_save = true
+    .Some(move portal)
+}
+
+/// Seamlessly enter `portal_id`, preserving the world point under `anchor_screen` (or centering
+/// the portal view when `anchor_screen is .None`).
+pub fn HostState.enter_portal_at(mut state: HostState, portal_id: u64, anchor_screen: Option<Vec2>) -> bool {
+    if state.camera.portal_stack.len() >= MAX_PORTAL_STACK_DEPTH { return false }
+    let .Some(idx) = state.space.find_portal(portal_id) else { return false }
+    let p = clone_portal(state.space.portals[idx])
+    let p_center = p.center()
+    let cur_vt = state.view_transform()
+    let (target_c, target_z): (Vec2d, f64) = match anchor_screen {
+        .Some(sa) if sa.is_finite() => {
+            let host_anchor = cur_vt.viewport_to_world_d(sa)
+            let tp_anchor = Vec2d.new(
+                p.target_center.x + (host_anchor.x - p_center.x) * p.target_scale,
+                p.target_center.y + (host_anchor.y - p_center.y) * p.target_scale,
+            )
+            let tz = cur_vt.zoom_d() / p.target_scale
+            let next_cx = tp_anchor.x - (sa.x.to_f64() - cur_vt.viewport_width.to_f64() * 0.5) / tz
+            let next_cy = tp_anchor.y - (sa.y.to_f64() - cur_vt.viewport_height.to_f64() * 0.5) / tz
+            (Vec2d.new(next_cx, next_cy), tz)
+        }
+        _ => {
+            let zx = cur_vt.viewport_width.to_f64() / (p.bounds.width * p.target_scale)
+            let zy = cur_vt.viewport_height.to_f64() / (p.bounds.height * p.target_scale)
+            let tz = (if zx < zy { zx } else { zy }) * 0.85
+            (p.target_center, tz)
+        }
+    }
+    let hop = PortalHop {
+        parent_world: state.world.id
+        parent_frame: state.space.active_frame
+        portal_id: p.id
+        portal_key: p.key.clone()
+        parent_bounds: p.bounds
+        target_center: p.target_center
+        target_scale: p.target_scale
+    }
+    if p.target_world == state.world.id {
+        state.camera.portal_stack.push(move hop)
+        let _ = state.switch_space_frame(p.target_frame)
+    } else {
+        state.camera.portal_stack.push(move hop)
+        if !state.switch_world_internal(p.target_world, true) {
+            let _ = (try state.camera.portal_stack.pop()).ok()
+            return false
+        }
+        let _ = state.switch_space_frame(p.target_frame)
+    }
+    state.camera.camera.set_center_d(target_c)
+    state.camera.camera.set_zoom_d(sanitize_zoom_d(target_z))
+    state.camera.dirty = true
+    state.sync_caches()
+    state.notify_viewport_changed()
+    true
+}
+
+/// Seamlessly exit the topmost `PortalHop`, preserving the world point under `anchor_screen`.
+pub fn HostState.exit_portal(mut state: HostState, anchor_screen: Option<Vec2>) -> bool {
+    let .Some(hop) = (try state.camera.portal_stack.pop()).ok() else { return false }
+    let cur_vt = state.view_transform()
+    let p_center = Vec2d.new(hop.parent_bounds.x + hop.parent_bounds.width * 0.5, hop.parent_bounds.y + hop.parent_bounds.height * 0.5)
+    let (parent_c, parent_z): (Vec2d, f64) = match anchor_screen {
+        .Some(sa) if sa.is_finite() => {
+            let tp_anchor = cur_vt.viewport_to_world_d(sa)
+            let hp_anchor = Vec2d.new(
+                p_center.x + (tp_anchor.x - hop.target_center.x) / hop.target_scale,
+                p_center.y + (tp_anchor.y - hop.target_center.y) / hop.target_scale,
+            )
+            let hz = cur_vt.zoom_d() * hop.target_scale
+            let next_cx = hp_anchor.x - (sa.x.to_f64() - cur_vt.viewport_width.to_f64() * 0.5) / hz
+            let next_cy = hp_anchor.y - (sa.y.to_f64() - cur_vt.viewport_height.to_f64() * 0.5) / hz
+            (Vec2d.new(next_cx, next_cy), hz)
+        }
+        _ => {
+            let tp_c = cur_vt.center_d()
+            let hp_c = Vec2d.new(
+                p_center.x + (tp_c.x - hop.target_center.x) / hop.target_scale,
+                p_center.y + (tp_c.y - hop.target_center.y) / hop.target_scale,
+            )
+            (hp_c, cur_vt.zoom_d() * hop.target_scale)
+        }
+    }
+    if hop.parent_world == state.world.id {
+        let _ = state.switch_space_frame(hop.parent_frame)
+    } else {
+        let _ = state.switch_world_internal(hop.parent_world, true)
+        let _ = state.switch_space_frame(hop.parent_frame)
+    }
+    state.camera.camera.set_center_d(parent_c)
+    state.camera.camera.set_zoom_d(sanitize_zoom_d(parent_z))
+    state.camera.dirty = true
+    state.sync_caches()
+    state.notify_viewport_changed()
+    true
+}
+
+/// Automatically enter a portal when zooming in past `PORTAL_ENTER_COVERAGE` (85%), or exit
+/// the active portal when zooming out below `PORTAL_EXIT_COVERAGE` (55%), with hysteresis.
+pub fn HostState.auto_portal_rebase(mut state: HostState, focus_screen: Option<Vec2>) -> bool {
+    let vt = state.view_transform()
+    let vw = vt.viewport_width.to_f64()
+    let vh = vt.viewport_height.to_f64()
+    if vw <= 0.0 || vh <= 0.0 { return false }
+
+    // Check zoom-out exit first when inside a portal.
+    if !state.camera.portal_stack.is_empty() {
+        let top_i = state.camera.portal_stack.len() - 1u64
+        let pb = state.camera.portal_stack[top_i].parent_bounds
+        let tscale = state.camera.portal_stack[top_i].target_scale
+        let z_parent = vt.zoom_d() * tscale
+        let cov_w = (pb.width * z_parent) / vw
+        let cov_h = (pb.height * z_parent) / vh
+        let cov = if cov_w > cov_h { cov_w } else { cov_h }
+        if cov < PORTAL_EXIT_COVERAGE {
+            return state.exit_portal(focus_screen)
+        }
+    }
+
+    // Check zoom-in entry into an interactive portal in the active frame.
+    if state.camera.portal_stack.len() < MAX_PORTAL_STACK_DEPTH && !state.space.portals.is_empty() {
+        let focus_w = match focus_screen {
+            .Some(pt) if pt.is_finite() => vt.viewport_to_world_d(pt)
+            _ => vt.center_d()
+        }
+        let z = vt.zoom_d()
+        for pi in 0u64..state.space.portals.len() {
+            let p = state.space.portals[pi]
+            if !p.interactive || p.frame_id != state.space.active_frame { continue }
+            if !p.bounds.contains_point(focus_w) { continue }
+            let cov_w = (p.bounds.width * z) / vw
+            let cov_h = (p.bounds.height * z) / vh
+            let cov = if cov_w > cov_h { cov_w } else { cov_h }
+            if cov >= PORTAL_ENTER_COVERAGE {
+                let pid = p.id
+                return state.enter_portal_at(pid, focus_screen)
+            }
+        }
+    }
+    false
+}
+
+/// Lazily synchronize `ink_prim_cache` and `root_impostor` for dormant target worlds referenced
+/// by portals in the active frame.
+priv fn HostState.sync_portal_target_worlds(mut state: HostState, vt: ViewTransform) {
+    let needed: Vec<(u64, f64)> = []
+    for p in state.space.portals {
+        if p.frame_id != state.space.active_frame { continue }
+        if p.target_world == state.world.id { continue }
+        let sw = p.bounds.width * vt.zoom_d()
+        let sh = p.bounds.height * vt.zoom_d()
+        let ext = if sw > sh { sw } else { sh }
+        if ext < 2.0 { continue }
+        let seen = for pair in needed {
+            if pair.0 == p.target_world.raw { break true }
+        } else { false }
+        if !seen {
+            needed.push((p.target_world.raw, p.target_scale))
+        }
+    }
+    for (wid, tsc) in needed {
+        if state.worlds.remove(wid) is .Some(w) {
+            let mut_w = w
+            let p_vt = ViewTransform.new_f64_zoom(state.viewport, mut_w.camera.camera.center_d(), vt.zoom_d() / (if tsc > 0.0 { tsc } else { 1.0 }))
+            mut_w.ink_prim_cache.sync(mut_w.drawing, p_vt)
+            if mut_w.root_impostor.dirty || mut_w.root_impostor.stroke_count != mut_w.drawing.strokes.len() || mut_w.root_impostor.shape_count != mut_w.shapes.shapes.len() {
+                let cbs = collect_frame_child_bounds(mut_w.space, mut_w.space.root_frame)
+                mut_w.root_impostor = build_frame_impostor(mut_w.drawing, mut_w.shapes, mut_w.space.root_frame, mut_w.space.portals, cbs, mut_w.root_impostor.rev)
+            }
+            state.worlds.insert(wid, move mut_w)
+        }
+    }
+}
+
+test "infinite telescoping SpaceFrame zooms past 1e30 and 1e-30, preserves cursor anchor, and prunes empty tiers" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    let anchor = Vec2.new(600.0, 260.0)
+    // Zoom IN across > 5 telescoping 2^20 tiers (~10^30x).
+    let steps_in = 0u64
+    while steps_in < 36u64 {
+        assert state.zoom_infinite_at_screen(anchor, 2.0)
+        steps_in += 1u64
+    }
+    let total_in = state.space.total_log2_zoom(state.camera.camera.log_zoom_d())
+    std.test.assert_msg(total_in > 100.0, "expected total_log2_zoom > 100 (10^30x), got $total_in")
+    assert format_scale_label(total_in).starts_with("10^")
+    assert state.space.active_depth_exp() >= 100i64
+    assert state.camera.camera.zoom_d() >= MIN_ZOOM_F64 && state.camera.camera.zoom_d() <= MAX_ZOOM_F64
+
+    // Drawing and hit-testing at > 10^30x zoom stays accurate inside the local SpaceFrame.
+    let style = StrokeStyle.theme_default(true)
+    assert state.drawing.begin_at_zoom_d(state.view_transform().viewport_to_world_d(anchor), style, state.camera.camera.zoom_d().to_f32())
+    assert state.drawing.extend_d(state.view_transform().viewport_to_world_d(Vec2.new(anchor.x + 40.0, anchor.y + 20.0)))
+    let .Some((deep_sid, _)) = state.drawing.finish_op() else { assert false; return }
+    let hit_w = state.view_transform().viewport_to_world_d(anchor)
+    assert state.drawing.hit_test_d(hit_w.x, hit_w.y, 8.0 / state.camera.camera.zoom_d()) == .Some(deep_sid)
+
+    // Zoom OUT back through empty exploration space and past 10^-30x.
+    let steps_out = 0u64
+    while steps_out < 72u64 {
+        assert state.zoom_infinite_at_screen(anchor, -2.0)
+        steps_out += 1u64
+    }
+    let total_out = state.space.total_log2_zoom(state.camera.camera.log_zoom_d())
+    std.test.assert_msg(total_out < -95.0, "expected total_log2_zoom < -95 (10^-30x), got $total_out")
+    assert format_scale_label(total_out).starts_with("10^-")
+
+    // Empty root exploration shifts depth_exp in place without unbounded frame growth.
+    let s_empty = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    for _ in 0u64..12u64 {
+        assert s_empty.zoom_infinite_at_screen(anchor, 2.0)
+    }
+    assert s_empty.space.frames.len() >= 2u64
+    for _ in 0u64..12u64 {
+        assert s_empty.zoom_infinite_at_screen(anchor, -2.0)
+    }
+    assert s_empty.space.frames.len() == 1u64
+    assert s_empty.space.active_frame == s_empty.space.root_frame
+}
+
+test "ancestor super-zoom, descendant impostor rendering, and LRU cache eviction bound work" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    let style = StrokeStyle.theme_default(true)
+    // Coarse stroke at root frame (1x).
+    assert state.drawing.begin_at_zoom_d(Vec2d.new(-50.0, 0.0), style, 1.0)
+    assert state.drawing.extend_d(Vec2d.new(50.0, 0.0))
+    assert state.drawing.finish() is .Some(_)
+    state.sync_caches()
+
+    // Zoom into a child tier past 2^20 (> 1e6x) and draw a fine stroke there.
+    let center = Vec2.new(480.0, 320.0)
+    for _ in 0u64..8u64 {
+        assert state.zoom_infinite_at_screen(center, 2.0)
+    }
+    assert state.space.frames.len() >= 2u64
+    assert state.drawing.begin_at_zoom_d(Vec2d.new(-10.0, -5.0), style, state.camera.camera.zoom_d().to_f32())
+    assert state.drawing.extend_d(Vec2d.new(10.0, 5.0))
+    assert state.drawing.finish() is .Some(_)
+    state.sync_caches()
+
+    // Headless render inside child frame emits ancestor stroke via editor.ink.ancestors.
+    let sc = ui.Scene.open<HostMsg>(256, 960.0, 640.0)
+    let sh = ui.Window.headless(.Dark)
+    sc.prefer(.Instant)
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let anc_id = ui.Id.root().child(VIEWPORT_KEY).child(INK_KEY).child("editor.ink.ancestors")
+    assert sc.slab.shown.find(anc_id) is .Some(_)
+
+    // Zoom back out to root: fine child frame keeps compact <= 16-prim impostor.
+    for _ in 0u64..8u64 {
+        assert state.zoom_infinite_at_screen(center, -2.0)
+    }
+    state.sync_caches()
+    assert state.space.active_frame == state.space.root_frame
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    assert sh.core.fb.strokes.len() > 0u64
+
+    // LRU eviction caps cached dormant frame InkPrimCaches at MAX_SPACE_LRU_CACHES.
+    let lru_state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    let fids: Vec<FrameId> = []
+    for i in 0u64..(MAX_SPACE_LRU_CACHES + 6u64) {
+        let nid = FrameId.new(lru_state.space.next_frame_id)
+        lru_state.space.next_frame_id += 1u64
+        let cf = SpaceFrame.new(nid, .Some(ROOT_FRAME_ID), 20i64, Vec2d.new(i.to_f64() * 100.0, 0.0), SPACE_TIER_SCALE_IN)
+        cf.drawing.begin_at_zoom_d(Vec2d.new(0.0, 0.0), style, 1.0)
+        let _ = cf.drawing.extend_d(Vec2d.new(10.0, 10.0))
+        let _ = cf.drawing.finish()
+        lru_state.space.frames.insert(nid.raw, move cf)
+        fids.push(nid)
+    }
+    for fid in fids {
+        assert lru_state.switch_space_frame(fid)
+        lru_state.sync_caches()
+    }
+    assert lru_state.space.cached_frame_count() <= MAX_SPACE_LRU_CACHES
+}
+
+test "multi-world hot-swap isolates ink, shapes, undo history, and camera pose" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    let style = StrokeStyle.theme_default(true)
+    assert state.drawing.begin_at_zoom_d(Vec2d.new(0.0, 0.0), style, 1.0)
+    assert state.drawing.extend_d(Vec2d.new(40.0, 0.0))
+    assert state.drawing.finish_op() is .Some(_)
+    state.camera.camera.set_center_d(Vec2d.new(12.0, 34.0))
+
+    assert state.execute_command(CMD_WORLD_CREATE, CommandCtx { args: "{\"name\":\"Scratch\"}" })
+    let w2 = WorldId { raw: 2u64 }
+    assert state.worlds.contains(w2.raw)
+    assert state.execute_command(CMD_WORLD_SWITCH, CommandCtx { args: "{\"id\":2}" })
+    assert state.world.id == w2
+    assert state.world_name == "Scratch"
+    assert state.drawing.is_empty()
+    assert state.shapes.shapes.is_empty()
+    assert std.f64.abs(state.camera.camera.center_d().x) < 1.0e-6
+
+    // Draw in World 2 and confirm World 1 remains completely untouched on switch back.
+    assert state.drawing.begin_at_zoom_d(Vec2d.new(10.0, 10.0), style, 1.0)
+    assert state.drawing.extend_d(Vec2d.new(60.0, 20.0))
+    let .Some((s2, op2)) = state.drawing.finish_op() else { assert false; return }
+    let _ = state.history.record_op("W2 stroke", 1u64, .None, .Ink { op: move op2 })
+    let _ = s2
+
+    assert state.switch_world(FIRST_WORLD_ID)
+    assert state.drawing.strokes.len() == 1u64
+    assert std.f64.abs(state.camera.camera.center_d().x - 12.0) < 1.0e-5
+    assert state.switch_world(w2)
+    assert state.drawing.strokes.len() == 1u64
+    assert state.execute_command(CMD_HISTORY_UNDO, CommandCtx {})
+    assert state.drawing.strokes.is_empty()
+    assert state.switch_world(FIRST_WORLD_ID)
+    assert state.drawing.strokes.len() == 1u64
+    assert state.list_worlds_json().contains("Scratch")
+}
+
+test "nested portal child worlds render live, cap cycles at MAX_PORTAL_DEPTH, and rebase with hysteresis" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    let style = StrokeStyle.theme_default(true)
+    let .Some(p) = state.create_portal(.None, Rectd.new(-100.0, -75.0, 200.0, 150.0), Vec2d.zero(), 1.0, true, "Child Room") else {
+        assert false
+        return
+    }
+    let child_wid = p.target_world
+    // Populate child world with a stroke and shape.
+    assert state.switch_world(child_wid)
+    assert state.drawing.begin_at_zoom_d(Vec2d.new(-40.0, 0.0), style, 1.0)
+    assert state.drawing.extend_d(Vec2d.new(40.0, 20.0))
+    assert state.drawing.finish() is .Some(_)
+    let _ = state.shapes.add_shape(CanvasShape {
+        id: 0u64, kind: .Rect { radius: 4.0 }, x0: -50.0, y0: -30.0, x1: 50.0, y1: 30.0, stroke_color: style.color
+    })
+    // Add a recursive cycle portal pointing back to parent world!
+    assert state.create_portal(.Some(FIRST_WORLD_ID), Rectd.new(-20.0, -15.0, 40.0, 30.0), Vec2d.zero(), 1.0, true, "Back") is .Some(_)
+    assert state.switch_world(FIRST_WORLD_ID)
+    state.sync_caches()
+
+    // Live render with portal >= 36 px and recursive A->B->A cycle terminates cleanly at MAX_PORTAL_DEPTH.
+    let sc = ui.Scene.open<HostMsg>(512, 960.0, 640.0)
+    let sh = ui.Window.headless(.Dark)
+    sc.prefer(.Instant)
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let portal_id_ui = ui.Id.root().child(VIEWPORT_KEY).child("editor.portals").child("portal.0.${p.id}")
+    assert sc.slab.shown.find(portal_id_ui) is .Some(_)
+
+    // Seamless zoom-in across >= 85% coverage enters child world with exact anchor preservation.
+    let center = Vec2.new(480.0, 320.0)
+    state.camera.camera.set_center_d(Vec2d.zero())
+    state.camera.camera.set_zoom_d(4.1) // 200 * 4.1 / 960 = 0.854 >= 0.85
+    assert state.auto_portal_rebase(.Some(center))
+    assert state.world.id == child_wid
+    assert state.camera.portal_stack.len() == 1u64
+
+    // Hysteresis: zooming slightly down to 70% coverage stays inside child world.
+    state.camera.camera.set_zoom_d(3.36) // 200 * 3.36 / 960 = 0.70
+    assert !state.auto_portal_rebase(.Some(center))
+    assert state.world.id == child_wid
+
+    // Zooming out below 55% exits back to parent world seamlessly.
+    state.camera.camera.set_zoom_d(2.0) // 150 * 2.0 / 640 = 0.46875 < 0.55
+    assert state.auto_portal_rebase(.Some(center))
+    assert state.world.id == FIRST_WORLD_ID
+    assert state.camera.portal_stack.is_empty()
+    assert std.f64.abs(state.camera.camera.zoom_d() - 2.0) < 1.0e-5
+
+    // Explicit commands world.enterPortal / world.exitPortal work.
+    assert state.execute_command(CMD_WORLD_ENTER_PORTAL, CommandCtx { args: "{\"portalId\":${p.id}}" })
+    assert state.world.id == child_wid
+    assert state.execute_command(CMD_WORLD_EXIT_PORTAL, CommandCtx {})
+    assert state.world.id == FIRST_WORLD_ID
+}
+
+test "additive persistence round-trips secondary worlds, portals, and telescoping frames while keeping Day-0 blank" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemEnv } {
+        let state = HostState.load(Paths.for_root("."), Viewport.new(960.0, 640.0))
+        state.flush_workspace(false)
+        let exists0 = std.sys.Fs.exists("state/workspace.json") catch { std.sys.IoError { .. } => false }
+        assert !exists0
+
+        let style = StrokeStyle.theme_default(true)
+        assert state.drawing.begin_at_zoom_d(Vec2d.new(0.0, 0.0), style, 1.0)
+        assert state.drawing.extend_d(Vec2d.new(30.0, 0.0))
+        assert state.drawing.finish() is .Some(_)
+
+        // Create a telescoping child frame with a stroke to verify spaceFrames round-trip.
+        let center = Vec2.new(480.0, 320.0)
+        for _ in 0u64..8u64 {
+            assert state.zoom_infinite_at_screen(center, 2.0)
+        }
+        assert state.drawing.begin_at_zoom_d(Vec2d.new(1.0, 1.0), style, state.camera.camera.zoom_d().to_f32())
+        assert state.drawing.extend_d(Vec2d.new(9.0, 5.0))
+        assert state.drawing.finish() is .Some(_)
+        for _ in 0u64..8u64 {
+            assert state.zoom_infinite_at_screen(center, -2.0)
+        }
+        assert state.space.frames.len() >= 2u64
+
+        let .Some(p) = state.create_portal(.None, Rectd.new(50.0, 50.0, 200.0, 150.0), Vec2d.zero(), 2.0, true, "Room A") else {
+            assert false
+            return
+        }
+        let child_wid = p.target_world
+        assert state.switch_world(child_wid)
+        assert state.drawing.begin_at_zoom_d(Vec2d.new(5.0, 5.0), style, 1.0)
+        assert state.drawing.extend_d(Vec2d.new(25.0, 15.0))
+        assert state.drawing.finish() is .Some(_)
+        // Save while inside secondary world: root workspace.json must remain intact!
+        assert state.save_workspace()
+        let exists_child = std.sys.Fs.exists("state/worlds/world-${child_wid.raw}.json") catch { std.sys.IoError { .. } => false }
+        assert exists_child
+
+        let reloaded = HostState.load(Paths.for_root("."), Viewport.new(960.0, 640.0))
+        assert reloaded.world.id == FIRST_WORLD_ID
+        assert reloaded.drawing.strokes.len() == 1u64
+        assert reloaded.space.frames.len() >= 2u64
+        assert reloaded.space.portals.len() == 1u64
+        assert reloaded.space.portals[0u64].label == "Room A"
+        assert reloaded.space.portals[0u64].target_scale == 2.0
+        assert reloaded.switch_world(child_wid)
+        assert reloaded.drawing.strokes.len() == 1u64
     }
 }
