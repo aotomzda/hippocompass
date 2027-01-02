@@ -1,6 +1,6 @@
 # Stage 3 ZUI rebasing and navigation research
 
-Research notes for the remaining scope in [Stage 3 camera rebasing and ZUI navigation safeguards](../../.agents/notes/proposed/architecture/2026-12-31-stage3-camera-rebasing-and-zui-navigation.md). This is a reference document (not a current-behavior spec): Stage 1/2 are already landed; Stage 3 is not.
+Research notes for [Stage 3 camera rebasing and ZUI navigation safeguards](../../.agents/notes/implemented/architecture/2026-12-31-stage3-camera-rebasing-and-zui-navigation.md). This is a reference document (not a current-behavior spec); Stages 1–3 are now landed.
 
 ## Current Hippocompass baseline (landed)
 

@@ -26,6 +26,8 @@ pub struct GridGeometry {
     pub world_step: f32
     pub screen_spacing: f32
     pub line_width: f32
+    pub octave: i32 = 0i32
+    pub minor_alpha: f32 = 1.0
     pub vertical: Vec<GridLine>
     pub horizontal: Vec<GridLine>
 }
@@ -34,13 +36,33 @@ pub fn GridGeometry.line_count(g: GridGeometry) -> u64 {
     g.vertical.len() + g.horizontal.len()
 }
 
-/// O(1) logarithmic adaptive world step for `zoom` (`f64`), choosing `BASE_WORLD_STEP * 2^k`
-/// so `step * zoom` stays in `[MIN_SCREEN_SPACING, MAX_SCREEN_SPACING]`.
-pub fn grid_world_step_d(zoom: f64) -> f64 {
-    let z = sanitize_zoom_d(zoom)
+/// O(1) logarithmic adaptive world step octave `k` for any positive finite `zoom` (`f64`),
+/// choosing `BASE_WORLD_STEP * 2^k` so `step * zoom` wraps smoothly inside `[MIN_SCREEN_SPACING, MAX_SCREEN_SPACING]`.
+pub fn grid_world_octave_d(zoom: f64) -> i32 {
+    let z = if is_finite_f64(zoom) && zoom > 0.0 { zoom } else { 1.0 }
     let k = std.f64.ceil(std.f64.log2(MIN_SCREEN_SPACING.to_f64() / (BASE_WORLD_STEP.to_f64() * z)))
     let step = BASE_WORLD_STEP.to_f64() * std.f64.exp2(k)
-    if step * z > MAX_SCREEN_SPACING.to_f64() { step * 0.5 } else { step }
+    let wrapped = if step * z > MAX_SCREEN_SPACING.to_f64() { k - 1.0 } else { k }
+    clamp_f64(wrapped, -1000.0, 1000.0).to_i32()
+}
+
+/// O(1) logarithmic adaptive world step for any positive finite `zoom` (`f64`),
+/// wrapping smoothly so `step * zoom` stays in `[MIN_SCREEN_SPACING, MAX_SCREEN_SPACING]`.
+pub fn grid_world_step_d(zoom: f64) -> f64 {
+    let z = if is_finite_f64(zoom) && zoom > 0.0 { zoom } else { 1.0 }
+    let k = grid_world_octave_d(z).to_f64()
+    BASE_WORLD_STEP.to_f64() * std.f64.exp2(k)
+}
+
+/// Smooth logarithmic minor-line alpha fade in `[0.25, 1.0]` across one scale octave.
+pub fn grid_minor_alpha(screen_spacing: f64) -> f32 {
+    if !is_finite_f64(screen_spacing) || screen_spacing <= 0.0 { return 1.0 }
+    let min_s = MIN_SCREEN_SPACING.to_f64()
+    let max_s = MAX_SCREEN_SPACING.to_f64()
+    let span = std.f64.log2(max_s / min_s)
+    if span <= 0.0 { return 1.0 }
+    let t = clamp_f64(std.f64.log2(screen_spacing / min_s) / span, 0.0, 1.0)
+    (0.25 + 0.75 * t).to_f32()
 }
 
 /// Adaptive world step for `zoom`, choosing `BASE_WORLD_STEP * 2^k` so `step * zoom`
@@ -89,7 +111,10 @@ priv fn collect_grid_axis(
 /// Compute world-aligned grid lines for `vt`, clipped to the visible world rect.
 pub fn grid_geometry(vt: ViewTransform) -> GridGeometry {
     let z = vt.zoom_d()
+    let octave = grid_world_octave_d(z)
     let step_f64 = grid_world_step_d(z)
+    let screen_spacing_f64 = step_f64 * z
+    let minor_alpha = grid_minor_alpha(screen_spacing_f64)
     let vertical: Vec<GridLine> = []
     let horizontal: Vec<GridLine> = []
     if vt.viewport_width > 0.0 && vt.viewport_height > 0.0 {
@@ -99,8 +124,10 @@ pub fn grid_geometry(vt: ViewTransform) -> GridGeometry {
     }
     GridGeometry {
         world_step: step_f64.to_f32()
-        screen_spacing: (step_f64 * z).to_f32()
+        screen_spacing: screen_spacing_f64.to_f32()
         line_width: GRID_LINE_WIDTH
+        octave
+        minor_alpha
         vertical: move vertical
         horizontal: move horizontal
     }
@@ -185,4 +212,20 @@ test "grid adaptive step, axes, and cache reuse" {
         assert g_ext.vertical.len() > 0u64 && g_ext.vertical.len() <= MAX_LINES_PER_AXIS
         assert g_ext.horizontal.len() > 0u64 && g_ext.horizontal.len() <= MAX_LINES_PER_AXIS
     }
+
+    // Logarithmic scale wrapping handles arbitrary positive zoom beyond [MIN_ZOOM, MAX_ZOOM] with smooth minor alpha.
+    let s_lo = grid_world_step_d(1.0e-12)
+    let s_mid = grid_world_step_d(1.0)
+    let s_hi = grid_world_step_d(1.0e12)
+    assert s_lo * 1.0e-12 >= MIN_SCREEN_SPACING.to_f64() && s_lo * 1.0e-12 <= MAX_SCREEN_SPACING.to_f64()
+    assert s_mid >= MIN_SCREEN_SPACING.to_f64() && s_mid <= MAX_SCREEN_SPACING.to_f64()
+    assert s_hi * 1.0e12 >= MIN_SCREEN_SPACING.to_f64() && s_hi * 1.0e12 <= MAX_SCREEN_SPACING.to_f64()
+    let oct_lo = grid_world_octave_d(1.0e-12)
+    let oct_mid = grid_world_octave_d(1.0)
+    let oct_hi = grid_world_octave_d(1.0e12)
+    assert oct_lo > oct_mid && oct_mid > oct_hi
+    let a_min = grid_minor_alpha(MIN_SCREEN_SPACING.to_f64())
+    let a_max = grid_minor_alpha(MAX_SCREEN_SPACING.to_f64())
+    assert a_min >= 0.24 && a_min <= 0.26
+    assert a_max >= 0.99 && a_max <= 1.01
 }

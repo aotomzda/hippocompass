@@ -33,8 +33,8 @@ Implementation details of `host_draw`, O(1) world-space transforms, primitive ca
 | Cache | Location | Invalidation key | Skipped on active draw? |
 | --- | --- | --- | :---: |
 | `RenderPlanCache` | `src/view.blood` | `root_scene.revision` | Yes |
-| `GridCache` | `src/grid.blood` | `(viewport, center, zoom)` (`f64`) | Yes |
-| `GridPrimCache` | `src/view.blood` | `(TransformKey, minor, major)` (`cx`, `cy`, `zoom` hashed as `u64` bits) → monotonic `rev` | Yes (`v.begin_memo("grid", rev)`) |
+| `GridCache` | `src/grid.blood` | `(viewport, center, zoom)` (`f64`, unbounded logarithmic `octave` + `minor_alpha` fade) | Yes |
+| `GridPrimCache` | `src/view.blood` | `(TransformKey, minor, major)` (`cx`, `cy`, `zoom` hashed as `u64` bits; minor color scaled by `geom.minor_alpha`) → monotonic `rev` | Yes (`v.begin_memo("grid", rev)`) |
 | `InkPrimCache` (`base_entries`) | `src/view.blood` | `completed_revision`, `mutated_revision` (single-smooth per stroke) | Yes |
 | `InkPrimCache` (`octaves`) | `src/view.blood` | `completed_revision`, `mutated_revision`, `InkRelLod` (lazy `Mid`/`Low`) | Yes |
 | `InkPrimCache` (`superzoom_prims`) | `src/view.blood` | `(TransformKey, base_mutated_rev)`, `superzoom_seen_strokes`, `superzoom_empty_*` | Yes (`occ_mask` + `SegChunk` + cover occlusion) |

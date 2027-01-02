@@ -299,6 +299,8 @@ pub fn bridge_from_state(state: HostState, scope: ScriptScope, sources: Map<str,
         viewport: state.viewport
         camera: CameraController {
             camera: state.camera.camera
+            anchor: state.camera.anchor.clone()
+            pending_anchor_key: state.camera.pending_anchor_key.clone()
             store: state.camera.store.clone()
             dirty: state.camera.dirty
             drag_active: false
@@ -731,11 +733,7 @@ priv fn parse_groups_strict(v: std.json.Value) -> Option<Vec<str>> {
 }
 
 priv fn camera_state_json(b: ScriptBridge) -> str {
-    let vt = b.camera.view_transform(b.viewport)
-    let c = vt.center_d()
-    let z = vt.zoom_d()
-    let vis = vt.visible_world_rect(0.0)
-    "{\"centerX\":${c.x},\"centerY\":${c.y},\"zoom\":$z,\"viewportWidth\":${vt.viewport_width},\"viewportHeight\":${vt.viewport_height},\"visibleWorld\":{\"x\":${vis.x},\"y\":${vis.y},\"w\":${vis.width},\"h\":${vis.height}}}"
+    camera_state_json_full(b.camera, b.viewport, b.scene, b.shapes, b.drawing)
 }
 
 priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) -> ps.Return {
@@ -777,6 +775,63 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
     }
     if op == "camera.reset" {
         let changed = b.camera.reset()
+        return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+    }
+    if op == "camera.jumpToParent" {
+        let cur_id = b.camera.anchor_node_id(b.scene)
+        let changed = if cur_id != b.scene.root {
+            if b.scene.frame_parent(cur_id) is .Some(pid) {
+                b.camera.rebase_to_frame(b.scene, pid)
+            } else {
+                b.camera.reset()
+            }
+        } else {
+            false
+        }
+        return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+    }
+    if op == "camera.jumpToRoot" {
+        let changed = b.camera.reset()
+        return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+    }
+    if op == "camera.zoomToFit" {
+        if b.pending_command_runs.len() >= MAX_PENDING_COMMAND_RUNS {
+            return .Value { value: ps.str("false") }
+        }
+        b.pending_command_runs.push((CMD_CAMERA_ZOOM_TO_FIT, "{}"))
+        return .Value { value: ps.str("true") }
+    }
+    if op == "camera.zoomToSelection" {
+        if b.pending_command_runs.len() >= MAX_PENDING_COMMAND_RUNS {
+            return .Value { value: ps.str("false") }
+        }
+        b.pending_command_runs.push((CMD_CAMERA_ZOOM_TO_SELECTION, "{}"))
+        return .Value { value: ps.str("true") }
+    }
+    if op == "camera.enterFrame" {
+        let target_opt: Option<NodeId> = match payload.get_view("nodeId") {
+            .Some(nv) => match nv.as_u64() { .Some(raw) => .Some(NodeId.new(raw)), .None => .None }
+            .None => match payload.get_view("key") {
+                .Some(kv) => match kv.as_str() { .Some(ks) => b.scene.node_id_by_key(ks), .None => .None }
+                .None => .None
+            }
+        }
+        let .Some(target_id) = target_opt else { return .Value { value: ps.str("false") } }
+        if !b.scene.is_coordinate_frame(target_id) { return .Value { value: ps.str("false") } }
+        let fit = match payload.get_view("fit") {
+            .Some(fv) => fv.as_bool() ?? false
+            .None => false
+        }
+        let changed = b.camera.rebase_to_frame(b.scene, target_id)
+        if fit && target_id != b.scene.root {
+            if b.scene.node_bounds(target_id) is .Some(nb) {
+                if nb.is_valid() && nb.width > 0.0 && nb.height > 0.0 {
+                    if b.camera.fit_bounds_d(b.viewport, Rectd.new(0.0, 0.0, nb.width.to_f64(), nb.height.to_f64()), 64.0) {
+                        changed = true
+                    }
+                }
+            }
+        }
         return .Value { value: ps.str(if changed { "true" } else { "false" }) }
     }
     if op == "config.get" {
@@ -1187,6 +1242,34 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
                 return .Value { value: ps.str(if changed { "true" } else { "false" }) }
             }
             .Err(_) => return .Value { value: ps.str("false") }
+        }
+    }
+    if op == "nodes.setFrame" {
+        let .Some(id_raw) = json_u64(payload, "id") else { return .Value { value: ps.str("false") } }
+        let nid = NodeId.new(id_raw)
+        if !b.scene.is_node_visible_to(nid, content_id, cand_gen, scope_root) { return .Value { value: ps.str("false") } }
+        if b.scene.node_owner(nid) != .Some(content_id) { return .Value { value: ps.str("false") } }
+        let frame_opt: Option<CoordinateFrame> = match payload.get_view("frame") {
+            .Some(fv) => {
+                if fv.is_null() {
+                    .None
+                } else if fv.is_object() {
+                    let ox = json_f64(fv, "offsetX") ?? 0.0
+                    let oy = json_f64(fv, "offsetY") ?? 0.0
+                    let sc = json_f64(fv, "scale") ?? 1.0
+                    let f = CoordinateFrame { offset_x: ox, offset_y: oy, scale: sc }
+                    if !f.is_valid() { return .Value { value: ps.str("false") } }
+                    .Some(f)
+                } else {
+                    return .Value { value: ps.str("false") }
+                }
+            }
+            .None => return .Value { value: ps.str("false") }
+        }
+        let res = try b.scene.set_frame(nid, frame_opt)
+        return match res {
+            .Ok(changed) => .Value { value: ps.str(if changed { "true" } else { "false" }) }
+            .Err(_) => .Value { value: ps.str("false") }
         }
     }
     if op == "nodes.removeElement" {
@@ -2635,6 +2718,17 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     focusBounds(x, y, w, h, padding) { return __hc("camera.focusBounds", { x, y, w, h, padding }); },
     focusPoint(x, y, zoom) { return __hc("camera.focusPoint", { x, y, zoom }); },
     reset() { return __hc("camera.reset"); },
+    jumpToParent() { return __hc("camera.jumpToParent"); },
+    jumpToRoot() { return __hc("camera.jumpToRoot"); },
+    zoomToFit() { return __hc("camera.zoomToFit"); },
+    zoomToSelection() { return __hc("camera.zoomToSelection"); },
+    enterFrame(target, opts) {
+      const p = {};
+      if (typeof target === "number") p.nodeId = target;
+      else if (typeof target === "string") p.key = target;
+      if (opts && typeof opts === "object" && opts.fit !== undefined) p.fit = !!opts.fit;
+      return __hc("camera.enterFrame", p);
+    },
     viewportChanged: __viewportChanged,
   };
   const __clipboardMod = {
@@ -2676,6 +2770,7 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
       return __hc("nodes.attachElement", p);
     },
     setElement(id, payload) { return __hc("nodes.setElement", { id, payload }); },
+    setFrame(id, frame) { return __hc("nodes.setFrame", { id, frame }); },
     removeElement(id) { return __hc("nodes.removeElement", { id }); },
     pauseElement(id, mode) { return __hc("nodes.pauseElement", { id, mode }); },
     resumeElement(id) { return __hc("nodes.resumeElement", { id }); },

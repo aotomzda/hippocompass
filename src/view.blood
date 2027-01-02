@@ -1459,8 +1459,9 @@ pub fn GridPrimCache.sync(
     cache.prims.clear()
     let needed = geom.line_count()
     cache.prims.reserve(needed)
+    let minor_faded = ui.Color.scale_alpha(minor, geom.minor_alpha)
     for line in geom.vertical {
-        let ink = if line.major { major } else { minor }
+        let ink = if line.major { major } else { minor_faded }
         let st = ui.canvas.StrokeStyle { width: geom.line_width, ink }
         cache.prims.push(.Line {
             a: ui.canvas.Pt.new(line.screen, 0.0)
@@ -1469,7 +1470,7 @@ pub fn GridPrimCache.sync(
         })
     }
     for line in geom.horizontal {
-        let ink = if line.major { major } else { minor }
+        let ink = if line.major { major } else { minor_faded }
         let st = ui.canvas.StrokeStyle { width: geom.line_width, ink }
         cache.prims.push(.Line {
             a: ui.canvas.Pt.new(0.0, line.screen)
@@ -1564,8 +1565,9 @@ priv fn draw_grid_geom(
     size: ui.Size,
 ) {
     let prims: Vec<CanvasPrim> = Vec.with_capacity(geom.line_count())
+    let minor_faded = ui.Color.scale_alpha(minor, geom.minor_alpha)
     for line in geom.vertical {
-        let ink = if line.major { major } else { minor }
+        let ink = if line.major { major } else { minor_faded }
         let st = ui.canvas.StrokeStyle { width: geom.line_width, ink }
         prims.push(.Line {
             a: ui.canvas.Pt.new(line.screen, 0.0)
@@ -1574,7 +1576,7 @@ priv fn draw_grid_geom(
         })
     }
     for line in geom.horizontal {
-        let ink = if line.major { major } else { minor }
+        let ink = if line.major { major } else { minor_faded }
         let st = ui.canvas.StrokeStyle { width: geom.line_width, ink }
         prims.push(.Line {
             a: ui.canvas.Pt.new(0.0, line.screen)

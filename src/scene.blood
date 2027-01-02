@@ -260,6 +260,65 @@ pub enum ControllerCommand {
     GridClearColors
 }
 
+/// Maximum nesting depth walked when resolving coordinate-frame chains.
+pub const MAX_FRAME_DEPTH: u64 = 64u64
+
+/// Local similarity coordinate frame (translation + uniform positive scale) relative to a node's parent frame.
+/// Maps local point `p` to parent point `(offset_x + p.x * scale, offset_y + p.y * scale)`.
+@derive(Copy, Eq, Show)
+pub struct CoordinateFrame {
+    pub offset_x: f64 = 0.0
+    pub offset_y: f64 = 0.0
+    pub scale: f64 = 1.0
+}
+
+pub fn CoordinateFrame.identity() -> CoordinateFrame {
+    CoordinateFrame { offset_x: 0.0, offset_y: 0.0, scale: 1.0 }
+}
+
+pub fn CoordinateFrame.is_valid(f: CoordinateFrame) -> bool {
+    is_finite_f64(f.offset_x)
+        && is_finite_f64(f.offset_y)
+        && is_finite_f64(f.scale)
+        && f.scale > 0.0
+}
+
+pub fn CoordinateFrame.local_to_parent(f: CoordinateFrame, p: Vec2d) -> Vec2d {
+    Vec2d {
+        x: f.offset_x + p.x * f.scale
+        y: f.offset_y + p.y * f.scale
+    }
+}
+
+pub fn CoordinateFrame.parent_to_local(f: CoordinateFrame, p: Vec2d) -> Vec2d {
+    Vec2d {
+        x: (p.x - f.offset_x) / f.scale
+        y: (p.y - f.offset_y) / f.scale
+    }
+}
+
+/// Compose `outer` (parent) and `inner` (child): maps `inner`-local points through `inner` then `outer`.
+pub fn CoordinateFrame.compose(outer: CoordinateFrame, inner: CoordinateFrame) -> CoordinateFrame {
+    let off = outer.local_to_parent(Vec2d.new(inner.offset_x, inner.offset_y))
+    CoordinateFrame {
+        offset_x: off.x
+        offset_y: off.y
+        scale: outer.scale * inner.scale
+    }
+}
+
+/// Inverse frame mapping parent-local points back into this frame's local coordinates.
+pub fn CoordinateFrame.inverse(f: CoordinateFrame) -> Option<CoordinateFrame> {
+    if !f.is_valid() { return .None }
+    let inv_s = 1.0 / f.scale
+    let inv = CoordinateFrame {
+        offset_x: -f.offset_x * inv_s
+        offset_y: -f.offset_y * inv_s
+        scale: inv_s
+    }
+    if inv.is_valid() { .Some(inv) } else { .None }
+}
+
 /// Tree operation errors; rejected operations never mutate the scene.
 @derive(Eq, Show)
 pub enum SceneError {
@@ -278,6 +337,7 @@ pub enum SceneError {
 pub struct NodeSpec {
     pub key: Option<str> = .None
     pub bounds: Option<Rect> = .None
+    pub frame: Option<CoordinateFrame> = .None
     pub state: NodeState
 }
 
@@ -289,6 +349,7 @@ pub struct SceneNode {
     pub parent: Option<NodeId>
     pub children: Vec<NodeId> = []
     pub bounds: Option<Rect> = .None
+    pub frame: Option<CoordinateFrame> = .None
     pub entered: bool = false
     pub ready: bool = false
     pub state: NodeState
@@ -643,6 +704,7 @@ pub fn RootScene.clone_scene(src: RootScene) -> RootScene {
             parent: v.parent
             children: v.children.clone()
             bounds: v.bounds
+            frame: v.frame
             entered: v.entered
             ready: v.ready
             state: v.state.clone()
@@ -1007,6 +1069,9 @@ pub fn RootScene.attach_node(mut scene: RootScene, parent: NodeId, move spec: No
     if spec.bounds is .Some(b) {
         if !b.is_valid() { fail .InvalidBounds }
     }
+    if spec.frame is .Some(f) {
+        if !(kind is .Element || kind is .Content) || !f.is_valid() { fail .InvalidBounds }
+    }
     let id = NodeId.new(scene.next_id)
     let key = match spec.key {
         .Some(k) => {
@@ -1033,6 +1098,7 @@ pub fn RootScene.attach_node(mut scene: RootScene, parent: NodeId, move spec: No
         key
         parent: .Some(parent)
         bounds: spec.bounds
+        frame: spec.frame
         state: move spec.state
     }
     scene.nodes.insert(id.raw, move new_node)
@@ -1511,6 +1577,7 @@ pub struct SceneNodeSnapshot {
     pub parent: Option<NodeId>
     pub children: Vec<NodeId>
     pub bounds: Option<Rect>
+    pub frame: Option<CoordinateFrame> = .None
     pub state: NodeState
 }
 
@@ -1544,6 +1611,7 @@ priv fn clone_node_snapshot(s: SceneNodeSnapshot) -> SceneNodeSnapshot {
         parent: s.parent
         children: s.children.clone()
         bounds: s.bounds
+        frame: s.frame
         state: s.state.clone()
     }
 }
@@ -1632,6 +1700,7 @@ pub fn RootScene.snapshot_subtree(scene: RootScene, root_id: NodeId) -> Option<(
                 parent: n.parent
                 children: n.children.clone()
                 bounds: n.bounds
+                frame: n.frame
                 state: n.state.clone()
             })
         }
@@ -1684,6 +1753,7 @@ pub fn RootScene.restore_subtree(
             parent: if i == 0u64 { .Some(parent) } else { s.parent }
             children: s.children.clone()
             bounds: s.bounds
+            frame: s.frame
             entered: false
             ready: false
             state: s.state.clone()
@@ -2054,6 +2124,228 @@ pub fn RootScene.render_nodes(scene: RootScene) -> Vec<RenderNode> {
     out
 }
 
+/// Set or clear a node's local coordinate frame (`Element` or `Content` nodes only).
+pub fn RootScene.set_frame(mut scene: RootScene, id: NodeId, frame: Option<CoordinateFrame>) -> bool fails { SceneError } {
+    if id == scene.root || id == scene.camera_node || id == scene.background_node || id == scene.grid_node {
+        fail .RootImmutable
+    }
+    let .Some(nv) = scene.nodes.get_view(id.raw) else {
+        fail .MissingNode { id }
+    }
+    if !(nv.kind is .Element || nv.kind is .Content) {
+        fail .InvalidParent { id }
+    }
+    if frame is .Some(f) {
+        if !f.is_valid() { fail .InvalidBounds }
+    }
+    if nv.frame == frame { return false }
+    if scene.nodes.remove(id.raw) is .Some(node) {
+        node.frame = frame
+        scene.nodes.insert(id.raw, move node)
+        scene.revision += 1u64
+        return true
+    }
+    false
+}
+
+pub fn RootScene.node_frame(scene: RootScene, id: NodeId) -> Option<CoordinateFrame> {
+    match scene.nodes.get_view(id.raw) {
+        .Some(n) => n.frame
+        .None => .None
+    }
+}
+
+pub fn RootScene.is_coordinate_frame(scene: RootScene, id: NodeId) -> bool {
+    if id == scene.root { return true }
+    match scene.nodes.get_view(id.raw) {
+        .Some(n) => n.frame is .Some(_)
+        .None => false
+    }
+}
+
+/// Nearest ancestor coordinate frame (or `scene.root`); `.None` only for `scene.root` or missing nodes.
+pub fn RootScene.frame_parent(scene: RootScene, id: NodeId) -> Option<NodeId> {
+    if id == scene.root { return .None }
+    let .Some(start) = scene.nodes.get_view(id.raw) else { return .None }
+    let cur = start.parent
+    for _step in 0u64..MAX_FRAME_DEPTH {
+        let .Some(pid) = cur else { return .Some(scene.root) }
+        if pid == scene.root { return .Some(scene.root) }
+        let .Some(pn) = scene.nodes.get_view(pid.raw) else { return .Some(scene.root) }
+        if pn.frame is .Some(_) { return .Some(pid) }
+        cur = pn.parent
+    }
+    .Some(scene.root)
+}
+
+/// Ordered frame chain `[scene.root, ..., frame_id]` ending at `id` if it is a frame, else its enclosing frame.
+pub fn RootScene.frame_chain(scene: RootScene, id: NodeId) -> Vec<NodeId> {
+    let rev: Vec<NodeId> = []
+    let cur_opt: Option<NodeId> = if scene.is_coordinate_frame(id) {
+        .Some(id)
+    } else {
+        scene.frame_parent(id)
+    }
+    for _step in 0u64..MAX_FRAME_DEPTH {
+        let .Some(fid) = cur_opt else { break }
+        rev.push(fid)
+        if fid == scene.root { break }
+        cur_opt = scene.frame_parent(fid)
+    }
+    if rev.is_empty() || rev[rev.len() - 1u64] != scene.root {
+        rev.push(scene.root)
+    }
+    let out: Vec<NodeId> = Vec.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(rev[i])
+    }
+    out
+}
+
+/// Breadcrumb trail `(node_id, key, label, local_scale)` from `scene.root` down to `anchor_id`.
+pub fn RootScene.frame_breadcrumbs(scene: RootScene, anchor_id: Option<NodeId>) -> Vec<(NodeId, str, str, f64)> {
+    let target = match anchor_id {
+        .Some(aid) if scene.is_coordinate_frame(aid) => aid
+        _ => scene.root
+    }
+    let chain = scene.frame_chain(target)
+    let out: Vec<(NodeId, str, str, f64)> = Vec.with_capacity(chain.len())
+    for fid in chain {
+        if fid == scene.root {
+            out.push((scene.root, ROOT_NODE_KEY, "Root", 1.0))
+        } else if scene.nodes.get_view(fid.raw) is .Some(n) {
+            let lbl = match n.state {
+                .Element { state } => if state.label.is_empty() { n.key.clone() } else { state.label.clone() }
+                _ => n.key.clone()
+            }
+            let sc = match n.frame {
+                .Some(f) if f.is_valid() => f.scale
+                _ => 1.0
+            }
+            out.push((fid, n.key.clone(), lbl, sc))
+        }
+    }
+    out
+}
+
+/// Compose `frame` transform mapping `from_id`-local coordinates directly into `to_id`-local coordinates
+/// through their least common ancestor (LCA) without flattening through global root.
+pub fn RootScene.relative_frame_transform(scene: RootScene, from_id: NodeId, to_id: NodeId) -> Option<CoordinateFrame> {
+    if !scene.is_coordinate_frame(from_id) || !scene.is_coordinate_frame(to_id) {
+        return .None
+    }
+    if from_id == to_id { return .Some(CoordinateFrame.identity()) }
+    let from_chain = scene.frame_chain(from_id)
+    let to_chain = scene.frame_chain(to_id)
+    let lca_idx = 0u64
+    let max_cmp = if from_chain.len() < to_chain.len() { from_chain.len() } else { to_chain.len() }
+    for i in 0u64..max_cmp {
+        if from_chain[i] == to_chain[i] {
+            lca_idx = i
+        } else {
+            break
+        }
+    }
+    // Walk up from from_id to LCA (exclusive of LCA).
+    let up = CoordinateFrame.identity()
+    let i = from_chain.len()
+    while i > lca_idx + 1u64 {
+        i -= 1u64
+        let fid = from_chain[i]
+        let .Some(f) = scene.node_frame(fid) else { return .None }
+        up = CoordinateFrame.compose(f, up)
+        if !up.is_valid() { return .None }
+    }
+    // Walk down from LCA to to_id via inverse steps.
+    let down = CoordinateFrame.identity()
+    for j in (lca_idx + 1u64)..to_chain.len() {
+        let fid = to_chain[j]
+        let .Some(f) = scene.node_frame(fid) else { return .None }
+        let .Some(inv_f) = f.inverse() else { return .None }
+        down = CoordinateFrame.compose(inv_f, down)
+        if !down.is_valid() { return .None }
+    }
+    let rel = CoordinateFrame.compose(down, up)
+    if rel.is_valid() { .Some(rel) } else { .None }
+}
+
+/// Convert `p` from `from_id`-local to `to_id`-local coordinates step-by-step through the LCA,
+/// avoiding intermediate global flattening or relative-scale overflow on deep chains.
+pub fn RootScene.convert_point_between_frames(scene: RootScene, from_id: NodeId, to_id: NodeId, p: Vec2d) -> Option<Vec2d> {
+    if !is_finite_f64(p.x) || !is_finite_f64(p.y) { return .None }
+    if !scene.is_coordinate_frame(from_id) || !scene.is_coordinate_frame(to_id) {
+        return .None
+    }
+    if from_id == to_id { return .Some(p) }
+    let from_chain = scene.frame_chain(from_id)
+    let to_chain = scene.frame_chain(to_id)
+    let lca_idx = 0u64
+    let max_cmp = if from_chain.len() < to_chain.len() { from_chain.len() } else { to_chain.len() }
+    for i in 0u64..max_cmp {
+        if from_chain[i] == to_chain[i] {
+            lca_idx = i
+        } else {
+            break
+        }
+    }
+    let cur = p
+    let i = from_chain.len()
+    while i > lca_idx + 1u64 {
+        i -= 1u64
+        let .Some(f) = scene.node_frame(from_chain[i]) else { return .None }
+        cur = f.local_to_parent(cur)
+        if !is_finite_f64(cur.x) || !is_finite_f64(cur.y) { return .None }
+    }
+    for j in (lca_idx + 1u64)..to_chain.len() {
+        let .Some(f) = scene.node_frame(to_chain[j]) else { return .None }
+        cur = f.parent_to_local(cur)
+        if !is_finite_f64(cur.x) || !is_finite_f64(cur.y) { return .None }
+    }
+    .Some(cur)
+}
+
+/// Find the smallest-area direct child coordinate frame of `parent_frame` containing `local_point`.
+pub fn RootScene.frame_child_at(scene: RootScene, parent_frame: NodeId, local_point: Vec2d) -> Option<NodeId> {
+    if !is_finite_f64(local_point.x) || !is_finite_f64(local_point.y) { return .None }
+    if !scene.is_coordinate_frame(parent_frame) { return .None }
+    let best_id: Option<NodeId> = .None
+    let best_area: f64 = 0.0
+    scene.nodes.for_each { _k, n =>
+        if n.id == parent_frame || n.id == scene.root { return }
+        let .Some(f) = n.frame else { return }
+        if !f.is_valid() { return }
+        if scene.frame_parent(n.id) != .Some(parent_frame) { return }
+        let (contains, area) = match n.bounds {
+            .Some(b) if b.is_valid() && b.width > 0.0 && b.height > 0.0 => {
+                let x0 = b.x.to_f64()
+                let y0 = b.y.to_f64()
+                let w = b.width.to_f64()
+                let h = b.height.to_f64()
+                (local_point.x >= x0 && local_point.x <= x0 + w && local_point.y >= y0 && local_point.y <= y0 + h, w * h)
+            }
+            _ => {
+                let half = 0.5 * f.scale
+                (
+                    local_point.x >= f.offset_x - half
+                        && local_point.x <= f.offset_x + half
+                        && local_point.y >= f.offset_y - half
+                        && local_point.y <= f.offset_y + half,
+                    f.scale * f.scale,
+                )
+            }
+        }
+        if contains {
+            if best_id is .None || area < best_area {
+                best_id = .Some(n.id)
+                best_area = area
+            }
+        }
+    }
+    best_id
+}
+
 /// Union of finite world-space bounds across all effectively visible `Element` nodes in `scene`.
 /// Skips `Hidden`/`Suspended` `Content` subtrees and hidden/culled/hibernated `Element` subtrees.
 pub fn RootScene.visible_element_world_bounds_d(scene: RootScene) -> Option<Rectd> {
@@ -2392,4 +2684,73 @@ test "root scene invariants: missing preorder, key collision, singleton protecti
     cb.push_byte(1u8)
     let ctrl_s = cb.to_str()?
     assert json_escape_str(ctrl_s) == "\"\\b\\f\\u0001\""
+}
+
+test "nested coordinate frames: LCA conversion, depth 12, breadcrumbs, tie-break, and invalid rejection" {
+    let scene = RootScene.new(FIRST_WORLD_ID)
+    // Reject invalid frame on attach and on singleton root.
+    assert (try scene.attach_node(scene.root, NodeSpec {
+        key: .Some("bad.frame")
+        frame: .Some(CoordinateFrame { offset_x: 0.0, offset_y: 0.0, scale: 0.0 })
+        state: .Element { state: ElementState { label: "bad" } }
+    })).is_err()
+    assert (try scene.set_frame(scene.root, .Some(CoordinateFrame.identity()))).is_err()
+
+    // Build a 12-level deep frame chain where each child shrinks by 0.25x.
+    let parent = scene.root
+    let frames: Vec<NodeId> = []
+    for i in 0u64..12u64 {
+        let fid = scene.attach_node(parent, NodeSpec {
+            key: .Some("frame.$i")
+            bounds: .Some(Rect.new(10.0, 20.0, 100.0, 80.0))
+            frame: .Some(CoordinateFrame { offset_x: 10.0, offset_y: 20.0, scale: 0.25 })
+            state: .Element { state: ElementState { label: "F$i" } }
+        })?
+        frames.push(fid)
+        parent = fid
+    }
+    let deepest = frames[11u64]
+    let mid = frames[5u64]
+    assert scene.frame_parent(deepest) == .Some(frames[10u64])
+    assert scene.frame_chain(deepest).len() == 13u64
+
+    // Sibling branch for LCA test (does not flatten through global root).
+    let sib = scene.attach_node(mid, NodeSpec {
+        key: .Some("frame.sib")
+        bounds: .Some(Rect.new(20.0, 25.0, 40.0, 30.0))
+        frame: .Some(CoordinateFrame { offset_x: 20.0, offset_y: 25.0, scale: 0.5 })
+        state: .Element { state: ElementState { label: "Sib" } }
+    })?
+    let p_deep = Vec2d.new(2.0, 3.0)
+    let .Some(p_sib) = scene.convert_point_between_frames(deepest, sib, p_deep) else { assert false; return }
+    let .Some(p_back) = scene.convert_point_between_frames(sib, deepest, p_sib) else { assert false; return }
+    assert std.f64.abs(p_back.x - p_deep.x) < 1.0e-9
+    assert std.f64.abs(p_back.y - p_deep.y) < 1.0e-9
+
+    let .Some(rel) = scene.relative_frame_transform(deepest, sib) else { assert false; return }
+    let p_via_rel = rel.local_to_parent(p_deep)
+    assert std.f64.abs(p_via_rel.x - p_sib.x) < 1.0e-9
+    assert std.f64.abs(p_via_rel.y - p_sib.y) < 1.0e-9
+
+    // Breadcrumbs order: Root -> F0 -> ... -> F11.
+    let crumbs = scene.frame_breadcrumbs(.Some(deepest))
+    assert crumbs.len() == 13u64
+    assert crumbs[0u64].2 == "Root"
+    assert crumbs[12u64].2 == "F11"
+
+    // Smallest-area tie-break in frame_child_at.
+    let big = scene.attach_node(scene.root, NodeSpec {
+        key: .Some("frame.big")
+        bounds: .Some(Rect.new(500.0, 500.0, 200.0, 200.0))
+        frame: .Some(CoordinateFrame { offset_x: 500.0, offset_y: 500.0, scale: 0.5 })
+        state: .Element { state: ElementState { label: "Big" } }
+    })?
+    let small = scene.attach_node(scene.root, NodeSpec {
+        key: .Some("frame.small")
+        bounds: .Some(Rect.new(550.0, 550.0, 40.0, 40.0))
+        frame: .Some(CoordinateFrame { offset_x: 550.0, offset_y: 550.0, scale: 0.25 })
+        state: .Element { state: ElementState { label: "Small" } }
+    })?
+    assert scene.frame_child_at(scene.root, Vec2d.new(560.0, 560.0)) == .Some(small)
+    assert scene.frame_child_at(scene.root, Vec2d.new(510.0, 510.0)) == .Some(big)
 }

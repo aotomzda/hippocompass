@@ -1675,11 +1675,7 @@ pub fn units_fire_viewport_changed_at_depth(mut state: HostState, depth: u64) {
         }
     }
     if target_ids.is_empty() { return }
-    let vt = state.camera.view_transform(state.viewport)
-    let c = vt.center_d()
-    let z = vt.zoom_d()
-    let vis = vt.visible_world_rect(0.0)
-    let vp_json = "{\"centerX\":${c.x},\"centerY\":${c.y},\"zoom\":$z,\"viewportWidth\":${vt.viewport_width},\"viewportHeight\":${vt.viewport_height},\"visibleWorld\":{\"x\":${vis.x},\"y\":${vis.y},\"w\":${vis.width},\"h\":${vis.height}}}"
+    let vp_json = state.camera_state_json()
     for cid in target_ids {
         let _ = dispatch_script_raw_args(mut state, cid, "__hippo_fire_viewport", "[$vp_json]", depth)
     }
@@ -1709,6 +1705,7 @@ pub fn dispatch_script_raw_args(
     let rev_before = state.root_scene.revision
     let ink_rev_before = state.drawing.revision
     let cam_before = state.camera.camera
+    let anchor_before = state.camera.anchor.clone()
     let hist_rev_before = state.history.tree.revision
     let ok = false
     let pending: Vec<(str, str)> = []
@@ -1763,7 +1760,7 @@ pub fn dispatch_script_raw_args(
     }
     let scene_changed = state.root_scene.revision != rev_before
     let ink_changed = state.drawing.revision != ink_rev_before
-    let cam_changed = state.camera.camera != cam_before
+    let cam_changed = state.camera.camera != cam_before || state.camera.anchor != anchor_before
     let hist_changed = state.history.tree.revision != hist_rev_before
     if scene_changed {
         provide { std.sys.Clock.Fixed } {

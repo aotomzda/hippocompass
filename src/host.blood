@@ -303,10 +303,216 @@ priv fn HostState.sync_scene_and_grid_caches(mut state: HostState, vt: ViewTrans
 
 /// Synchronize host-owned render-plan, grid, grid-prim, ink-prim, and SVG texture caches.
 pub fn HostState.sync_caches(mut state: HostState) {
+    let _ = state.camera.resolve_pending_anchor(state.root_scene)
     let vt = state.view_transform()
     state.sync_scene_and_grid_caches(vt)
     state.ink_prim_cache.sync(state.drawing, vt)
     state.sync_svg_surfaces(state.last_now_ms)
+}
+
+/// Compact directional cue pointing toward an off-screen or sub-proxy content cluster (desert-fog safeguard).
+@derive(Eq, Show)
+pub struct ZuiLandmark {
+    pub kind: str
+    pub id: str
+    pub label: str
+    pub world_x: f64
+    pub world_y: f64
+    pub width: f64
+    pub height: f64
+    pub dir_x: f32
+    pub dir_y: f32
+    pub distance_px: f32
+}
+
+priv fn push_landmark_candidate(
+    vt: ViewTransform,
+    kind: str,
+    id: str,
+    label: str,
+    x0: f64,
+    y0: f64,
+    w: f64,
+    h: f64,
+    mut out: Vec<ZuiLandmark>,
+) {
+    if !is_finite_f64(x0) || !is_finite_f64(y0) || !is_finite_f64(w) || !is_finite_f64(h) || w < 0.0 || h < 0.0 {
+        return
+    }
+    let z = vt.zoom_d()
+    let c = vt.center_d()
+    let (left, top, right, bottom) = vt.visible_world_bounds_f64(0.0)
+    let off_screen = x0 + w < left || x0 > right || y0 + h < top || y0 > bottom
+    let max_dim = if w > h { w } else { h }
+    let sub_proxy = max_dim * z < 4.0
+    if !off_screen && !sub_proxy { return }
+    let cx = x0 + w * 0.5
+    let cy = y0 + h * 0.5
+    let dx = (cx - c.x) * z
+    let dy = (cy - c.y) * z
+    let dist = std.f64.sqrt(dx * dx + dy * dy)
+    if !is_finite_f64(dist) || dist <= 1.0e-6 { return }
+    if !off_screen && dist < 4.0 && max_dim * z >= 4.0 { return }
+    let entry = ZuiLandmark {
+        kind: kind.clone()
+        id: id.clone()
+        label: label.clone()
+        world_x: x0
+        world_y: y0
+        width: w
+        height: h
+        dir_x: (dx / dist).to_f32()
+        dir_y: (dy / dist).to_f32()
+        distance_px: dist.to_f32()
+    }
+    // Insert sorted nearest-first (small bounded cap <= 16).
+    let pos = out.len()
+    for i in 0u64..out.len() {
+        if entry.distance_px < out[i].distance_px {
+            pos = i
+            break
+        }
+    }
+    out.push(entry)
+    let j = out.len() - 1u64
+    while j > pos {
+        out.swap(j, j - 1u64)
+        j -= 1u64
+    }
+}
+
+priv fn trim_landmarks(mut out: Vec<ZuiLandmark>, cap: u64) {
+    while out.len() > cap {
+        let _ = out.pop() catch { std.NotFound { .. } => break }
+    }
+}
+
+/// Compute up to `max_items` (capped at 16) nearest off-screen or sub-proxy landmarks across elements, shapes, and strokes.
+/// Returns `[]` on an empty workspace with zero allocation.
+pub fn compute_zui_landmarks_raw(
+    camera: CameraController,
+    viewport: Viewport,
+    scene: RootScene,
+    shapes: ShapeDocument,
+    drawing: DrawingDocument,
+    max_items: u64,
+) -> Vec<ZuiLandmark> {
+    let cap = if max_items == 0u64 { 0u64 } else if max_items > 16u64 { 16u64 } else { max_items }
+    if cap == 0u64 { return [] }
+    if viewport.width <= 0.0 || viewport.height <= 0.0 { return [] }
+    let vt = camera.view_transform(viewport)
+    let out: Vec<ZuiLandmark> = []
+    if !scene.nodes.is_empty() {
+        scene.nodes.for_each { _k, n =>
+            if n.kind is .Element {
+                if n.bounds is .Some(b) {
+                    if b.is_valid() {
+                        let vis = match n.state {
+                            .Element { state } => !(state.pause.manual is .Render || state.pause.manual is .Full)
+                            _ => false
+                        }
+                        if vis {
+                            let lbl = match n.state {
+                                .Element { state } => if state.label.is_empty() { n.key.clone() } else { state.label.clone() }
+                                _ => n.key.clone()
+                            }
+                            push_landmark_candidate(vt, "element", n.key.clone(), lbl, b.x.to_f64(), b.y.to_f64(), b.width.to_f64(), b.height.to_f64(), mut out)
+                            trim_landmarks(mut out, cap)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for sh in shapes.shapes {
+        let sb = shape_bounds_d(sh)
+        let lbl = if !sh.label.is_empty() { sh.label.clone() } else if !sh.role_hint.is_empty() { sh.role_hint.clone() } else { "Shape #${sh.id}" }
+        push_landmark_candidate(vt, "shape", "${sh.id}", lbl, sb.x, sb.y, sb.width, sb.height, mut out)
+        trim_landmarks(mut out, cap)
+    }
+    if drawing.strokes.len() > 0u64 {
+        let has_ink = false
+        let ix0 = 0.0f64
+        let iy0 = 0.0f64
+        let ix1 = 0.0f64
+        let iy1 = 0.0f64
+        for st in drawing.strokes {
+            if stroke_padded_bounds_d(st) is .Some((x0, y0, x1, y1)) {
+                if !is_finite_f64(x0) || !is_finite_f64(y0) || !is_finite_f64(x1) || !is_finite_f64(y1) { continue }
+                if !has_ink {
+                    ix0 = x0; iy0 = y0; ix1 = x1; iy1 = y1; has_ink = true
+                } else {
+                    if x0 < ix0 { ix0 = x0 }
+                    if y0 < iy0 { iy0 = y0 }
+                    if x1 > ix1 { ix1 = x1 }
+                    if y1 > iy1 { iy1 = y1 }
+                }
+            }
+        }
+        if has_ink {
+            push_landmark_candidate(vt, "ink", "ink", "Ink (${drawing.strokes.len()})", ix0, iy0, ix1 - ix0, iy1 - iy0, mut out)
+            trim_landmarks(mut out, cap)
+        }
+    }
+    out
+}
+
+pub fn HostState.compute_zui_landmarks(state: HostState, max_items: u64) -> Vec<ZuiLandmark> {
+    compute_zui_landmarks_raw(state.camera, state.viewport, state.root_scene, state.shapes, state.drawing, max_items)
+}
+
+/// Build the full `@app/camera.get()` / `viewportChanged` JSON payload for `state`.
+pub fn HostState.camera_state_json(state: HostState) -> str {
+    let lms = state.compute_zui_landmarks(8u64)
+    camera_state_json_with_landmarks(state.camera, state.viewport, state.root_scene, lms)
+}
+
+/// Build the full `@app/camera.get()` / `viewportChanged` JSON payload including additive Stage 3 fields.
+pub fn camera_state_json_full(
+    camera: CameraController,
+    viewport: Viewport,
+    scene: RootScene,
+    shapes: ShapeDocument,
+    drawing: DrawingDocument,
+) -> str {
+    let lms = compute_zui_landmarks_raw(camera, viewport, scene, shapes, drawing, 8u64)
+    camera_state_json_with_landmarks(camera, viewport, scene, lms)
+}
+
+priv fn camera_state_json_with_landmarks(
+    camera: CameraController,
+    viewport: Viewport,
+    scene: RootScene,
+    lms: Vec<ZuiLandmark>,
+) -> str {
+    let vt = camera.view_transform(viewport)
+    let c = vt.center_d()
+    let z = vt.zoom_d()
+    let wvt = camera.world_view_transform(scene, viewport)
+    let wc = wvt.center_d()
+    let wz = wvt.zoom_d()
+    let vis = wvt.visible_world_rect(0.0)
+    let anchor_id = camera.anchor_node_id(scene)
+    let anchor_key_json = match camera.anchor {
+        .Some(a) if a.node_id == anchor_id => json_escape_str(a.node_key)
+        _ => "null"
+    }
+    let crumbs = scene.frame_breadcrumbs(if anchor_id == scene.root { .None } else { .Some(anchor_id) })
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"centerX\":${wc.x},\"centerY\":${wc.y},\"zoom\":$wz,\"localCenterX\":${c.x},\"localCenterY\":${c.y},\"localZoom\":$z,\"anchorNodeId\":${anchor_id.raw},\"anchorKey\":$anchor_key_json,\"viewportWidth\":${vt.viewport_width},\"viewportHeight\":${vt.viewport_height},\"visibleWorld\":{\"x\":${vis.x},\"y\":${vis.y},\"w\":${vis.width},\"h\":${vis.height}},\"breadcrumbs\":[")
+    for i in 0u64..crumbs.len() {
+        if i > 0u64 { buf.push_str(",") }
+        let (nid, key, lbl, sc) = crumbs[i]
+        buf.push_str("{\"id\":${nid.raw},\"key\":${json_escape_str(key)},\"label\":${json_escape_str(lbl)},\"scale\":$sc}")
+    }
+    buf.push_str("],\"landmarks\":[")
+    for i in 0u64..lms.len() {
+        if i > 0u64 { buf.push_str(",") }
+        let lm = lms[i]
+        buf.push_str("{\"kind\":${json_escape_str(lm.kind)},\"id\":${json_escape_str(lm.id)},\"label\":${json_escape_str(lm.label)},\"x\":${lm.world_x},\"y\":${lm.world_y},\"w\":${lm.width},\"h\":${lm.height},\"dirX\":${lm.dir_x},\"dirY\":${lm.dir_y},\"distancePx\":${lm.distance_px}}")
+    }
+    buf.push_str("]}")
+    buf.to_str() catch { std.Malformed { .. } => "{\"centerX\":0,\"centerY\":0,\"zoom\":1}" }
 }
 
 @derive(Copy)
@@ -559,11 +765,12 @@ pub fn HostState.handle_wheel(mut state: HostState, event: WheelInput) -> bool {
     if !state.commands.contains(entry.command) { return false }
     if entry.command == CMD_CAMERA_ZOOM {
         let changed = apply_wheel_default(mut state.camera, state.viewport, event)
-        if changed {
+        let rebased = state.camera.auto_rebase(state.root_scene, state.viewport, .Some(Vec2.new(event.x, event.y)))
+        if changed || rebased {
             state.sync_caches()
             state.notify_viewport_changed()
         }
-        return changed
+        return changed || rebased
     }
     let wp = state.view_transform().viewport_to_world(Vec2.new(event.x, event.y))
     let ctx = CommandCtx {
@@ -2107,7 +2314,8 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
                 dy: ctx.dy
                 precise: ctx.precise
             })
-            if changed {
+            let rebased = state.camera.auto_rebase(state.root_scene, state.viewport, .Some(Vec2.new(ctx.x, ctx.y)))
+            if changed || rebased {
                 state.sync_caches()
                 state.notify_viewport_changed()
             }
@@ -2214,8 +2422,64 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
         }
         return true
     } else if id == CMD_CAMERA_JUMP_TO_ROOT {
-        // No nested coordinate frames yet; jump-to-root is equivalent to reset.
         if state.camera.reset() {
+            state.sync_caches()
+            state.notify_viewport_changed()
+        }
+        return true
+    } else if id == CMD_CAMERA_JUMP_TO_PARENT {
+        let changed = false
+        let cur_id = state.camera.anchor_node_id(state.root_scene)
+        if cur_id != state.root_scene.root {
+            if state.root_scene.frame_parent(cur_id) is .Some(pid) {
+                if state.camera.rebase_to_frame(state.root_scene, pid) {
+                    changed = true
+                }
+            } else if state.camera.reset() {
+                changed = true
+            }
+        } else {
+            changed = state.execute_command_at_depth(CMD_CAMERA_ZOOM_TO_FIT, CommandCtx {}, depth + 1u64)
+            return changed
+        }
+        if changed {
+            state.sync_caches()
+            state.notify_viewport_changed()
+        }
+        return true
+    } else if id == CMD_CAMERA_ENTER_FRAME {
+        let target_opt: Option<NodeId> = .None
+        let fit = true
+        if !ctx.args.is_empty() {
+            if (try std.json.Value.parse(ctx.args)).ok() is .Some(av) {
+                if av.get_view("fit") is .Some(fv) {
+                    if fv.as_bool() is .Some(b) { fit = b }
+                }
+                if av.get_view("nodeId") is .Some(nv) {
+                    if nv.as_u64() is .Some(raw) {
+                        target_opt = .Some(NodeId.new(raw))
+                    }
+                } else if av.get_view("key") is .Some(kv) {
+                    if kv.as_str() is .Some(ks) {
+                        target_opt = state.root_scene.node_id_by_key(ks)
+                    }
+                }
+            }
+        }
+        let .Some(target_id) = target_opt else { return false }
+        if !state.root_scene.is_coordinate_frame(target_id) { return false }
+        let changed = state.camera.rebase_to_frame(state.root_scene, target_id)
+        if fit && target_id != state.root_scene.root {
+            if state.root_scene.node_bounds(target_id) is .Some(b) {
+                if b.is_valid() && b.width > 0.0 && b.height > 0.0 {
+                    let local_rect = Rectd.new(0.0, 0.0, b.width.to_f64(), b.height.to_f64())
+                    if state.camera.fit_bounds_d(state.viewport, local_rect, 64.0) {
+                        changed = true
+                    }
+                }
+            }
+        }
+        if changed {
             state.sync_caches()
             state.notify_viewport_changed()
         }
@@ -3608,4 +3872,44 @@ test "camera navigation: zoomToFit, zoomToSelection, and jumpToRoot across ink, 
     assert std.f64.abs(zf.camera.camera.center_d().x) < 1.0e-6
     assert std.f64.abs(zf.camera.camera.center_d().y) < 1.0e-6
     assert std.f64.abs(zf.camera.camera.zoom_d() - 1.0) < 1.0e-6
+}
+
+test "Stage 3 host integration: enterFrame, jumpToParent, jumpToRoot, and ZUI landmarks" {
+    let state = HostState.new_in_memory(Viewport.new(800.0, 600.0))
+    // Empty workspace produces zero landmarks.
+    assert state.compute_zui_landmarks(8u64).is_empty()
+
+    // Add a nested coordinate frame and enter it via CMD_CAMERA_ENTER_FRAME.
+    let f1 = state.root_scene.attach_node(state.root_scene.root, NodeSpec {
+        key: .Some("zui.frame1")
+        bounds: .Some(Rect.new(2000.0, 1000.0, 400.0, 300.0))
+        frame: .Some(CoordinateFrame { offset_x: 2000.0, offset_y: 1000.0, scale: 0.25 })
+        state: .Element { state: ElementState { label: "Cluster 1" } }
+    }) catch { _ => { assert false; return } }
+
+    // Off-screen frame surfaces as a directional landmark pointing toward +x, +y.
+    let lms = state.compute_zui_landmarks(8u64)
+    assert lms.len() == 1u64
+    assert lms[0u64].kind == "element"
+    assert lms[0u64].label == "Cluster 1"
+    assert lms[0u64].dir_x > 0.0 && lms[0u64].dir_y > 0.0
+
+    // Enter frame via command and verify anchor + JSON breadcrumbs.
+    assert state.execute_command(CMD_CAMERA_ENTER_FRAME, CommandCtx { args: "{\"key\":\"zui.frame1\",\"fit\":true}" })
+    assert state.camera.anchor_node_id(state.root_scene) == f1
+    let cjson = camera_state_json_full(state.camera, state.viewport, state.root_scene, state.shapes, state.drawing)
+    assert cjson.contains("\"anchorKey\":\"zui.frame1\"")
+    assert cjson.contains("\"Cluster 1\"")
+
+    // jumpToParent rebases cleanly back to root.
+    assert state.execute_command(CMD_CAMERA_JUMP_TO_PARENT, CommandCtx {})
+    assert state.camera.anchor_node_id(state.root_scene) == state.root_scene.root
+
+    // Re-enter by nodeId and confirm jumpToRoot clears the anchor and resets pose.
+    assert state.execute_command(CMD_CAMERA_ENTER_FRAME, CommandCtx { args: "{\"nodeId\":${f1.raw},\"fit\":false}" })
+    assert state.camera.anchor_node_id(state.root_scene) == f1
+    assert state.execute_command(CMD_CAMERA_JUMP_TO_ROOT, CommandCtx {})
+    assert state.camera.anchor is .None
+    assert std.f64.abs(state.camera.camera.center_d().x) < 1.0e-6
+    assert std.f64.abs(state.camera.camera.zoom_d() - 1.0) < 1.0e-6
 }

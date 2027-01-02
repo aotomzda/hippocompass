@@ -13,7 +13,18 @@ pub const MIN_ZOOM: f32 = 0.000001
 pub const MAX_ZOOM: f32 = 1000000.0
 pub const DEFAULT_ZOOM: f32 = 1.0
 pub const DEFAULT_CENTER: Vec2 = Vec2 { x: 0.0, y: 0.0 }
-pub const VIEW_STATE_SCHEMA_VERSION: u64 = 1u64
+pub const VIEW_STATE_SCHEMA_V1: u64 = 1u64
+pub const VIEW_STATE_SCHEMA_VERSION: u64 = 2u64
+pub const REBASE_ZOOM_IN_THRESHOLD: f64 = 4.0
+pub const REBASE_ZOOM_OUT_THRESHOLD: f64 = 0.25
+pub const REBASE_HYSTERESIS_FACTOR: f64 = 1.25
+
+/// Active coordinate-frame anchor bound to a `RootScene` frame node.
+@derive(Eq, Show)
+pub struct CameraAnchor {
+    pub node_id: NodeId
+    pub node_key: str
+}
 
 /// Clamp zoom (`f64`) to `[MIN_ZOOM_F64, MAX_ZOOM_F64]`; non-finite or non-positive values fall back to `1.0`.
 pub fn sanitize_zoom_d(zoom: f64) -> f64 {
@@ -66,14 +77,15 @@ priv fn opt_center_f64(x: f64, y: f64) -> Option<Vec2d> {
     }
 }
 
-/// Persisted camera view state (center + zoom + schema version; never viewport size).
-@derive(Copy, Eq, Show)
+/// Persisted camera view state (center + zoom + optional anchor_key + schema version; never viewport size).
+@derive(Eq, Show)
 pub struct ViewState {
     pub schema_version: u64 = VIEW_STATE_SCHEMA_VERSION
     pub center: Vec2 = DEFAULT_CENTER
     pub center_f64: Option<Vec2d> = .None
     pub zoom: f32 = DEFAULT_ZOOM
     pub zoom_f64: Option<f64> = .None
+    pub anchor_key: Option<str> = .None
 }
 
 pub fn ViewState.center_d(state: ViewState) -> Vec2d {
@@ -90,21 +102,25 @@ pub struct ViewStateDecodeError {
     pub message: str
 }
 
-/// Encode `ViewState` as pretty JSON `{"schema_version":1,"center":[x,y],"zoom":z}\n`.
+/// Encode `ViewState` as pretty JSON `{"schema_version":2,"center":[x,y],"zoom":z[, "anchor_key":"..."]}\n`.
 pub fn ViewState.encode(state: ViewState) -> str {
     let c = state.center_d()
     let cx = finite_or_f64(c.x, DEFAULT_CENTER.x.to_f64())
     let cy = finite_or_f64(c.y, DEFAULT_CENTER.y.to_f64())
     let z = state.zoom_d()
-    let raw = "{\"schema_version\":${state.schema_version},\"center\":[$cx,$cy],\"zoom\":$z}"
+    let anchor_field = match state.anchor_key {
+        .Some(k) if !k.is_empty() => ",\"anchor_key\":${json_escape_str(k)}"
+        _ => ""
+    }
+    let raw = "{\"schema_version\":${VIEW_STATE_SCHEMA_VERSION},\"center\":[$cx,$cy],\"zoom\":$z$anchor_field}"
     let pretty = std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
     let out = pretty
     out.push("\n")
     out
 }
 
-/// Decode `ViewState` from JSON text, rejecting wrong schema versions, wrong types,
-/// non-finite values, or non-positive zoom. Finite out-of-range zoom is clamped.
+/// Decode `ViewState` from JSON text, accepting schema v1 (migrated to v2 with no anchor) and v2,
+/// rejecting wrong schema versions, wrong types, non-finite values, or non-positive zoom.
 pub fn ViewState.decode(text: str) -> ViewState fails { ViewStateDecodeError } {
     let root = std.json.Value.parse(text) catch {
         e => fail ViewStateDecodeError { message: "invalid JSON: ${e.format()}" }
@@ -119,8 +135,26 @@ pub fn ViewState.decode(text: str) -> ViewState fails { ViewStateDecodeError } {
         }
         .None => fail ViewStateDecodeError { message: "missing numeric schema_version" }
     }
-    if version != VIEW_STATE_SCHEMA_VERSION {
+    if version != VIEW_STATE_SCHEMA_V1 && version != VIEW_STATE_SCHEMA_VERSION {
         fail ViewStateDecodeError { message: "unsupported view state schema version $version" }
+    }
+    let anchor_key: Option<str> = if version == VIEW_STATE_SCHEMA_VERSION {
+        match root.get_view("anchor_key") {
+            .Some(av) => {
+                if av.is_null() {
+                    .None
+                } else {
+                    match av.as_str() {
+                        .Some(s) if !s.is_empty() => .Some(s.clone())
+                        .Some(_) => .None
+                        .None => fail ViewStateDecodeError { message: "anchor_key must be a string or null" }
+                    }
+                }
+            }
+            .None => .None
+        }
+    } else {
+        .None
     }
     let .Some(center_val) = root.get_view("center") else {
         fail ViewStateDecodeError { message: "missing center [x, y]" }
@@ -168,6 +202,7 @@ pub fn ViewState.decode(text: str) -> ViewState fails { ViewStateDecodeError } {
         center_f64: opt_center_f64(cx64, cy64)
         zoom: z64.to_f32()
         zoom_f64: opt_zoom_f64(z64)
+        anchor_key
     }
 }
 
@@ -293,6 +328,8 @@ pub fn Camera.to_view_state(cam: Camera) -> ViewState {
 /// deferred continuous-input dirty state, and incremental pan drag state.
 pub struct CameraController {
     pub camera: Camera = Camera {}
+    pub anchor: Option<CameraAnchor> = .None
+    pub pending_anchor_key: Option<str> = .None
     pub store: Option<ViewStore> = .None
     pub dirty: bool = false
     pub drag_active: bool = false
@@ -306,11 +343,166 @@ pub fn CameraController.new(camera: Camera, store: Option<ViewStore>) -> CameraC
 }
 
 pub fn CameraController.from_store(store: Option<ViewStore>, mut logs: Vec<str>) -> CameraController needs { std.sys.Fs } {
-    let cam = match store {
-        .Some(s) => Camera.from_view_state(s.load(mut logs))
-        .None => Camera.new()
+    match store {
+        .Some(s) => {
+            let vs = s.load(mut logs)
+            let pending = vs.anchor_key.clone()
+            let cam = Camera.from_view_state(vs)
+            CameraController { camera: cam, pending_anchor_key: pending, store: store.clone() }
+        }
+        .None => CameraController.new(Camera.new(), .None)
     }
-    CameraController.new(cam, store)
+}
+
+pub fn CameraController.to_view_state(ctrl: CameraController) -> ViewState {
+    let vs = ctrl.camera.to_view_state()
+    let ak: Option<str> = match ctrl.anchor {
+        .Some(a) => .Some(a.node_key.clone())
+        .None => ctrl.pending_anchor_key.clone()
+    }
+    vs.anchor_key = ak
+    vs
+}
+
+/// Convert camera pose `(local_center, local_zoom)` from source frame into target frame
+/// given `target_in_source` (mapping target-local -> source-local), preserving the physical view.
+pub fn rebase_camera_pose(
+    local_center: Vec2d,
+    local_zoom: f64,
+    target_in_source: CoordinateFrame,
+) -> Option<(Vec2d, f64)> {
+    if !target_in_source.is_valid() || !is_finite_f64(local_zoom) || local_zoom <= 0.0 {
+        return .None
+    }
+    if !is_finite_f64(local_center.x) || !is_finite_f64(local_center.y) {
+        return .None
+    }
+    let next_cx = (local_center.x - target_in_source.offset_x) / target_in_source.scale
+    let next_cy = (local_center.y - target_in_source.offset_y) / target_in_source.scale
+    let next_z = local_zoom * target_in_source.scale
+    if !is_finite_f64(next_cx) || !is_finite_f64(next_cy) || !is_finite_f64(next_z) {
+        return .None
+    }
+    if !is_finite_f32(next_cx.to_f32()) || !is_finite_f32(next_cy.to_f32()) {
+        return .None
+    }
+    if next_z < MIN_ZOOM_F64 || next_z > MAX_ZOOM_F64 {
+        return .None
+    }
+    .Some((Vec2d.new(next_cx, next_cy), next_z))
+}
+
+pub fn CameraController.anchor_node_id(ctrl: CameraController, scene: RootScene) -> NodeId {
+    match ctrl.anchor {
+        .Some(a) if scene.is_coordinate_frame(a.node_id) => a.node_id
+        _ => scene.root
+    }
+}
+
+/// Bind a persisted `pending_anchor_key` once its scene node exists as a coordinate frame,
+/// or fall back to root if the current anchor node was detached or lost its frame.
+pub fn CameraController.resolve_pending_anchor(mut ctrl: CameraController, scene: RootScene) -> bool {
+    if ctrl.anchor is .Some(a) {
+        if !scene.is_coordinate_frame(a.node_id) {
+            ctrl.anchor = .None
+            ctrl.mark_changed()
+            return true
+        }
+        return false
+    }
+    let .Some(k) = ctrl.pending_anchor_key.clone() else { return false }
+    if scene.node_id_by_key(k) is .Some(nid) {
+        if scene.is_coordinate_frame(nid) {
+            ctrl.anchor = .Some(CameraAnchor { node_id: nid, node_key: k })
+            ctrl.pending_anchor_key = .None
+            return true
+        }
+    }
+    false
+}
+
+/// Rebase camera pose onto `target_id` (a coordinate frame or `scene.root`) while preserving the visible center/anchor.
+pub fn CameraController.rebase_to_frame(mut ctrl: CameraController, scene: RootScene, target_id: NodeId) -> bool {
+    let cur_id = ctrl.anchor_node_id(scene)
+    if cur_id == target_id { return false }
+    if !scene.is_coordinate_frame(target_id) { return false }
+    let .Some(target_in_cur) = scene.relative_frame_transform(target_id, cur_id) else { return false }
+    let .Some((_, next_z)) = rebase_camera_pose(ctrl.camera.center_d(), ctrl.camera.zoom_d(), target_in_cur) else {
+        return false
+    }
+    // Use step-by-step LCA point conversion to avoid intermediate relative-scale loss on deep chains.
+    let .Some(next_c) = scene.convert_point_between_frames(cur_id, target_id, ctrl.camera.center_d()) else {
+        return false
+    }
+    if !is_finite_f32(next_c.x.to_f32()) || !is_finite_f32(next_c.y.to_f32()) { return false }
+    ctrl.camera.set_center_d(next_c)
+    ctrl.camera.set_zoom_d(next_z)
+    if target_id == scene.root {
+        ctrl.anchor = .None
+        ctrl.pending_anchor_key = .None
+    } else {
+        let key = scene.node_key(target_id) ?? ""
+        ctrl.anchor = .Some(CameraAnchor { node_id: target_id, node_key: key })
+        ctrl.pending_anchor_key = .None
+    }
+    ctrl.mark_changed()
+    true
+}
+
+/// Automatically rebase downward into a child frame when local zoom crosses `REBASE_ZOOM_IN_THRESHOLD`,
+/// or upward to the parent frame when local zoom crosses `REBASE_ZOOM_OUT_THRESHOLD`, with hysteresis.
+pub fn CameraController.auto_rebase(
+    mut ctrl: CameraController,
+    scene: RootScene,
+    viewport: Viewport,
+    focus_screen: Option<Vec2>,
+) -> bool {
+    let moved = false
+    for _step in 0u64..MAX_FRAME_DEPTH {
+        let cur_id = ctrl.anchor_node_id(scene)
+        let cur_z = ctrl.camera.zoom_d()
+        if cur_id != scene.root && cur_z < REBASE_ZOOM_OUT_THRESHOLD {
+            let .Some(parent_id) = scene.frame_parent(cur_id) else { break }
+            let .Some(cur_in_parent) = scene.relative_frame_transform(cur_id, parent_id) else { break }
+            let next_z = cur_z / cur_in_parent.scale
+            if parent_id != scene.root && next_z > REBASE_ZOOM_IN_THRESHOLD / REBASE_HYSTERESIS_FACTOR {
+                break
+            }
+            if !ctrl.rebase_to_frame(scene, parent_id) { break }
+            moved = true
+        } else if cur_z > REBASE_ZOOM_IN_THRESHOLD {
+            let local_focus = match focus_screen {
+                .Some(pt) if pt.is_finite() => ctrl.view_transform(viewport).viewport_to_world_d(pt)
+                _ => ctrl.camera.center_d()
+            }
+            let .Some(child_id) = scene.frame_child_at(cur_id, local_focus) else { break }
+            let .Some(child_f) = scene.node_frame(child_id) else { break }
+            let next_z = cur_z * child_f.scale
+            if next_z < REBASE_ZOOM_OUT_THRESHOLD * REBASE_HYSTERESIS_FACTOR || next_z >= cur_z {
+                break
+            }
+            if !ctrl.rebase_to_frame(scene, child_id) { break }
+            moved = true
+        } else {
+            break
+        }
+    }
+    moved
+}
+
+/// World-frame `ViewTransform` projected from the current anchored pose when representable within `[MIN_ZOOM_F64, MAX_ZOOM_F64]`.
+pub fn CameraController.world_view_transform(ctrl: CameraController, scene: RootScene, viewport: Viewport) -> ViewTransform {
+    let cur_id = ctrl.anchor_node_id(scene)
+    if cur_id == scene.root {
+        return ctrl.view_transform(viewport)
+    }
+    let .Some(root_in_cur) = scene.relative_frame_transform(scene.root, cur_id) else {
+        return ctrl.view_transform(viewport)
+    }
+    match rebase_camera_pose(ctrl.camera.center_d(), ctrl.camera.zoom_d(), root_in_cur) {
+        .Some((wc, wz)) => ViewTransform.new_f64_zoom(viewport, wc, wz)
+        .None => ctrl.view_transform(viewport)
+    }
 }
 
 /// Canonical `ViewTransform` combining this camera pose with the current runtime viewport.
@@ -334,7 +526,7 @@ pub fn CameraController.flush(mut ctrl: CameraController, force: bool, mut logs:
         ctrl.dirty = false
         return
     }
-    let res = try s.save(ctrl.camera.to_view_state())
+    let res = try s.save(ctrl.to_view_state())
     match res {
         .Ok(_) => {
             ctrl.dirty = false
@@ -477,7 +669,12 @@ pub fn CameraController.reset(mut ctrl: CameraController) -> bool {
     {
         return false
     }
+    if ctrl.camera == Camera.new() && ctrl.anchor is .None && ctrl.pending_anchor_key is .None {
+        return false
+    }
     ctrl.camera = Camera.new()
+    ctrl.anchor = .None
+    ctrl.pending_anchor_key = .None
     ctrl.mark_changed()
     true
 }
@@ -685,4 +882,60 @@ test "camera fit_bounds_d preserves f64 off-origin precision and handles lines a
     assert std.f64.abs(ctrl.camera.center_d().x - 1_000_000.000375) < 1.0e-9
     assert std.f64.abs(ctrl.camera.center_d().y - 2_000_000.0005) < 1.0e-9
     assert std.f64.abs(ctrl.camera.zoom_d() - MAX_ZOOM_F64) < 1.0e-6
+}
+
+test "camera anchor rebasing, auto_rebase hysteresis, and ViewState v1->v2 migration" {
+    let vp = Viewport.new(800.0, 600.0)
+    let scene = RootScene.new(FIRST_WORLD_ID)
+    let child = scene.attach_node(scene.root, NodeSpec {
+        key: .Some("portal.a")
+        bounds: .Some(Rect.new(100.0, 50.0, 200.0, 150.0))
+        frame: .Some(CoordinateFrame { offset_x: 100.0, offset_y: 50.0, scale: 0.2 })
+        state: .Element { state: ElementState { label: "Portal A" } }
+    })?
+
+    // Rebase preserves physical screen position of the center point.
+    let ctrl = CameraController.new(Camera.new(), .None)
+    ctrl.camera.set_center_d(Vec2d.new(200.0, 125.0))
+    ctrl.camera.set_zoom_d(5.0)
+    let before_world = ctrl.camera.center_d()
+    assert ctrl.auto_rebase(scene, vp, .None)
+    assert ctrl.anchor_node_id(scene) == child
+    // 5.0 * 0.2 = 1.0 local zoom.
+    assert std.f64.abs(ctrl.camera.zoom_d() - 1.0) < 1.0e-6
+    let .Some(back_world) = scene.convert_point_between_frames(child, scene.root, ctrl.camera.center_d()) else {
+        assert false; return
+    }
+    assert std.f64.abs(back_world.x - before_world.x) < 1.0e-6
+    assert std.f64.abs(back_world.y - before_world.y) < 1.0e-6
+
+    // Re-running auto_rebase does not oscillate.
+    assert !ctrl.auto_rebase(scene, vp, .None)
+
+    // Zooming out past REBASE_ZOOM_OUT_THRESHOLD rebases cleanly back to root.
+    ctrl.camera.set_zoom_d(0.2)
+    assert ctrl.auto_rebase(scene, vp, .None)
+    assert ctrl.anchor_node_id(scene) == scene.root
+    assert std.f64.abs(ctrl.camera.zoom_d() - 1.0) < 1.0e-6
+
+    // ViewState v1 decodes and migrates to v2 with no anchor.
+    let v1 = ViewState.decode("{\"schema_version\":1,\"center\":[12.5,-4.0],\"zoom\":2.0}")?
+    assert v1.schema_version == VIEW_STATE_SCHEMA_VERSION
+    assert v1.anchor_key is .None
+    assert std.f64.abs(v1.center_d().x - 12.5) < 1.0e-9
+    assert std.f64.abs(v1.zoom_d() - 2.0) < 1.0e-9
+
+    // ViewState v2 round-trips anchor_key and resolves once the scene node appears.
+    ctrl.anchor = .Some(CameraAnchor { node_id: child, node_key: "portal.a" })
+    let encoded = ctrl.to_view_state().encode()
+    assert encoded.contains("\"schema_version\": 2")
+    assert encoded.contains("\"anchor_key\": \"portal.a\"")
+    let decoded = ViewState.decode(encoded)?
+    assert decoded.anchor_key == .Some("portal.a")
+    let restored = CameraController {
+        camera: Camera.from_view_state(decoded)
+        pending_anchor_key: decoded.anchor_key
+    }
+    assert restored.resolve_pending_anchor(scene)
+    assert restored.anchor_node_id(scene) == child
 }

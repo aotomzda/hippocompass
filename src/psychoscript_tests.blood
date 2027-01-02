@@ -3170,3 +3170,33 @@ test "menu-button auto-closes passively on canvas press when narrow, respects to
         assert find_surface_node_by_key(surf_closed2, "menu.view.autoClose") is .None
     }
 }
+
+test "zui-nav extension: breadcrumbs, landmarks, setFrame, enterFrame, and jumpToParent" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
+        std.sys.Fs.make_dir_all("ext/zui-nav")?
+        std.sys.write_text(
+            "ext/zui-nav/init.js",
+            "const cam = require('@app/camera');\nconst nodes = require('@app/nodes');\nconst overlays = require('@app/overlays');\nconst ui = require('@rune/ui');\nlet fid = null;\nexports.enter = function() {\n  fid = nodes.attachElement(nodes.root().id, 'renderFrame', {}, { key: 'zui.test.frame', label: 'SubFrame', bounds: { x: 2000, y: 0, width: 200, height: 150 } });\n  nodes.setFrame(fid, { offsetX: 2000, offsetY: 0, scale: 0.25 });\n  const s0 = cam.get();\n  overlays.open({ id: 'zui-nav.bar', anchor: 'top', modal: false, blocksInput: false, render() { return ui.text('zui-nav.lbl', 'lm:' + s0.landmarks.length + '|bc:' + s0.breadcrumbs.length); } });\n};\nexports.enterSub = function() { return cam.enterFrame(fid, { fit: true }); };\nexports.goParent = function() { return cam.jumpToParent(); };\n",
+        )?
+        let paths = Paths.for_root(".")
+        paths.extensions = .Some("ext")
+        let state = HostState.load(move paths, Viewport.new(800.0, 600.0))
+        let .Some(unit_id) = state.root_scene.node_id_by_key("editor.ext.zui-nav") else {
+            assert false; return
+        }
+        let .Some(frame_id) = state.root_scene.node_id_by_key("zui.test.frame") else {
+            assert false; return
+        }
+        assert state.root_scene.is_coordinate_frame(frame_id)
+        let lms = state.compute_zui_landmarks(8u64)
+        assert lms.len() >= 1u64
+
+        // Script enters frame and updates camera anchor.
+        assert dispatch_script_raw_args(mut state, unit_id, "enterSub", "[]", 0u64)
+        assert state.camera.anchor_node_id(state.root_scene) == frame_id
+
+        // Script jumps back to parent (root).
+        assert dispatch_script_raw_args(mut state, unit_id, "goParent", "[]", 0u64)
+        assert state.camera.anchor_node_id(state.root_scene) == state.root_scene.root
+    }
+}
