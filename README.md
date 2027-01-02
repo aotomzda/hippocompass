@@ -4,7 +4,7 @@ Hippocompass is a thin, generic native [Blood](https://github.com/anomalyco/bloo
 
 ## Requirements
 
-- [Blood](https://github.com/anomalyco/blood) (`v0.0.26+`) and Clang 16+ (Clang 19+ for native Linux GUI windows).
+- [Blood](https://github.com/anomalyco/blood) (`v0.0.30+`) and Clang 16+ (Clang 19+ for native Linux GUI windows).
 - Linux GUI (`wgpu-native` v29 + `-dev` packages), desktop launcher, diagnostics, and profiling setup: [docs/guides/development.md](docs/guides/development.md).
 - Toolchain/package pin & upgrade workflow: [docs/guides/upstream-updates.md](docs/guides/upstream-updates.md).
 
@@ -35,7 +35,7 @@ blood build --dev
 blood build --release
 ```
 
-`blood lint .` reports 0 warnings and 0 advice in `src/*.blood` (only 4 known upstream `advice` items inside vendored `vendor/psychoscript/`; see [docs/guides/upstream-updates.md](docs/guides/upstream-updates.md#upstream-lint-baseline)).
+`blood lint .` reports 0 warnings and 0 advice in `src/*.blood` (only 5 known upstream `advice` items inside vendored `vendor/psychoscript/`; see [docs/guides/upstream-updates.md](docs/guides/upstream-updates.md#upstream-lint-baseline)).
 
 ## Documentation
 
@@ -48,7 +48,7 @@ blood build --release
 
 ## Credits
 
-- **Dependencies:** [Blood](https://github.com/anomalyco/blood) (`v0.0.26`), [PsychoScript](https://github.com/anomalyco/psychoscript) (`v0.22.0`, `aebf7d67`, MIT), Clang 16+ (Clang 19+ for native Linux GUI windows).
+- **Dependencies:** [Blood](https://github.com/anomalyco/blood) (`v0.0.30`), [PsychoScript](https://github.com/anomalyco/psychoscript) (`v0.22.0`, `aebf7d67`, MIT), Clang 16+ (Clang 19+ for native Linux GUI windows).
 - **Design references:** [Godot Engine](https://github.com/godotengine/godot-docs) (node tree, groups, subtree pause), [Excalidraw](https://github.com/excalidraw/excalidraw) (stroke data model), [Hex](https://github.com/anomalyco/hex) (ink smoothing), [Code Mode](docs/references/codemode.md) (agent tool composition).
 
 ## License

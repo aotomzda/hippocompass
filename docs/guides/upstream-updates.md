@@ -4,7 +4,7 @@ Guide for checking, upgrading, and verifying the two fast-moving upstream depend
 
 ## Current upstream pins
 
-- **Blood (`anomalyco/blood`):** compiler `v0.0.26` (`blood 0.0.26`, `#9278c48e`, store vintage `#33f2e756`, tag commit `5e39bf1df33b6f948a10ad29dc8060682bf0233d`). All Blood packages (`ui`, `ui.app`, `ui.tokens`, `motion`, and `svg` in [`package.blood`](../../package.blood), `regex` in [`vendor/psychoscript/package.blood`](../../vendor/psychoscript/package.blood), and their transitive `ui.*`/`abi`/`color`/`gpu`/`xml` siblings in [`package.lock`](../../package.lock)) resolve cleanly via `source: .Blood` (`refs/tags/v0.0.26`).
+- **Blood (`anomalyco/blood`):** compiler `v0.0.30` (`blood 0.0.30`, `#b47e811c`, store vintage `#0a10e4f8`, tag commit `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`). All Blood packages (`ui`, `ui.app`, `ui.tokens`, `motion`, and `svg` in [`package.blood`](../../package.blood), `regex` in [`vendor/psychoscript/package.blood`](../../vendor/psychoscript/package.blood), and their transitive `ui.*`/`abi`/`color`/`gpu`/`xml` siblings in [`package.lock`](../../package.lock)) resolve cleanly via `source: .Blood` (`refs/tags/v0.0.30`).
 - **PsychoScript (`anomalyco/psychoscript`):** `vendor/psychoscript/` is vendored from `blood/psychoscript` plus `LICENSE` at tag `v0.22.0` (commit `aebf7d674d4c1467d543d125d1b00e3827797ac8`; zero diff under `blood/psychoscript/` and `LICENSE` vs. `0b43902d`, MIT, `caps: []`, zero FFI) and wired into the root [`workspace.blood`](../../workspace.blood) (`members: [".", "vendor/psychoscript"]`).
 
 ## Checking for updates
@@ -70,7 +70,7 @@ All `.Blood` dependencies (`ui`, `ui.app`, `ui.tokens`, `motion`, `svg`, and `re
    ```
 
 4. Keep the upgrade in its own commit (separate from feature work and, when possible, separate from PsychoScript bumps).
-5. Watch for version skew: upstream [`vendor/psychoscript/deps.sh`](../../vendor/psychoscript/deps.sh) can pin an older Blood release (for example `v0.0.23` while this repo locks `v0.0.26`). If a new Blood release breaks `vendor/psychoscript/`, either bump PsychoScript in tandem or roll back quickly (`blood toolchain default <prev> && git checkout package.lock`) until upstream catches up.
+5. Watch for version skew: upstream [`vendor/psychoscript/deps.sh`](../../vendor/psychoscript/deps.sh) can pin an older Blood release (for example `v0.0.23` while this repo locks `v0.0.30`). If a new Blood release breaks `vendor/psychoscript/`, either bump PsychoScript in tandem or roll back quickly (`blood toolchain default <prev> && git checkout package.lock`) until upstream catches up.
 
 ## Upgrading vendored `vendor/psychoscript/`
 
@@ -108,8 +108,9 @@ Hippocompass vendors `blood/psychoscript` in-repo because upstream `blood/psycho
 
 ### Upstream lint baseline
 
-Because [`workspace.blood`](../../workspace.blood) includes both `.` and `vendor/psychoscript`, `blood lint .` checks the vendored crate as well. `src/*.blood` currently has **0 warnings and 0 advice**; `vendor/psychoscript/` carries 4 upstream `advice` items left untouched to minimize the local diff:
+Because [`workspace.blood`](../../workspace.blood) includes both `.` and `vendor/psychoscript`, `blood lint .` checks the vendored crate as well. `src/*.blood` currently has **0 warnings and 0 advice**; `vendor/psychoscript/` carries 5 upstream `advice` items left untouched to minimize the local diff:
 
+- [`vendor/psychoscript/src/compiler/compiled.blood`](../../vendor/psychoscript/src/compiler/compiled.blood) (`ps.CodeStore.get`, line 31): `advice lint[bool_param_flag]` (2 `bool` parameters).
 - [`vendor/psychoscript/src/runtime.blood`](../../vendor/psychoscript/src/runtime.blood) (`rt_boot_vm`, line 568): 2× `advice lint[needless_clone]` on `rt.host_fns.clone()` and `rt.host_nss.clone()`.
 - [`vendor/psychoscript/src/vm.blood`](../../vendor/psychoscript/src/vm.blood) (`priv struct Frame`, line 110): `advice lint[large_copy_struct]` (72 bytes).
 - [`vendor/psychoscript/src/vm.blood`](../../vendor/psychoscript/src/vm.blood) (`priv struct TvCache`, line 8446): `advice lint[large_copy_struct]` (88 bytes).
