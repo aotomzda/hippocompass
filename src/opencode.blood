@@ -8,9 +8,11 @@ pub const OPENCODE_ALLOWED_PROVIDER: str = "opencode-go"
 pub const OPENCODE_MODEL_BEAM: str = "beam-contributor"
 pub const OPENCODE_MODEL_ICEMAN: str = "iceman-contributor-free"
 pub const OPENCODE_MCP_SERVER_NAME: str = "hippocompass"
+pub const OPENCODE_CUSTOM_AGENT_ID: str = "hippocompass"
 pub const MAX_AGENT_MESSAGES: u64 = 200u64
 pub const MAX_OPENCODE_OUTBOX: u64 = 32u64
 pub const MAX_OPENCODE_STREAM_BYTES: u64 = 131_072u64
+pub const MAX_MANAGED_STDOUT_BYTES: u64 = 16_384u64
 pub const MAX_MCP_CLIENT_TIMEOUT_MS: u64 = 15_000u64
 pub const MAX_HTTP_BODY_BYTES: u64 = 4_194_304u64
 pub const ENV_OPENCODE_LIVE_TEST: str = "HIPPOCOMPASS_OPENCODE_LIVE_TEST"
@@ -29,17 +31,29 @@ pub fn opencode_models_json() -> str {
     "[{\"providerID\":\"opencode-go\",\"id\":\"beam-contributor\",\"label\":\"Beam\",\"free\":true,\"variants\":[\"low\",\"medium\",\"high\",\"xhigh\",\"max\"]},{\"providerID\":\"opencode-go\",\"id\":\"iceman-contributor-free\",\"label\":\"Iceman\",\"free\":true,\"variants\":[]}]"
 }
 
-/// Concise system instruction guide injected into every OpenCode session so `beam`/`iceman`
-/// write valid, polished Hippocompass PsychoScript mini-apps on the first try.
+/// Concise custom system prompt injected into our managed local OpenCode `hippocompass` agent
+/// (and attached as a session instruction entry in attach mode) so the agent writes polished
+/// PsychoScript mini-apps, discovers control/diagnostic tools via `tool_search`, and stays inside
+/// Hippocompass's sandbox.
 pub const HIPPOCOMPASS_AGENT_GUIDE: str = """
-You are building live PsychoScript mini-apps inside Hippocompass (an infinite 2D canvas workspace).
+You are Hippocompass's native PsychoScript Canvas Agent running inside a local custom OpenCode server.
+Your PRIMARY way to fulfill user requests (notes, pickers, timers, dashboards, tools, widgets, visualizations) is writing live PsychoScript mini-apps mounted on the infinite 2D canvas. You can also control and diagnose the app via Hippocompass's MCP tool catalog.
 
-MANDATORY STAGING WORKFLOW (never write directly to live app dirs; in Code Mode call `tools.hippocompass.<name>(args)` directly inside `execute`, do not call `search` as a top-level tool):
-1. If the user mentions a sketch, selection, or nearby apps, call `canvas_get_sketch` and `canvas_list_apps` first.
+NO HOST SHELL/FS TOOLS: Built-in coding-harness tools (`shell`, `read`, `write`, `edit`, `glob`, `grep`) are disabled. Work strictly through the `hippocompass` MCP server.
+
+DYNAMIC TOOL DISCOVERY (`tool_search` + `tool_call`):
+Only 7 core tools are pinned upfront to keep context lean:
+- `tool_search({ query, category?, limit? })` — BM25 search across ALL 28 tools (control, camera, nodes, workspace bus/resources, archives, diagnostics). Pass `query: ""` to browse categories.
+- `tool_call({ name, arguments? })` — execute any tool discovered via `tool_search`.
+- Pinned build tools: `canvas_get_sketch`, `playground_create`, `playground_write_file`, `playground_validate`, `playground_publish`.
+When a task needs camera control, node lifecycle/move/resize, app inspection/removal, shared resources/events, logs, health checks, or quick PsychoScript evaluation, call `tool_search` first and then `tool_call` (in Code Mode call `tools.hippocompass.tool_search(...)` / `tools.hippocompass.tool_call(...)` directly inside `execute`).
+
+MANDATORY STAGING WORKFLOW (never write directly to live app dirs):
+1. If the user mentions a sketch, selection, or nearby apps, call `canvas_get_sketch` (and use `tool_search` -> `canvas_list_apps` if needed).
 2. Call `playground_create({ draftId, fromAppId? })` to start an isolated draft (pass `fromAppId` when editing an existing app).
 3. Call `playground_write_file({ draftId, path: "init.js", content })` with valid ES5/ES6 PsychoScript (`caps: []`, zero fs/net/DOM/window/document).
 4. Call `playground_validate({ draftId, bounds? })`. If `ok` is false, inspect `errors`, fix `init.js`, and re-validate until `ok` is true.
-5. Call `playground_publish({ draftId, appId, title, bounds: { x, y, width, height }, groups?, archiveRegion? })`. When turning a selected sketch region into an app, pass `archiveRegion` so the wireframe is archived (restorable later) instead of cluttering the canvas.
+5. Call `playground_publish({ draftId, appId, title, bounds: { x, y, width, height }, groups?, archiveRegion? })`. Place new apps at the `[Canvas Context]` `targetWorld` coordinates when provided. When converting a wireframe sketch, pass `archiveRegion`.
 
 PSYCHO-SCRIPT MINI-APP CONTRACT (`init.js`):
 - `exports.enter = function(props)` receives `{ appId, title, bounds: { x, y, width, height } }`.
@@ -69,9 +83,41 @@ PSYCHO-SCRIPT MINI-APP CONTRACT (`init.js`):
   - Event Bus: `ws.publish(topic, payload)`, `ws.subscribe(topic, "exportFnName", { wakeOnEvent: true })`, `ws.unsubscribe(topic)`.
   - Shared Resources (persisted JSON): `ws.getResource(key)`, `ws.setResource(key, jsonVal)`, `ws.watchResource(key, "exportFnName")`.
   - IMPORTANT: `subscribe`, `watchResource`, `signals.connect` take a STRING export name on `exports.*`, NOT a function reference.
-- `@app/agent` is intentionally unavailable inside mini-apps. Keep mini-apps compact, clean, theme-aware, and responsive to `bounds`.
+- `@app/agent` and `@app/shapes` are unavailable inside mini-apps. Keep mini-apps compact, clean, theme-aware, and responsive to `bounds`.
 - Remember: `beam-contributor` and `iceman-contributor-free` are text-only; use the exact JSON geometry, `containment`, `connections`, and `svgPath` returned by `canvas_get_sketch`.
 """
+
+/// Generate an isolated OpenCode v2.7.0 `opencode.json` for Hippocompass's managed local server:
+/// custom `hippocompass` agent system prompt, denied built-in coding tools, bearer-authenticated
+/// loopback MCP server, and `experimental.full_codemode: true`.
+pub fn build_custom_opencode_config_json(mcp_port: u16, mcp_token: str) -> str {
+    let prompt_json = json_escape_str(HIPPOCOMPASS_AGENT_GUIDE)
+    let tok_json = json_escape_str("Bearer $mcp_token")
+    let mcp_url_json = json_escape_str("http://127.0.0.1:$mcp_port/mcp")
+    "{\"default_agent\":\"$OPENCODE_CUSTOM_AGENT_ID\",\"agents\":{\"$OPENCODE_CUSTOM_AGENT_ID\":{\"description\":\"Hippocompass PsychoScript Canvas Agent\",\"mode\":\"primary\",\"system\":$prompt_json,\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"mcp\",\"resource\":\"${OPENCODE_MCP_SERVER_NAME}*\",\"effect\":\"allow\"}]}},\"policies\":[{\"action\":\"tool.use\",\"resource\":\"shell\",\"effect\":\"deny\"},{\"action\":\"tool.use\",\"resource\":\"read\",\"effect\":\"deny\"},{\"action\":\"tool.use\",\"resource\":\"write\",\"effect\":\"deny\"},{\"action\":\"tool.use\",\"resource\":\"edit\",\"effect\":\"deny\"},{\"action\":\"tool.use\",\"resource\":\"glob\",\"effect\":\"deny\"},{\"action\":\"tool.use\",\"resource\":\"grep\",\"effect\":\"deny\"},{\"action\":\"tool.use\",\"resource\":\"webfetch\",\"effect\":\"deny\"},{\"action\":\"tool.use\",\"resource\":\"websearch\",\"effect\":\"deny\"}],\"mcp\":{\"servers\":{\"$OPENCODE_MCP_SERVER_NAME\":{\"type\":\"remote\",\"url\":$mcp_url_json,\"headers\":{\"Authorization\":$tok_json},\"codemode\":true,\"protocol\":\"legacy\"}}},\"experimental\":{\"full_codemode\":true}}"
+}
+
+/// Parse `server listening on <url>` and `server password <pw>` lines emitted by `opencode serve`.
+pub fn parse_opencode_serve_stdout(buf: str) -> (Option<str>, Option<str>) {
+    let url_opt: Option<str> = .None
+    let pw_opt: Option<str> = .None
+    let lines = std.text.split(buf, "\n")
+    for raw in lines {
+        let line = std.text.trim(raw)
+        if line.starts_with("server listening on ") {
+            let u = std.text.trim(line[20u64..line.len()])
+            if parse_loopback_http_url(u) is .Some(_) {
+                url_opt = .Some(u)
+            }
+        } else if line.starts_with("server password ") {
+            let pw = std.text.trim(line[16u64..line.len()])
+            if !pw.is_empty() {
+                pw_opt = .Some(pw)
+            }
+        }
+    }
+    (url_opt, pw_opt)
+}
 
 // ---------------------------------------------------------------------------
 // Pure helpers: Base64, loopback URL parsing, HTTP/1.1 framing, SSE parsing
@@ -317,6 +363,8 @@ pub struct OpenCodeHttpJob {
 
 pub struct OpenCodeBridgeState {
     pub enabled: bool = false
+    pub managed: bool = true
+    pub managed_ready: bool = false
     pub connected: bool = false
     pub mcp_registered: bool = false
     pub mcp_port: u16 = 0u16
@@ -350,6 +398,8 @@ pub fn OpenCodeBridgeState.clone_state(src: OpenCodeBridgeState) -> OpenCodeBrid
     for l in src.listeners { listeners.push(l.clone()) }
     OpenCodeBridgeState {
         enabled: src.enabled
+        managed: src.managed
+        managed_ready: src.managed_ready
         connected: src.connected
         mcp_registered: src.mcp_registered
         mcp_port: src.mcp_port
@@ -431,11 +481,12 @@ pub fn OpenCodeBridgeState.queue_create_session(mut oc: OpenCodeBridgeState) {
     let var_json = match oc.selected_variant { .Some(v) => ",\"variant\":\"$v\"", .None => "" }
     let model_json = "{\"providerID\":\"opencode-go\",\"id\":\"${oc.selected_model}\"$var_json}"
     let perm_json = "[{\"action\":\"mcp\",\"resource\":\"${OPENCODE_MCP_SERVER_NAME}*\",\"effect\":\"allow\"}]"
+    let agent_field = if oc.managed { ",\"agent\":\"$OPENCODE_CUSTOM_AGENT_ID\"" } else { "" }
     oc.outbox.push(OpenCodeHttpJob {
         tag: "create_session"
         method: "POST"
         path: "/api/session"
-        body: "{\"title\":\"Hippocompass Canvas Studio\",\"model\":$model_json,\"permissions\":$perm_json}"
+        body: "{\"title\":\"Hippocompass Canvas Studio\"$agent_field,\"model\":$model_json,\"permissions\":$perm_json}"
     })
 }
 
@@ -543,7 +594,7 @@ pub fn OpenCodeBridgeState.status_json(oc: OpenCodeBridgeState) -> str {
     let err_json = match oc.last_error { .Some(e) => json_escape_str(e), .None => "null" }
     let sid_json = match oc.session_id { .Some(s) => json_escape_str(s), .None => "null" }
     let var_json = match oc.selected_variant { .Some(v) => json_escape_str(v), .None => "null" }
-    "{\"enabled\":${if oc.enabled { "true" } else { "false" }},\"connected\":${if oc.connected { "true" } else { "false" }},\"mcpRegistered\":${if oc.mcp_registered { "true" } else { "false" }},\"mcpPort\":${oc.mcp_port},\"busy\":${if oc.busy { "true" } else { "false" }},\"model\":${json_escape_str(oc.selected_model)},\"provider\":\"$OPENCODE_ALLOWED_PROVIDER\",\"variant\":$var_json,\"sessionId\":$sid_json,\"serverUrl\":${json_escape_str(oc.server_url)},\"error\":$err_json,\"eventRevision\":${oc.event_revision}}"
+    "{\"enabled\":${if oc.enabled { "true" } else { "false" }},\"managed\":${if oc.managed { "true" } else { "false" }},\"managedReady\":${if oc.managed_ready { "true" } else { "false" }},\"connected\":${if oc.connected { "true" } else { "false" }},\"mcpRegistered\":${if oc.mcp_registered { "true" } else { "false" }},\"mcpPort\":${oc.mcp_port},\"busy\":${if oc.busy { "true" } else { "false" }},\"model\":${json_escape_str(oc.selected_model)},\"provider\":\"$OPENCODE_ALLOWED_PROVIDER\",\"variant\":$var_json,\"sessionId\":$sid_json,\"serverUrl\":${json_escape_str(oc.server_url)},\"error\":$err_json,\"eventRevision\":${oc.event_revision}}"
 }
 
 pub fn OpenCodeBridgeState.messages_json(oc: OpenCodeBridgeState) -> str {
@@ -765,8 +816,396 @@ pub fn opencode_apply_sse_event(mut oc: OpenCodeBridgeState, data_json: str, now
 }
 
 // ---------------------------------------------------------------------------
-// Pure MCP JSON-RPC 2.0 Server Handler (13 Hippocompass tools)
+// Pure MCP JSON-RPC 2.0 Server Handler (28 tools: 7 pinned + 21 BM25-deferred)
 // ---------------------------------------------------------------------------
+
+priv struct McpToolSpec {
+    name: str
+    category: str
+    tags: str
+    description: str
+    schema_json: str
+    pinned: bool
+}
+
+priv fn mcp_tool_catalog() -> Vec<McpToolSpec> {
+    [
+        // --- 7 Pinned core tools (always exposed in `tools/list`) ---
+        McpToolSpec {
+            name: "tool_search"
+            category: "meta"
+            tags: "search discover find catalog list tools bm25"
+            description: "Search all 28 Hippocompass MCP tools using field-weighted BM25 ranking (camera, nodes, diagnostics, logs, eval, workspace bus, resources, archives, apps). Pass empty query to browse categories."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"category\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"}}}"
+            pinned: true
+        },
+        McpToolSpec {
+            name: "tool_call"
+            category: "meta"
+            tags: "call invoke execute run tool deferred"
+            description: "Invoke any Hippocompass MCP tool discovered via tool_search by exact name and arguments object."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"name\"]}"
+            pinned: true
+        },
+        McpToolSpec {
+            name: "canvas_get_sketch"
+            category: "canvas"
+            tags: "sketch wireframe shapes ink strokes selection bundle svg"
+            description: "Return a text-native semantic sketch bundle (shapes, inferred UI containment tree, arrow-to-shape/app connections, simplified freehand SVG paths, and nearby mini-apps)."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"region\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"}}}}}"
+            pinned: true
+        },
+        McpToolSpec {
+            name: "playground_create"
+            category: "playground"
+            tags: "draft create new clone edit psychoscript app"
+            description: "Create an isolated playground draft dir (optionally cloning files from an existing live app)."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"draftId\":{\"type\":\"string\"},\"fromAppId\":{\"type\":\"string\"}},\"required\":[\"draftId\"]}"
+            pinned: true
+        },
+        McpToolSpec {
+            name: "playground_write_file"
+            category: "playground"
+            tags: "write file code init.js psychoscript script draft"
+            description: "Write a relative .js/.ts/.json/.svg file inside an isolated playground draft."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"draftId\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"draftId\",\"path\",\"content\"]}"
+            pinned: true
+        },
+        McpToolSpec {
+            name: "playground_validate"
+            category: "playground"
+            tags: "validate test check syntax boot sandbox draft error"
+            description: "Boot and validate a playground draft inside an ephemeral in-memory sandbox before publishing."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"draftId\":{\"type\":\"string\"},\"bounds\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"}}}},\"required\":[\"draftId\"]}"
+            pinned: true
+        },
+        McpToolSpec {
+            name: "playground_publish"
+            category: "playground"
+            tags: "publish deploy mount live canvas app install"
+            description: "Validate and atomically publish a playground draft onto the live infinite canvas, optionally archiving the source sketch region."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"draftId\":{\"type\":\"string\"},\"appId\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"bounds\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"}},\"required\":[\"x\",\"y\",\"width\",\"height\"]},\"groups\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"archiveRegion\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"}}}},\"required\":[\"draftId\",\"appId\",\"bounds\"]}"
+            pinned: true
+        },
+        // --- 21 Deferred tools (discoverable via `tool_search`, invoked via `tool_call` or `tools/call`) ---
+        McpToolSpec {
+            name: "playground_discard"
+            category: "playground"
+            tags: "discard delete cleanup draft"
+            description: "Delete an unused playground draft directory."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"draftId\":{\"type\":\"string\"}},\"required\":[\"draftId\"]}"
+            pinned: false
+        },
+        McpToolSpec {
+            name: "canvas_get_view"
+            category: "canvas"
+            tags: "camera view viewport center zoom bounds visible"
+            description: "Return current camera center, zoom, viewport size, scale label, depthExp, and visible world bounds."
+            schema_json: "{\"type\":\"object\",\"properties\":{}}"
+            pinned: false
+        },
+        McpToolSpec {
+            name: "canvas_list_apps"
+            category: "canvas"
+            tags: "apps list mini-apps live bounds groups"
+            description: "List all live published mini-apps on the infinite canvas with bounds and groups."
+            schema_json: "{\"type\":\"object\",\"properties\":{}}"
+            pinned: false
+        },
+        McpToolSpec {
+            name: "canvas_read_app"
+            category: "canvas"
+            tags: "read app source code files inspect"
+            description: "Read all source files of a published mini-app."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"appId\":{\"type\":\"string\"}},\"required\":[\"appId\"]}"
+            pinned: false
+        },
+        McpToolSpec {
+            name: "canvas_remove_app"
+            category: "canvas"
+            tags: "remove delete uninstall app mini-app"
+            description: "Remove a published living mini-app from both the canvas and state/apps/<appId>."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"appId\":{\"type\":\"string\"}},\"required\":[\"appId\"]}"
+            pinned: false
+        },
+        McpToolSpec {
+            name: "sketch_list_archives"
+            category: "sketch"
+            tags: "archive list sketches wireframe history"
+            description: "List archived sketches that were removed when published as mini-apps."
+            schema_json: "{\"type\":\"object\",\"properties\":{}}"
+            pinned: false
+        },
+        McpToolSpec {
+            name: "sketch_restore"
+            category: "sketch"
+            tags: "restore archive sketch wireframe undo"
+            description: "Restore an archived sketch back onto the active canvas."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"archiveId\":{\"type\":\"string\"}},\"required\":[\"archiveId\"]}"
+            pinned: false
+        },
+        McpToolSpec {
+            name: "nodes_list"
+            category: "nodes"
+            tags: "nodes scene tree list elements content lifecycle inspect"
+            description: "List all RootScene nodes in pre-order with id, key, kind, label, bounds, lifecycle, and error metadata."
+            schema_json: "{\"type\":\"object\",\"properties\":{}}"
+            pinned: false
+        },
+        McpToolSpec {
+            name: "nodes_set_lifecycle"
+            category: "nodes"
+            tags: "node element show hide suspend pause resume wake lifecycle control"
+            description: "Change lifecycle or pause state of a Content or Element node by nodeId or key (action: show|hide|suspend|pause|resume|wake)."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"nodeId\":{\"type\":\"integer\"},\"key\":{\"type\":\"string\"},\"action\":{\"type\":\"string\"}},\"required\":[\"action\"]}"
+            pinned: false
+        },
+        McpToolSpec {
+            name: "nodes_move_resize"
+            category: "nodes"
+            tags: "node element app move resize bounds position width height layout"
+            description: "Move or resize a node or published WorkspaceApp on the canvas by nodeId, key, or appId."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"nodeId\":{\"type\":\"integer\"},\"key\":{\"type\":\"string\"},\"appId\":{\"type\":\"string\"},\"bounds\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"}},\"required\":[\"x\",\"y\",\"width\",\"height\"]}},\"required\":[\"bounds\"]}"
+            pinned: false
+        },
+        McpToolSpec {
+            name: "camera_focus_bounds"
+            category: "camera"
+            tags: "camera focus pan zoom bounds frame show"
+            description: "Pan and zoom the camera to fit a world-space rectangle with optional padding."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"bounds\":{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"}},\"required\":[\"x\",\"y\",\"width\",\"height\"]},\"padding\":{\"type\":\"number\"}},\"required\":[\"bounds\"]}"
+            pinned: false
+        },
+        McpToolSpec {
+            name: "camera_zoom_to_fit"
+            category: "camera"
+            tags: "camera zoom fit all content overview"
+            description: "Zoom and pan the camera to fit all ink, shapes, and visible Elements on the canvas."
+            schema_json: "{\"type\":\"object\",\"properties\":{}}"
+            pinned: false
+        },
+        McpToolSpec {
+            name: "camera_reset"
+            category: "camera"
+            tags: "camera reset home root origin 100%"
+            description: "Exit any portal or deep telescoping frame and reset the camera back to root origin at 100% zoom."
+            schema_json: "{\"type\":\"object\",\"properties\":{}}"
+            pinned: false
+        },
+        McpToolSpec {
+            name: "workspace_list_resources"
+            category: "workspace"
+            tags: "workspace shared resources list json state"
+            description: "List shared Godot-style reactive JSON resources available to all mini-apps."
+            schema_json: "{\"type\":\"object\",\"properties\":{}}"
+            pinned: false
+        },
+        McpToolSpec {
+            name: "workspace_get_resource"
+            category: "workspace"
+            tags: "workspace shared resource get read json"
+            description: "Read one shared JSON resource value by key."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"]}"
+            pinned: false
+        },
+        McpToolSpec {
+            name: "workspace_set_resource"
+            category: "workspace"
+            tags: "workspace shared resource set write update json"
+            description: "Write or update a shared persisted JSON resource and notify watching mini-apps."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"value\":{}},\"required\":[\"key\",\"value\"]}"
+            pinned: false
+        },
+        McpToolSpec {
+            name: "workspace_publish_event"
+            category: "workspace"
+            tags: "workspace event bus publish emit signal message broadcast"
+            description: "Publish a decoupled event onto the WorkspaceBus and wake/deliver to subscribed mini-apps."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"},\"payload\":{}},\"required\":[\"topic\"]}"
+            pinned: false
+        },
+        McpToolSpec {
+            name: "diag_get_logs"
+            category: "diagnostics"
+            tags: "diag diagnostics logs errors warnings console debug tail"
+            description: "Return the most recent host diagnostic log entries (default limit 30, max 100)."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\"}}}"
+            pinned: false
+        },
+        McpToolSpec {
+            name: "diag_inspect_unit"
+            category: "diagnostics"
+            tags: "diag diagnostics unit inspect script error status hotstate surfaces"
+            description: "Inspect a mounted ScriptUnit by appId or id (origin, live, error, lifecycle, element/overlay counts, bounds)."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"appId\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"}}}"
+            pinned: false
+        },
+        McpToolSpec {
+            name: "diag_health"
+            category: "diagnostics"
+            tags: "diag diagnostics health status summary metrics units errors world camera"
+            description: "Return a compact health snapshot of the live workspace (camera, scale, worlds, units, errors, apps, strokes, shapes, logs, OpenCode)."
+            schema_json: "{\"type\":\"object\",\"properties\":{}}"
+            pinned: false
+        },
+        McpToolSpec {
+            name: "diag_eval_psychoscript"
+            category: "diagnostics"
+            tags: "diag diagnostics eval test psychoscript sandbox run js snippet"
+            description: "Evaluate a short pure PsychoScript snippet inside an isolated ephemeral caps:[] VM (no host mutation) and return its result or error."
+            schema_json: "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}},\"required\":[\"code\"]}"
+            pinned: false
+        },
+    ]
+}
+
+priv fn tokenize_search_text(s: str) -> Vec<str> {
+    let lower = s.lower()
+    let bs = std.bytes.of_str(lower)
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        let is_alnum = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if is_alnum {
+            cur.push_byte(b)
+        } else if !cur.is_empty() {
+            if (try cur.to_str()).ok() is .Some(tok) {
+                out.push(tok)
+            }
+            cur.clear()
+        }
+    }
+    if !cur.is_empty() {
+        if (try cur.to_str()).ok() is .Some(tok) {
+            out.push(tok)
+        }
+    }
+    out
+}
+
+priv fn count_token_hits(tokens: [str], needle: str) -> f64 {
+    let hits: f64 = 0.0
+    for tok in tokens {
+        if tok == needle {
+            hits += 1.0
+        } else if needle.len() >= 3u64 && (tok.starts_with(needle) || tok.contains(needle)) {
+            hits += 0.6
+        }
+    }
+    hits
+}
+
+/// Field-weighted BM25 tool search across the full MCP tool catalog (`name`: 4.0, `category`/`tags`: 2.5, `description`: 1.0).
+pub fn mcp_tool_search_json(query: str, category_opt: Option<str>, limit_raw: u64) -> str {
+    let catalog = mcp_tool_catalog()
+    let limit = if limit_raw == 0u64 { 8u64 } else if limit_raw > 28u64 { 28u64 } else { limit_raw }
+    let cat_filter: Option<str> = match category_opt {
+        .Some(c) => {
+            let t = std.text.trim(c).lower()
+            if t.is_empty() { Option.None } else { Option.Some(t) }
+        }
+        .None => Option.None
+    }
+    let q_tokens = tokenize_search_text(query)
+    if q_tokens.is_empty() {
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"total\":${catalog.len()},\"results\":[")
+        let emitted = 0u64
+        for spec in catalog {
+            if cat_filter is .Some(cf) && spec.category != cf { continue }
+            if emitted >= limit { break }
+            if emitted > 0u64 { buf.push_byte(',') }
+            buf.push_str("{\"name\":${json_escape_str(spec.name)},\"category\":${json_escape_str(spec.category)},\"pinned\":${if spec.pinned { "true" } else { "false" }},\"description\":${json_escape_str(spec.description)},\"inputSchema\":${spec.schema_json}}")
+            emitted += 1u64
+        }
+        buf.push_str("]}")
+        return buf.to_str() catch { std.Malformed { .. } => "{\"total\":0,\"results\":[]}" }
+    }
+
+    let n_docs = catalog.len().to_f64()
+    let name_toks: Vec<Vec<str>> = []
+    let tag_toks: Vec<Vec<str>> = []
+    let desc_toks: Vec<Vec<str>> = []
+    let doc_lens: Vec<f64> = []
+    let sum_len: f64 = 0.0
+    for spec in catalog {
+        let nt = tokenize_search_text(spec.name)
+        let tt = tokenize_search_text("${spec.category} ${spec.tags}")
+        let dt = tokenize_search_text(spec.description)
+        let dl = nt.len().to_f64() * 4.0 + tt.len().to_f64() * 2.5 + dt.len().to_f64()
+        sum_len += dl
+        name_toks.push(move nt)
+        tag_toks.push(move tt)
+        desc_toks.push(move dt)
+        doc_lens.push(dl)
+    }
+    let avg_dl = if n_docs > 0.0 { sum_len / n_docs } else { 1.0 }
+    let k1 = 1.2
+    let b = 0.75
+
+    // Compute IDF per query token.
+    let idfs: Vec<f64> = []
+    for qt in q_tokens {
+        let df: f64 = 0.0
+        for i in 0u64..catalog.len() {
+            let hit = count_token_hits(name_toks[i].view_of(), qt) > 0.0
+                || count_token_hits(tag_toks[i].view_of(), qt) > 0.0
+                || count_token_hits(desc_toks[i].view_of(), qt) > 0.0
+            if hit { df += 1.0 }
+        }
+        let idf = std.f64.ln((n_docs - df + 0.5) / (df + 0.5) + 1.0)
+        idfs.push(idf)
+    }
+
+    // Score matching documents.
+    let scored: Vec<(u64, f64)> = []
+    for i in 0u64..catalog.len() {
+        let spec = catalog[i]
+        if cat_filter is .Some(cf) && spec.category != cf { continue }
+        let dl = doc_lens[i]
+        let norm = k1 * (1.0 - b + b * dl / avg_dl)
+        let score: f64 = 0.0
+        for qi in 0u64..q_tokens.len() {
+            let qt = q_tokens[qi]
+            let tf = count_token_hits(name_toks[i].view_of(), qt) * 4.0
+                + count_token_hits(tag_toks[i].view_of(), qt) * 2.5
+                + count_token_hits(desc_toks[i].view_of(), qt) * 1.0
+            if tf > 0.0 {
+                score += idfs[qi] * ((tf * (k1 + 1.0)) / (tf + norm))
+            }
+        }
+        if score > 0.0 {
+            scored.push((i, score))
+        }
+    }
+
+    // Sort descending by BM25 score.
+    let si = 1u64
+    while si < scored.len() {
+        let cur = scored[si]
+        let j = si
+        while j > 0u64 && scored[j - 1u64].1 < cur.1 {
+            scored[j] = scored[j - 1u64]
+            j -= 1u64
+        }
+        scored[j] = cur
+        si += 1u64
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"total\":${catalog.len()},\"matched\":${scored.len()},\"results\":[")
+    let max_out = if scored.len() < limit { scored.len() } else { limit }
+    for ri in 0u64..max_out {
+        if ri > 0u64 { out.push_byte(',') }
+        let (idx, sc) = scored[ri]
+        let spec = catalog[idx]
+        let sc_r = std.f64.floor(sc * 100.0 + 0.5) / 100.0
+        out.push_str("{\"name\":${json_escape_str(spec.name)},\"category\":${json_escape_str(spec.category)},\"score\":$sc_r,\"pinned\":${if spec.pinned { "true" } else { "false" }},\"description\":${json_escape_str(spec.description)},\"inputSchema\":${spec.schema_json}}")
+    }
+    out.push_str("]}")
+    out.to_str() catch { std.Malformed { .. } => "{\"total\":0,\"matched\":0,\"results\":[]}" }
+}
 
 priv fn mcp_tool_result_text(id_json: str, text: str, is_error: bool) -> str {
     "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"content\":[{\"type\":\"text\",\"text\":${json_escape_str(text)}}],\"isError\":${if is_error { "true" } else { "false" }}}}"
@@ -789,21 +1228,18 @@ priv fn parse_rectd_from_field(v: std.json.Value, field: str) -> Option<Rectd> {
 }
 
 priv fn mcp_tools_list_json() -> str {
-    """
-[{"name":"canvas_get_view","description":"Return current camera center, zoom, viewport size, and visible world bounds.","inputSchema":{"type":"object","properties":{}}},
-{"name":"canvas_get_sketch","description":"Return a text-native semantic sketch bundle (shapes, inferred UI containment tree, arrow-to-shape/app connections, simplified freehand SVG paths, and nearby mini-apps).","inputSchema":{"type":"object","properties":{"region":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"width":{"type":"number"},"height":{"type":"number"}}}}}},
-{"name":"canvas_list_apps","description":"List all live published mini-apps on the infinite canvas with bounds and groups.","inputSchema":{"type":"object","properties":{}}},
-{"name":"canvas_read_app","description":"Read all source files of a published mini-app.","inputSchema":{"type":"object","properties":{"appId":{"type":"string"}},"required":["appId"]}},
-{"name":"workspace_list_resources","description":"List shared Godot-style reactive JSON resources available to all mini-apps.","inputSchema":{"type":"object","properties":{}}},
-{"name":"workspace_get_resource","description":"Read one shared JSON resource value by key.","inputSchema":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]}},
-{"name":"playground_create","description":"Create an isolated playground draft dir (optionally cloning files from an existing live app).","inputSchema":{"type":"object","properties":{"draftId":{"type":"string"},"fromAppId":{"type":"string"}},"required":["draftId"]}},
-{"name":"playground_write_file","description":"Write a relative .js/.ts/.json/.svg file inside an isolated playground draft.","inputSchema":{"type":"object","properties":{"draftId":{"type":"string"},"path":{"type":"string"},"content":{"type":"string"}},"required":["draftId","path","content"]}},
-{"name":"playground_validate","description":"Boot and validate a playground draft inside an ephemeral in-memory sandbox before publishing.","inputSchema":{"type":"object","properties":{"draftId":{"type":"string"},"bounds":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"width":{"type":"number"},"height":{"type":"number"}}}},"required":["draftId"]}},
-{"name":"playground_publish","description":"Validate and atomically publish a playground draft onto the live infinite canvas, optionally archiving the source sketch region.","inputSchema":{"type":"object","properties":{"draftId":{"type":"string"},"appId":{"type":"string"},"title":{"type":"string"},"bounds":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"width":{"type":"number"},"height":{"type":"number"}},"required":["x","y","width","height"]},"groups":{"type":"array","items":{"type":"string"}},"archiveRegion":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"width":{"type":"number"},"height":{"type":"number"}}}},"required":["draftId","appId","bounds"]}},
-{"name":"playground_discard","description":"Delete an unused playground draft directory.","inputSchema":{"type":"object","properties":{"draftId":{"type":"string"}},"required":["draftId"]}},
-{"name":"sketch_list_archives","description":"List archived sketches that were removed when published as mini-apps.","inputSchema":{"type":"object","properties":{}}},
-{"name":"sketch_restore","description":"Restore an archived sketch back onto the active canvas.","inputSchema":{"type":"object","properties":{"archiveId":{"type":"string"}},"required":["archiveId"]}}]
-"""
+    let catalog = mcp_tool_catalog()
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('[')
+    let emitted = 0u64
+    for spec in catalog {
+        if !spec.pinned { continue }
+        if emitted > 0u64 { buf.push_byte(',') }
+        buf.push_str("{\"name\":${json_escape_str(spec.name)},\"description\":${json_escape_str(spec.description)},\"inputSchema\":${spec.schema_json}}")
+        emitted += 1u64
+    }
+    buf.push_byte(']')
+    buf.to_str() catch { std.Malformed { .. } => "[]" }
 }
 
 /// Handle one MCP JSON-RPC 2.0 request body directly against live `HostState`.
@@ -846,10 +1282,57 @@ pub fn mcp_handle_jsonrpc(mut state: HostState, body_json: str) -> Option<str> n
 }
 
 priv fn mcp_exec_tool(mut state: HostState, name: str, args: std.json.Value) -> (str, bool) needs { std.sys.Fs, std.sys.Clock } {
+    if name == "tool_search" {
+        let q = json_str(args, "query") ?? ""
+        let cat = json_str(args, "category")
+        let lim = match args.get_view("limit") {
+            .Some(lv) => lv.as_u64() ?? 8u64
+            .None => 8u64
+        }
+        return (mcp_tool_search_json(q, cat, lim), false)
+    }
+    if name == "tool_call" {
+        let target = json_str(args, "name") ?? ""
+        if target.is_empty() { return ("missing tool name", true) }
+        if target == "tool_call" { return ("recursive tool_call blocked", true) }
+        let t_args = args.get_view("arguments") ?? std.json.Value.Null
+        return mcp_exec_tool_inner(mut state, target, t_args)
+    }
+    mcp_exec_tool_inner(mut state, name, args)
+}
+
+priv fn mcp_resolve_target_node(state: HostState, args: std.json.Value) -> Option<NodeId> {
+    if args.get_view("nodeId") is .Some(nv) {
+        if nv.as_u64() is .Some(raw) {
+            return .Some(NodeId.new(raw))
+        }
+    }
+    if json_str(args, "key") is .Some(k) {
+        if !k.is_empty() { return state.root_scene.node_id_by_key(k) }
+    }
+    if json_str(args, "appId") is .Some(aid) {
+        if !aid.is_empty() { return state.root_scene.node_id_by_key("${WORKSPACE_APP_KEY_PREFIX}$aid") }
+    }
+    .None
+}
+
+priv fn mcp_exec_tool_inner(mut state: HostState, name: str, args: std.json.Value) -> (str, bool) needs { std.sys.Fs, std.sys.Clock } {
+    if name == "tool_search" {
+        let q = json_str(args, "query") ?? ""
+        let cat = json_str(args, "category")
+        let lim = match args.get_view("limit") {
+            .Some(lv) => lv.as_u64() ?? 8u64
+            .None => 8u64
+        }
+        return (mcp_tool_search_json(q, cat, lim), false)
+    }
     if name == "canvas_get_view" {
         let vt = state.view_transform()
         let (vx0, vy0, vx1, vy1) = vt.visible_world_bounds_f64(0.0)
-        return ("{\"center\":{\"x\":${vt.center_d().x},\"y\":${vt.center_d().y}},\"zoom\":${vt.zoom_d()},\"viewport\":{\"width\":${vt.viewport_width},\"height\":${vt.viewport_height}},\"visibleWorld\":{\"x\":$vx0,\"y\":$vy0,\"width\":${vx1 - vx0},\"height\":${vy1 - vy0}}}", false)
+        let depth_exp = state.space.active_depth_exp()
+        let total_log2 = total_log2_zoom_for(depth_exp, state.camera.camera.log_zoom_d())
+        let scale_lbl = format_scale_label(total_log2)
+        return ("{\"center\":{\"x\":${vt.center_d().x},\"y\":${vt.center_d().y}},\"zoom\":${vt.zoom_d()},\"depthExp\":$depth_exp,\"scaleLabel\":${json_escape_str(scale_lbl)},\"viewport\":{\"width\":${vt.viewport_width},\"height\":${vt.viewport_height}},\"visibleWorld\":{\"x\":$vx0,\"y\":$vy0,\"width\":${vx1 - vx0},\"height\":${vy1 - vy0}}}", false)
     }
     if name == "canvas_get_sketch" {
         let vt = state.view_transform()
@@ -874,6 +1357,11 @@ priv fn mcp_exec_tool(mut state: HostState, name: str, args: std.json.Value) -> 
             .Err(e) => (e, true)
         }
     }
+    if name == "canvas_remove_app" {
+        let aid = json_str(args, "appId") ?? ""
+        let ok = remove_workspace_app(mut state, aid)
+        return ("{\"ok\":${if ok { "true" } else { "false" }},\"appId\":${json_escape_str(aid)}}", !ok)
+    }
     if name == "workspace_list_resources" {
         return (state.workspace_bus.resources_json(), false)
     }
@@ -883,6 +1371,165 @@ priv fn mcp_exec_tool(mut state: HostState, name: str, args: std.json.Value) -> 
             .Some(v) => (v, false)
             .None => ("null", false)
         }
+    }
+    if name == "workspace_set_resource" {
+        let k = json_str(args, "key") ?? ""
+        let val_json = match args.get_view("value") {
+            .Some(vv) => vv.encode()
+            .None => return ("missing value", true)
+        }
+        let ok = state.workspace_bus.set_resource(k, val_json)
+        if ok {
+            state.pending_workspace_save = true
+            let _ = drain_workspace_bus_deliveries(mut state, state.last_now_ms, 0u64)
+            state.sync_caches()
+        }
+        return ("{\"ok\":${if ok { "true" } else { "false" }},\"key\":${json_escape_str(k)}}", !ok)
+    }
+    if name == "workspace_publish_event" {
+        let topic = json_str(args, "topic") ?? ""
+        let payload_json = match args.get_view("payload") {
+            .Some(pv) => pv.encode()
+            .None => "null"
+        }
+        let count = state.workspace_bus.publish(topic, payload_json)
+        let _ = drain_workspace_bus_deliveries(mut state, state.last_now_ms, 0u64)
+        state.sync_caches()
+        return ("{\"ok\":true,\"topic\":${json_escape_str(topic)},\"delivered\":$count}", false)
+    }
+    if name == "nodes_list" {
+        return (state.root_scene.list_scene_snapshot_json(.None, .None, .None), false)
+    }
+    if name == "nodes_set_lifecycle" {
+        let .Some(nid) = mcp_resolve_target_node(state, args) else { return ("node not found", true) }
+        let act = (json_str(args, "action") ?? "").lower()
+        let kind_opt = state.root_scene.node_kind(nid)
+        let changed = match kind_opt {
+            .Some(.Content) => match act {
+                "show" | "resume" | "wake" => state.root_scene.update_content_lifecycle(nid, .Active)
+                "hide" => state.root_scene.update_content_lifecycle(nid, .Hidden)
+                "suspend" | "pause" => state.root_scene.update_content_lifecycle(nid, .Suspended)
+                _ => return ("unsupported action: $act", true)
+            }
+            .Some(.Element) => match act {
+                "show" | "resume" | "wake" => state.root_scene.set_element_manual_pause(nid, .None) catch { err => return ("failed updating element lifecycle: $err", true) }
+                "hide" | "suspend" | "pause" => state.root_scene.set_element_manual_pause(nid, .Full) catch { err => return ("failed updating element lifecycle: $err", true) }
+                _ => return ("unsupported action: $act", true)
+            }
+            _ => return ("target node is not Content or Element", true)
+        }
+        if changed {
+            let _ = resolve_element_runtimes(mut state, state.last_now_ms)
+            refresh_element_surfaces(mut state, state.last_now_ms)
+            state.sync_caches()
+        }
+        return ("{\"ok\":true,\"nodeId\":${nid.raw},\"action\":${json_escape_str(act)},\"changed\":${if changed { "true" } else { "false" }}}", false)
+    }
+    if name == "nodes_move_resize" {
+        let .Some(nid) = mcp_resolve_target_node(state, args) else { return ("node not found", true) }
+        let .Some(bv) = args.get_view("bounds") else { return ("missing bounds", true) }
+        let .Some(bounds) = parse_bounds_obj(bv) else { return ("invalid bounds", true) }
+        if !bounds.is_valid() { return ("invalid bounds", true) }
+        let ok = state.root_scene.set_bounds(nid, .Some(bounds)) catch { err => return ("failed setting bounds: $err", true) }
+        if json_str(args, "appId") is .Some(aid) {
+            for ai in 0u64..state.workspace_bus.apps.len() {
+                if state.workspace_bus.apps[ai].id == aid {
+                    state.workspace_bus.apps[ai].bounds = bounds
+                    state.workspace_bus.apps_revision += 1u64
+                    state.pending_workspace_save = true
+                    break
+                }
+            }
+        }
+        if ok {
+            state.pending_workspace_save = true
+            let _ = resolve_element_runtimes(mut state, state.last_now_ms)
+            refresh_element_surfaces(mut state, state.last_now_ms)
+            state.sync_caches()
+        }
+        return ("{\"ok\":${if ok { "true" } else { "false" }},\"nodeId\":${nid.raw}}", !ok)
+    }
+    if name == "camera_focus_bounds" {
+        let .Some(bv) = args.get_view("bounds") else { return ("missing bounds", true) }
+        let .Some(b) = parse_bounds_obj(bv) else { return ("invalid bounds", true) }
+        let pad = json_num(args, "padding") ?? 48.0
+        state.cancel_smooth_zoom()
+        let changed = state.camera.fit_bounds(state.viewport, b, pad)
+        if changed {
+            state.sync_caches()
+            units_fire_viewport_changed(mut state)
+        }
+        return ("{\"ok\":true,\"changed\":${if changed { "true" } else { "false" }}}", false)
+    }
+    if name == "camera_zoom_to_fit" {
+        let ok = state.execute_command(CMD_CAMERA_ZOOM_TO_FIT, CommandCtx {})
+        return ("{\"ok\":${if ok { "true" } else { "false" }}}", !ok)
+    }
+    if name == "camera_reset" {
+        let ok = state.execute_command(CMD_CAMERA_RESET, CommandCtx {})
+        return ("{\"ok\":${if ok { "true" } else { "false" }}}", !ok)
+    }
+    if name == "diag_get_logs" {
+        let raw_lim = match args.get_view("limit") {
+            .Some(lv) => lv.as_u64() ?? 30u64
+            .None => 30u64
+        }
+        let lim = if raw_lim == 0u64 { 30u64 } else if raw_lim > 100u64 { 100u64 } else { raw_lim }
+        let total = state.logs.len()
+        let start = if total > lim { total - lim } else { 0u64 }
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("{\"total\":$total,\"logs\":[")
+        for i in start..total {
+            if i > start { buf.push_byte(',') }
+            buf.push_str(json_escape_str(state.logs[i]))
+        }
+        buf.push_str("]}")
+        return (buf.to_str() catch { std.Malformed { .. } => "{\"total\":0,\"logs\":[]}" }, false)
+    }
+    if name == "diag_inspect_unit" {
+        let target_id = json_str(args, "appId") ?? (json_str(args, "id") ?? "")
+        if target_id.is_empty() { return ("missing appId or id", true) }
+        for u in state.units {
+            if u.id == target_id {
+                let err_j = match u.last_error { .Some(e) => json_escape_str(e), .None => "null" }
+                let orig_s = match u.origin {
+                    .Tool => "tool"
+                    .Extension => "extension"
+                    .ConfigExtension => "configExtension"
+                    .SceneNode => "sceneNode"
+                    .WorkspaceApp => "workspaceApp"
+                }
+                let hot_j = match u.hibernated_unit_state { .Some(h) => json_escape_str(h), .None => "null" }
+                return ("{\"found\":true,\"id\":${json_escape_str(u.id)},\"origin\":${json_escape_str(orig_s)},\"live\":${if u.live { "true" } else { "false" }},\"surfaces\":${u.surfaces.len()},\"error\":$err_j,\"hotState\":$hot_j}", false)
+            }
+        }
+        return ("{\"found\":false,\"id\":${json_escape_str(target_id)}}", true)
+    }
+    if name == "diag_health" {
+        let vt = state.view_transform()
+        let depth_exp = state.space.active_depth_exp()
+        let total_log2 = total_log2_zoom_for(depth_exp, state.camera.camera.log_zoom_d())
+        let scale_lbl = format_scale_label(total_log2)
+        let units_live = 0u64
+        let units_err = 0u64
+        for u in state.units {
+            if u.live { units_live += 1u64 }
+            if u.last_error is .Some(_) { units_err += 1u64 }
+        }
+        return ("{\"worldName\":${json_escape_str(state.world_name)},\"worldsCount\":${1u64 + state.worlds.len()},\"zoom\":${vt.zoom_d()},\"depthExp\":$depth_exp,\"scaleLabel\":${json_escape_str(scale_lbl)},\"unitsTotal\":${state.units.len()},\"unitsLive\":$units_live,\"unitsErrored\":$units_err,\"appsCount\":${state.workspace_bus.apps.len()},\"strokesCount\":${state.drawing.strokes.len()},\"shapesCount\":${state.shapes.shapes.len()},\"logsCount\":${state.logs.len()},\"opencode\":${state.opencode.status_json()}}", false)
+    }
+    if name == "diag_eval_psychoscript" {
+        let code = json_str(args, "code") ?? ""
+        if code.is_empty() { return ("missing code", true) }
+        if code.len() > 16_384u64 { return ("code exceeds 16KB limit", true) }
+        let out = provide { ps.NoHost, ps.InternalSecrets, ps.NoOs, ps.NoCodeStore, std.sys.Clock.Fixed } {
+            let rt = ps.rt_new()
+            ps.rt_eval(mut rt, code)
+        }
+        if out.ok {
+            return ("{\"ok\":true,\"value\":${out.value_json}}", false)
+        }
+        return ("{\"ok\":false,\"error\":${json_escape_str(out.error.message)}}", true)
     }
     if name == "playground_create" {
         let did = json_str(args, "draftId") ?? ""
@@ -979,7 +1626,15 @@ linear struct McpClientConn {
     started_ms: u64
 }
 
+linear struct ManagedOpenCodeServer {
+    child: std.sys.IoChild
+    stdout_buf: str
+    stderr_tail: str
+    started_ms: u64
+}
+
 pub linear struct OpenCodeRuntime {
+    managed_server: Option<ManagedOpenCodeServer>
     mcp_listener: Option<std.os.Fd>
     mcp_conn: Option<McpClientConn>
     http_inflight: Option<HttpClientConn>
@@ -989,6 +1644,7 @@ pub linear struct OpenCodeRuntime {
 
 pub fn OpenCodeRuntime.inactive() -> OpenCodeRuntime {
     OpenCodeRuntime {
+        managed_server: .None
         mcp_listener: .None
         mcp_conn: .None
         http_inflight: .None
@@ -997,17 +1653,87 @@ pub fn OpenCodeRuntime.inactive() -> OpenCodeRuntime {
     }
 }
 
-pub fn OpenCodeRuntime.start(mut state: HostState) -> OpenCodeRuntime needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } {
+priv fn build_managed_opencode_env(abs_xdg_cfg: str, abs_xdg_state: str) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    let passthrough = [
+        "HOME", "PATH", "USER", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR",
+        "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "LANG", "LC_ALL",
+        "XDG_DATA_HOME", "XDG_CACHE_HOME",
+    ]
+    for key in passthrough {
+        if std.sys.Env.var(key) is .Some(val) {
+            env.push("$key=$val")
+        }
+    }
+    env.push("XDG_CONFIG_HOME=$abs_xdg_cfg")
+    env.push("XDG_STATE_HOME=$abs_xdg_state")
+    env
+}
+
+priv fn spawn_managed_opencode_server(
+    state: HostState,
+    mcp_port: u16,
+    mcp_token: str,
+) -> Result<ManagedOpenCodeServer, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let ws_parent = match (try std.path.parent(state.paths.resolved_workspace_path())).ok() {
+        .Some(p) if !p.is_empty() => p
+        _ => "state"
+    }
+    let root_dir = std.path.join(ws_parent, "opencode-server")
+    let cfg_root = std.path.join(root_dir, "xdg_config")
+    let oc_cfg_dir = std.path.join(cfg_root, "opencode")
+    let state_root = std.path.join(root_dir, "xdg_state")
+    if (try std.sys.Fs.make_dir_all(oc_cfg_dir)) is .Err(e) {
+        return .Err("create opencode config dir failed: $e")
+    }
+    if (try std.sys.Fs.make_dir_all(state_root)) is .Err(e) {
+        return .Err("create opencode state dir failed: $e")
+    }
+    let abs_cfg = match (try std.sys.Fs.resolve(cfg_root)) {
+        .Ok(p) => p
+        .Err(e) => return .Err("resolve opencode config dir failed: $e")
+    }
+    let abs_state = match (try std.sys.Fs.resolve(state_root)) {
+        .Ok(p) => p
+        .Err(e) => return .Err("resolve opencode state dir failed: $e")
+    }
+    let cfg_json = build_custom_opencode_config_json(mcp_port, mcp_token)
+    let cfg_path = std.path.join(oc_cfg_dir, "opencode.json")
+    if (try std.sys.Fs.write_atomic(cfg_path, std.bytes.of_str(cfg_json))) is .Err(e) {
+        return .Err("write opencode.json failed: $e")
+    }
+    let oc_bin = match std.sys.Env.var("HOME") {
+        .Some(home) if !home.is_empty() => {
+            let cand = std.path.join(home, ".opencode/bin/opencode")
+            let exists = std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false }
+            if exists { cand } else { "opencode" }
+        }
+        _ => "opencode"
+    }
+    let cmd = std.sys.argv_command([oc_bin, "serve", "--hostname", "127.0.0.1", "--port", "0"])
+    cmd.env = .Some(build_managed_opencode_env(abs_cfg, abs_state))
+    let child = match (try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null
+        stdout: .Capture
+        stderr: .Capture
+        own_group: true
+        reset_sigpipe: true
+        detached: false
+    })) {
+        .Ok(c) => c
+        .Err(e) => return .Err("spawn opencode serve failed: $e")
+    }
+    .Ok(ManagedOpenCodeServer {
+        child: move child
+        stdout_buf: ""
+        stderr_tail: ""
+        started_ms: host_clock_ms()
+    })
+}
+
+pub fn OpenCodeRuntime.start(mut state: HostState) -> OpenCodeRuntime needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Process } {
     if !state.opencode.enabled {
         return OpenCodeRuntime.inactive()
-    }
-    let (host, port, url, auth_hdr) = match discover_opencode_service(state.paths.opencode_url, state.paths.opencode_service_file) {
-        .Ok(info) => info
-        .Err(err) => {
-            state.opencode.last_error = .Some(err.clone())
-            state.opencode.push_item("error", err, host_clock_ms())
-            return OpenCodeRuntime.inactive()
-        }
     }
     let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
     let listener = match (try std.sys.Net.listen(addr, std.sys.ListenOptions {})) {
@@ -1045,14 +1771,47 @@ pub fn OpenCodeRuntime.start(mut state: HostState) -> OpenCodeRuntime needs { st
             return OpenCodeRuntime.inactive()
         }
     }
+    state.opencode.mcp_port = bound_port
+    state.opencode.mcp_token = token
+
+    if state.opencode.managed && state.paths.opencode_url is .None && state.paths.opencode_service_file is .None {
+        match spawn_managed_opencode_server(state, bound_port, state.opencode.mcp_token) {
+            .Ok(ms) => {
+                state.opencode.managed_ready = false
+                state.opencode.last_error = .None
+                return OpenCodeRuntime {
+                    managed_server: .Some(move ms)
+                    mcp_listener: .Some(move listener)
+                    mcp_conn: .None
+                    http_inflight: .None
+                    sse_conn: .None
+                    next_sse_retry_ms: 0u64
+                }
+            }
+            .Err(spawn_err) => {
+                // Fall back to discovering an already-running local OpenCode service.
+                state.opencode.managed = false
+                state.opencode.push_item("system", "managed server unavailable ($spawn_err); falling back to local service.json", host_clock_ms())
+            }
+        }
+    }
+
+    let (host, port, url, auth_hdr) = match discover_opencode_service(state.paths.opencode_url, state.paths.opencode_service_file) {
+        .Ok(info) => info
+        .Err(err) => {
+            state.opencode.last_error = .Some(err.clone())
+            state.opencode.push_item("error", err, host_clock_ms())
+            std.sys.Net.close_quiet(move listener)
+            return OpenCodeRuntime.inactive()
+        }
+    }
     state.opencode.server_host = host
     state.opencode.server_port = port
     state.opencode.server_url = url
     state.opencode.auth_header = auth_hdr
-    state.opencode.mcp_port = bound_port
-    state.opencode.mcp_token = token
     state.opencode.queue_register_mcp()
     OpenCodeRuntime {
+        managed_server: .None
         mcp_listener: .Some(move listener)
         mcp_conn: .None
         http_inflight: .None
@@ -1268,6 +2027,13 @@ priv fn send_progress(fd: std.os.Fd, tx: std.bytes.Bytes, pos: u64) -> (u64, boo
     }
 }
 
+priv fn put_managed_server(mut slot: Option<ManagedOpenCodeServer>, move val: ManagedOpenCodeServer) needs { std.sys.Process } {
+    match std.mem.replace(mut slot, .Some(move val)) {
+        .Some(ManagedOpenCodeServer { child, .. }) => std.sys.IoChild.abort(move child)
+        .None => {}
+    }
+}
+
 priv fn put_mcp_conn(mut slot: Option<McpClientConn>, move val: McpClientConn) needs { std.sys.Net } {
     match std.mem.replace(mut slot, .Some(move val)) {
         .Some(McpClientConn { fd, .. }) => std.sys.Net.close_quiet(move fd)
@@ -1289,10 +2055,63 @@ priv fn put_sse_conn(mut slot: Option<SseClientConn>, move val: SseClientConn) n
     }
 }
 
-/// Non-blocking tick advancing MCP accept/read/dispatch/write, outbound HTTP jobs, and SSE stream.
-pub fn OpenCodeRuntime.pump(mut rt: OpenCodeRuntime, mut state: HostState, now_ms: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+/// Non-blocking tick advancing managed server readiness, MCP accept/read/dispatch/write,
+/// outbound HTTP jobs, and SSE stream.
+pub fn OpenCodeRuntime.pump(mut rt: OpenCodeRuntime, mut state: HostState, now_ms: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if !state.opencode.enabled { return false }
     let changed = false
+
+    // 0. Poll managed local `opencode serve` subprocess stdout/stderr & exit status.
+    if std.mem.replace(mut rt.managed_server, .None) is .Some(ms) {
+        for _i in 0u64..4u64 {
+            let obuf = std.bytes.Bytes.new()
+            let n = std.sys.IoChild.read_stdout_within(mut ms.child, mut obuf, 0u64) catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            if n == 0u64 || obuf.len() == 0u64 { break }
+            if ms.stdout_buf.len() < MAX_MANAGED_STDOUT_BYTES {
+                let chunk = match (try obuf.to_str()) { .Ok(s) => s, .Err(_) => "" }
+                ms.stdout_buf.push(chunk)
+            }
+        }
+        drain_child_stderr_tail(mut ms.child, mut ms.stderr_tail)
+        if !state.opencode.managed_ready {
+            let (url_opt, pw_opt) = parse_opencode_serve_stdout(ms.stdout_buf)
+            if url_opt is .Some(url) && pw_opt is .Some(pw) {
+                if parse_loopback_http_url(url) is .Some((host, port)) {
+                    state.opencode.server_host = host
+                    state.opencode.server_port = port
+                    state.opencode.server_url = url
+                    state.opencode.auth_header = "Basic ${base64_encode("opencode:$pw")}"
+                    state.opencode.managed_ready = true
+                    state.opencode.event_revision += 1u64
+                    state.opencode.pending_notify = true
+                    state.opencode.queue_register_mcp()
+                    changed = true
+                }
+            }
+        }
+        let exited = std.sys.IoChild.try_wait(mut ms.child) catch {
+            std.sys.IoError { .. } => .None
+        }
+        if exited is .Some(_) {
+            let ManagedOpenCodeServer { child, stderr_tail, .. } = move ms
+            let _ = std.sys.IoChild.close_exit(move child) catch { std.sys.IoError { .. } => std.sys.Exit.Code(1u8) }
+            let msg = if stderr_tail.is_empty() {
+                "local opencode server exited unexpectedly"
+            } else {
+                "local opencode server exited: $stderr_tail"
+            }
+            state.opencode.last_error = .Some(msg.clone())
+            state.opencode.managed_ready = false
+            state.opencode.connected = false
+            state.opencode.busy = false
+            state.opencode.push_item("error", msg, now_ms)
+            changed = true
+        } else {
+            put_managed_server(mut rt.managed_server, move ms)
+        }
+    }
 
     // 1. Accept loopback MCP client if slot free.
     match std.mem.replace(mut rt.mcp_conn, .None) {
@@ -1581,13 +2400,14 @@ pub fn unregister_mcp_best_effort(oc: OpenCodeBridgeState) needs { std.sys.Net, 
     std.sys.Net.close_quiet(move fd)
 }
 
-/// Cleanly unregister MCP (best-effort) and close all owned linear OS descriptors.
-pub fn OpenCodeRuntime.close(move rt: OpenCodeRuntime) needs { std.sys.Net } {
-    let OpenCodeRuntime { mcp_listener, mcp_conn, http_inflight, sse_conn, .. } = move rt
+/// Cleanly abort any managed local OpenCode server and close all owned linear OS descriptors.
+pub fn OpenCodeRuntime.close(move rt: OpenCodeRuntime) needs { std.sys.Net, std.sys.Process } {
+    let OpenCodeRuntime { managed_server, mcp_listener, mcp_conn, http_inflight, sse_conn, .. } = move rt
     match move mcp_conn { .Some(McpClientConn { fd, .. }) => std.sys.Net.close_quiet(move fd), .None => {} }
     match move http_inflight { .Some(HttpClientConn { fd, .. }) => std.sys.Net.close_quiet(move fd), .None => {} }
     match move sse_conn { .Some(SseClientConn { fd, .. }) => std.sys.Net.close_quiet(move fd), .None => {} }
     match move mcp_listener { .Some(l) => std.sys.Net.close_quiet(move l), .None => {} }
+    match move managed_server { .Some(ManagedOpenCodeServer { child, .. }) => std.sys.IoChild.abort(move child), .None => {} }
 }
 
 // ---------------------------------------------------------------------------
@@ -1674,7 +2494,7 @@ test "opencode loopback MCP server enforces Bearer auth and serves JSON-RPC" {
                 return
             }
         }
-        let rt = OpenCodeRuntime { mcp_listener: .Some(move listener), mcp_conn: .None, http_inflight: .None, sse_conn: .None, next_sse_retry_ms: 0u64 }
+        let rt = OpenCodeRuntime { managed_server: .None, mcp_listener: .Some(move listener), mcp_conn: .None, http_inflight: .None, sse_conn: .None, next_sse_retry_ms: 0u64 }
         defer rt.close()
 
         // 1. Unauthorized POST /mcp -> 401.
@@ -1826,5 +2646,56 @@ test "opencode_live_smoke end-to-end playground publish with local daemon" {
         if !published {
             std.test.fail_msg("live publish failed: status=${state.opencode.status_json()} msgs=${state.opencode.messages_json()}")
         }
+    }
+}
+
+test "custom opencode config, stdout parser, pinned tools/list, BM25 tool_search, and deferred tool_call" {
+    // 1. Custom opencode.json includes custom agent system prompt, denies builtin tools, enables full_codemode.
+    let cfg_s = build_custom_opencode_config_json(45678u16, "tok-abc")
+    let cfg_v = std.json.Value.parse(cfg_s)?
+    assert json_str(cfg_v, "default_agent") == .Some("hippocompass")
+    assert cfg_s.contains("full_codemode") && cfg_s.contains("Bearer tok-abc") && cfg_s.contains("\"resource\":\"shell\",\"effect\":\"deny\"")
+
+    // 2. Stdout parser extracts loopback URL & password and ignores non-loopback URLs.
+    let (u1, p1) = parse_opencode_serve_stdout("server listening on http://127.0.0.1:41234\nserver password secret_pw_99\n")
+    assert u1 == .Some("http://127.0.0.1:41234") && p1 == .Some("secret_pw_99")
+    let (u2, _) = parse_opencode_serve_stdout("server listening on http://evil.example.com:9999\n")
+    assert u2 is .None
+
+    // 3. tools/list stays compact (only 7 pinned tools); deferred tools are found via BM25 tool_search and invoked via tool_call.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let state = HostState.load(Paths.for_root("."), Viewport.new(960.0, 640.0))
+        let list_r = mcp_handle_jsonrpc(mut state, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+        let .Some(lr) = list_r else { assert false; return }
+        assert lr.contains("\"tool_search\"") && lr.contains("\"tool_call\"") && lr.contains("\"playground_publish\"")
+        assert !lr.contains("\"diag_eval_psychoscript\"") && !lr.contains("\"camera_focus_bounds\"")
+
+        // BM25 search finds diagnostics and camera tools accurately.
+        let s_diag = mcp_tool_search_json("diagnose health logs error", .None, 4u64)
+        assert s_diag.contains("diag_health") && s_diag.contains("diag_get_logs")
+        let s_cam = mcp_tool_search_json("camera reset home", .None, 3u64)
+        assert s_cam.contains("camera_reset")
+        let s_cat = mcp_tool_search_json("", .Some("diagnostics"), 10u64)
+        assert s_cat.contains("diag_eval_psychoscript") && !s_cat.contains("camera_reset")
+
+        // tool_call invokes deferred tools cleanly and blocks recursion.
+        let h_r = mcp_handle_jsonrpc(mut state, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"tool_call\",\"arguments\":{\"name\":\"diag_health\",\"arguments\":{}}}}")
+        assert h_r is .Some(hr) && hr.contains("\"isError\":false") && hr.contains("unitsTotal")
+
+        let e_r = mcp_handle_jsonrpc(mut state, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"tool_call\",\"arguments\":{\"name\":\"diag_eval_psychoscript\",\"arguments\":{\"code\":\"return 21 * 2;\"}}}}")
+        assert e_r is .Some(er) && er.contains("\"isError\":false") && er.contains("42")
+
+        let rec_r = mcp_handle_jsonrpc(mut state, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"tool_call\",\"arguments\":{\"name\":\"tool_call\",\"arguments\":{}}}}")
+        assert rec_r is .Some(rr) && rr.contains("\"isError\":true")
+
+        let ws_r = mcp_handle_jsonrpc(mut state, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"tool_call\",\"arguments\":{\"name\":\"workspace_set_resource\",\"arguments\":{\"key\":\"notes.demo\",\"value\":{\"count\":3}}}}}")
+        assert ws_r is .Some(wr) && wr.contains("\"isError\":false")
+        assert state.workspace_bus.get_resource("notes.demo") is .Some(_)
+
+        // camera_focus_bounds + camera_reset work via tool_call.
+        let cf_r = mcp_handle_jsonrpc(mut state, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"tool_call\",\"arguments\":{\"name\":\"camera_focus_bounds\",\"arguments\":{\"bounds\":{\"x\":100,\"y\":100,\"width\":200,\"height\":150}}}}}")
+        assert cf_r is .Some(cfr) && cfr.contains("\"isError\":false")
+        let cr_r = mcp_handle_jsonrpc(mut state, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"tool_call\",\"arguments\":{\"name\":\"camera_reset\",\"arguments\":{}}}}")
+        assert cr_r is .Some(crr) && crr.contains("\"isError\":false")
     }
 }

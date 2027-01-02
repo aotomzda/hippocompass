@@ -236,7 +236,12 @@ pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs 
         .Some(ov) => match ov.get_view("enabled") { .Some(ev) => ev.as_bool() ?? false, .None => false }
         .None => false
     }
+    let oc_managed_cfg = match config.value.get_view("opencode") {
+        .Some(ov) => match ov.get_view("managed") { .Some(mv) => mv.as_bool() ?? true, .None => true }
+        .None => true
+    }
     state.opencode.enabled = oc_enabled
+    state.opencode.managed = oc_managed_cfg && paths.opencode_url is .None && paths.opencode_service_file is .None
     state.paths = move paths
     state.camera = move camera
     state.config = move config
@@ -1655,11 +1660,36 @@ priv fn HostState.end_active_drag(
     changed
 }
 
+priv fn HostState.handle_double_click(mut state: HostState, button: BindingButton, screen_point: Vec2) -> bool {
+    state.sync_input_contexts()
+    let trigger = button_trigger(button, "dblclick")
+    let .Some(entry) = state.input_state.resolve_trigger_indexed(state.keymap.current, state.keymap.index, trigger) else {
+        return state.handle_click(button, screen_point)
+    }
+    if !state.commands.contains(entry.command) {
+        return state.handle_click(button, screen_point)
+    }
+    let world_point_d = state.view_transform().viewport_to_world_d(screen_point)
+    let world_point = Vec2.new(world_point_d.x.to_f32(), world_point_d.y.to_f32())
+    let ctx = CommandCtx {
+        id: entry.command.clone()
+        args: entry.args.clone()
+        x: screen_point.x
+        y: screen_point.y
+        world_x: world_point.x
+        world_y: world_point.y
+        has_screen: true
+        has_world: true
+    }
+    state.execute_command(entry.command, ctx)
+}
+
 /// Layer 2: dispatch a resolved `PointerAction` from `PointerGestureRecognizer`.
 priv fn HostState.dispatch_pointer_action(mut state: HostState, action: PointerAction, now_ns: u64) -> bool {
     match action {
         .None => false
         .Click { button, screen } => state.handle_click(button, screen)
+        .DoubleClick { button, screen } => state.handle_double_click(button, screen)
         .Hold { button, screen } => {
             if !state.tools.is_active(HOLD_MENU_TOOL) { return false }
             state.sync_input_contexts()
@@ -1757,7 +1787,11 @@ pub fn HostState.handle_pointer_down_at(mut state: HostState, button: BindingBut
     }
     state.sync_input_contexts()
     let click_trigger = button_trigger(button, "click")
+    let dblclick_trigger = button_trigger(button, "dblclick")
     let click_bound = match state.input_state.resolve_trigger_indexed(state.keymap.current, state.keymap.index, click_trigger) {
+        .Some(e) => state.commands.contains(e.command)
+        .None => false
+    } || match state.input_state.resolve_trigger_indexed(state.keymap.current, state.keymap.index, dblclick_trigger) {
         .Some(e) => state.commands.contains(e.command)
         .None => false
     }
@@ -1820,7 +1854,7 @@ pub fn HostState.handle_pointer_move(mut state: HostState, screen_point: Vec2) -
 
 /// Handle raw pointer release or cancellation, recording draw diagnostics at `now_ns` when enabled.
 pub fn HostState.handle_pointer_up_at(mut state: HostState, button: BindingButton, screen_point: Vec2, cancelled: bool, now_ns: u64) -> bool {
-    let action = state.pointer.on_up(button, screen_point, cancelled)
+    let action = state.pointer.on_up_at(button, screen_point, cancelled, now_ns / 1_000_000u64)
     state.dispatch_pointer_action(action, now_ns)
 }
 
@@ -5679,4 +5713,22 @@ test "zooming out past 1e-6 keeps descendant ViewTransform unclamped and shrinki
     let clamped1 = ViewTransform.new_f64_zoom(vp, Vec2d.zero(), child_z1).zoom_d()
     let clamped2 = ViewTransform.new_f64_zoom(vp, Vec2d.zero(), child_z2).zoom_d()
     assert clamped1 == MIN_ZOOM_F64 && clamped2 == MIN_ZOOM_F64
+}
+
+test "primary.dblclick dispatches mapped command and falls back to click when unbound" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    let cfg = std.json.Value.parse("{\"input\":{\"keymap\":[{\"trigger\":\"primary.dblclick\",\"when\":\"canvas\",\"command\":\"camera.reset\"},{\"trigger\":\"primary.drag\",\"when\":\"canvas\",\"command\":\"ink.draw\"}]}}")?
+    let logs: Vec<str> = []
+    assert state.keymap.apply_config(cfg, mut logs)
+    // Zoom away first so camera.reset produces a visible change on double-click.
+    assert state.zoom_infinite_at_screen(Vec2.new(480.0, 320.0), 1.0)
+    assert state.camera.camera.zoom_d() > 2.0
+
+    let _ = state.handle_pointer_down_at(.Primary, Vec2.new(300.0, 220.0), 1_000_000_000u64)
+    let _ = state.handle_pointer_up_at(.Primary, Vec2.new(300.0, 220.0), false, 1_050_000_000u64)
+    assert state.camera.camera.zoom_d() > 2.0
+    let _ = state.handle_pointer_down_at(.Primary, Vec2.new(301.0, 220.0), 1_180_000_000u64)
+    assert state.handle_pointer_up_at(.Primary, Vec2.new(301.0, 220.0), false, 1_230_000_000u64)
+    assert std.f64.abs(state.camera.camera.zoom_d() - 1.0) < 1.0e-6
+    assert !state.drawing.has_ink()
 }

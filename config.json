@@ -1,4 +1,8 @@
 {
+  "opencode": {
+    "enabled": true,
+    "managed": true
+  },
   "proof": {
     "label": "Milestone 1",
     "accent": "#facc15",
@@ -30,12 +34,22 @@
           "label": "?",
           "command": "help.toggle"
         }
+      },
+      {
+        "id": "agent-composer",
+        "script": "scripts/nodes/agent-composer",
+        "enabled": true,
+        "props": {
+          "overlayId": "scene.agent-composer",
+          "command": "agentComposer.open"
+        }
       }
     ]
   },
   "input": {
     "keymap": [
       { "trigger": "primary.click", "when": "canvas", "command": "selection.select" },
+      { "trigger": "primary.dblclick", "when": "canvas", "command": "agentComposer.open" },
       { "trigger": "primary.drag", "when": "canvas", "command": "ink.draw" },
       { "trigger": "primary.hold", "when": "canvas && holdMenu.enabled == 'true'", "command": "holdMenu.open" },
       { "trigger": "primary.hold", "when": "canvas", "command": "menu.open" },

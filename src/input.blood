@@ -840,6 +840,10 @@ test "input script context ownership, reserved keys, and generation cleanup" {
 
 /// Maximum buffered sub-slop pointer samples replayed when a managed press crosses into `DragBegin`.
 pub const MAX_PENDING_SAMPLES: u64 = 32u64
+/// Maximum elapsed time between two stationary clicks to recognize a `DoubleClick`.
+pub const DOUBLE_CLICK_MAX_INTERVAL_MS: u64 = 380u64
+/// Maximum pointer drift between two stationary clicks to recognize a `DoubleClick`.
+pub const DOUBLE_CLICK_MAX_DIST_PX: f32 = 8.0
 
 /// Resolved semantic pointer action emitted by Layer 1 (`PointerGestureRecognizer`) to Layer 2 (`HostState`).
 /// World/tool handlers consume only these resolved actions and never inspect raw pointer slop.
@@ -847,6 +851,7 @@ pub const MAX_PENDING_SAMPLES: u64 = 32u64
 pub enum PointerAction {
     None
     Click { button: BindingButton, screen: Vec2 }
+    DoubleClick { button: BindingButton, screen: Vec2 }
     Hold { button: BindingButton, screen: Vec2 }
     /// Immediate unpressed raw pointer move emitted while `Idle` when `"pointer.move"` is active.
     RawMove { prev_screen: Vec2, current_screen: Vec2, dx: f32, dy: f32 }
@@ -871,6 +876,7 @@ pub enum PointerPhase {
 pub struct PointerGestureRecognizer {
     pub phase: PointerPhase = .Idle
     pub last_hover: Option<Vec2> = .None
+    priv last_click: Option<(BindingButton, Vec2, u64)> = .None
     priv pending_samples: Vec<Vec2> = []
     priv next_hold_token: u64 = 1u64
 }
@@ -897,6 +903,7 @@ pub fn PointerGestureRecognizer.on_down(
     r.pending_samples.clear()
     r.last_hover = .Some(screen)
     if lane == .Raw {
+        r.last_click = .None
         r.phase = .RawDragging {
             button
             start_screen: screen
@@ -966,12 +973,13 @@ pub fn PointerGestureRecognizer.on_move(
     }
 }
 
-/// Resolve the active gesture on raw pointer release or cancellation.
-pub fn PointerGestureRecognizer.on_up(
+/// Resolve the active gesture on raw pointer release or cancellation, tracking `now_ms` for `DoubleClick`.
+pub fn PointerGestureRecognizer.on_up_at(
     mut r: PointerGestureRecognizer,
     button: BindingButton,
     screen: Vec2,
     cancelled: bool,
+    now_ms: u64,
 ) -> PointerAction {
     r.last_hover = .Some(screen)
     match r.phase {
@@ -981,13 +989,28 @@ pub fn PointerGestureRecognizer.on_up(
             r.phase = .Idle
             if cancelled {
                 r.pending_samples.clear()
+                r.last_click = .None
                 return .None
             }
             let dist = std.f32.hypot(screen.x - start_screen.x, screen.y - start_screen.y)
             if dist > LONG_PRESS_CLICK_SLOP {
+                r.last_click = .None
                 .DragSingle { button: pbtn, start_screen, end_screen: screen }
             } else {
                 r.pending_samples.clear()
+                if now_ms > 0u64 {
+                    if r.last_click is .Some((prev_btn, prev_pt, prev_ms)) {
+                        let d_ms = if now_ms >= prev_ms { now_ms - prev_ms } else { DOUBLE_CLICK_MAX_INTERVAL_MS + 1u64 }
+                        let d_px = std.f32.hypot(screen.x - prev_pt.x, screen.y - prev_pt.y)
+                        if prev_btn == pbtn && d_ms <= DOUBLE_CLICK_MAX_INTERVAL_MS && d_px <= DOUBLE_CLICK_MAX_DIST_PX {
+                            r.last_click = .None
+                            return .DoubleClick { button: pbtn, screen }
+                        }
+                    }
+                    r.last_click = .Some((pbtn, screen, now_ms))
+                } else {
+                    r.last_click = .None
+                }
                 .Click { button: pbtn, screen }
             }
         }
@@ -995,20 +1018,33 @@ pub fn PointerGestureRecognizer.on_up(
             if !cancelled && pbtn != button { return .None }
             r.phase = .Idle
             r.pending_samples.clear()
+            r.last_click = .None
             .DragEnd { button: pbtn, start_screen, current_screen: screen, cancelled }
         }
         .RawDragging { button: pbtn, start_screen, .. } => {
             if !cancelled && pbtn != button { return .None }
             r.phase = .Idle
             r.pending_samples.clear()
+            r.last_click = .None
             .DragEnd { button: pbtn, start_screen, current_screen: screen, cancelled }
         }
     }
 }
 
+/// Resolve the active gesture on raw pointer release or cancellation.
+priv fn PointerGestureRecognizer.on_up(
+    mut r: PointerGestureRecognizer,
+    button: BindingButton,
+    screen: Vec2,
+    cancelled: bool,
+) -> PointerAction {
+    r.on_up_at(button, screen, cancelled, 0u64)
+}
+
 /// Cancel the active gesture regardless of button (e.g. `PointerCancel`).
 pub fn PointerGestureRecognizer.on_cancel(mut r: PointerGestureRecognizer) -> PointerAction {
     r.pending_samples.clear()
+    r.last_click = .None
     match r.phase {
         .Idle => .None
         .Pending { .. } => {
@@ -1032,6 +1068,7 @@ pub fn PointerGestureRecognizer.on_hold_timer(mut r: PointerGestureRecognizer, t
         .Pending { button, last_screen, hold_token, .. } if hold_token != 0u64 && hold_token == token => {
             r.phase = .Idle
             r.pending_samples.clear()
+            r.last_click = .None
             .Hold { button, screen: last_screen }
         }
         _ => .None
@@ -1146,6 +1183,49 @@ test "pointer gesture recognizer enforces screen-space slop for click, hold, dra
         end_screen: Vec2.new(40.0, 10.0)
     }
     assert r.phase is .Idle
+}
+
+test "pointer gesture recognizer detects double-click within time and distance" {
+    let r = PointerGestureRecognizer.new()
+    let (a1, _) = r.on_down(.Primary, Vec2.new(200.0, 150.0), .Managed, false)
+    assert a1 == .None
+    assert r.on_up_at(.Primary, Vec2.new(200.0, 150.0), false, 1000u64) == .Click {
+        button: .Primary
+        screen: Vec2.new(200.0, 150.0)
+    }
+    // Second click 220 ms later, 3 px away -> DoubleClick (and clears last_click).
+    let _ = r.on_down(.Primary, Vec2.new(203.0, 150.0), .Managed, false)
+    assert r.on_up_at(.Primary, Vec2.new(203.0, 150.0), false, 1220u64) == .DoubleClick {
+        button: .Primary
+        screen: Vec2.new(203.0, 150.0)
+    }
+    // Third click immediately -> fresh Click (not another DoubleClick).
+    let _ = r.on_down(.Primary, Vec2.new(203.0, 150.0), .Managed, false)
+    assert r.on_up_at(.Primary, Vec2.new(203.0, 150.0), false, 1320u64) == .Click {
+        button: .Primary
+        screen: Vec2.new(203.0, 150.0)
+    }
+    // Too slow (> 380 ms) -> Click.
+    let _ = r.on_down(.Primary, Vec2.new(203.0, 150.0), .Managed, false)
+    assert r.on_up_at(.Primary, Vec2.new(203.0, 150.0), false, 1800u64) == .Click {
+        button: .Primary
+        screen: Vec2.new(203.0, 150.0)
+    }
+    // Too far (> 8 px) -> Click.
+    let _ = r.on_down(.Primary, Vec2.new(220.0, 150.0), .Managed, false)
+    assert r.on_up_at(.Primary, Vec2.new(220.0, 150.0), false, 1900u64) == .Click {
+        button: .Primary
+        screen: Vec2.new(220.0, 150.0)
+    }
+    // Intervening drag clears pending click.
+    let _ = r.on_down(.Primary, Vec2.new(220.0, 150.0), .Managed, false)
+    let _ = r.on_move(Vec2.new(250.0, 150.0), false)
+    let _ = r.on_up_at(.Primary, Vec2.new(250.0, 150.0), false, 1950u64)
+    let _ = r.on_down(.Primary, Vec2.new(220.0, 150.0), .Managed, false)
+    assert r.on_up_at(.Primary, Vec2.new(220.0, 150.0), false, 2000u64) == .Click {
+        button: .Primary
+        screen: Vec2.new(220.0, 150.0)
+    }
 }
 
 test "input guard supports negation, inequality, bare truthy keys, and generalized leader prefix" {

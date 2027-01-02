@@ -3291,3 +3291,47 @@ exports.resetHome = function() {
         std.test.assert_msg(badge_reset == "100%", "expected '100%' after reset, got '$badge_reset'")
     }
 }
+
+test "agent-composer scene node opens on primary.dblclick and renders status pill" {
+    let script_src = provide { std.sys.SystemFs } {
+        std.sys.Fs.read_text("scripts/nodes/agent-composer/init.js")?
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
+        std.sys.Fs.make_dir_all("scripts/nodes/agent-composer")?
+        std.sys.write_text("scripts/nodes/agent-composer/init.js", script_src)?
+        std.sys.write_text("config.json", """
+{
+  "opencode": { "enabled": true, "managed": true },
+  "scene": {
+    "nodes": [
+      { "id": "agent-composer", "script": "scripts/nodes/agent-composer", "enabled": true }
+    ]
+  },
+  "input": {
+    "keymap": [
+      { "trigger": "primary.click", "when": "canvas", "command": "selection.select" },
+      { "trigger": "primary.dblclick", "when": "canvas", "command": "agentComposer.open" },
+      { "trigger": "primary.drag", "when": "canvas", "command": "ink.draw" }
+    ]
+  }
+}
+""")?
+        let state = HostState.load(Paths.for_root("."), Viewport.new(960.0, 640.0))
+        assert state.opencode.enabled && state.opencode.managed
+        assert find_test_overlay_surface(state, "scene.agent-composer") is .None
+
+        // Double-click at (420, 260) opens the floating Agent Composer overlay.
+        let _ = state.handle_pointer_down_at(.Primary, Vec2.new(420.0, 260.0), 2_000_000_000u64)
+        let _ = state.handle_pointer_up_at(.Primary, Vec2.new(420.0, 260.0), false, 2_040_000_000u64)
+        let _ = state.handle_pointer_down_at(.Primary, Vec2.new(421.0, 260.0), 2_180_000_000u64)
+        assert state.handle_pointer_up_at(.Primary, Vec2.new(421.0, 260.0), false, 2_220_000_000u64)
+
+        let .Some(surf) = find_test_overlay_surface(state, "scene.agent-composer") else {
+            std.test.fail_msg("agent-composer overlay missing after primary.dblclick"); return
+        }
+        assert find_surface_node_by_key(surf, "ac.panel") is .Some(_)
+        assert find_surface_node_by_key(surf, "ac.status") is .Some(_)
+        assert find_surface_node_by_key(surf, "ac.input") is .Some(_)
+        assert find_surface_node_by_key(surf, "ac.send") is .Some(_)
+    }
+}

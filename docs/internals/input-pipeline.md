@@ -11,11 +11,11 @@ Implementation details of the two-layer pointer gesture recognizer, unified keym
   - `Pending { button, start_screen, last_screen, hold_token }`: managed press within `LONG_PRESS_CLICK_SLOP` (`6.0` logical px in `src/tools.blood`); buffers up to `MAX_PENDING_SAMPLES = 32` sub-slop points.
   - `Dragging { button, start_screen, last_screen }`: managed drag after crossing `LONG_PRESS_CLICK_SLOP`.
   - `RawDragging { button, start_screen, last_screen }`: zero-slop raw drag entered directly on `on_down`.
-- **Resolved actions (`PointerAction`):** `None`, `Click`, `Hold`, `RawMove { prev_screen, current_screen, dx, dy }`, `DragBegin`, `DragMove`, `DragEnd { cancelled }`, and `DragSingle` (single-step Down→Up exceeding slop without an intervening Move).
+- **Resolved actions (`PointerAction`):** `None`, `Click`, `DoubleClick`, `Hold`, `RawMove { prev_screen, current_screen, dx, dy }`, `DragBegin`, `DragMove`, `DragEnd { cancelled }`, and `DragSingle` (single-step Down→Up exceeding slop without an intervening Move).
 - **Transitions:**
   - `on_down(button, screen, lane: PointerLane, arm_hold: bool)`: `.Raw` enters `RawDragging` immediately and returns `(DragBegin, None)`; `.Managed` enters `Pending` and allocates a monotonic `hold_token` when `arm_hold` is true.
   - `on_move(screen, raw_move_active: bool)`: in `Idle`, emits `RawMove` immediately when `raw_move_active` is true (zero press required) and only updates `last_hover` when false; in `Pending`, buffers points until `hypot(dx, dy) > LONG_PRESS_CLICK_SLOP` then emits `DragBegin`; in `Dragging`/`RawDragging`, emits `DragMove`.
-  - `on_up` / `on_cancel` / `on_hold_timer`: resolve to `Click`, `DragSingle`, `DragEnd`, `Hold`, or `None` and reset to `Idle`.
+  - `on_up_at` / `on_up` / `on_cancel` / `on_hold_timer`: resolve to `Click`, `DoubleClick` (same button within `DOUBLE_CLICK_MAX_INTERVAL_MS = 380` ms and `DOUBLE_CLICK_MAX_DIST_PX = 8.0` px; clears pending click on match, drag, hold, or cancel), `DragSingle`, `DragEnd`, `Hold`, or `None` and reset to `Idle`.
 
 ## Automatic on-the-fly lane selection (`src/host.blood`)
 
