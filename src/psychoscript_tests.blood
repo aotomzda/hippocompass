@@ -3200,3 +3200,94 @@ test "zui-nav extension: breadcrumbs, landmarks, setFrame, enterFrame, and jumpT
         assert state.camera.anchor_node_id(state.root_scene) == state.root_scene.root
     }
 }
+
+test "script @app/camera.zoomAt zooms past 1e6x and 1e-6x, menu-button badge shows scientific scaleLabel, and camera.reset returns home" {
+    let menu_src = provide { std.sys.Host } { std.sys.Fs.read_text("scripts/nodes/menu-button/init.js")? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemProcess, std.sys.SystemEnv } {
+        std.sys.Fs.make_dir_all("nodes/menu-button")?
+        std.sys.write_text("nodes/menu-button/init.js", menu_src)?
+        std.sys.Fs.make_dir_all("ext/infzoom")?
+        std.sys.write_text(
+            "ext/infzoom/init.js",
+            """
+const cam = require("@app/camera");
+exports.zoomInDeep = function() {
+  for (let i = 0; i < 6; i += 1) {
+    cam.zoomAt(480, 320, 20);
+  }
+  const s = cam.get();
+  if (!s || !(s.depthExp > 0) || typeof s.scaleLabel !== "string" || s.scaleLabel.indexOf("e") < 0) {
+    throw new Error("expected deep zoom-in scaleLabel, got " + JSON.stringify(s));
+  }
+};
+exports.zoomOutDeep = function() {
+  for (let i = 0; i < 12; i += 1) {
+    cam.zoomAt(480, 320, 0.05);
+  }
+  const s = cam.get();
+  if (!s || !(s.depthExp < 0) || typeof s.scaleLabel !== "string" || s.scaleLabel.indexOf("e-") < 0) {
+    throw new Error("expected deep zoom-out scaleLabel, got " + JSON.stringify(s));
+  }
+};
+exports.resetHome = function() {
+  cam.reset();
+  const s = cam.get();
+  if (!s || s.depthExp !== 0 || Math.abs(s.zoom - 1) > 1e-6) {
+    throw new Error("expected reset home, got " + JSON.stringify(s));
+  }
+};
+""",
+        )?
+        std.sys.write_text(
+            "config.json",
+            "{\"scene\":{\"nodes\":[{\"id\":\"menu-button\",\"script\":\"nodes/menu-button\",\"enabled\":true}]}}",
+        )?
+        let paths = Paths.for_root(".")
+        paths.extensions = .Some("ext")
+        let state = HostState.load(move paths, Viewport.new(960.0, 640.0))
+        let .Some(unit_id) = state.root_scene.node_id_by_key("editor.ext.infzoom") else {
+            assert false; return
+        }
+        assert state.execute_command("menu.toggle", CommandCtx {})
+
+        // Zoom IN past 1e6x via @app/camera.zoomAt.
+        assert dispatch_script_raw_args(mut state, unit_id, "zoomInDeep", "[]", 0u64)
+        assert state.space.active_depth_exp() > 0i64
+        units_fire_viewport_changed(mut state)
+        let .Some(sz_in) = find_test_overlay_surface(state, "scene.menu-button") else {
+            std.test.fail_msg("menu overlay missing after deep zoom-in"); return
+        }
+        let badge_in = match find_surface_node_by_key(sz_in, "menu.zoom.badge") {
+            .Some(b) => b.label.clone()
+            .None => "<missing>"
+        }
+        std.test.assert_msg(badge_in.contains("e") && badge_in.ends_with("x") && !badge_in.contains("e-"), "unexpected deep-in badge '$badge_in'")
+
+        // Zoom OUT past 1e-6x via @app/camera.zoomAt.
+        assert dispatch_script_raw_args(mut state, unit_id, "zoomOutDeep", "[]", 0u64)
+        assert state.space.active_depth_exp() < 0i64
+        units_fire_viewport_changed(mut state)
+        let .Some(sz_out) = find_test_overlay_surface(state, "scene.menu-button") else {
+            std.test.fail_msg("menu overlay missing after deep zoom-out"); return
+        }
+        let badge_out = match find_surface_node_by_key(sz_out, "menu.zoom.badge") {
+            .Some(b) => b.label.clone()
+            .None => "<missing>"
+        }
+        std.test.assert_msg(badge_out.contains("e-") && badge_out.ends_with("x"), "unexpected deep-out badge '$badge_out'")
+
+        // Reset via @app/camera.reset() returns to depth_exp == 0 and 100% badge.
+        assert dispatch_script_raw_args(mut state, unit_id, "resetHome", "[]", 0u64)
+        assert state.space.active_depth_exp() == 0i64
+        assert state.space.active_frame == state.space.root_frame
+        units_fire_viewport_changed(mut state)
+        let .Some(sz_reset) = find_test_overlay_surface(state, "scene.menu-button") else {
+            std.test.fail_msg("menu overlay missing after reset"); return
+        }
+        let badge_reset = match find_surface_node_by_key(sz_reset, "menu.zoom.badge") {
+            .Some(b) => b.label.clone()
+            .None => "<missing>"
+        }
+        std.test.assert_msg(badge_reset == "100%", "expected '100%' after reset, got '$badge_reset'")
+    }
+}

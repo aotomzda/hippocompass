@@ -649,7 +649,7 @@ pub fn CameraController.zoom_by_log_delta_at_screen(
 }
 
 /// Zoom by `factor` while keeping the world point under `anchor` (viewport-local) fixed.
-pub fn CameraController.zoom_at_screen(mut ctrl: CameraController, viewport: Viewport, anchor: Vec2, factor: f32) -> bool {
+priv fn CameraController.zoom_at_screen(mut ctrl: CameraController, viewport: Viewport, anchor: Vec2, factor: f32) -> bool {
     if !is_finite_f32(factor) || factor <= 0.0 { return false }
     ctrl.zoom_by_log_delta_at_screen(viewport, anchor, std.f64.ln(factor.to_f64()))
 }

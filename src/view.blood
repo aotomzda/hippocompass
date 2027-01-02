@@ -3993,6 +3993,10 @@ priv fn emit_superzoom_stroke_into(
     let reject_r_w_sq = reject_r_w * reject_r_w
     let cover_lim_w = hw_w - vp_rad / z - 4.0 / z
     let cover_lim_w_sq = if cover_lim_w > 0.0 { cover_lim_w * cover_lim_w } else { -1.0 }
+    let sv0x = v0x - hw_w
+    let sv0y = v0y - hw_w
+    let sv1x = v1x + hw_w
+    let sv1y = v1y + hw_w
     let cur = cl.start
     for seg in cl.segments {
         match seg {
@@ -4000,7 +4004,7 @@ priv fn emit_superzoom_stroke_into(
                 if superzoom_clip_line(
                     cur, to, cx, cy, half_w, half_h, vp_rad, z, hw_px,
                     reject_r_w_sq, cover_lim_w_sq, max_span,
-                    v0x, v0y, v1x, v1y, cst, 0u32, mut out,
+                    sv0x, sv0y, sv1x, sv1y, cst, 0u32, mut out,
                 ) is .Some(cov) {
                     return .Some(cov)
                 }
@@ -4010,7 +4014,7 @@ priv fn emit_superzoom_stroke_into(
                 if superzoom_clip_quad(
                     cur, control, to, cx, cy, half_w, half_h, vp_rad, z, hw_px,
                     reject_r_w_sq, cover_lim_w_sq, max_span,
-                    v0x, v0y, v1x, v1y, cst, 0u32, mut out,
+                    sv0x, sv0y, sv1x, sv1y, cst, 0u32, mut out,
                 ) is .Some(cov) {
                     return .Some(cov)
                 }
@@ -4050,9 +4054,13 @@ priv fn draw_ancestor_frames_superzoom(mut v: ui.View<HostMsg>, s: HostState, vt
         let v0y = c_anc.y - half_h / z_anc - pad_w
         let v1x = c_anc.x + half_w / z_anc + pad_w
         let v1y = c_anc.y + half_h / z_anc + pad_w
-        let skip = match anc.impostor.bounds_d {
-            .Some(ab) => !ink_bounds_intersect_f64(ab.x, ab.y, ab.x + ab.width, ab.y + ab.height, v0x, v0y, v1x, v1y)
-            .None => !anc.drawing.has_ink()
+        let skip = if anc.impostor.dirty {
+            !anc.drawing.has_ink()
+        } else {
+            match anc.impostor.bounds_d {
+                .Some(ab) => !ink_bounds_intersect_f64(ab.x, ab.y, ab.x + ab.width, ab.y + ab.height, v0x, v0y, v1x, v1y)
+                .None => !anc.drawing.has_ink()
+            }
         }
         if !skip && anc.drawing.has_ink() {
             let si = anc.drawing.strokes.len()
@@ -4970,6 +4978,10 @@ pub fn host_draw(s: HostState, mut v: ui.View<HostMsg>) {
                     }
                 }
                 .Element { label, fill, bounds, subtree_bounds, subtree_end } => {
+                    if s.space.active_frame != s.space.root_frame || s.space.active_depth_exp() != 0i64 {
+                        ridx = subtree_end
+                        continue
+                    }
                     let cached_lod: Option<ElementScreenLod> = match s.element_lod_cache.get_view(rn.id.raw) {
                         .Some(p) => match p {
                             .Culled => .Some(.Culled)

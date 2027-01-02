@@ -490,16 +490,37 @@ pub fn HostState.compute_zui_landmarks(state: HostState, max_items: u64) -> Vec<
     compute_zui_landmarks_raw(state.camera, state.viewport, state.root_scene, state.shapes, state.drawing, max_items)
 }
 
+/// Append additive space/multi-world/portal fields onto a base `camera_state_json` payload.
+pub fn append_camera_space_json(
+    base: str,
+    world_id: u64,
+    world_name: str,
+    frame_id: u64,
+    depth_exp: i64,
+    local_log_zoom: f64,
+    portal_depth: u64,
+    worlds_count: u64,
+) -> str {
+    let total_log2 = total_log2_zoom_for(depth_exp, local_log_zoom)
+    let scale_label = format_scale_label(total_log2)
+    let trimmed = if base.ends_with("}") { (base[0u64..(base.len() - 1u64)]).clone() } else { return base.clone() }
+    "${trimmed},\"worldId\":$world_id,\"worldName\":${json_escape_str(world_name)},\"frameId\":$frame_id,\"depthExp\":$depth_exp,\"totalLog2Zoom\":$total_log2,\"scaleLabel\":${json_escape_str(scale_label)},\"portalDepth\":$portal_depth,\"worldsCount\":$worlds_count}"
+}
+
 /// Build the full `@app/camera.get()` / `viewportChanged` JSON payload for `state`.
 pub fn HostState.camera_state_json(state: HostState) -> str {
     let lms = state.compute_zui_landmarks(8u64)
     let base = camera_state_json_with_landmarks(state.camera, state.viewport, state.root_scene, lms)
-    let total_log2 = state.space.total_log2_zoom(state.camera.camera.log_zoom_d())
-    let scale_label = format_scale_label(total_log2)
-    let depth_exp = state.space.active_depth_exp()
-    let worlds_count = 1u64 + state.worlds.len()
-    let trimmed = if base.ends_with("}") { (base[0u64..(base.len() - 1u64)]).clone() } else { return base }
-    "${trimmed},\"worldId\":${state.world.id.raw},\"worldName\":${json_escape_str(state.world_name)},\"frameId\":${state.space.active_frame.raw},\"depthExp\":$depth_exp,\"totalLog2Zoom\":$total_log2,\"scaleLabel\":${json_escape_str(scale_label)},\"portalDepth\":${state.camera.portal_stack.len()},\"worldsCount\":$worlds_count}"
+    append_camera_space_json(
+        base,
+        state.world.id.raw,
+        state.world_name,
+        state.space.active_frame.raw,
+        state.space.active_depth_exp(),
+        state.camera.camera.log_zoom_d(),
+        state.camera.portal_stack.len(),
+        1u64 + state.worlds.len(),
+    )
 }
 
 /// Build the full `@app/camera.get()` / `viewportChanged` JSON payload including additive Stage 3 fields.
@@ -730,6 +751,9 @@ pub fn HostState.select_at_d(mut state: HostState, world_point: Vec2d) -> bool {
     let cleared_shape = state.shapes.selected_shape is .Some(_)
     if cleared_shape {
         state.shapes.selected_shape = .None
+    }
+    if state.space.active_frame != state.space.root_frame || state.space.active_depth_exp() != 0i64 {
+        return cleared_shape
     }
     let wp_f = Vec2.new(world_point.x.to_f32(), world_point.y.to_f32())
     let .Some(hit) = hit_test_element(state.root_scene, wp_f) else {
@@ -2480,22 +2504,37 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
         return true
     } else if id == CMD_CAMERA_ZOOM {
         if ctx.dx != 0.0 || ctx.dy != 0.0 {
-            let changed = apply_wheel_default(mut state.camera, state.viewport, WheelInput {
-                x: ctx.x
-                y: ctx.y
-                dx: ctx.dx
-                dy: ctx.dy
-                precise: ctx.precise
-            })
+            let is_pan = ctx.precise || abs_f32(ctx.dx) > abs_f32(ctx.dy)
+            let changed = if is_pan {
+                apply_wheel_default(mut state.camera, state.viewport, WheelInput {
+                    x: ctx.x
+                    y: ctx.y
+                    dx: ctx.dx
+                    dy: ctx.dy
+                    precise: ctx.precise
+                })
+            } else {
+                let d_log = wheel_zoom_log_delta(ctx.dy)
+                let anchor = Vec2 {
+                    x: finite_or_f32(ctx.x, state.viewport.width * 0.5)
+                    y: finite_or_f32(ctx.y, state.viewport.height * 0.5)
+                }
+                state.zoom_infinite_at_screen(anchor, d_log)
+            }
             let rebased = state.camera.auto_rebase(state.root_scene, state.viewport, .Some(Vec2.new(ctx.x, ctx.y)))
-            if changed || rebased {
+            let portaled = if !state.space.portals.is_empty() || !state.camera.portal_stack.is_empty() {
+                state.auto_portal_rebase(.Some(Vec2.new(ctx.x, ctx.y)))
+            } else {
+                false
+            }
+            if changed || rebased || portaled {
                 state.sync_caches()
                 state.notify_viewport_changed()
             }
         }
         return true
     } else if id == CMD_CAMERA_RESET {
-        if state.camera.reset() {
+        if state.reset_to_root_space() {
             state.sync_caches()
             state.notify_viewport_changed()
         }
@@ -2597,7 +2636,7 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
         }
         return true
     } else if id == CMD_CAMERA_JUMP_TO_ROOT {
-        if state.camera.reset() {
+        if state.reset_to_root_space() {
             state.sync_caches()
             state.notify_viewport_changed()
         }
@@ -4387,7 +4426,12 @@ pub fn HostState.zoom_infinite_at_screen(mut state: HostState, anchor: Vec2, d_l
             .None => {
                 let nid = FrameId.new(state.space.next_frame_id)
                 state.space.next_frame_id += 1u64
-                let cf = SpaceFrame.new(nid, .Some(cur_id), cur_depth_exp + SPACE_TIER_STEP_EXP, world_anchor, SPACE_TIER_SCALE_IN)
+                let grid_snap = 128.0 * SPACE_TIER_SCALE_IN
+                let snapped_off = Vec2d.new(
+                    std.f64.floor(world_anchor.x / grid_snap + 0.5) * grid_snap,
+                    std.f64.floor(world_anchor.y / grid_snap + 0.5) * grid_snap,
+                )
+                let cf = SpaceFrame.new(nid, .Some(cur_id), cur_depth_exp + SPACE_TIER_STEP_EXP, snapped_off, SPACE_TIER_SCALE_IN)
                 state.space.frames.insert(nid.raw, move cf)
                 if state.space.frames.remove(cur_id.raw) is .Some(pf) {
                     let mut_pf = pf
@@ -4468,6 +4512,67 @@ pub fn HostState.zoom_infinite_at_screen(mut state: HostState, anchor: Vec2, d_l
     state.camera.depth_exp = state.space.active_depth_exp()
     state.camera.dirty = true
     true
+}
+
+/// Exit all active portal hops, return to the `depth_exp == 0` root origin frame, and reset camera pose.
+pub fn HostState.reset_to_root_space(mut state: HostState) -> bool {
+    let changed = false
+    while !state.camera.portal_stack.is_empty() {
+        if state.exit_portal(.None) {
+            changed = true
+        } else {
+            break
+        }
+    }
+    let root_id = state.space.root_frame
+    if state.space.active_frame != root_id {
+        if state.switch_space_frame(root_id) {
+            changed = true
+        }
+    }
+    // If the root frame was shifted outward while empty, reset depth_exp back to 0.
+    // If the root frame was wrapped around an existing depth_exp == 0 frame, descend back into it.
+    let root_exp = state.space.active_depth_exp()
+    if root_exp != 0i64 {
+        let origin_opt: Option<FrameId> = {
+            let queue: Vec<FrameId> = [root_id]
+            let found: Option<FrameId> = .None
+            let qi: u64 = 0u64
+            while qi < queue.len() && qi < 128u64 {
+                let fid = queue[qi]
+                qi += 1u64
+                if state.space.frames.get_view(fid.raw) is .Some(fr) {
+                    if fr.depth_exp == 0i64 {
+                        found = .Some(fid)
+                        break
+                    }
+                    for cid in fr.children { queue.push(cid) }
+                }
+            }
+            found
+        }
+        if origin_opt is .Some(oid) {
+            if state.switch_space_frame(oid) {
+                changed = true
+            }
+        } else if root_id == state.space.active_frame {
+            if state.space.frames.remove(root_id.raw) is .Some(rf) {
+                let mut_rf = rf
+                mut_rf.depth_exp = 0i64
+                state.space.frames.insert(root_id.raw, move mut_rf)
+            }
+            changed = true
+        }
+    }
+    if state.camera.reset() {
+        changed = true
+    }
+    if state.camera.frame_id != state.space.active_frame.raw || state.camera.depth_exp != state.space.active_depth_exp() {
+        state.camera.frame_id = state.space.active_frame.raw
+        state.camera.depth_exp = state.space.active_depth_exp()
+        changed = true
+    }
+    changed
 }
 
 /// Create a new independent dormant world and return its `WorldId`.
@@ -4859,9 +4964,10 @@ test "infinite telescoping SpaceFrame zooms past 1e30 and 1e-30, preserves curso
         assert state.zoom_infinite_at_screen(anchor, 2.0)
         steps_in += 1u64
     }
-    let total_in = state.space.total_log2_zoom(state.camera.camera.log_zoom_d())
+    let total_in = total_log2_zoom_for(state.space.active_depth_exp(), state.camera.camera.log_zoom_d())
     std.test.assert_msg(total_in > 100.0, "expected total_log2_zoom > 100 (10^30x), got $total_in")
-    assert format_scale_label(total_in).starts_with("10^")
+    let lbl_in = format_scale_label(total_in)
+    std.test.assert_msg(lbl_in.contains("e") && lbl_in.ends_with("x") && !lbl_in.contains("e-"), "unexpected label '$lbl_in'")
     assert state.space.active_depth_exp() >= 100i64
     assert state.camera.camera.zoom_d() >= MIN_ZOOM_F64 && state.camera.camera.zoom_d() <= MAX_ZOOM_F64
 
@@ -4879,9 +4985,10 @@ test "infinite telescoping SpaceFrame zooms past 1e30 and 1e-30, preserves curso
         assert state.zoom_infinite_at_screen(anchor, -2.0)
         steps_out += 1u64
     }
-    let total_out = state.space.total_log2_zoom(state.camera.camera.log_zoom_d())
+    let total_out = total_log2_zoom_for(state.space.active_depth_exp(), state.camera.camera.log_zoom_d())
     std.test.assert_msg(total_out < -95.0, "expected total_log2_zoom < -95 (10^-30x), got $total_out")
-    assert format_scale_label(total_out).starts_with("10^-")
+    let lbl_out = format_scale_label(total_out)
+    std.test.assert_msg(lbl_out.contains("e-") && lbl_out.ends_with("x"), "unexpected label '$lbl_out'")
 
     // Empty root exploration shifts depth_exp in place without unbounded frame growth.
     let s_empty = HostState.new_in_memory(Viewport.new(960.0, 640.0))
@@ -5098,4 +5205,58 @@ test "additive persistence round-trips secondary worlds, portals, and telescopin
         assert reloaded.switch_world(child_wid)
         assert reloaded.drawing.strokes.len() == 1u64
     }
+}
+
+test "off-centerline ancestor thick stroke stays visible past 1e6x, Elements suppress in deep tiers, grid origin snaps, and CMD_CAMERA_RESET returns home" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    let style = StrokeStyle { color: ui.Color.srgb(220u8, 220u8, 220u8, 1.0), width: 4.0 }
+    // Thick 4.0 wu horizontal stroke along y = 0.
+    assert state.drawing.begin_at_zoom_d(Vec2d.new(-50.0, 0.0), style, 1.0)
+    assert state.drawing.extend_d(Vec2d.new(50.0, 0.0))
+    assert state.drawing.finish() is .Some(_)
+    let el = state.root_scene.attach_node(state.root_scene.root, NodeSpec {
+        key: .Some("el.root.card")
+        bounds: .Some(Rect.new(-50.0, -50.0, 100.0, 100.0))
+        state: .Element { state: ElementState { label: "Root Card" } }
+    })?
+    // Center camera at (0.0, 1.0) — strictly off centerline yet well inside stroke half-width 2.0 wu!
+    state.camera.camera.set_center_d(Vec2d.new(0.0, 1.0))
+    state.sync_caches()
+
+    // Zoom past 2^20 (> 1e6x) using CMD_CAMERA_ZOOM (must NOT clamp!).
+    let center = Vec2.new(480.0, 320.0)
+    for _ in 0u64..12u64 {
+        assert state.execute_command(CMD_CAMERA_ZOOM, CommandCtx { x: center.x, y: center.y, dy: 280.0 })
+    }
+    assert state.space.active_depth_exp() >= 20i64
+    assert state.space.active_frame != state.space.root_frame
+
+    // Child frame offset is snapped to exact 128 * 2^-20 major-grid lattice.
+    let .Some(cf) = state.space.frames.get_view(state.space.active_frame.raw) else { assert false; return }
+    let grid_snap = 128.0 * SPACE_TIER_SCALE_IN
+    let rem_x = std.f64.abs(cf.offset_in_parent.x - std.f64.floor(cf.offset_in_parent.x / grid_snap + 0.5) * grid_snap)
+    let rem_y = std.f64.abs(cf.offset_in_parent.y - std.f64.floor(cf.offset_in_parent.y / grid_snap + 0.5) * grid_snap)
+    assert rem_x < 1.0e-12 && rem_y < 1.0e-12
+
+    // Headless render in deep tier: thick ancestor stroke emits editor.ink.ancestors AND root Element is suppressed.
+    let sc = ui.Scene.open<HostMsg>(256, 960.0, 640.0)
+    let sh = ui.Window.headless(.Dark)
+    sc.prefer(.Instant)
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let vp_id = ui.Id.root().child(VIEWPORT_KEY)
+    assert sc.slab.shown.find(vp_id.child(INK_KEY).child("editor.ink.ancestors")) is .Some(_)
+    assert sc.slab.shown.find(vp_id.child("el.root.card")) is .None
+    assert !state.select_at_d(Vec2d.zero())
+    assert state.tools.session.selected_node is .None
+
+    // CMD_CAMERA_RESET returns all the way back to root_frame, depth_exp == 0, zoom == 1.0, and Element returns.
+    assert state.execute_command(CMD_CAMERA_RESET, CommandCtx {})
+    assert state.space.active_frame == state.space.root_frame
+    assert state.space.active_depth_exp() == 0i64
+    assert std.f64.abs(state.camera.camera.zoom_d() - 1.0) < 1.0e-6
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    assert sc.slab.shown.find(vp_id.child("el.root.card")) is .Some(_)
+    let _ = el
 }

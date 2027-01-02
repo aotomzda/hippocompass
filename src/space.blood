@@ -263,11 +263,11 @@ pub fn SpaceTree.active_depth_exp(t: SpaceTree) -> i64 {
     }
 }
 
-pub fn SpaceTree.total_log2_zoom(t: SpaceTree, local_log_zoom: f64) -> f64 {
-    t.active_depth_exp().to_f64() + local_log_zoom / SPACE_LN2
+pub fn total_log2_zoom_for(depth_exp: i64, local_log_zoom: f64) -> f64 {
+    depth_exp.to_f64() + local_log_zoom / SPACE_LN2
 }
 
-/// Format an unbounded scale label (e.g. `100%`, `10^12x`, `10^-24x`) without overflowing `f64`.
+/// Format an unbounded scale label (e.g. `100%`, `1.2e6x`, `4.8e-9x`) without overflowing `f64`.
 pub fn format_scale_label(total_log2: f64) -> str {
     if !is_finite_f64(total_log2) { return "100%" }
     let log10 = total_log2 * SPACE_LOG10_OF_2
@@ -279,8 +279,18 @@ pub fn format_scale_label(total_log2: f64) -> str {
         }
         return "${rounded}%"
     }
-    let exp10 = std.f64.floor(log10 + 0.5).to_i64()
-    "10^${exp10}x"
+    let exp10 = std.f64.floor(log10).to_i64()
+    let frac = log10 - exp10.to_f64()
+    let mant_tenths = std.f64.floor(std.f64.exp(frac * 2.302585092994046) * 10.0 + 0.5).to_i64()
+    if mant_tenths >= 100i64 {
+        mant_tenths = 10i64
+        exp10 += 1i64
+    } else if mant_tenths < 10i64 {
+        mant_tenths = 10i64
+    }
+    let m_whole = mant_tenths / 10i64
+    let m_frac = mant_tenths % 10i64
+    "${m_whole}.${m_frac}e${exp10}x"
 }
 
 pub fn SpaceTree.bump_tick(mut t: SpaceTree) -> u64 {

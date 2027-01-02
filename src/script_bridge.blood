@@ -244,6 +244,11 @@ pub struct ScriptBridge {
     pub history: HistorySession = HistorySession.new()
     pub system_dark: bool = true
     pub active_leader: LeaderState = LeaderState {}
+    pub world_name: str = "Main"
+    pub worlds_count: u64 = 1u64
+    pub pending_zoom_ops: Vec<(Vec2, f64)> = []
+    pub zoom_preview_origin: Option<(Vec2d, f64, i64)> = .None
+    pub pending_space_reset: bool = false
     pub pending_command_runs: Vec<(str, str)> = []
     pub pending_clipboard_text: Option<str> = .None
     pub signals: SignalGraph
@@ -302,6 +307,9 @@ pub fn bridge_from_state(state: HostState, scope: ScriptScope, sources: Map<str,
             camera: state.camera.camera
             anchor: state.camera.anchor.clone()
             pending_anchor_key: state.camera.pending_anchor_key.clone()
+            world_id: state.camera.world_id
+            frame_id: state.camera.frame_id
+            depth_exp: state.camera.depth_exp
             store: state.camera.store.clone()
             dirty: state.camera.dirty
             drag_active: false
@@ -324,6 +332,8 @@ pub fn bridge_from_state(state: HostState, scope: ScriptScope, sources: Map<str,
         history: HistorySession.clone_readonly(state.history)
         system_dark: state.system_dark
         active_leader: state.active_leader.clone()
+        world_name: state.world_name.clone()
+        worlds_count: 1u64 + state.worlds.len()
         signals: move sigs
         sources: sources.clone()
     }
@@ -376,6 +386,8 @@ pub fn bridge_take_from_state(mut state: HostState, scope: ScriptScope) -> Scrip
         history: move history
         system_dark: state.system_dark
         active_leader: move active_leader
+        world_name: state.world_name.clone()
+        worlds_count: 1u64 + state.worlds.len()
         signals: move signals
         sources: move sources
     }
@@ -415,6 +427,23 @@ pub fn bridge_return_to_state(mut state: HostState, move b: ScriptBridge) {
         state.pending_clipboard_text = .Some(clip_text)
     }
     unit_put_signals_and_sources(mut state, cid, move b.signals, move b.sources)
+    if b.restore_readonly {
+        if b.pending_space_reset {
+            let _ = state.reset_to_root_space()
+        } else if !b.pending_zoom_ops.is_empty() {
+            if b.zoom_preview_origin is .Some((orig_c, orig_lz, orig_exp)) {
+                state.camera.camera.set_center_d(orig_c)
+                state.camera.camera.set_log_zoom_d(orig_lz)
+                state.camera.depth_exp = orig_exp
+            }
+            for op in b.pending_zoom_ops {
+                let _ = state.zoom_infinite_at_screen(op.0, op.1)
+                if !state.space.portals.is_empty() || !state.camera.portal_stack.is_empty() {
+                    let _ = state.auto_portal_rebase(.Some(op.0))
+                }
+            }
+        }
+    }
     for line in b.logs {
         if state.logs.len() < MAX_BRIDGE_LOGS {
             state.logs.push(line.clone())
@@ -742,7 +771,17 @@ priv fn parse_groups_strict(v: std.json.Value) -> Option<Vec<str>> {
 }
 
 priv fn camera_state_json(b: ScriptBridge) -> str {
-    camera_state_json_full(b.camera, b.viewport, b.scene, b.shapes, b.drawing)
+    let base = camera_state_json_full(b.camera, b.viewport, b.scene, b.shapes, b.drawing)
+    append_camera_space_json(
+        base,
+        b.camera.world_id,
+        b.world_name,
+        b.camera.frame_id,
+        b.camera.depth_exp,
+        b.camera.camera.log_zoom_d(),
+        b.camera.portal_stack.len(),
+        b.worlds_count,
+    )
 }
 
 priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) -> ps.Return {
@@ -763,8 +802,41 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         let x = json_num(payload, "screenX") ?? b.viewport.width * 0.5
         let y = json_num(payload, "screenY") ?? b.viewport.height * 0.5
         let .Some(factor) = json_num(payload, "factor") else { return .Value { value: ps.str("false") } }
-        let changed = b.camera.zoom_at_screen(b.viewport, Vec2.new(x, y), factor)
-        return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+        if !is_finite_f32(factor) || factor <= 0.0 { return .Value { value: ps.str("false") } }
+        let anchor = Vec2.new(x, y)
+        let d_log = std.f64.ln(factor.to_f64())
+        let .Some((next_c, next_lz)) = b.camera.zoom_by_log_delta_unclamped_preview(b.viewport, anchor, d_log) else {
+            return .Value { value: ps.str("false") }
+        }
+        if b.pending_zoom_ops.is_empty() && next_lz >= MIN_LOG_ZOOM && next_lz <= MAX_LOG_ZOOM {
+            let changed = b.camera.zoom_by_log_delta_at_screen(b.viewport, anchor, d_log)
+            return .Value { value: ps.str(if changed { "true" } else { "false" }) }
+        }
+        if b.zoom_preview_origin is .None {
+            b.zoom_preview_origin = .Some((b.camera.camera.center_d(), b.camera.camera.log_zoom_d(), b.camera.depth_exp))
+        }
+        b.pending_zoom_ops.push((anchor, d_log))
+        let p_c = next_c
+        let p_lz = next_lz
+        let p_exp = b.camera.depth_exp
+        let p_hops: u64 = 0u64
+        while p_lz > MAX_LOG_ZOOM && p_hops < 8u64 {
+            p_hops += 1u64
+            p_lz -= SPACE_TIER_LOG_STEP
+            p_exp += SPACE_TIER_STEP_EXP
+            p_c = Vec2d.zero()
+        }
+        while p_lz < MIN_LOG_ZOOM && p_hops < 8u64 {
+            p_hops += 1u64
+            p_lz += SPACE_TIER_LOG_STEP
+            p_exp -= SPACE_TIER_STEP_EXP
+            p_c = Vec2d.zero()
+        }
+        b.camera.camera.set_center_d(p_c)
+        b.camera.camera.set_log_zoom_d(p_lz)
+        b.camera.depth_exp = p_exp
+        b.camera.dirty = true
+        return .Value { value: ps.str("true") }
     }
     if op == "camera.focusBounds" {
         let .Some(x) = json_num(payload, "x") else { return .Value { value: ps.str("false") } }
@@ -783,7 +855,13 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         return .Value { value: ps.str(if changed { "true" } else { "false" }) }
     }
     if op == "camera.reset" {
-        let changed = b.camera.reset()
+        let was_non_root = b.camera.depth_exp != 0i64 || b.camera.frame_id != ROOT_FRAME_ID.raw || !b.camera.portal_stack.is_empty()
+        b.pending_space_reset = true
+        b.pending_zoom_ops.clear()
+        b.zoom_preview_origin = .None
+        b.camera.depth_exp = 0i64
+        b.camera.frame_id = ROOT_FRAME_ID.raw
+        let changed = b.camera.reset() || was_non_root
         return .Value { value: ps.str(if changed { "true" } else { "false" }) }
     }
     if op == "camera.jumpToParent" {
@@ -800,7 +878,13 @@ priv fn bridge_dispatch_call(mut b: ScriptBridge, op: str, payload_json: str) ->
         return .Value { value: ps.str(if changed { "true" } else { "false" }) }
     }
     if op == "camera.jumpToRoot" {
-        let changed = b.camera.reset()
+        let was_non_root = b.camera.depth_exp != 0i64 || b.camera.frame_id != ROOT_FRAME_ID.raw || !b.camera.portal_stack.is_empty()
+        b.pending_space_reset = true
+        b.pending_zoom_ops.clear()
+        b.zoom_preview_origin = .None
+        b.camera.depth_exp = 0i64
+        b.camera.frame_id = ROOT_FRAME_ID.raw
+        let changed = b.camera.reset() || was_non_root
         return .Value { value: ps.str(if changed { "true" } else { "false" }) }
     }
     if op == "camera.zoomToFit" {

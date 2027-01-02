@@ -151,11 +151,17 @@ function colorMatchesPreset(style, preset) {
   return hex.toLowerCase() === preset.value.toLowerCase();
 }
 
+function formatCameraScale(cam) {
+  if (cam && typeof cam.depthExp === "number" && cam.depthExp !== 0 && typeof cam.scaleLabel === "string" && cam.scaleLabel.length > 0) {
+    return cam.scaleLabel;
+  }
+  return formatZoomLabel(cam && typeof cam.zoom === "number" ? cam.zoom : 1);
+}
+
 function buildMenuBody(cfg, cam) {
-  const zoom = typeof cam.zoom === "number" && isFinite(cam.zoom) ? cam.zoom : 1;
   const vw = typeof cam.viewportWidth === "number" && isFinite(cam.viewportWidth) ? cam.viewportWidth : 960;
   const vh = typeof cam.viewportHeight === "number" && isFinite(cam.viewportHeight) ? cam.viewportHeight : 640;
-  const zoomLabel = formatZoomLabel(zoom);
+  const zoomLabel = formatCameraScale(cam);
   const canUndo = Boolean(history.canUndo());
   const canRedo = Boolean(history.canRedo());
   const style = ink.getStyle() || {};
@@ -436,7 +442,7 @@ function renderOverlay() {
   const vh = typeof cam.viewportHeight === "number" && isFinite(cam.viewportHeight) ? cam.viewportHeight : 640;
   const maxH = Math.max(240, Math.min(activeCfg.maxHeight, Math.round(vh - activeCfg.margin * 2)));
   const isNarrow = vw < activeCfg.autoCloseWidth;
-  lastZoomLabel = formatZoomLabel(cam.zoom);
+  lastZoomLabel = formatCameraScale(cam);
   lastMaxH = maxH;
   lastNarrow = isNarrow;
   const surface = ui.morphPanel(
@@ -494,7 +500,7 @@ exports.enter = function (props) {
   if (camera.viewportChanged && typeof camera.viewportChanged.Connect === "function") {
     vpConn = camera.viewportChanged.Connect((info) => {
       if (!isOpen) return;
-      const nextZoom = formatZoomLabel(info && typeof info.zoom === "number" ? info.zoom : 1);
+      const nextZoom = formatCameraScale(info);
       const vw = info && typeof info.viewportWidth === "number" && isFinite(info.viewportWidth) ? info.viewportWidth : 960;
       const vh = info && typeof info.viewportHeight === "number" && isFinite(info.viewportHeight) ? info.viewportHeight : 640;
       const nextMaxH = Math.max(240, Math.min(activeCfg.maxHeight, Math.round(vh - activeCfg.margin * 2)));

@@ -19,6 +19,13 @@ function formatZoom(z) {
   return pct.toFixed(4).replace(/0+$/, "").replace(/\.$/, "") + "%";
 }
 
+function formatNavScale(st) {
+  if (st && typeof st.depthExp === "number" && st.depthExp !== 0 && typeof st.scaleLabel === "string" && st.scaleLabel.length > 0) {
+    return st.scaleLabel;
+  }
+  return formatZoom(st && st.localZoom !== undefined ? st.localZoom : st && st.zoom);
+}
+
 function buildStateKey(st) {
   const crumbs = Array.isArray(st.breadcrumbs) ? st.breadcrumbs : [];
   const lms = Array.isArray(st.landmarks) ? st.landmarks : [];
@@ -30,14 +37,14 @@ function buildStateKey(st) {
   for (let i = 0; i < lms.length; i += 1) {
     lk += (i > 0 ? "," : "") + (lms[i].id || "") + "@" + Math.round(lms[i].distancePx || 0);
   }
-  return ck + "|" + formatZoom(st.localZoom !== undefined ? st.localZoom : st.zoom) + "|" + lk;
+  return ck + "|" + formatNavScale(st) + "|" + lk;
 }
 
 function renderBar(st) {
   const crumbs = Array.isArray(st.breadcrumbs) && st.breadcrumbs.length > 0
     ? st.breadcrumbs
     : [{ id: 1, key: "root", label: "Root", scale: 1 }];
-  const zoomLabel = formatZoom(st.localZoom !== undefined ? st.localZoom : st.zoom);
+  const zoomLabel = formatNavScale(st);
   const children = [];
 
   for (let i = 0; i < crumbs.length; i += 1) {
