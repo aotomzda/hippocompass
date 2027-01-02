@@ -51,6 +51,58 @@ pub enum FocusedWidget {
     Control { control: FocusedControl }
 }
 
+pub const SMOOTH_ZOOM_TICK_MS: u64 = 8u64
+priv const SMOOTH_ZOOM_TAU_SLOW_S: f64 = 0.040
+priv const SMOOTH_ZOOM_TAU_FAST_S: f64 = 0.016
+priv const SMOOTH_ZOOM_EPSILON: f64 = 0.001
+priv const SMOOTH_ZOOM_MIN_DT_MS: u64 = 1u64
+priv const SMOOTH_ZOOM_MAX_DT_MS: u64 = 50u64
+priv const SMOOTH_ZOOM_BURST_WINDOW_MS: u64 = 300u64
+priv const SMOOTH_ZOOM_MIN_WHEEL_DT_MS: u64 = 8u64
+priv const SMOOTH_ZOOM_SPEED_LOW: f64 = 2.0
+priv const SMOOTH_ZOOM_SPEED_HIGH: f64 = 20.0
+priv const SMOOTH_ZOOM_QUEUE_LOW: f64 = 0.6
+priv const SMOOTH_ZOOM_QUEUE_HIGH: f64 = 3.0
+
+/// Additive log-zoom easing state for snappy, velocity-adaptive mouse-wheel zooming
+/// across infinite frames and portals.
+@derive(Copy, Eq, Show)
+pub struct SmoothZoomAnim {
+    pub active: bool = false
+    pub anchor_screen: Vec2 = Vec2.zero()
+    pub remaining_d_log: f64 = 0.0
+    pub last_ms: u64 = 0u64
+    pub last_wheel_ms: u64 = 0u64
+    pub scroll_speed: f64 = 0.0
+}
+
+priv fn SmoothZoomAnim.finish(mut anim: SmoothZoomAnim) {
+    anim.active = false
+    anim.remaining_d_log = 0.0
+    anim.last_ms = 0u64
+}
+
+priv fn SmoothZoomAnim.clear(mut anim: SmoothZoomAnim) {
+    anim.finish()
+    anim.last_wheel_ms = 0u64
+    anim.scroll_speed = 0.0
+}
+
+priv fn SmoothZoomAnim.effective_tau_s(anim: SmoothZoomAnim) -> f64 {
+    let vel_t = clamp_f64(
+        (anim.scroll_speed - SMOOTH_ZOOM_SPEED_LOW) / (SMOOTH_ZOOM_SPEED_HIGH - SMOOTH_ZOOM_SPEED_LOW),
+        0.0,
+        1.0,
+    )
+    let queue_t = clamp_f64(
+        (std.f64.abs(anim.remaining_d_log) - SMOOTH_ZOOM_QUEUE_LOW) / (SMOOTH_ZOOM_QUEUE_HIGH - SMOOTH_ZOOM_QUEUE_LOW),
+        0.0,
+        1.0,
+    )
+    let fast_t = if vel_t > queue_t { vel_t } else { queue_t }
+    SMOOTH_ZOOM_TAU_SLOW_S + (SMOOTH_ZOOM_TAU_FAST_S - SMOOTH_ZOOM_TAU_SLOW_S) * fast_t
+}
+
 /// Complete native host state for the 2D workspace.
 pub struct HostState {
     pub paths: Paths
@@ -116,6 +168,8 @@ pub struct HostState {
     pub opencode: OpenCodeBridgeState = OpenCodeBridgeState.new()
     pub pending_app_removes: Vec<str> = []
     pub svg_cache: SvgTextureCache = SvgTextureCache.new()
+    pub zoom_anim: SmoothZoomAnim = SmoothZoomAnim {}
+    pub zoom_frame_armed: bool = false
 }
 
 pub const MAX_HOST_LOGS: u64 = 512u64
@@ -809,8 +863,115 @@ pub fn HostState.handle_click(mut state: HostState, button: BindingButton, scree
     state.execute_command(entry.command, ctx)
 }
 
-/// Handle wheel input through the unified keymap and native default policy (pure path, no hooks).
-pub fn HostState.handle_wheel(mut state: HostState, event: WheelInput) -> bool {
+/// Cancel any in-flight smooth wheel zoom animation.
+pub fn HostState.cancel_smooth_zoom(mut state: HostState) {
+    state.zoom_anim.clear()
+}
+
+priv fn HostState.apply_zoom_step(mut state: HostState, anchor: Vec2, d_log: f64) -> bool {
+    let changed = state.zoom_infinite_at_screen(anchor, d_log)
+    let rebased = state.camera.auto_rebase(state.root_scene, state.viewport, .Some(anchor))
+    let portaled = if !state.space.portals.is_empty() || !state.camera.portal_stack.is_empty() {
+        state.auto_portal_rebase(.Some(anchor))
+    } else {
+        false
+    }
+    if changed || rebased || portaled {
+        state.sync_caches()
+        state.notify_viewport_changed()
+    }
+    changed || rebased || portaled
+}
+
+priv fn HostState.enqueue_smooth_zoom(mut state: HostState, anchor: Vec2, d_log: f64, now_ms: u64) -> bool {
+    if !is_finite_f64(d_log) || d_log == 0.0 { return false }
+    let safe_anchor = Vec2 {
+        x: finite_or_f32(anchor.x, state.viewport.width * 0.5)
+        y: finite_or_f32(anchor.y, state.viewport.height * 0.5)
+    }
+    if state.zoom_anim.last_wheel_ms > 0u64 && now_ms >= state.zoom_anim.last_wheel_ms && now_ms - state.zoom_anim.last_wheel_ms <= SMOOTH_ZOOM_BURST_WINDOW_MS {
+        let raw_wdt = now_ms - state.zoom_anim.last_wheel_ms
+        let wdt_ms = if raw_wdt < SMOOTH_ZOOM_MIN_WHEEL_DT_MS { SMOOTH_ZOOM_MIN_WHEEL_DT_MS } else { raw_wdt }
+        let inst_speed = std.f64.abs(d_log) / (wdt_ms.to_f64() / 1000.0)
+        let blended = if inst_speed > state.zoom_anim.scroll_speed {
+            state.zoom_anim.scroll_speed * 0.25 + inst_speed * 0.75
+        } else {
+            state.zoom_anim.scroll_speed * 0.5 + inst_speed * 0.5
+        }
+        state.zoom_anim.scroll_speed = clamp_f64(blended, 0.0, 60.0)
+    } else {
+        state.zoom_anim.scroll_speed = 0.0
+    }
+    state.zoom_anim.last_wheel_ms = now_ms
+    let was_active = state.zoom_anim.active
+    let reversed = was_active && ((state.zoom_anim.remaining_d_log > 0.0 && d_log < 0.0) || (state.zoom_anim.remaining_d_log < 0.0 && d_log > 0.0))
+    state.zoom_anim.anchor_screen = safe_anchor
+    if !was_active || reversed {
+        state.zoom_anim.remaining_d_log = d_log
+        state.zoom_anim.active = true
+        state.zoom_anim.last_ms = now_ms
+        let dt_s = SMOOTH_ZOOM_TICK_MS.to_f64() / 1000.0
+        let tau = state.zoom_anim.effective_tau_s()
+        let alpha = 1.0 - std.f64.exp(-dt_s / tau)
+        if std.f64.abs(d_log) <= SMOOTH_ZOOM_EPSILON || std.f64.abs(d_log * (1.0 - alpha)) < SMOOTH_ZOOM_EPSILON {
+            state.zoom_anim.finish()
+            return state.apply_zoom_step(safe_anchor, d_log)
+        }
+        let step = d_log * alpha
+        state.zoom_anim.remaining_d_log = d_log - step
+        return state.apply_zoom_step(safe_anchor, step)
+    }
+    state.zoom_anim.remaining_d_log += d_log
+    true
+}
+
+priv fn HostState.step_smooth_zoom(mut state: HostState, now_ms: u64) -> bool {
+    if !state.zoom_anim.active || now_ms <= state.zoom_anim.last_ms { return false }
+    let raw_dt = now_ms - state.zoom_anim.last_ms
+    let dt_ms = if raw_dt < SMOOTH_ZOOM_MIN_DT_MS {
+        SMOOTH_ZOOM_MIN_DT_MS
+    } else if raw_dt > SMOOTH_ZOOM_MAX_DT_MS {
+        SMOOTH_ZOOM_MAX_DT_MS
+    } else {
+        raw_dt
+    }
+    state.zoom_anim.last_ms = now_ms
+    let rem = state.zoom_anim.remaining_d_log
+    let anchor = state.zoom_anim.anchor_screen
+    if !is_finite_f64(rem) {
+        state.zoom_anim.clear()
+        return false
+    }
+    if std.f64.abs(rem) <= SMOOTH_ZOOM_EPSILON {
+        state.zoom_anim.finish()
+        return if rem != 0.0 { state.apply_zoom_step(anchor, rem) } else { false }
+    }
+    let dt_s = dt_ms.to_f64() / 1000.0
+    let tau = state.zoom_anim.effective_tau_s()
+    let alpha = 1.0 - std.f64.exp(-dt_s / tau)
+    let step = rem * alpha
+    let next_rem = rem - step
+    if std.f64.abs(next_rem) < SMOOTH_ZOOM_EPSILON {
+        step = rem
+        state.zoom_anim.finish()
+    } else {
+        state.zoom_anim.remaining_d_log = next_rem
+    }
+    state.apply_zoom_step(anchor, step)
+}
+
+/// Advance the active smooth wheel zoom animation and refresh scripted Element surfaces when needed.
+pub fn HostState.poll_smooth_zoom(mut state: HostState, now_ms: u64) -> bool needs { std.sys.Clock } {
+    state.last_now_ms = now_ms
+    let moved = state.step_smooth_zoom(now_ms)
+    if moved && !state.units.is_empty() {
+        let _ = resolve_element_runtimes(mut state, now_ms)
+        refresh_element_surfaces(mut state, now_ms)
+    }
+    moved
+}
+
+priv fn HostState.handle_wheel_internal(mut state: HostState, event: WheelInput, smooth: bool, now_ms: u64) -> bool {
     if !state.tools.is_active(NAVIGATION_TOOL) { return false }
     state.sync_input_contexts()
     let mod_trig = wheel_trigger(event.shift, event.alt)
@@ -826,27 +987,32 @@ pub fn HostState.handle_wheel(mut state: HostState, event: WheelInput) -> bool {
     if !state.commands.contains(entry.command) { return false }
     if entry.command == CMD_CAMERA_ZOOM {
         let is_pan = event.touch || event.precise || event.shift || event.alt || abs_f32(event.dx) > abs_f32(event.dy)
-        let changed = if is_pan {
-            apply_wheel_default(mut state.camera, state.viewport, event)
-        } else {
-            let d_log = wheel_zoom_log_delta(event.dy)
-            let anchor = Vec2 {
-                x: finite_or_f32(event.x, state.viewport.width * 0.5)
-                y: finite_or_f32(event.y, state.viewport.height * 0.5)
+        if is_pan {
+            state.cancel_smooth_zoom()
+            let changed = apply_wheel_default(mut state.camera, state.viewport, event)
+            let rebased = state.camera.auto_rebase(state.root_scene, state.viewport, .Some(Vec2.new(event.x, event.y)))
+            let portaled = if !state.space.portals.is_empty() || !state.camera.portal_stack.is_empty() {
+                state.auto_portal_rebase(.Some(Vec2.new(event.x, event.y)))
+            } else {
+                false
             }
-            if event.cancelled { false } else { state.zoom_infinite_at_screen(anchor, d_log) }
+            if changed || rebased || portaled {
+                state.sync_caches()
+                state.notify_viewport_changed()
+            }
+            return changed || rebased || portaled
         }
-        let rebased = state.camera.auto_rebase(state.root_scene, state.viewport, .Some(Vec2.new(event.x, event.y)))
-        let portaled = if !state.space.portals.is_empty() || !state.camera.portal_stack.is_empty() {
-            state.auto_portal_rebase(.Some(Vec2.new(event.x, event.y)))
-        } else {
-            false
+        if event.cancelled { return false }
+        let d_log = wheel_zoom_log_delta(event.dy)
+        let anchor = Vec2 {
+            x: finite_or_f32(event.x, state.viewport.width * 0.5)
+            y: finite_or_f32(event.y, state.viewport.height * 0.5)
         }
-        if changed || rebased || portaled {
-            state.sync_caches()
-            state.notify_viewport_changed()
+        if smooth {
+            return state.enqueue_smooth_zoom(anchor, d_log, now_ms)
         }
-        return changed || rebased || portaled
+        state.cancel_smooth_zoom()
+        return state.apply_zoom_step(anchor, d_log)
     }
     let wp = state.view_transform().viewport_to_world(Vec2.new(event.x, event.y))
     let ctx = CommandCtx {
@@ -866,11 +1032,16 @@ pub fn HostState.handle_wheel(mut state: HostState, event: WheelInput) -> bool {
     state.execute_command(entry.command, ctx)
 }
 
-/// Handle wheel input through active scripted tools -> direct input hooks -> native default
-/// once when `navigation` is active. Refreshes element visibility/pause runtimes on camera change.
-pub fn HostState.handle_wheel_full(mut state: HostState, event: WheelInput, now_ms: u64) -> bool needs { std.sys.Clock } {
+/// Handle wheel input through the unified keymap and native default policy (pure path, no hooks).
+pub fn HostState.handle_wheel(mut state: HostState, event: WheelInput) -> bool {
+    state.handle_wheel_internal(event, false, state.last_now_ms)
+}
+
+priv fn HostState.handle_wheel_full_opts(mut state: HostState, event: WheelInput, now_ms: u64, smooth: bool) -> bool needs { std.sys.Clock } {
     let nav_active = state.tools.is_active(NAVIGATION_TOOL)
     let before_cam = state.camera.camera
+    let before_frame = state.space.active_frame
+    let before_world = state.world.id
     if !state.tools.scripted.is_empty() {
         let ex = finite_or_f32(event.x, 0.0)
         let ey = finite_or_f32(event.y, 0.0)
@@ -884,7 +1055,8 @@ pub fn HostState.handle_wheel_full(mut state: HostState, event: WheelInput, now_
         let body = "\"kind\":\"wheel\",\"x\":$ex,\"y\":$ey,\"dx\":$edx,\"dy\":$edy,\"mods\":{\"shift\":$shift_s,\"alt\":$alt_s,\"ctrl\":false,\"cmd\":false,\"logo\":false},\"touch\":$touch_s,\"precise\":$prec_s,\"notch\":false,\"page\":false,\"cancelled\":$canc_s,\"momentum\":false,\"ticks\":null,\"ticks_x\":null,\"unrouted_dy\":null,\"phase\":\"moved\""
         let claimed = dispatch_scripted_tool_event(mut state, body, .None, now_ms)
         if claimed is .Some(_) {
-            if state.camera.camera != before_cam {
+            state.cancel_smooth_zoom()
+            if state.camera.camera != before_cam || state.space.active_frame != before_frame || state.world.id != before_world {
                 state.sync_caches()
                 state.notify_viewport_changed()
                 let _ = resolve_element_runtimes(mut state, now_ms)
@@ -893,17 +1065,33 @@ pub fn HostState.handle_wheel_full(mut state: HostState, event: WheelInput, now_
             return true
         }
     }
-    let changed = if !nav_active { false } else { state.handle_wheel(event) }
-    if changed || state.camera.camera != before_cam {
+    let changed = if !nav_active { false } else { state.handle_wheel_internal(event, smooth, now_ms) }
+    let moved = state.camera.camera != before_cam || state.space.active_frame != before_frame || state.world.id != before_world
+    if changed || moved {
         if !changed {
             state.sync_caches()
             state.notify_viewport_changed()
         }
-        let _ = resolve_element_runtimes(mut state, now_ms)
-        refresh_element_surfaces(mut state, now_ms)
+        if !state.units.is_empty() {
+            let _ = resolve_element_runtimes(mut state, now_ms)
+            refresh_element_surfaces(mut state, now_ms)
+        }
         return true
     }
     false
+}
+
+/// Whether discrete vertical wheel zooming applies immediately or eases via `SmoothZoomAnim`.
+@derive(Copy, Eq, Show)
+pub enum WheelZoomMode {
+    Immediate
+    Smooth
+}
+
+/// Handle wheel input through active scripted tools -> direct input hooks -> native default
+/// once when `navigation` is active. Refreshes element visibility/pause runtimes on camera change.
+pub fn HostState.handle_wheel_full(mut state: HostState, event: WheelInput, now_ms: u64, mode: WheelZoomMode) -> bool needs { std.sys.Clock } {
+    state.handle_wheel_full_opts(event, now_ms, mode is .Smooth)
 }
 
 priv fn point_in_rect(p: Vec2, r: Rect) -> bool {
@@ -1130,6 +1318,7 @@ priv fn HostState.begin_active_drag(
         }
         return changed
     } else if drag_cmd == .Some(CMD_CAMERA_PAN) && state.tools.is_active(MIDDLE_PAN_TOOL) {
+        state.cancel_smooth_zoom()
         let start_center = state.camera.begin_drag()
         state.tools.begin_pan_capture(start_center)
         state.input_state.begin_gesture(drag_trigger, CMD_CAMERA_PAN, now_ns / 1_000_000u64)
@@ -1683,7 +1872,8 @@ pub fn HostState.poll_frame(mut state: HostState, now_ms: u64) -> bool needs { s
     state.input_state.tick(now_ms)
     state.sync_leader_state()
     let leader_expired = state.leader_revision != prev_leader_rev
-    if state.units.is_empty() { return leader_expired }
+    let zoom_changed = state.step_smooth_zoom(now_ms)
+    if state.units.is_empty() { return leader_expired || zoom_changed }
     let bus_changed = drain_workspace_bus_deliveries(mut state, now_ms, 0u64)
     let unit_changed = poll_unit_timers(mut state, now_ms)
     let node_changed = poll_node_vms(mut state, now_ms)
@@ -1694,8 +1884,8 @@ pub fn HostState.poll_frame(mut state: HostState, now_ms: u64) -> bool needs { s
     } else {
         false
     }
-    let changed = leader_expired || bus_changed || unit_changed || node_changed || oc_changed
-    if bus_changed || unit_changed || node_changed || oc_changed {
+    let changed = leader_expired || zoom_changed || bus_changed || unit_changed || node_changed || oc_changed
+    if zoom_changed || bus_changed || unit_changed || node_changed || oc_changed {
         let _ = resolve_element_runtimes(mut state, now_ms)
         refresh_element_surfaces(mut state, now_ms)
         state.sync_caches()
@@ -2495,6 +2685,7 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
         return dispatch_script_command(mut state, owner, entry.handler_export, payload, depth)
     }
     if id == CMD_CAMERA_PAN {
+        state.cancel_smooth_zoom()
         if ctx.dx != 0.0 || ctx.dy != 0.0 {
             if state.camera.pan_by_screen_delta(state.viewport, ctx.dx, ctx.dy) {
                 state.sync_caches()
@@ -2503,6 +2694,7 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
         }
         return true
     } else if id == CMD_CAMERA_ZOOM {
+        state.cancel_smooth_zoom()
         if ctx.dx != 0.0 || ctx.dy != 0.0 {
             let is_pan = ctx.precise || abs_f32(ctx.dx) > abs_f32(ctx.dy)
             let changed = if is_pan {
@@ -2540,6 +2732,7 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
         }
         return true
     } else if id == CMD_CAMERA_ZOOM_TO_FIT {
+        state.cancel_smooth_zoom()
         let pad = 64.0
         let has_bounds = false
         let bx = 0.0f64
@@ -2609,6 +2802,7 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
         }
         return true
     } else if id == CMD_CAMERA_ZOOM_TO_SELECTION {
+        state.cancel_smooth_zoom()
         let pad = 64.0
         let target: Option<Rectd> = if state.shapes.selected_shape is .Some(sid) {
             let found: Option<Rectd> = .None
@@ -2642,6 +2836,7 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
         }
         return true
     } else if id == CMD_CAMERA_JUMP_TO_PARENT {
+        state.cancel_smooth_zoom()
         let changed = false
         let cur_id = state.camera.anchor_node_id(state.root_scene)
         if cur_id != state.root_scene.root {
@@ -2682,6 +2877,7 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
         }
         let .Some(target_id) = target_opt else { return false }
         if !state.root_scene.is_coordinate_frame(target_id) { return false }
+        state.cancel_smooth_zoom()
         let changed = state.camera.rebase_to_frame(state.root_scene, target_id)
         if fit && target_id != state.root_scene.root {
             if state.root_scene.node_bounds(target_id) is .Some(b) {
@@ -4516,6 +4712,7 @@ pub fn HostState.zoom_infinite_at_screen(mut state: HostState, anchor: Vec2, d_l
 
 /// Exit all active portal hops, return to the `depth_exp == 0` root origin frame, and reset camera pose.
 pub fn HostState.reset_to_root_space(mut state: HostState) -> bool {
+    state.cancel_smooth_zoom()
     let changed = false
     while !state.camera.portal_stack.is_empty() {
         if state.exit_portal(.None) {
@@ -4722,6 +4919,7 @@ pub fn HostState.switch_world_internal(mut state: HostState, target_id: WorldId,
 
 /// Switch active world (clearing any portal breadcrumb stack).
 pub fn HostState.switch_world(mut state: HostState, target_id: WorldId) -> bool {
+    state.cancel_smooth_zoom()
     state.switch_world_internal(target_id, false)
 }
 
@@ -5259,4 +5457,226 @@ test "off-centerline ancestor thick stroke stays visible past 1e6x, Elements sup
     let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
     assert sc.slab.shown.find(vp_id.child("el.root.card")) is .Some(_)
     let _ = el
+}
+
+test "smooth wheel zoom glides monotonically, preserves anchor, and converges exactly in empty workspace" {
+    provide { std.sys.Clock.Fixed } {
+        let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+        assert state.units.is_empty()
+        let anchor = Vec2.new(620.0, 210.0)
+        let world_before = state.view_transform().viewport_to_world_d(anchor)
+        let expected_d_log = wheel_zoom_log_delta(120.0)
+
+        assert state.handle_wheel_full(WheelInput { x: anchor.x, y: anchor.y, dy: 120.0 }, 1000u64, .Smooth)
+        assert state.zoom_anim.active
+        let lz0 = state.camera.camera.log_zoom_d()
+        assert lz0 > 0.0 && lz0 < expected_d_log
+
+        let prev_lz = lz0
+        let steps = 0u64
+        let t = 1000u64
+        while state.zoom_anim.active && steps < 120u64 {
+            t += SMOOTH_ZOOM_TICK_MS
+            steps += 1u64
+            assert state.poll_frame(t)
+            let cur_lz = state.camera.camera.log_zoom_d()
+            assert cur_lz > prev_lz
+            prev_lz = cur_lz
+            let world_now = state.view_transform().viewport_to_world_d(anchor)
+            assert std.f64.abs(world_now.x - world_before.x) < 1.0e-6
+            assert std.f64.abs(world_now.y - world_before.y) < 1.0e-6
+        }
+        assert steps > 2u64
+        assert !state.zoom_anim.active
+        assert std.f64.abs(state.camera.camera.log_zoom_d() - expected_d_log) < 1.0e-9
+        assert !state.poll_frame(t + SMOOTH_ZOOM_TICK_MS)
+    }
+}
+
+test "smooth wheel zoom accumulates rapid clicks and reverses direction immediately" {
+    provide { std.sys.Clock.Fixed } {
+        let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+        let anchor = Vec2.new(480.0, 320.0)
+        let one_click = wheel_zoom_log_delta(120.0)
+
+        assert state.handle_wheel_full(WheelInput { x: anchor.x, y: anchor.y, dy: 120.0 }, 100u64, .Smooth)
+        assert state.zoom_anim.active
+        assert state.poll_frame(108u64)
+        // Second same-direction click accumulates to 2x target log zoom.
+        assert state.handle_wheel_full(WheelInput { x: anchor.x, y: anchor.y, dy: 120.0 }, 112u64, .Smooth)
+        let t = 112u64
+        let steps = 0u64
+        while state.zoom_anim.active && steps < 200u64 {
+            t += SMOOTH_ZOOM_TICK_MS
+            steps += 1u64
+            let _ = state.poll_frame(t)
+        }
+        assert !state.zoom_anim.active
+        assert std.f64.abs(state.camera.camera.log_zoom_d() - 2.0 * one_click) < 1.0e-9
+
+        // Start zooming in again, then reverse immediately: zoom must drop on the reversal event itself.
+        assert state.handle_wheel_full(WheelInput { x: anchor.x, y: anchor.y, dy: 120.0 }, 1000u64, .Smooth)
+        let before_rev = state.camera.camera.log_zoom_d()
+        assert state.handle_wheel_full(WheelInput { x: anchor.x, y: anchor.y, dy: -120.0 }, 1004u64, .Smooth)
+        assert state.zoom_anim.active
+        let after_rev = state.camera.camera.log_zoom_d()
+        assert after_rev < before_rev
+        let expected_after_rev = before_rev - one_click
+        let t2 = 1004u64
+        let steps2 = 0u64
+        while state.zoom_anim.active && steps2 < 200u64 {
+            t2 += SMOOTH_ZOOM_TICK_MS
+            steps2 += 1u64
+            let _ = state.poll_frame(t2)
+        }
+        assert !state.zoom_anim.active
+        assert std.f64.abs(state.camera.camera.log_zoom_d() - expected_after_rev) < 1.0e-9
+    }
+}
+
+test "smooth wheel zoom crosses 2^20 telescoping frame boundary seamlessly" {
+    provide { std.sys.Clock.Fixed } {
+        let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+        let start_lz = MAX_LOG_ZOOM - 0.15
+        state.camera.camera.set_log_zoom_d(start_lz)
+        let anchor = Vec2.new(540.0, 260.0)
+        let start_total_log2 = total_log2_zoom_for(state.space.active_depth_exp(), state.camera.camera.log_zoom_d())
+        let d_log = wheel_zoom_log_delta(120.0)
+        let expected_total_log2 = start_total_log2 + d_log / std.f64.ln(2.0)
+
+        assert state.handle_wheel_full(WheelInput { x: anchor.x, y: anchor.y, dy: 120.0 }, 500u64, .Smooth)
+        let t = 500u64
+        let steps = 0u64
+        while state.zoom_anim.active && steps < 200u64 {
+            t += SMOOTH_ZOOM_TICK_MS
+            steps += 1u64
+            let _ = state.poll_frame(t)
+        }
+        assert !state.zoom_anim.active
+        assert state.space.active_depth_exp() == 20i64
+        assert state.space.active_frame != state.space.root_frame
+        let end_total_log2 = total_log2_zoom_for(state.space.active_depth_exp(), state.camera.camera.log_zoom_d())
+        assert std.f64.abs(end_total_log2 - expected_total_log2) < 1.0e-6
+    }
+}
+
+test "smooth wheel zoom cancels cleanly on pan and CMD_CAMERA_RESET" {
+    provide { std.sys.Clock.Fixed } {
+        let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+        assert state.handle_wheel_full(WheelInput { x: 480.0, y: 320.0, dy: 120.0 }, 100u64, .Smooth)
+        assert state.zoom_anim.active
+        // Shift+wheel pan cancels active smooth zoom immediately.
+        assert state.handle_wheel_full(WheelInput { x: 480.0, y: 320.0, dy: 60.0, shift: true }, 104u64, .Smooth)
+        assert !state.zoom_anim.active
+        assert !state.poll_frame(120u64)
+
+        // CMD_CAMERA_RESET also cancels active smooth zoom and returns to 1.0x.
+        assert state.handle_wheel_full(WheelInput { x: 480.0, y: 320.0, dy: 120.0 }, 200u64, .Smooth)
+        assert state.zoom_anim.active
+        assert state.execute_command(CMD_CAMERA_RESET, CommandCtx {})
+        assert !state.zoom_anim.active
+        assert std.f64.abs(state.camera.camera.zoom_d() - 1.0) < 1.0e-9
+        assert !state.poll_frame(216u64)
+    }
+}
+
+test "smooth wheel zoom adapts speed to rapid multi-level scrolling" {
+    provide { std.sys.Clock.Fixed } {
+        let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+        let anchor = Vec2.new(480.0, 320.0)
+        let one_click = wheel_zoom_log_delta(120.0)
+
+        // Single gentle click uses the slow base tau and takes > 150 ms to settle.
+        assert state.handle_wheel_full(WheelInput { x: anchor.x, y: anchor.y, dy: 120.0 }, 1000u64, .Smooth)
+        assert std.f64.abs(state.zoom_anim.effective_tau_s() - SMOOTH_ZOOM_TAU_SLOW_S) < 1.0e-9
+        let t_slow = 1000u64
+        while state.zoom_anim.active && t_slow < 2000u64 {
+            t_slow += SMOOTH_ZOOM_TICK_MS
+            let _ = state.poll_frame(t_slow)
+        }
+        assert !state.zoom_anim.active
+        assert (t_slow - 1000u64) > 150u64
+
+        // Rapid 5-click burst (20 ms apart) accelerates to SMOOTH_ZOOM_TAU_FAST_S.
+        let fast_state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+        let t = 2000u64
+        for i in 0u64..5u64 {
+            assert fast_state.handle_wheel_full(WheelInput { x: anchor.x, y: anchor.y, dy: 120.0 }, t, .Smooth)
+            if i < 4u64 {
+                let _ = fast_state.poll_frame(t + 8u64)
+                let _ = fast_state.poll_frame(t + 16u64)
+                t += 20u64
+            }
+        }
+        let burst_end = t
+        let tau_burst = fast_state.zoom_anim.effective_tau_s()
+        assert std.f64.abs(tau_burst - SMOOTH_ZOOM_TAU_FAST_S) < 1.0e-9
+
+        // After 40 ms post-burst, more than 85% of the remaining distance is covered.
+        let target = 5.0 * one_click
+        let rem_at_burst_end = target - fast_state.camera.camera.log_zoom_d()
+        assert rem_at_burst_end > 0.0
+        for _ in 0u64..5u64 {
+            t += SMOOTH_ZOOM_TICK_MS
+            let _ = fast_state.poll_frame(t)
+        }
+        let covered = 1.0 - (target - fast_state.camera.camera.log_zoom_d()) / rem_at_burst_end
+        assert covered > 0.85
+
+        // Still settles smoothly across multiple frames in < 150 ms post-burst with exact convergence.
+        let steps = 5u64
+        while fast_state.zoom_anim.active && steps < 100u64 {
+            t += SMOOTH_ZOOM_TICK_MS
+            steps += 1u64
+            let _ = fast_state.poll_frame(t)
+        }
+        assert steps > 5u64
+        assert !fast_state.zoom_anim.active
+        assert (t - burst_end) < 150u64
+        assert std.f64.abs(fast_state.camera.camera.log_zoom_d() - target) < 1.0e-9
+    }
+}
+
+test "zooming out past 1e-6 keeps descendant ViewTransform unclamped and shrinking" {
+    let vp = Viewport.new(960.0, 640.0)
+    let state = HostState.new_in_memory(vp)
+    let style = StrokeStyle { color: ui.Color.srgb(220u8, 220u8, 220u8, 1.0), width: 1000.0 }
+    // Large stroke spanning 2e7 world units so it remains >= 20 px wide past 1e-6 zoom.
+    assert state.drawing.begin_at_zoom_d(Vec2d.new(-1.0e7, 0.0), style, 1.0)
+    assert state.drawing.extend_d(Vec2d.new(1.0e7, 0.0))
+    assert state.drawing.finish() is .Some(_)
+    let old_root = state.space.root_frame
+    state.camera.camera.set_log_zoom_d(MIN_LOG_ZOOM + 0.05)
+    state.sync_caches()
+
+    // Cross below MIN_LOG_ZOOM into wrapped depth_exp == -20 root frame.
+    let anchor = Vec2.new(480.0, 320.0)
+    assert state.zoom_infinite_at_screen(anchor, -0.3)
+    assert state.space.active_depth_exp() == -20i64
+    let scale_in_parent = match state.space.frames.get_view(old_root.raw) {
+        .Some(cf) => cf.scale_in_parent
+        .None => { assert false; return }
+    }
+    let vt1 = state.view_transform()
+    let child_z1 = vt1.zoom_d() * scale_in_parent
+    assert child_z1 < MIN_ZOOM_F64
+    let cvt1 = ViewTransform.new_unclamped_f64_zoom(vp, Vec2d.zero(), child_z1)
+    assert std.f64.abs(cvt1.zoom_d() - child_z1) < child_z1 * 1.0e-12
+    let span1 = cvt1.world_to_viewport(Vec2.new(1.0e7, 0.0)).x - cvt1.world_to_viewport(Vec2.new(-1.0e7, 0.0)).x
+
+    // Zoom out further: effective descendant zoom and rendered span must keep shrinking (not freeze at 1e-6).
+    assert state.zoom_infinite_at_screen(anchor, -0.5)
+    let vt2 = state.view_transform()
+    let child_z2 = vt2.zoom_d() * scale_in_parent
+    assert child_z2 < child_z1 * 0.7
+    let cvt2 = ViewTransform.new_unclamped_f64_zoom(vp, Vec2d.zero(), child_z2)
+    assert std.f64.abs(cvt2.zoom_d() - child_z2) < child_z2 * 1.0e-12
+    let span2 = cvt2.world_to_viewport(Vec2.new(1.0e7, 0.0)).x - cvt2.world_to_viewport(Vec2.new(-1.0e7, 0.0)).x
+    assert span2 < span1 * 0.7
+    assert span2 > 1.0
+
+    // Sanity check: clamped new_f64_zoom would have frozen both at 1e-6.
+    let clamped1 = ViewTransform.new_f64_zoom(vp, Vec2d.zero(), child_z1).zoom_d()
+    let clamped2 = ViewTransform.new_f64_zoom(vp, Vec2d.zero(), child_z2).zoom_d()
+    assert clamped1 == MIN_ZOOM_F64 && clamped2 == MIN_ZOOM_F64
 }

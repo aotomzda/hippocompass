@@ -431,6 +431,7 @@ pub fn bridge_return_to_state(mut state: HostState, move b: ScriptBridge) {
         if b.pending_space_reset {
             let _ = state.reset_to_root_space()
         } else if !b.pending_zoom_ops.is_empty() {
+            state.cancel_smooth_zoom()
             if b.zoom_preview_origin is .Some((orig_c, orig_lz, orig_exp)) {
                 state.camera.camera.set_center_d(orig_c)
                 state.camera.camera.set_log_zoom_d(orig_lz)

@@ -119,7 +119,33 @@ pub fn ViewTransform.center_d(vt: ViewTransform) -> Vec2d {
 }
 
 pub fn ViewTransform.zoom_d(vt: ViewTransform) -> f64 {
-    sanitize_zoom_d(vt.zoom_f64 ?? vt.zoom.to_f64())
+    let raw = vt.zoom_f64 ?? vt.zoom.to_f64()
+    if is_finite_f64(raw) && raw > 0.0 { raw } else { 1.0 }
+}
+
+/// Construct a `ViewTransform` without clamping `zoom` to `[MIN_ZOOM_F64, MAX_ZOOM_F64]`.
+/// Used for descendant `SpaceFrame` and nested `WorldPortal` projections whose effective
+/// scale can legitimately drop below `1e-6` or exceed `1e6` relative to the active camera.
+pub fn ViewTransform.new_unclamped_f64_zoom(viewport: Viewport, center: Vec2d, zoom: f64) -> ViewTransform {
+    let cx = finite_or_f64(center.x, DEFAULT_CENTER.x.to_f64())
+    let cy = finite_or_f64(center.y, DEFAULT_CENTER.y.to_f64())
+    let c32 = Vec2 { x: cx.to_f32(), y: cy.to_f32() }
+    let cf64: Option<Vec2d> = if cx == c32.x.to_f64() && cy == c32.y.to_f64() {
+        .None
+    } else {
+        .Some(Vec2d.new(cx, cy))
+    }
+    let z64 = if is_finite_f64(zoom) && zoom > 0.0 { zoom } else { 1.0 }
+    let z32 = z64.to_f32()
+    let zf64: Option<f64> = if z64 == z32.to_f64() { .None } else { .Some(z64) }
+    ViewTransform {
+        viewport_width: sanitize_length(viewport.width)
+        viewport_height: sanitize_length(viewport.height)
+        center: c32
+        center_f64: cf64
+        zoom: z32
+        zoom_f64: zf64
+    }
 }
 
 pub fn ViewTransform.new_f64_zoom(viewport: Viewport, center: Vec2d, zoom: f64) -> ViewTransform {

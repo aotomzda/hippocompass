@@ -46,6 +46,7 @@ pub fn main() -> u8 {
                 let is_up = msg is .PointerUp { .. } || msg is .PointerCancel
                 let is_tick = msg is .PollTick
                 let is_frame = msg is .FrameTick
+                let is_zoom_tick = msg is .ZoomTick
                 let is_el_action = msg is .ElementAction { .. }
                 let is_focus_key = match msg {
                     .KeyDown { key, ctrl, .. } => (s.focused_widget is .Some(_)) || (key is .Tab && !ctrl)
@@ -70,9 +71,17 @@ pub fn main() -> u8 {
                     match msg {
                         .Wheel { x, y, dx, dy, precise, shift, alt, vw, vh } => {
                             if vw > 0.0 && vh > 0.0 { let _ = s.set_viewport_size(vw, vh) }
-                            let _ = s.handle_wheel_full(WheelInput { x, y, dx, dy, precise, shift, alt }, now_ms)
+                            let _ = s.handle_wheel_full(WheelInput { x, y, dx, dy, precise, shift, alt }, now_ms, .Smooth)
                         }
                         _ => {}
+                    }
+                } else if is_zoom_tick {
+                    let _ = s.poll_smooth_zoom(now_ms)
+                    if s.zoom_anim.active {
+                        s.zoom_frame_armed = true
+                        cmds.after(std.time.millis(SMOOTH_ZOOM_TICK_MS.to_i64()), .ZoomTick)
+                    } else {
+                        s.zoom_frame_armed = false
                     }
                 } else if is_el_action {
                     match msg {
@@ -125,6 +134,10 @@ pub fn main() -> u8 {
                 } else {
                     host_on(mut s, move msg, mut cmds)
                 }
+                if !is_zoom_tick && s.zoom_anim.active && !s.zoom_frame_armed {
+                    s.zoom_frame_armed = true
+                    cmds.after(std.time.millis(SMOOTH_ZOOM_TICK_MS.to_i64()), .ZoomTick)
+                }
                 if is_frame {
                     let _ = s.poll_frame(now_ms)
                     let wake_opt = next_timer_wake_ms(s, now_ms)
@@ -140,7 +153,7 @@ pub fn main() -> u8 {
                 if is_tick {
                     let _ = s.poll_watch_at(now_ms)
                 }
-                if is_wheel || is_up || is_tick || (s.camera.dirty && !s.camera.drag_active) {
+                if !s.zoom_anim.active && (is_wheel || is_zoom_tick || is_up || is_tick || (s.camera.dirty && !s.camera.drag_active)) {
                     s.flush_camera(false)
                 }
                 if is_up || is_tick || s.pending_workspace_save {

@@ -1819,6 +1819,9 @@ pub fn dispatch_script_raw_args(
     let ink_rev_before = state.drawing.revision
     let cam_before = state.camera.camera
     let anchor_before = state.camera.anchor.clone()
+    let frame_before = state.space.active_frame
+    let depth_before = state.camera.depth_exp
+    let world_before = state.world.id
     let hist_rev_before = state.history.tree.revision
     let ok = false
     let pending: Vec<(str, str)> = []
@@ -1864,8 +1867,15 @@ pub fn dispatch_script_raw_args(
     }
     let scene_changed = state.root_scene.revision != rev_before
     let ink_changed = state.drawing.revision != ink_rev_before
-    let cam_changed = state.camera.camera != cam_before || state.camera.anchor != anchor_before
+    let cam_changed = state.camera.camera != cam_before
+        || state.camera.anchor != anchor_before
+        || state.space.active_frame != frame_before
+        || state.camera.depth_exp != depth_before
+        || state.world.id != world_before
     let hist_changed = state.history.tree.revision != hist_rev_before
+    if cam_changed {
+        state.cancel_smooth_zoom()
+    }
     if scene_changed {
         provide { std.sys.Clock.Fixed } {
             drain_unit_signals(mut state, now_ms)

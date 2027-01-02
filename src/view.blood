@@ -34,6 +34,7 @@ pub enum HostMsg {
     SurfaceInputFocus { owner_or_node_id: u64, is_overlay: bool, input_key: str, change_action_id: u64, submit_action_id: u64, multiline: bool }
     ViewportChanged { w: f32, h: f32 }
     FrameTick
+    ZoomTick
     PollTick
     OpenCodePump
 }
@@ -4133,24 +4134,41 @@ priv fn draw_descendant_frames_rec(
         if max_px < 1.5 { continue }
         let cwt = world_ink_transform_scaled(vt, cf.offset_in_parent.x, cf.offset_in_parent.y, cf.scale_in_parent)
         let key = "df.${cid.raw}"
+        let child_c = Vec2d.new((vt.center_d().x - cf.offset_in_parent.x) / cf.scale_in_parent, (vt.center_d().y - cf.offset_in_parent.y) / cf.scale_in_parent)
+        let child_z = vt.zoom_d() * cf.scale_in_parent
+        let child_valid = child_c.is_finite() && is_finite_f64(child_z) && child_z > 0.0
         if max_px < 36.0 {
             if !cf.impostor.proxy_prims.is_empty() {
                 emit_world_ink_layer(mut v, key, cf.impostor.rev, cwt, cf.impostor.proxy_prims)
-            }
-        } else {
-            let child_c = Vec2d.new((vt.center_d().x - cf.offset_in_parent.x) / cf.scale_in_parent, (vt.center_d().y - cf.offset_in_parent.y) / cf.scale_in_parent)
-            let child_z = vt.zoom_d() * cf.scale_in_parent
-            if child_c.is_finite() && is_finite_f64(child_z) && child_z > 0.0 {
-                let cvt = ViewTransform.new_f64_zoom(Viewport.new(size.w, size.h), child_c, child_z)
+            } else if !cf.children.is_empty() && child_valid {
+                let cvt = ViewTransform.new_unclamped_f64_zoom(Viewport.new(size.w, size.h), child_c, child_z)
                 v.stack(key, ui.Box.fill()) { mut v =>
-                    if cf.ink_prim_cache is .Some(ipc) {
-                        let cvis = cvt.visible_world_bounds_f64(0.0)
-                        emit_world_ink_octaves(mut v, "oct", cvt, ipc, cvis)
-                    } else if !cf.impostor.proxy_prims.is_empty() {
-                        emit_world_ink_layer(mut v, "imp", cf.impostor.rev, cwt, cf.impostor.proxy_prims)
-                    }
                     draw_descendant_frames_rec(mut v, space, cid, cvt, size, depth + 1u32)
                 }
+            }
+        } else if child_valid {
+            let cvt = ViewTransform.new_unclamped_f64_zoom(Viewport.new(size.w, size.h), child_c, child_z)
+            v.stack(key, ui.Box.fill()) { mut v =>
+                if cf.ink_prim_cache is .Some(ipc) {
+                    let cvis = cvt.visible_world_bounds_f64(0.0)
+                    emit_world_ink_octaves(mut v, "oct", cvt, ipc, cvis)
+                } else if !cf.impostor.proxy_prims.is_empty() {
+                    emit_world_ink_layer(mut v, "imp", cf.impostor.rev, cwt, cf.impostor.proxy_prims)
+                }
+                if !cf.shapes.shapes.is_empty() {
+                    let line_prims: Vec<CanvasPrim> = []
+                    let (vx0, vy0, vx1, vy1) = cvt.visible_world_bounds_f64(24.0)
+                    let sids = cf.shapes.query_region_d(Rectd.new(vx0, vy0, vx1 - vx0, vy1 - vy0))
+                    for sid in sids {
+                        if cf.shapes.find_index(sid) is .Some(sidx) {
+                            draw_one_shape_screen_batched(mut v, "sh.${sid}", cf.shapes.shapes[sidx], cvt, size, false, mut line_prims)
+                        }
+                    }
+                    if !line_prims.is_empty() {
+                        emit_chunked_canvas(mut v, "sh.lines", size, line_prims)
+                    }
+                }
+                draw_descendant_frames_rec(mut v, space, cid, cvt, size, depth + 1u32)
             }
         }
     }
@@ -4825,7 +4843,7 @@ priv fn draw_world_portals_rec(
             p.target_center.x + (box_cx_screen - portal_cx_screen) / pz,
             p.target_center.y + (box_cy_screen - portal_cy_screen) / pz,
         )
-        let p_vt = ViewTransform.new_f64_zoom(Viewport.new(box_w, box_h), p_center, pz)
+        let p_vt = ViewTransform.new_unclamped_f64_zoom(Viewport.new(box_w, box_h), p_center, pz)
 
         v.stack(p_key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
             v.stack("frame", ui.Box { w: .Fixed(box_w), h: .Fixed(box_h), style: frame_st }) { mut v =>
@@ -5438,6 +5456,7 @@ pub fn host_on(mut s: HostState, move msg: HostMsg, mut cmds: ui.Cmds<HostMsg>) 
             if w > 0.0 && h > 0.0 { let _ = s.set_viewport_size(w, h) }
         }
         .FrameTick => {}
+        .ZoomTick => {}
         .PollTick => {}
         .OpenCodePump => {}
     }

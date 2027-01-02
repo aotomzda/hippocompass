@@ -105,7 +105,7 @@ module.exports = { enter, onTool, saveHotState, loadHotState, info };
         assert info_json.contains("\"my-zoom\"")
 
         // Scripted tool consumes shift+wheel before native zoom.
-        assert state.handle_wheel_full(WheelInput { x: 480.0, y: 320.0, dy: 120.0, shift: true }, 0u64)
+        assert state.handle_wheel_full(WheelInput { x: 480.0, y: 320.0, dy: 120.0, shift: true }, 0u64, .Immediate)
         assert state.camera.camera.zoom == 2.0
         assert abs_f32(state.camera.camera.center.x - 7.5) < 0.01
 
@@ -2271,7 +2271,7 @@ test "menu-button zoom badge updates live on wheel scroll and camera reset" {
         }
         assert find_surface_node_by_key(s1, "menu.zoom.badge") is .Some(b1) && b1.label == "$pct1%"
 
-        assert state.handle_wheel_full(WheelInput { x: 480.0, y: 320.0, dy: -240.0 }, 10u64)
+        assert state.handle_wheel_full(WheelInput { x: 480.0, y: 320.0, dy: -240.0 }, 10u64, .Immediate)
         let pct2 = ((state.camera.camera.zoom * 100.0) + 0.5).to_i64()
         let .Some(s2) = find_test_overlay_surface(state, "scene.menu-button") else {
             std.test.fail_msg("menu overlay missing after handle_wheel_full")
