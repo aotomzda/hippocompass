@@ -40,8 +40,150 @@ pub const MAX_SOURCE_FILE_BYTES: u64 = 2_097_152u64
 pub const MAX_UNIT_SOURCE_BYTES: u64 = 8_388_608u64
 pub const MAX_SCAN_DEPTH: u32 = 16u32
 
-/// Recursively scan `dir` for `.js`, `.ts`, `.jsx`, `.tsx` (excluding `.d.ts`), and `.json`
-/// files, returning `(relative_path -> content)` map and a deterministic fingerprint string.
+priv const FP_FNV_OFFSET: u64 = 14695981039346656037u64
+priv const FP_FNV_PRIME: u64 = 1099511628211u64
+
+priv fn fp_fnv1a_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()).wrapping_mul(FP_FNV_PRIME)
+}
+
+priv fn fp_fnv1a_u64(h: u64, v: u64) -> u64 {
+    let acc = h
+    acc = fp_fnv1a_byte(acc, (v & 0xffu64).to_u8())
+    acc = fp_fnv1a_byte(acc, ((v >> 8u64) & 0xffu64).to_u8())
+    acc = fp_fnv1a_byte(acc, ((v >> 16u64) & 0xffu64).to_u8())
+    acc = fp_fnv1a_byte(acc, ((v >> 24u64) & 0xffu64).to_u8())
+    acc = fp_fnv1a_byte(acc, ((v >> 32u64) & 0xffu64).to_u8())
+    acc = fp_fnv1a_byte(acc, ((v >> 40u64) & 0xffu64).to_u8())
+    acc = fp_fnv1a_byte(acc, ((v >> 48u64) & 0xffu64).to_u8())
+    acc = fp_fnv1a_byte(acc, ((v >> 56u64) & 0xffu64).to_u8())
+    acc
+}
+
+priv fn fp_fnv1a_str(h: u64, s: str) -> u64 {
+    let acc = h
+    let bytes = std.bytes.of_str(s)
+    for i in 0u64..bytes.len() {
+        acc = fp_fnv1a_byte(acc, bytes[i])
+    }
+    acc
+}
+
+priv fn fp_u64_hex(v: u64) -> str {
+    let buf = std.bytes.Bytes.new()
+    let shift: u64 = 60u64
+    for _i in 0u64..16u64 {
+        let nib = ((v >> shift) & 0xfu64).to_u8()
+        let ch: u8 = if nib < 10u8 { 48u8 + nib } else { 87u8 + nib }
+        buf.push_byte(ch)
+        if shift >= 4u64 { shift -= 4u64 }
+    }
+    buf.to_str() catch { std.Malformed { .. } => "0000000000000000" }
+}
+
+priv fn fp_entry_stat_hash(rel: str, st: std.sys.Stat) -> u64 {
+    let h = fp_fnv1a_byte(FP_FNV_OFFSET, 1u8)
+    h = fp_fnv1a_str(h, rel)
+    h = fp_fnv1a_byte(h, 0u8)
+    h = fp_fnv1a_u64(h, st.len)
+    h = fp_fnv1a_u64(h, st.modified.ns.to_u64())
+    h = fp_fnv1a_u64(h, st.inode)
+    h = fp_fnv1a_u64(h, st.changed.ns.to_u64())
+    h
+}
+
+priv fn fp_entry_content_hash(rel: str, text: str) -> u64 {
+    let h = fp_fnv1a_byte(FP_FNV_OFFSET, 2u8)
+    h = fp_fnv1a_str(h, rel)
+    h = fp_fnv1a_byte(h, 0u8)
+    h = fp_fnv1a_u64(h, text.len())
+    h = fp_fnv1a_str(h, text)
+    h
+}
+
+priv fn fp_finalize_entries(mut entries: Vec<(str, u64)>) -> str {
+    // Sort lexicographically by relative path for deterministic folding.
+    let n = entries.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur = entries[i].clone()
+        let j = i
+        while j > 0u64 && entries[j - 1u64].0 > cur.0 {
+            entries[j] = entries[j - 1u64].clone()
+            j -= 1u64
+        }
+        entries[j] = move cur
+        i += 1u64
+    }
+    let acc = FP_FNV_OFFSET
+    for p in entries {
+        acc = fp_fnv1a_str(acc, p.0)
+        acc = fp_fnv1a_byte(acc, ':')
+        acc = fp_fnv1a_u64(acc, p.1)
+        acc = fp_fnv1a_byte(acc, '\n')
+    }
+    "v2:$n:${fp_u64_hex(acc)}"
+}
+
+/// Compute a compact deterministic fingerprint for `dir` without reading file contents
+/// on real POSIX filesystems (`st.mode != 0 && st.modified.ns != 0`). On `MemFs`, hashes
+/// file bytes directly without concatenating full file bodies.
+pub fn fingerprint_source_dir(dir: str) -> str needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return ""
+    }
+    let total_bytes: u64 = 0u64
+    let fp_entries: Vec<(str, u64)> = []
+    fp_dir_walk(dir, "", 0u32, mut total_bytes, mut fp_entries)
+    fp_finalize_entries(mut fp_entries)
+}
+
+priv fn fp_dir_walk(
+    root: str,
+    rel: str,
+    depth: u32,
+    mut total_bytes: u64,
+    mut out: Vec<(str, u64)>,
+) needs { std.sys.Fs } {
+    if depth > MAX_SCAN_DEPTH || out.len() >= MAX_SOURCE_FILES || total_bytes >= MAX_UNIT_SOURCE_BYTES { return }
+    let full = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+    let entries = std.sys.Fs.list(full) catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        if out.len() >= MAX_SOURCE_FILES || total_bytes >= MAX_UNIT_SOURCE_BYTES { break }
+        let name = entry.name
+        if name.starts_with(".") { continue }
+        let child_rel = if rel.is_empty() { name.clone() } else { "$rel/$name" }
+        if entry.kind is std.sys.FileKind.Dir {
+            fp_dir_walk(root, child_rel, depth + 1u32, mut total_bytes, mut out)
+        } else if (entry.kind is std.sys.FileKind.File) && is_script_source_file(name) {
+            let child_full = std.path.join(root, child_rel)
+            if (try std.sys.Fs.stat(child_full)).ok() is .Some(st) {
+                if st.mode != 0u16 && st.modified.ns != 0i64 {
+                    let sz = st.len
+                    if sz <= MAX_SOURCE_FILE_BYTES && total_bytes + sz <= MAX_UNIT_SOURCE_BYTES {
+                        total_bytes += sz
+                        let h = fp_entry_stat_hash(child_rel, st)
+                        out.push((move child_rel, h))
+                    }
+                    continue
+                }
+            }
+            if (try std.sys.Fs.read_text(child_full)).ok() is .Some(text) {
+                let sz = text.len()
+                if sz <= MAX_SOURCE_FILE_BYTES && total_bytes + sz <= MAX_UNIT_SOURCE_BYTES {
+                    total_bytes += sz
+                    let h = fp_entry_content_hash(child_rel, text)
+                    out.push((move child_rel, h))
+                }
+            }
+        }
+    }
+}
+
+/// Recursively scan `dir` for `.js`, `.ts`, `.jsx`, `.tsx` (excluding `.d.ts`), `.json`, and `.svg`
+/// files, returning `(relative_path -> content)` map and a deterministic compact fingerprint matching
+/// `fingerprint_source_dir(dir)`.
 pub fn scan_source_dir(dir: str) -> (Map<str, str>, str) needs { std.sys.Fs } {
     let files: Map<str, str> = Map.new()
     let exists = std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => false }
@@ -49,25 +191,9 @@ pub fn scan_source_dir(dir: str) -> (Map<str, str>, str) needs { std.sys.Fs } {
         return (move files, "")
     }
     let total_bytes: u64 = 0u64
-    scan_dir_walk(dir, "", 0u32, mut total_bytes, mut files)
-    let keys_sorted: Vec<str> = []
-    files.for_each { k, _v => keys_sorted.push(k.clone()) }
-    keys_sorted.sort()
-    let fp = std.bytes.Bytes.new()
-    for k in keys_sorted {
-        fp.push_str(k)
-        fp.push_byte(':')
-        if files.get_view(k) is .Some(val) {
-            fp.push_u64(val.len())
-            fp.push_byte(':')
-            fp.push_str(val)
-        }
-        fp.push_byte('\n')
-    }
-    let fp_str = match (try fp.to_str()) {
-        .Ok(s) => s
-        .Err(_) => "invalid-utf8-fingerprint"
-    }
+    let fp_entries: Vec<(str, u64)> = []
+    scan_dir_walk(dir, "", 0u32, mut total_bytes, mut files, mut fp_entries)
+    let fp_str = fp_finalize_entries(mut fp_entries)
     (move files, fp_str)
 }
 
@@ -81,7 +207,14 @@ priv fn is_script_source_file(name: str) -> bool {
         || name.ends_with(".svg")
 }
 
-priv fn scan_dir_walk(root: str, rel: str, depth: u32, mut total_bytes: u64, mut out: Map<str, str>) needs { std.sys.Fs } {
+priv fn scan_dir_walk(
+    root: str,
+    rel: str,
+    depth: u32,
+    mut total_bytes: u64,
+    mut out: Map<str, str>,
+    mut fp_out: Vec<(str, u64)>,
+) needs { std.sys.Fs } {
     if depth > MAX_SCAN_DEPTH || out.len() >= MAX_SOURCE_FILES || total_bytes >= MAX_UNIT_SOURCE_BYTES { return }
     let full = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
     let entries = std.sys.Fs.list(full) catch { std.sys.IoError { .. } => return }
@@ -91,13 +224,19 @@ priv fn scan_dir_walk(root: str, rel: str, depth: u32, mut total_bytes: u64, mut
         if name.starts_with(".") { continue }
         let child_rel = if rel.is_empty() { name.clone() } else { "$rel/$name" }
         if entry.kind is std.sys.FileKind.Dir {
-            scan_dir_walk(root, child_rel, depth + 1u32, mut total_bytes, mut out)
+            scan_dir_walk(root, child_rel, depth + 1u32, mut total_bytes, mut out, mut fp_out)
         } else if (entry.kind is std.sys.FileKind.File) && is_script_source_file(name) {
             let child_full = std.path.join(root, child_rel)
+            let stat_opt = (try std.sys.Fs.stat(child_full)).ok()
             if (try std.sys.Fs.read_text(child_full)).ok() is .Some(text) {
                 let sz = text.len()
                 if sz <= MAX_SOURCE_FILE_BYTES && total_bytes + sz <= MAX_UNIT_SOURCE_BYTES {
                     total_bytes += sz
+                    let h = match stat_opt {
+                        .Some(st) if st.mode != 0u16 && st.modified.ns != 0i64 => fp_entry_stat_hash(child_rel, st)
+                        _ => fp_entry_content_hash(child_rel, text)
+                    }
+                    fp_out.push((child_rel.clone(), h))
                     out.insert(move child_rel, move text)
                 }
             }
@@ -131,6 +270,7 @@ pub struct ScriptUnit {
     pub node_vms: Map<u64, NodeVmUnit> = Map.new()
     pub surfaces: Map<u64, UiSurfaceNode> = Map.new()
     pub surface_versions: Map<u64, u64> = Map.new()
+    pub has_svg_surfaces: bool = false
     pub surfaces_revision: u64 = 0u64
     pub surface_renders: u64 = 0u64
     pub last_resolved_rev: Option<u64> = .None
@@ -245,17 +385,13 @@ pub fn HostState.unit_count(state: HostState, origin: UnitOrigin) -> u64 {
 }
 
 pub fn unit_take_rt(mut state: HostState, content_id: NodeId) -> Option<ps.Runtime> {
-    let taken: Option<ps.Runtime> = .None
-    let list = std.mem.take(mut state.units)
-    let out: Vec<ScriptUnit> = []
-    for u in move list {
-        if taken is .None && u.content_id == content_id {
-            taken = std.mem.replace(mut u.rt, .None)
+    let n = state.units.len()
+    for i in 0u64..n {
+        if state.units[i].content_id == content_id {
+            return std.mem.replace(mut state.units[i].rt, .None)
         }
-        out.push(move u)
     }
-    state.units = move out
-    taken
+    .None
 }
 
 priv fn unit_upsert(mut state: HostState, move unit: ScriptUnit) {
@@ -280,21 +416,15 @@ pub fn unit_put_rt(mut state: HostState, content_id: NodeId, move rt: ps.Runtime
 }
 
 pub fn unit_take_signals_and_sources(mut state: HostState, content_id: NodeId) -> (SignalGraph, Map<str, str>) {
-    let sigs = SignalGraph.new()
-    let srcs: Map<str, str> = Map.new()
-    let found = false
-    let list = std.mem.take(mut state.units)
-    let out: Vec<ScriptUnit> = []
-    for u in move list {
-        if !found && u.content_id == content_id {
-            sigs = std.mem.replace(mut u.signals, SignalGraph.new())
-            srcs = std.mem.replace(mut u.sources, Map.new())
-            found = true
+    let n = state.units.len()
+    for i in 0u64..n {
+        if state.units[i].content_id == content_id {
+            let sigs = std.mem.replace(mut state.units[i].signals, SignalGraph.new())
+            let srcs = std.mem.replace(mut state.units[i].sources, Map.new())
+            return (move sigs, move srcs)
         }
-        out.push(move u)
     }
-    state.units = move out
-    (move sigs, move srcs)
+    (SignalGraph.new(), Map.new())
 }
 
 pub fn unit_put_signals_and_sources(
@@ -323,19 +453,13 @@ pub fn unit_sources_copy(state: HostState, content_id: NodeId) -> Map<str, str> 
 }
 
 pub fn unit_remove_node_vm(mut state: HostState, content_id: NodeId, id_raw: u64) -> Option<NodeVmUnit> {
-    let taken: Option<NodeVmUnit> = .None
-    let found = false
-    let list = std.mem.take(mut state.units)
-    let out: Vec<ScriptUnit> = []
-    for u in move list {
-        if !found && u.content_id == content_id {
-            taken = u.node_vms.remove(id_raw)
-            found = true
+    let n = state.units.len()
+    for i in 0u64..n {
+        if state.units[i].content_id == content_id {
+            return state.units[i].node_vms.remove(id_raw)
         }
-        out.push(move u)
     }
-    state.units = move out
-    taken
+    .None
 }
 
 pub fn unit_insert_node_vm(mut state: HostState, content_id: NodeId, id_raw: u64, move unit: NodeVmUnit) {
@@ -349,75 +473,53 @@ pub fn unit_insert_node_vm(mut state: HostState, content_id: NodeId, id_raw: u64
 }
 
 pub fn unit_remove_bg_wake(mut state: HostState, content_id: NodeId, id_raw: u64) {
-    let found = false
-    let list = std.mem.take(mut state.units)
-    let out: Vec<ScriptUnit> = []
-    for u in move list {
-        if !found && u.content_id == content_id {
-            let _ = u.bg_wakes.remove(id_raw)
-            found = true
+    let n = state.units.len()
+    for i in 0u64..n {
+        if state.units[i].content_id == content_id {
+            let _ = state.units[i].bg_wakes.remove(id_raw)
+            return
         }
-        out.push(move u)
     }
-    state.units = move out
 }
 
 pub fn unit_insert_bg_wake(mut state: HostState, content_id: NodeId, id_raw: u64, now_ms: u64) {
-    let found = false
-    let list = std.mem.take(mut state.units)
-    let out: Vec<ScriptUnit> = []
-    for u in move list {
-        if !found && u.content_id == content_id {
-            u.bg_wakes.insert(id_raw, now_ms)
-            found = true
+    let n = state.units.len()
+    for i in 0u64..n {
+        if state.units[i].content_id == content_id {
+            state.units[i].bg_wakes.insert(id_raw, now_ms)
+            return
         }
-        out.push(move u)
     }
-    state.units = move out
 }
 
 pub fn unit_take_hibernated_state(mut state: HostState, content_id: NodeId, id_raw: u64) -> Option<str> {
-    let taken: Option<str> = .None
-    let found = false
-    let list = std.mem.take(mut state.units)
-    let out: Vec<ScriptUnit> = []
-    for u in move list {
-        if !found && u.content_id == content_id {
-            taken = u.hibernated_states.remove(id_raw)
-            found = true
+    let n = state.units.len()
+    for i in 0u64..n {
+        if state.units[i].content_id == content_id {
+            return state.units[i].hibernated_states.remove(id_raw)
         }
-        out.push(move u)
     }
-    state.units = move out
-    taken
+    .None
 }
 
 pub fn unit_put_hibernated_state(mut state: HostState, content_id: NodeId, id_raw: u64, saved_json: str) {
-    let found = false
-    let list = std.mem.take(mut state.units)
-    let out: Vec<ScriptUnit> = []
-    for u in move list {
-        if !found && u.content_id == content_id {
-            u.hibernated_states.insert(id_raw, saved_json.clone())
-            found = true
+    let n = state.units.len()
+    for i in 0u64..n {
+        if state.units[i].content_id == content_id {
+            state.units[i].hibernated_states.insert(id_raw, saved_json.clone())
+            return
         }
-        out.push(move u)
     }
-    state.units = move out
 }
 
 pub fn unit_mark_failed_node_vm(mut state: HostState, content_id: NodeId, id_raw: u64) {
-    let found = false
-    let list = std.mem.take(mut state.units)
-    let out: Vec<ScriptUnit> = []
-    for u in move list {
-        if !found && u.content_id == content_id {
-            u.failed_node_vms.insert(id_raw)
-            found = true
+    let n = state.units.len()
+    for i in 0u64..n {
+        if state.units[i].content_id == content_id {
+            state.units[i].failed_node_vms.insert(id_raw)
+            return
         }
-        out.push(move u)
     }
-    state.units = move out
 }
 
 priv fn unit_spec_fingerprint(spec: UnitSpec) -> str {
@@ -437,21 +539,20 @@ priv fn unit_record_failure(
 ) {
     let bad_fp = unit_spec_fingerprint(spec)
     let found = false
-    let list = std.mem.take(mut state.units)
-    let out: Vec<ScriptUnit> = []
-    for u in move list {
-        if !found && u.content_id == content_id {
-            u.last_bad_fingerprint = .Some(bad_fp.clone())
+    let n = state.units.len()
+    for i in 0u64..n {
+        if state.units[i].content_id == content_id {
+            state.units[i].last_bad_fingerprint = .Some(bad_fp.clone())
             if !had_live {
-                u.live = false
-                u.last_error = .Some(err_msg.clone())
+                state.units[i].live = false
+                state.units[i].last_error = .Some(err_msg.clone())
             }
             found = true
+            break
         }
-        out.push(move u)
     }
     if !found {
-        out.push(ScriptUnit {
+        state.units.push(ScriptUnit {
             origin: spec.origin
             id: spec.id.clone()
             node_key: spec.node_key.clone()
@@ -464,7 +565,6 @@ priv fn unit_record_failure(
             last_bad_fingerprint: .Some(bad_fp)
         })
     }
-    state.units = move out
     if !had_live && content_id.raw != 0u64 {
         let _ = state.root_scene.update_content_status(content_id, false, .Some(err_msg.clone()))
     }
@@ -782,16 +882,14 @@ priv fn mount_or_reload_unit_impl(
 
     let old_node_vms: Map<u64, NodeVmUnit> = Map.new()
     let prev_reload_count: u64 = 0u64
-    let list_pre = std.mem.take(mut state.units)
-    let kept_pre: Vec<ScriptUnit> = []
-    for u in move list_pre {
-        if u.content_id == content_id {
-            old_node_vms = std.mem.replace(mut u.node_vms, Map.new())
-            prev_reload_count = u.reload_count
+    let n_pre = state.units.len()
+    for i in 0u64..n_pre {
+        if state.units[i].content_id == content_id {
+            old_node_vms = std.mem.replace(mut state.units[i].node_vms, Map.new())
+            prev_reload_count = state.units[i].reload_count
+            break
         }
-        kept_pre.push(move u)
     }
-    state.units = move kept_pre
     let _ = state.persisted_scene_hot_states.remove(unit_id)
     for mk in matched_pkeys {
         let _ = state.persisted_node_hot_states.remove(mk)
@@ -902,15 +1000,12 @@ pub fn unmount_unit(mut state: HostState, content_id: NodeId) needs { std.sys.Cl
     let .Some((gen, live)) = meta_opt else { return }
 
     let node_vms_taken: Map<u64, NodeVmUnit> = Map.new()
-    let list0 = std.mem.take(mut state.units)
-    let out0: Vec<ScriptUnit> = []
-    for u in move list0 {
-        if u.content_id == content_id {
-            node_vms_taken = std.mem.replace(mut u.node_vms, Map.new())
+    for i in 0u64..state.units.len() {
+        if state.units[i].content_id == content_id {
+            node_vms_taken = std.mem.replace(mut state.units[i].node_vms, Map.new())
+            break
         }
-        out0.push(move u)
     }
-    state.units = move out0
     dispose_all_node_vms(mut node_vms_taken, content_id, mut state)
 
     if live {
@@ -993,15 +1088,12 @@ pub fn hibernate_script_unit(mut state: HostState, content_id: NodeId) needs { s
                 }
             }
             if saved_opt is .Some(sv) {
-                let list_k = std.mem.take(mut state.units)
-                let out_k: Vec<ScriptUnit> = []
-                for u in move list_k {
-                    if u.content_id == content_id {
-                        u.persisted_key_hot_states.insert(nkey.clone(), sv.clone())
+                for i in 0u64..state.units.len() {
+                    if state.units[i].content_id == content_id {
+                        state.units[i].persisted_key_hot_states.insert(nkey.clone(), sv.clone())
+                        break
                     }
-                    out_k.push(move u)
                 }
-                state.units = move out_k
             }
         }
     }
@@ -1036,31 +1128,29 @@ pub fn hibernate_script_unit(mut state: HostState, content_id: NodeId) needs { s
     let _ = state.workspace_bus.remove_owned_for_hibernate(content_id)
     let _ = state.opencode.remove_owned_except(content_id, .None)
 
-    let list = std.mem.take(mut state.units)
-    let out: Vec<ScriptUnit> = []
-    for u in move list {
-        if u.content_id == content_id {
-            u.rt = .None
-            u.live = false
-            u.lifecycle = .Suspended
-            u.unit_paused_since_ms = .None
-            u.next_deadline_ms = .None
-            u.has_node_event_listeners = false
-            u.has_viewport_listeners = false
-            u.surfaces.clear()
-            u.surface_versions.clear()
-            u.node_vms.clear()
-            u.offscreen_since.clear()
-            u.bg_wakes.clear()
-            u.hibernated_states.clear()
-            u.failed_node_vms.clear()
-            u.active_elements.clear()
-            u.signals = SignalGraph.new()
-            u.hibernated_unit_state = saved_unit_state.clone()
+    for i in 0u64..state.units.len() {
+        if state.units[i].content_id == content_id {
+            state.units[i].rt = .None
+            state.units[i].live = false
+            state.units[i].lifecycle = .Suspended
+            state.units[i].unit_paused_since_ms = .None
+            state.units[i].next_deadline_ms = .None
+            state.units[i].has_node_event_listeners = false
+            state.units[i].has_viewport_listeners = false
+            state.units[i].has_svg_surfaces = false
+            state.units[i].surfaces.clear()
+            state.units[i].surface_versions.clear()
+            state.units[i].node_vms.clear()
+            state.units[i].offscreen_since.clear()
+            state.units[i].bg_wakes.clear()
+            state.units[i].hibernated_states.clear()
+            state.units[i].failed_node_vms.clear()
+            state.units[i].active_elements.clear()
+            state.units[i].signals = SignalGraph.new()
+            state.units[i].hibernated_unit_state = saved_unit_state.clone()
+            break
         }
-        out.push(move u)
     }
-    state.units = move out
     let _ = state.root_scene.update_content_status(content_id, false, .None)
     let _ = state.root_scene.update_content_lifecycle(content_id, .Suspended)
     if state.tools.session.selected_node is .Some(sel) {
@@ -1214,15 +1304,12 @@ pub fn finish_unit_bridge_call(
 
 priv fn drain_signals_for_unit(mut state: HostState, content_id: NodeId, now_ms: u64) needs { std.sys.Clock } {
     let taken_queue: Vec<QueuedSignal> = []
-    let list0 = std.mem.take(mut state.units)
-    let out0: Vec<ScriptUnit> = []
-    for u in move list0 {
-        if u.content_id == content_id && u.live && !u.signals.queue.is_empty() {
-            taken_queue = std.mem.take(mut u.signals.queue)
+    for i in 0u64..state.units.len() {
+        if state.units[i].content_id == content_id && state.units[i].live && !state.units[i].signals.queue.is_empty() {
+            taken_queue = std.mem.take(mut state.units[i].signals.queue)
+            break
         }
-        out0.push(move u)
     }
-    state.units = move out0
     if taken_queue.is_empty() { return }
 
     let total = taken_queue.len()
@@ -1303,11 +1390,9 @@ priv fn drain_signals_for_unit(mut state: HostState, content_id: NodeId, now_ms:
 
     // Preserve any un-drained tail ahead of newly enqueued follow-up signals (FIFO order).
     if idx < total {
-        let list1 = std.mem.take(mut state.units)
-        let out1: Vec<ScriptUnit> = []
-        for u in move list1 {
-            if u.content_id == content_id {
-                let newly_queued = std.mem.take(mut u.signals.queue)
+        for i in 0u64..state.units.len() {
+            if state.units[i].content_id == content_id {
+                let newly_queued = std.mem.take(mut state.units[i].signals.queue)
                 let merged: Vec<QueuedSignal> = Vec.with_capacity((total - idx) + newly_queued.len())
                 for k in idx..total {
                     merged.push(taken_queue[k].clone())
@@ -1315,11 +1400,10 @@ priv fn drain_signals_for_unit(mut state: HostState, content_id: NodeId, now_ms:
                 for q in newly_queued {
                     merged.push(q.clone())
                 }
-                u.signals.queue = move merged
+                state.units[i].signals.queue = move merged
+                break
             }
-            out1.push(move u)
         }
-        state.units = move out1
     }
 }
 
@@ -1473,34 +1557,28 @@ priv fn interpret_tool_result(value_json: str) -> Result<bool, str> {
 }
 
 priv fn unit_note_tool_diag(mut state: HostState, content_id: NodeId, diag_key: str, log_line: str) {
-    let list = std.mem.take(mut state.units)
-    let out: Vec<ScriptUnit> = []
     let should_log = false
-    for u in move list {
-        if u.content_id == content_id {
-            if !u.tool_diag_seen.contains(diag_key) {
-                u.tool_diag_seen.insert(diag_key.clone())
+    for i in 0u64..state.units.len() {
+        if state.units[i].content_id == content_id {
+            if !state.units[i].tool_diag_seen.contains(diag_key) {
+                state.units[i].tool_diag_seen.insert(diag_key.clone())
                 should_log = true
             }
+            break
         }
-        out.push(move u)
     }
-    state.units = move out
     if should_log {
         state.logs.push(log_line.clone())
     }
 }
 
 priv fn unit_clear_tool_diag(mut state: HostState, content_id: NodeId) {
-    let list = std.mem.take(mut state.units)
-    let out: Vec<ScriptUnit> = []
-    for u in move list {
-        if u.content_id == content_id {
-            u.tool_diag_seen.clear()
+    for i in 0u64..state.units.len() {
+        if state.units[i].content_id == content_id {
+            state.units[i].tool_diag_seen.clear()
+            return
         }
-        out.push(move u)
     }
-    state.units = move out
 }
 
 /// Dispatch a structured event JSON to active scripted tools in registration order,
@@ -1596,6 +1674,43 @@ priv fn unit_set_timer_meta(
     }
 }
 
+priv fn parse_dispatch_meta_json(raw: str) -> (bool, bool, bool, Option<u64>) {
+    let val = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return (true, false, false, .None)
+    }
+    let res_ok = match val.get_view("v") { .Some(v) => v.as_bool() ?? true, .None => true }
+    let has_vp = match val.get_view("vp") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let has_ev = match val.get_view("ev") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let due: Option<u64> = match val.get_view("due") {
+        .Some(v) => match v.as_f64() {
+            .Some(f) if f >= 0.0 => .Some(f.to_u64())
+            _ => .None
+        }
+        .None => .None
+    }
+    (res_ok, has_vp, has_ev, due)
+}
+
+priv fn parse_poll_timers_meta_json(raw: str) -> (bool, bool, bool, Option<u64>) {
+    let val = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return (false, false, false, .None)
+    }
+    let fired = match val.get_view("fired") {
+        .Some(v) => match v.as_f64() { .Some(f) => f > 0.0, .None => false }
+        .None => false
+    }
+    let has_vp = match val.get_view("vp") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let has_ev = match val.get_view("ev") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let due: Option<u64> = match val.get_view("due") {
+        .Some(v) => match v.as_f64() {
+            .Some(f) if f >= 0.0 => .Some(f.to_u64())
+            _ => .None
+        }
+        .None => .None
+    }
+    (fired, has_vp, has_ev, due)
+}
+
 /// Advance due `setTimeout` / `setInterval` timers on live top-level `ScriptUnit` VMs.
 pub fn poll_unit_timers(mut state: HostState, now_ms: u64) -> bool needs { std.sys.Clock } {
     if state.units.is_empty() { return false }
@@ -1624,23 +1739,21 @@ pub fn poll_unit_timers(mut state: HostState, now_ms: u64) -> bool needs { std.s
                 .Content { content_id: cid, generation: gen, is_candidate: false },
             ))
             let poll_out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
-                ps.rt_session_call(mut rt, "__hippo_poll_timers", "[$elapsed]")
+                ps.rt_session_call(mut rt, "__hippo_poll_timers_meta", "[$elapsed]")
             }
+            let has_vp = false
+            let has_ev = false
+            let next_due: Option<u64> = .None
             if !poll_out.ok {
                 state.push_log("hippocompass: unit timer error: ${bound_diag(poll_out.error.message)}")
             } else {
-                fired = poll_out.value_json != "0" && !poll_out.value_json.is_empty()
+                let (pf, pvp, pev, pdue) = parse_poll_timers_meta_json(poll_out.value_json)
+                fired = pf
+                has_vp = pvp
+                has_ev = pev
+                next_due = pdue
             }
-            let vp_out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
-                ps.rt_session_call(mut rt, "__hippo_has_viewport_listeners", "[]")
-            }
-            let has_vp = vp_out.ok && vp_out.value_json == "true"
-            let ev_out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore } {
-                ps.rt_session_call(mut rt, "__hippo_has_node_event_listeners", "[]")
-            }
-            let has_ev = ev_out.ok && ev_out.value_json == "true"
-            let (next_due, b2) = query_vm_deadline(mut rt, move bridge)
-            if unwrap_bridge(move b2) is .Some(b) {
+            if unwrap_bridge(move bridge) is .Some(b) {
                 pending = finish_unit_bridge_call(mut state, cid, move b, now_ms)
             }
             unit_put_rt(mut state, cid, move rt)
@@ -1714,36 +1827,27 @@ pub fn dispatch_script_raw_args(
             mut state,
             .Content { content_id: owner, generation: gen, is_candidate: false },
         ))
-        let (_, b_now) = provide { std.sys.Clock.Fixed } {
-            call_optional_export(mut rt, "__hippo_set_now", "[$elapsed]", move bridge)
+        let dispatch_args = "[$elapsed,${json_escape_str(handler_export)},$call_args]"
+        let out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore, std.sys.Clock.Fixed } {
+            ps.rt_session_call(mut rt, "__hippo_dispatch", dispatch_args)
         }
-        bridge = move b_now
+        let err_opt: Option<str> = .None
         let action_false = false
-        let (err_opt, b_back): (Option<str>, Shared<Mutex<ScriptBridge>>) = {
-            let out = provide { HippoPsHost(bridge.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore, std.sys.Clock.Fixed } {
-                ps.rt_session_call(mut rt, handler_export, call_args)
+        let has_vp = false
+        let has_ev = false
+        let next_due: Option<u64> = .None
+        if !out.ok {
+            err_opt = .Some(bound_diag(out.error.message))
+        } else {
+            let (res_ok, dvp, dev, ddue) = parse_dispatch_meta_json(out.value_json)
+            if handler_export == "__hippo_invoke_action" && !res_ok {
+                action_false = true
             }
-            if !out.ok {
-                (.Some(bound_diag(out.error.message)), move bridge)
-            } else {
-                if handler_export == "__hippo_invoke_action" && out.value_json == "false" {
-                    action_false = true
-                }
-                (.None, move bridge)
-            }
+            has_vp = dvp
+            has_ev = dev
+            next_due = ddue
         }
-        let vp_out = provide { HippoPsHost(b_back.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore, std.sys.Clock.Fixed } {
-            ps.rt_session_call(mut rt, "__hippo_has_viewport_listeners", "[]")
-        }
-        let has_vp = vp_out.ok && vp_out.value_json == "true"
-        let ev_out = provide { HippoPsHost(b_back.share()), ps.InternalSecrets, ps.NoOs, ps.NoCodeStore, std.sys.Clock.Fixed } {
-            ps.rt_session_call(mut rt, "__hippo_has_node_event_listeners", "[]")
-        }
-        let has_ev = ev_out.ok && ev_out.value_json == "true"
-        let (next_due, b_dl) = provide { std.sys.Clock.Fixed } {
-            query_vm_deadline(mut rt, move b_back)
-        }
-        if unwrap_bridge(move b_dl) is .Some(b) {
+        if unwrap_bridge(move bridge) is .Some(b) {
             provide { std.sys.Clock.Fixed } {
                 pending = finish_unit_bridge_call(mut state, owner, move b, now_ms)
             }
@@ -2000,14 +2104,15 @@ pub fn dispatch_agent_event_listeners(mut state: HostState) {
 /// Scan `--tool` directory on disk and hot-reload only when fingerprint changes.
 pub fn tool_poll_sources(mut state: HostState, now_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let .Some(dir) = state.tool_dir.clone() else { return false }
-    let (sources, fp) = scan_source_dir(dir)
+    let fp = fingerprint_source_dir(dir)
     let prev_fp_opt: Option<str> = for u in state.units {
         if u.origin == .Tool { break .Some(u.last_fingerprint.clone()) }
     } else { .None }
     let existed = prev_fp_opt is .Some(_)
-    if prev_fp_opt == .Some(fp.clone()) {
+    if prev_fp_opt == .Some(fp) {
         return false
     }
+    let (sources, scan_fp) = scan_source_dir(dir)
     mount_or_reload_unit(
         mut state,
         UnitSpec {
@@ -2016,7 +2121,7 @@ pub fn tool_poll_sources(mut state: HostState, now_ms: u64) -> bool needs { std.
             node_key: CONTENT_NODE_KEY.clone()
             dir
             sources: move sources
-            fingerprint: fp
+            fingerprint: scan_fp
         },
         existed,
         now_ms,
@@ -2048,4 +2153,34 @@ priv fn content_query_json(mut state: HostState, export_name: str, args_json: st
     drain_unit_signals(mut state, now_ms)
     drain_node_events(mut state, now_ms)
     result
+}
+
+test "fingerprint_source_dir matches scan_source_dir and tracks add, edit, and delete on MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("fp_unit")?
+        std.sys.write_text("fp_unit/init.js", "exports.v = 1;")?
+        let fp0 = fingerprint_source_dir("fp_unit")
+        let (_, scan_fp0) = scan_source_dir("fp_unit")
+        assert fp0 == scan_fp0
+        assert fp0.starts_with("v2:1:")
+
+        std.sys.write_text("fp_unit/helper.js", "exports.h = 1;")?
+        let fp1 = fingerprint_source_dir("fp_unit")
+        let (_, scan_fp1) = scan_source_dir("fp_unit")
+        assert fp1 == scan_fp1
+        assert fp1 != fp0
+        assert fp1.starts_with("v2:2:")
+
+        std.sys.write_text("fp_unit/helper.js", "exports.h = 2;")?
+        let fp2 = fingerprint_source_dir("fp_unit")
+        let (_, scan_fp2) = scan_source_dir("fp_unit")
+        assert fp2 == scan_fp2
+        assert fp2 != fp1
+
+        std.sys.Fs.remove("fp_unit/helper.js")?
+        let fp3 = fingerprint_source_dir("fp_unit")
+        let (_, scan_fp3) = scan_source_dir("fp_unit")
+        assert fp3 == scan_fp3
+        assert fp3 == fp0
+    }
 }

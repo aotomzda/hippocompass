@@ -165,7 +165,7 @@ pub struct InputStateMachine {
     pub leader_deadline_ms: u64 = 0u64
     pub leader_timeout_ms: u64 = LEADER_TIMEOUT_MS_DEFAULT
     pub capture: Option<str> = .None
-    pub contexts: Vec<(str, str)> = []
+    pub contexts: Map<str, str> = Map.new()
     pub context_owners: Vec<ScriptContextOwner> = []
     pub leader_listeners: Vec<LeaderListener> = []
     pub gesture: Option<InputGestureState> = .None
@@ -174,8 +174,8 @@ pub struct InputStateMachine {
 pub fn InputStateMachine.new() -> InputStateMachine { InputStateMachine {} }
 
 pub fn InputStateMachine.clone_machine(src: InputStateMachine) -> InputStateMachine {
-    let contexts: Vec<(str, str)> = []
-    for c in src.contexts { contexts.push(c.clone()) }
+    let contexts: Map<str, str> = Map.new()
+    src.contexts.for_each { k, v => contexts.insert(k.clone(), v.clone()) }
     let context_owners: Vec<ScriptContextOwner> = []
     for o in src.context_owners { context_owners.push(o.clone()) }
     let leader_listeners: Vec<LeaderListener> = []
@@ -193,26 +193,14 @@ pub fn InputStateMachine.clone_machine(src: InputStateMachine) -> InputStateMach
 }
 
 pub fn InputStateMachine.set_context(mut sm: InputStateMachine, key: str, value: str) {
-    let kept: Vec<(str, str)> = []
-    for c in sm.contexts {
-        if c.0 != key { kept.push(c.clone()) }
+    if sm.contexts.get_view(key) is .Some(prev) {
+        if prev == value { return }
     }
-    kept.push((key.clone(), value.clone()))
-    sm.contexts = move kept
+    sm.contexts.insert(key.clone(), value.clone())
 }
 
 pub fn InputStateMachine.clear_context(mut sm: InputStateMachine, key: str) -> bool {
-    let kept: Vec<(str, str)> = []
-    let removed = false
-    for c in sm.contexts {
-        if c.0 == key {
-            removed = true
-        } else {
-            kept.push(c.clone())
-        }
-    }
-    sm.contexts = move kept
-    removed
+    sm.contexts.remove(key) is .Some(_)
 }
 
 /// Set a dynamic context key on behalf of a script owner; rejects reserved host keys or foreign-owned keys.
@@ -316,10 +304,10 @@ pub fn InputStateMachine.remove_owned_except(mut sm: InputStateMachine, owner: N
 }
 
 pub fn InputStateMachine.context_value(sm: InputStateMachine, key: str) -> Option<str> {
-    for c in sm.contexts {
-        if c.0 == key { return .Some(c.1.clone()) }
+    match sm.contexts.get_view(key) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
     }
-    .None
 }
 
 pub fn InputStateMachine.clear_leader(mut sm: InputStateMachine) {
@@ -341,8 +329,60 @@ pub fn InputStateMachine.end_gesture(mut sm: InputStateMachine) {
     sm.gesture = .None
 }
 
-/// Read-only lookup of a direct trigger entry matching active `when` guards (no leader mutation).
-pub fn InputStateMachine.resolve_trigger(sm: InputStateMachine, keymap: Keymap, trigger: str) -> Option<KeymapEntry> {
+priv fn eval_when_atom(sm: InputStateMachine, atom: view WhenAtom) -> bool {
+    match atom {
+        .Global => true
+        .Canvas => !is_context_true(sm, "overlay") && !is_context_true(sm, "text")
+        .Flag { key, negated } => {
+            let val = if key == "global" {
+                true
+            } else if key == "canvas" {
+                !is_context_true(sm, "overlay") && !is_context_true(sm, "text")
+            } else {
+                is_context_true(sm, key)
+            }
+            if negated { !val } else { val }
+        }
+        .Compare { key, expected, negated } => {
+            let matches = match sm.contexts.get_view(key) {
+                .Some(v) => v == expected
+                .None => false
+            }
+            if negated { !matches } else { matches }
+        }
+    }
+}
+
+priv fn eval_when_atoms(sm: InputStateMachine, atoms: [WhenAtom]) -> bool {
+    for i in 0u64..atoms.len() {
+        if !eval_when_atom(sm, atoms[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Fast indexed trigger lookup using pre-parsed `WhenAtom` guards (zero string allocations).
+pub fn InputStateMachine.resolve_trigger_indexed(
+    sm: InputStateMachine,
+    keymap: Keymap,
+    index: KeymapIndex,
+    trigger: str,
+) -> Option<KeymapEntry> {
+    let .Some(cands) = index.by_trigger.get_view(trigger) else { return .None }
+    for ci in 0u64..cands.len() {
+        let ei = cands[ci]
+        if ei < keymap.entries.len() && ei < index.parsed_guards.len() {
+            if eval_when_atoms(sm, index.parsed_guards[ei]) {
+                return .Some(keymap.entries[ei].clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Read-only reference lookup of a direct trigger entry matching active `when` guards (no leader mutation).
+priv fn InputStateMachine.resolve_trigger(sm: InputStateMachine, keymap: Keymap, trigger: str) -> Option<KeymapEntry> {
     for e in keymap.entries {
         if e.trigger == trigger && eval_guard(sm, e.when) {
             return .Some(e.clone())
@@ -401,7 +441,7 @@ priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
 }
 
 priv fn is_context_true(sm: InputStateMachine, key: str) -> bool {
-    match sm.context_value(key) {
+    match sm.contexts.get_view(key) {
         .Some(v) => v == "true"
         .None => false
     }
@@ -1136,4 +1176,38 @@ test "input guard supports negation, inequality, bare truthy keys, and generaliz
     // Default "space" fallback remains preserved when no direct "space" binding matches.
     assert InputStateMachine.dispatch(mut sm, km.current, "space", 40u64) is .None
     assert sm.leader_prefix == "space"
+}
+
+test "KeymapIndex matches resolve_trigger across guards and tracks pointer.move" {
+    let km_default = KeymapState.new()
+    assert !km_default.index.has_pointer_move
+
+    let cfg = std.json.Value.parse("{\"input\":{\"keymap\":[{\"trigger\":\"a\",\"when\":\"!overlay && mode == 'draw'\",\"command\":\"cmd.draw\"},{\"trigger\":\"a\",\"when\":\"global\",\"command\":\"cmd.global\"},{\"trigger\":\"b\",\"when\":\"canvas && flag != 'off'\",\"command\":\"cmd.canvas\"},{\"trigger\":\"pointer.move\",\"when\":\"overlay\",\"command\":\"cmd.move\"}]}}")?
+    let logs: Vec<str> = []
+    let km = KeymapState.new()
+    assert km.apply_config(cfg, mut logs)
+    assert km.index.has_pointer_move
+
+    let overlays: [str] = ["false", "true"]
+    let texts: [str] = ["false", "true"]
+    let modes: [str] = ["draw", "idle"]
+    let flags: [str] = ["on", "off"]
+    for ov in overlays {
+        for tx in texts {
+            for md in modes {
+                for fl in flags {
+                    let sm = InputStateMachine.new()
+                    sm.set_context("overlay", ov)
+                    sm.set_context("text", tx)
+                    sm.set_context("mode", md)
+                    sm.set_context("flag", fl)
+                    for trig in ["a", "b", "pointer.move", "missing"] {
+                        let expected = sm.resolve_trigger(km.current, trig)
+                        let got = sm.resolve_trigger_indexed(km.current, km.index, trig)
+                        assert got == expected
+                    }
+                }
+            }
+        }
+    }
 }

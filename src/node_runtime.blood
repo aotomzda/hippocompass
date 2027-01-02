@@ -304,6 +304,9 @@ pub struct UiSurfaceNode {
     pub svg_markup: str = ""
     pub svg_markup_hash: u64 = 0u64
     pub svg_asset: str = ""
+    pub has_svg: bool = false
+    pub prims_hash: u64 = 0u64
+    pub has_animated_canvas: bool = false
     pub children: Vec<UiSurfaceNode> = []
 }
 
@@ -910,6 +913,38 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32, mut remaining: u64) 
     let text_line_height = sanitize_nonneg_f32(v, "lineHeight")
     let (shadow_blur, shadow_dy, shadow_alpha) = parse_shadow_spec(v)
     let (has_radii, r_tl, r_tr, r_br, r_bl) = parse_radii_spec(v)
+    let computed_prims_hash: u64 = if prims.is_empty() {
+        0u64
+    } else {
+        let h: u64 = 14695981039346656037u64
+        h = (h ^ prims.len()).wrapping_mul(1099511628211u64)
+        for pi in 0u64..prims.len() {
+            let pv: u64 = match prims[pi] {
+                .Line { x1, y1, x2, y2, stroke } => (x1.to_bits().to_u64() ^ (y1.to_bits().to_u64() << 16u64) ^ (x2.to_bits().to_u64() << 32u64) ^ (y2.to_bits().to_u64() << 48u64)) ^ stroke.width.to_bits().to_u64() ^ stroke.color.r.to_bits().to_u64()
+                .Quad { x0, y0, cx, cy, x1, y1, stroke } => (x0.to_bits().to_u64() ^ (y0.to_bits().to_u64() << 16u64) ^ (cx.to_bits().to_u64() << 32u64) ^ (cy.to_bits().to_u64() << 48u64)) ^ x1.to_bits().to_u64() ^ y1.to_bits().to_u64() ^ stroke.width.to_bits().to_u64()
+                .Cubic { x0, y0, c1x, c1y, c2x, c2y, x1, y1, stroke } => (x0.to_bits().to_u64() ^ (y0.to_bits().to_u64() << 16u64) ^ (c1x.to_bits().to_u64() << 32u64) ^ (c1y.to_bits().to_u64() << 48u64)) ^ c2x.to_bits().to_u64() ^ c2y.to_bits().to_u64() ^ x1.to_bits().to_u64() ^ y1.to_bits().to_u64() ^ stroke.width.to_bits().to_u64()
+                .Arc { cx, cy, radius, a0, a1, stroke } => (cx.to_bits().to_u64() ^ (cy.to_bits().to_u64() << 16u64) ^ (radius.to_bits().to_u64() << 32u64)) ^ a0.to_bits().to_u64() ^ a1.to_bits().to_u64() ^ stroke.width.to_bits().to_u64()
+                .Ring { cx, cy, radius, a0, a1, level, stroke } => (cx.to_bits().to_u64() ^ (cy.to_bits().to_u64() << 16u64) ^ (radius.to_bits().to_u64() << 32u64)) ^ a0.to_bits().to_u64() ^ a1.to_bits().to_u64() ^ level.to_bits().to_u64() ^ stroke.width.to_bits().to_u64()
+                .Tri { x0, y0, x1, y1, x2, y2, color } => (x0.to_bits().to_u64() ^ (y0.to_bits().to_u64() << 16u64) ^ (x1.to_bits().to_u64() << 32u64) ^ (y1.to_bits().to_u64() << 48u64)) ^ x2.to_bits().to_u64() ^ y2.to_bits().to_u64() ^ color.r.to_bits().to_u64()
+            }
+            h = (h ^ pv).wrapping_mul(1099511628211u64)
+        }
+        if h == 0u64 { 1u64 } else { h }
+    }
+    let computed_has_anim: bool = for pi in 0u64..prims.len() {
+        let is_anim = match prims[pi] {
+            .Line { stroke, .. } => !(stroke.drift is ui.canvas.Drift.Still)
+            .Quad { stroke, .. } => !(stroke.drift is ui.canvas.Drift.Still)
+            .Cubic { stroke, .. } => !(stroke.drift is ui.canvas.Drift.Still)
+            .Arc { stroke, .. } => !(stroke.drift is ui.canvas.Drift.Still)
+            .Ring { stroke, .. } => !(stroke.drift is ui.canvas.Drift.Still)
+            .Tri { .. } => false
+        }
+        if is_anim { break true }
+    } else { false }
+    let computed_has_svg: bool = (kind is .Svg) || for ch in children {
+        if ch.has_svg { break true }
+    } else { false }
     .Some(UiSurfaceNode {
         kind
         key: json_str(v, "key") ?? ""
@@ -1011,6 +1046,9 @@ priv fn parse_ui_surface_rec(v: std.json.Value, depth: u32, mut remaining: u64) 
             if !raw_svg.is_empty() && raw_svg.len() <= MAX_SVG_SOURCE_BYTES { svg_markup_hash(raw_svg) } else { 0u64 }
         }
         svg_asset: json_str(v, "asset") ?? ""
+        has_svg: computed_has_svg
+        prims_hash: computed_prims_hash
+        has_animated_canvas: computed_has_anim
         children: move children
     })
 }
@@ -1366,15 +1404,12 @@ priv fn rehydrate_node_vm(
     let saved = unit_take_hibernated_state(mut state, content_id, id.raw)
     if saved is .None {
         if state.root_scene.node_key(id) is .Some(nkey) {
-            let list_kh = std.mem.take(mut state.units)
-            let out_kh: Vec<ScriptUnit> = []
-            for c in move list_kh {
-                if c.content_id == content_id {
-                    saved = c.persisted_key_hot_states.remove(nkey)
+            for i in 0u64..state.units.len() {
+                if state.units[i].content_id == content_id {
+                    saved = state.units[i].persisted_key_hot_states.remove(nkey)
+                    break
                 }
-                out_kh.push(move c)
             }
-            state.units = move out_kh
         }
     }
     let bridge = Shared.new_mutex(bridge_take_from_state(
@@ -1509,30 +1544,24 @@ pub fn resolve_element_runtimes(mut state: HostState, now_ms: u64) -> bool needs
 }
 
 priv fn unit_set_resolved_cache(mut state: HostState, content_id: NodeId, rev: u64, vis: Rect, zoom: f32) {
-    let list = std.mem.take(mut state.units)
-    let out: Vec<ScriptUnit> = []
-    for u in move list {
-        if u.content_id == content_id {
-            u.last_resolved_rev = .Some(rev)
-            u.last_resolved_vis = .Some(vis)
-            u.last_resolved_zoom = .Some(zoom)
+    for i in 0u64..state.units.len() {
+        if state.units[i].content_id == content_id {
+            state.units[i].last_resolved_rev = .Some(rev)
+            state.units[i].last_resolved_vis = .Some(vis)
+            state.units[i].last_resolved_zoom = .Some(zoom)
+            return
         }
-        out.push(move u)
     }
-    state.units = move out
 }
 
 priv fn unit_set_lifecycle(mut state: HostState, content_id: NodeId, lc: LifecycleState, paused_since: Option<u64>) -> bool {
-    let list = std.mem.take(mut state.units)
-    let out: Vec<ScriptUnit> = []
-    for u in move list {
-        if u.content_id == content_id {
-            u.lifecycle = lc
-            u.unit_paused_since_ms = paused_since
+    for i in 0u64..state.units.len() {
+        if state.units[i].content_id == content_id {
+            state.units[i].lifecycle = lc
+            state.units[i].unit_paused_since_ms = paused_since
+            break
         }
-        out.push(move u)
     }
-    state.units = move out
     state.root_scene.update_content_lifecycle(content_id, lc)
 }
 
@@ -2025,21 +2054,15 @@ priv fn resolve_unit_element_runtimes(mut state: HostState, content_id: NodeId, 
             next_active.insert(id_raw)
         }
     }
-    let pending_active: Option<Set<u64>> = .Some(move next_active)
-    let list_ae = std.mem.take(mut state.units)
-    let out_ae: Vec<ScriptUnit> = []
-    for c in move list_ae {
-        if c.content_id == content_id {
-            if std.mem.take(mut pending_active) is .Some(na) {
-                let active_acc = na
-                c.node_vms.for_each { k, _v => { let _ = active_acc.insert(k) } }
-                c.offscreen_since.for_each { k, _v => { let _ = active_acc.insert(k) } }
-                c.active_elements = move active_acc
-            }
+    for i in 0u64..state.units.len() {
+        if state.units[i].content_id == content_id {
+            let active_acc = next_active
+            state.units[i].node_vms.for_each { k, _v => { let _ = active_acc.insert(k) } }
+            state.units[i].offscreen_since.for_each { k, _v => { let _ = active_acc.insert(k) } }
+            state.units[i].active_elements = move active_acc
+            break
         }
-        out_ae.push(move c)
     }
-    state.units = move out_ae
 
     unit_set_resolved_cache(mut state, content_id, state.root_scene.revision, vis_world, zoom)
     changed
@@ -2155,21 +2178,18 @@ pub fn apply_lifecycle_lists(
 
     for rid in removed {
         let rem_unit: Option<NodeVmUnit> = .None
-        let list_rm = std.mem.take(mut state.units)
-        let out_rm: Vec<ScriptUnit> = []
-        for c in move list_rm {
-            if c.content_id == owner_content {
-                let _ = c.surfaces.remove(rid.raw)
-                let _ = c.surface_versions.remove(rid.raw)
-                let _ = c.offscreen_since.remove(rid.raw)
-                let _ = c.bg_wakes.remove(rid.raw)
-                let _ = c.hibernated_states.remove(rid.raw)
-                let _ = c.failed_node_vms.remove(rid.raw)
-                rem_unit = c.node_vms.remove(rid.raw)
+        for i in 0u64..state.units.len() {
+            if state.units[i].content_id == owner_content {
+                let _ = state.units[i].surfaces.remove(rid.raw)
+                let _ = state.units[i].surface_versions.remove(rid.raw)
+                let _ = state.units[i].offscreen_since.remove(rid.raw)
+                let _ = state.units[i].bg_wakes.remove(rid.raw)
+                let _ = state.units[i].hibernated_states.remove(rid.raw)
+                let _ = state.units[i].failed_node_vms.remove(rid.raw)
+                rem_unit = state.units[i].node_vms.remove(rid.raw)
+                break
             }
-            out_rm.push(move c)
         }
-        state.units = move out_rm
         if rem_unit is .Some(u) {
             dispose_node_vm_unit(mut u, owner_content, mut state)
         }
@@ -2178,15 +2198,12 @@ pub fn apply_lifecycle_lists(
     if !newly_scripted.is_empty() {
         let srcs = unit_sources_copy(state, owner_content)
         let key_hs: Map<str, str> = Map.new()
-        let list_kh2 = std.mem.take(mut state.units)
-        let out_kh2: Vec<ScriptUnit> = []
-        for c in move list_kh2 {
-            if c.content_id == owner_content {
-                key_hs = std.mem.replace(mut c.persisted_key_hot_states, Map.new())
+        for i in 0u64..state.units.len() {
+            if state.units[i].content_id == owner_content {
+                key_hs = std.mem.replace(mut state.units[i].persisted_key_hot_states, Map.new())
+                break
             }
-            out_kh2.push(move c)
         }
-        state.units = move out_kh2
         let boot_bridge = bridge_take_from_state(
             mut state,
             .Content { content_id: owner_content, generation: gen, is_candidate: false },
@@ -2219,25 +2236,19 @@ pub fn apply_lifecycle_lists(
                 apply_lifecycle_lists(mut state, owner_content, move nested_news, move nested_rems, move nested_wakes, move nested_resumes, now_ms)
             }
         }
-        let pending_kh: Option<Map<str, str>> = .Some(move key_hs)
-        let list_ns = std.mem.take(mut state.units)
-        let out_ns: Vec<ScriptUnit> = []
-        for c in move list_ns {
-            if c.content_id == owner_content {
-                if std.mem.take(mut pending_kh) is .Some(rem_kh) {
-                    c.persisted_key_hot_states = move rem_kh
-                }
+        for i in 0u64..state.units.len() {
+            if state.units[i].content_id == owner_content {
+                state.units[i].persisted_key_hot_states = move key_hs
                 let tk: Vec<u64> = []
                 temp_vms.for_each { k, _v => tk.push(k) }
                 for k in tk {
                     if temp_vms.remove(k) is .Some(v) {
-                        c.node_vms.insert(k, move v)
+                        state.units[i].node_vms.insert(k, move v)
                     }
                 }
+                break
             }
-            out_ns.push(move c)
         }
-        state.units = move out_ns
     }
 
     for wid in woken {
@@ -2358,16 +2369,13 @@ pub fn refresh_element_surfaces(mut state: HostState, now_ms: u64) needs { std.s
         for meta in metas {
             let id = meta.id
             if meta.runtime.render_culled {
-                let list_c = std.mem.take(mut state.units)
-                let out_c: Vec<ScriptUnit> = []
-                for c in move list_c {
-                    if c.content_id == content_id {
-                        let _ = c.surfaces.remove(id.raw)
-                        let _ = c.surface_versions.remove(id.raw)
+                for ui_idx in 0u64..state.units.len() {
+                    if state.units[ui_idx].content_id == content_id {
+                        let _ = state.units[ui_idx].surfaces.remove(id.raw)
+                        let _ = state.units[ui_idx].surface_versions.remove(id.raw)
+                        break
                     }
-                    out_c.push(move c)
                 }
-                state.units = move out_c
                 continue
             }
             live_ids.insert(id.raw)
@@ -2451,6 +2459,9 @@ pub fn refresh_element_surfaces(mut state: HostState, now_ms: u64) needs { std.s
                         if state.units[ui_idx].content_id == content_id {
                             let resolved_node = node
                             resolve_surface_svg_assets(mut resolved_node, state.units[ui_idx].sources)
+                            if resolved_node.has_svg {
+                                state.units[ui_idx].has_svg_surfaces = true
+                            }
                             state.units[ui_idx].surfaces.insert(id.raw, move resolved_node)
                             state.units[ui_idx].surface_versions.insert(id.raw, meta.render_version)
                             state.units[ui_idx].surface_renders += 1u64
@@ -2461,23 +2472,25 @@ pub fn refresh_element_surfaces(mut state: HostState, now_ms: u64) needs { std.s
             }
         }
 
-        let list_st = std.mem.take(mut state.units)
-        let out_st: Vec<ScriptUnit> = []
-        for c in move list_st {
-            if c.content_id == content_id {
+        for ui_idx in 0u64..state.units.len() {
+            if state.units[ui_idx].content_id == content_id {
                 let stale: Vec<u64> = []
-                c.surfaces.for_each { k, _v =>
+                state.units[ui_idx].surfaces.for_each { k, _v =>
                     if !live_ids.contains(k) { stale.push(k) }
                 }
                 for sk in stale {
-                    let _ = c.surfaces.remove(sk)
-                    let _ = c.surface_versions.remove(sk)
+                    let _ = state.units[ui_idx].surfaces.remove(sk)
+                    let _ = state.units[ui_idx].surface_versions.remove(sk)
                 }
-                c.surfaces_revision = cur_rev
+                let any_svg = false
+                state.units[ui_idx].surfaces.for_each { _k, sv =>
+                    if sv.has_svg { any_svg = true }
+                }
+                state.units[ui_idx].has_svg_surfaces = any_svg
+                state.units[ui_idx].surfaces_revision = cur_rev
+                break
             }
-            out_st.push(move c)
         }
-        state.units = move out_st
     }
 }
 

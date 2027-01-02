@@ -1246,20 +1246,7 @@ priv fn sweep_scenario_reinspection(mode: PenWidthMode, mut global: SweepSummary
     )
 
     // WorkspaceSnapshot encode/decode round-trip precision check on far off-origin 1000x circle.
-    let saved_strokes: Vec<Stroke> = []
-    for st in state.drawing.strokes {
-        saved_strokes.push(clone_stroke(st))
-    }
-    let snap = WorkspaceSnapshot {
-        schema_version: WORKSPACE_SCHEMA_VERSION
-        ink: PersistedInk {
-            default_width: state.drawing.default_width
-            default_color: state.drawing.default_color
-            width_mode: state.drawing.width_mode
-            strokes: move saved_strokes
-        }
-    }
-    let .Some(encoded) = snap.encode() else {
+    let .Some(encoded) = encode_live_workspace_json(mut state) else {
         std.test.fail_msg("$sname: WorkspaceSnapshot encode failed")
         return
     }

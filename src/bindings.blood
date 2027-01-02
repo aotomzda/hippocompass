@@ -411,9 +411,138 @@ pub fn parse_keymap(config: std.json.Value) -> Keymap fails { KeymapParseError }
     }
 }
 
-/// Live keymap state with bounded diagnostics.
+/// Pre-parsed atomic clause from a `when` guard string (evaluated with zero allocations).
+@derive(Eq, Show)
+pub enum WhenAtom {
+    Global
+    Canvas
+    Flag { key: str, negated: bool }
+    Compare { key: str, expected: str, negated: bool }
+}
+
+/// Pre-indexed keymap for O(1) trigger lookup, O(1) `pointer.move` checks, and allocation-free guard evaluation.
+pub struct KeymapIndex {
+    pub has_pointer_move: bool = false
+    pub by_trigger: Map<str, Vec<u64>> = Map.new()
+    pub parsed_guards: Vec<Vec<WhenAtom>> = []
+}
+
+priv fn trim_guard_quotes(s: str) -> str {
+    let t = std.text.trim(s)
+    if t.starts_with("'") && t.ends_with("'") && t.len() >= 2u64 {
+        return (t[1..t.len()-1]).clone()
+    }
+    if t.starts_with("\"") && t.ends_with("\"") && t.len() >= 2u64 {
+        return (t[1..t.len()-1]).clone()
+    }
+    t
+}
+
+priv fn find_guard_and(g: str) -> Option<u64> {
+    let in_single = false
+    let in_double = false
+    let i = 0u64
+    while i + 1u64 < g.len() {
+        let b = g.byte(i)
+        if in_single {
+            if b == 39u8 { in_single = false }
+        } else if in_double {
+            if b == 34u8 { in_double = false }
+        } else {
+            if b == 39u8 { in_single = true }
+            else if b == 34u8 { in_double = true }
+            else if b == 38u8 && g.byte(i + 1u64) == 38u8 {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_when_clause_atom(clause: str) -> Option<WhenAtom> {
+    let c = std.text.trim(clause)
+    if c.is_empty() { return .None }
+    if c.starts_with("!") && !c.contains("!=") {
+        let rest: view str = c[1u64..c.len()]
+        let inner = rest.to_owned()
+        return match parse_when_clause_atom(inner) {
+            .Some(.Global) => .Some(.Flag { key: "global", negated: true })
+            .Some(.Canvas) => .Some(.Flag { key: "canvas", negated: true })
+            .Some(.Flag { key, negated }) => .Some(.Flag { key, negated: !negated })
+            .Some(.Compare { key, expected, negated }) => .Some(.Compare { key, expected, negated: !negated })
+            .None => .None
+        }
+    }
+    if c.contains("!=") {
+        let pos = std.text.find(c, "!=") catch { std.NotFound { .. } => return .None }
+        let left = std.text.trim(c[0..pos])
+        let right = trim_guard_quotes(c[pos + 2..c.len()])
+        return .Some(.Compare { key: left.clone(), expected: right, negated: true })
+    }
+    if c == "global" { return .Some(.Global) }
+    if c == "canvas" { return .Some(.Canvas) }
+    if c.contains("==") {
+        let pos = std.text.find(c, "==") catch { std.NotFound { .. } => return .None }
+        let left = std.text.trim(c[0..pos])
+        let right = trim_guard_quotes(c[pos + 2..c.len()])
+        return .Some(.Compare { key: left.clone(), expected: right, negated: false })
+    }
+    .Some(.Flag { key: c.clone(), negated: false })
+}
+
+priv fn parse_when_guard(guard: str) -> Vec<WhenAtom> {
+    let out: Vec<WhenAtom> = []
+    let rem = std.text.trim(guard)
+    while !rem.is_empty() {
+        match find_guard_and(rem) {
+            .Some(pos) => {
+                if parse_when_clause_atom(rem[0..pos]) is .Some(a) {
+                    out.push(a)
+                }
+                let next_v: view str = rem[pos + 2..rem.len()]
+                rem = std.text.trim(next_v.to_owned())
+            }
+            .None => {
+                if parse_when_clause_atom(rem) is .Some(a) {
+                    out.push(a)
+                }
+                break
+            }
+        }
+    }
+    out
+}
+
+pub fn KeymapIndex.build(km: Keymap) -> KeymapIndex {
+    let by_trigger: Map<str, Vec<u64>> = Map.new()
+    let parsed_guards: Vec<Vec<WhenAtom>> = Vec.with_capacity(km.entries.len())
+    for i in 0u64..km.entries.len() {
+        let e = km.entries[i]
+        parsed_guards.push(parse_when_guard(e.when))
+        match by_trigger.remove(e.trigger) {
+            .Some(list) => {
+                let l = list
+                l.push(i)
+                by_trigger.insert(e.trigger.clone(), move l)
+            }
+            .None => {
+                by_trigger.insert(e.trigger.clone(), [i])
+            }
+        }
+    }
+    let has_pointer_move = by_trigger.contains("pointer.move")
+    KeymapIndex {
+        has_pointer_move
+        by_trigger
+        parsed_guards
+    }
+}
+
+/// Live keymap state with bounded diagnostics and pre-built trigger/guard index.
 pub struct KeymapState {
     pub current: Keymap = Keymap.defaults()
+    pub index: KeymapIndex = KeymapIndex.build(Keymap.defaults())
     priv logged_invalid: Set<str> = Set.new()
 }
 
@@ -430,7 +559,10 @@ pub fn KeymapState.apply_config(mut state: KeymapState, config: std.json.Value, 
         }
     }
     let changed = next != state.current
-    state.current = next
+    if changed {
+        state.index = KeymapIndex.build(next)
+        state.current = next
+    }
     changed
 }
 

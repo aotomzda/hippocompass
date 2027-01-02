@@ -511,7 +511,6 @@ pub struct RootScene {
     pub revision: u64 = 0u64
     priv next_id: u64 = 1u64
     priv nodes: Map<u64, SceneNode> = Map.new()
-    priv keys: Set<str> = Set.new()
     priv key_to_id: Map<str, NodeId> = Map.new()
     pub trace: Vec<LifecycleEntry> = []
     pub pending_events: Vec<NodeEvent> = []
@@ -647,10 +646,6 @@ pub fn RootScene.new(world: WorldId) -> RootScene {
         parent: .Some(NodeId.new(1u64))
         state: .Grid { state: GridState {} }
     }
-    scene.keys.insert(ROOT_NODE_KEY.clone())
-    scene.keys.insert(CAMERA_NODE_KEY.clone())
-    scene.keys.insert(BACKGROUND_NODE_KEY.clone())
-    scene.keys.insert(GRID_NODE_KEY.clone())
     scene.key_to_id.insert(ROOT_NODE_KEY.clone(), NodeId.new(1u64))
     scene.key_to_id.insert(CAMERA_NODE_KEY.clone(), NodeId.new(2u64))
     scene.key_to_id.insert(BACKGROUND_NODE_KEY.clone(), NodeId.new(3u64))
@@ -688,7 +683,6 @@ pub fn RootScene.clone_scene(src: RootScene) -> RootScene {
         revision: src.revision
         next_id: src.next_id
         nodes: Map.new()
-        keys: Set.new()
         key_to_id: Map.new()
         trace: []
         pending_events: src.pending_events.clone()
@@ -709,7 +703,6 @@ pub fn RootScene.clone_scene(src: RootScene) -> RootScene {
             ready: v.ready
             state: v.state.clone()
         }
-        out.keys.insert(copied.key.clone())
         out.key_to_id.insert(copied.key.clone(), copied.id)
         out.nodes.insert(raw_id, move copied)
         if raw_id >= out.next_id {
@@ -1076,13 +1069,13 @@ pub fn RootScene.attach_node(mut scene: RootScene, parent: NodeId, move spec: No
     let key = match spec.key {
         .Some(k) => {
             if k.is_empty() { fail .EmptyKey }
-            if scene.keys.contains(k) { fail .DuplicateKey { key: k.clone() } }
+            if scene.key_to_id.contains(k) { fail .DuplicateKey { key: k.clone() } }
             k.clone()
         }
         .None => {
             let candidate_id = id.raw
             let gen_key = "${GENERATED_NODE_KEY_PREFIX}${candidate_id}"
-            while scene.keys.contains(gen_key) {
+            while scene.key_to_id.contains(gen_key) {
                 candidate_id += 1u64
                 gen_key = "${GENERATED_NODE_KEY_PREFIX}${candidate_id}"
             }
@@ -1090,7 +1083,6 @@ pub fn RootScene.attach_node(mut scene: RootScene, parent: NodeId, move spec: No
         }
     }
     scene.next_id += 1u64
-    scene.keys.insert(key.clone())
     scene.key_to_id.insert(key.clone(), id)
     let new_node = SceneNode {
         id
@@ -1141,7 +1133,6 @@ pub fn RootScene.detach_node(mut scene: RootScene, id: NodeId) fails { SceneErro
     for rem_id in subtree {
         scene.remove_element_spatial(rem_id)
         if scene.nodes.remove(rem_id.raw) is .Some(removed) {
-            scene.keys.remove(removed.key)
             scene.key_to_id.remove(removed.key)
         }
     }
@@ -1726,7 +1717,7 @@ pub fn RootScene.restore_subtree(
         let s = subtree[i]
         if s.key.is_empty() { return false }
         if !seen_ids.insert(s.id.raw) || !seen_keys.insert(s.key.clone()) { return false }
-        if scene.nodes.contains(s.id.raw) || scene.keys.contains(s.key) {
+        if scene.nodes.contains(s.id.raw) || scene.key_to_id.contains(s.key) {
             return false
         }
         if s.bounds is .Some(b) {
@@ -1758,7 +1749,6 @@ pub fn RootScene.restore_subtree(
             ready: false
             state: s.state.clone()
         }
-        scene.keys.insert(s.key.clone())
         scene.key_to_id.insert(s.key.clone(), s.id)
         scene.nodes.insert(s.id.raw, move node)
         scene.sync_element_spatial(s.id, s.kind, s.bounds)

@@ -21,7 +21,7 @@ Implementation details of the two-layer pointer gesture recognizer, unified keym
 
 - **`PointerLane` (`Managed` | `Raw`):** declared on `CommandEntry.lane` (default `.Managed`, configurable via `@app/commands.register(id, handler, { lane })`) and optionally overridden per rule on `KeymapEntry.lane` (`"lane": "raw" | "managed"`).
 - **On `handle_pointer_down_at`:** resolves `<button>.drag`, `<button>.click`, and `<button>.hold` (gated by `HOLD_MENU_TOOL`) in the live context. Enters `PointerLane.Raw` automatically if `(entry.lane ?? cmd_entry.lane) == .Raw`, **or** if `<button>.drag` is bound with no competing click or hold (e.g. default `middle.drag = camera.pan`). Otherwise enters `PointerLane.Managed`. (`PointerLane` applies to button `.drag` triggers; `"pointer.move"` is always immediate while `Idle`.)
-- **On `handle_pointer_move_at`:** when `pointer.phase is .Idle`, checks whether `"pointer.move"` resolves to a registered command in the live context (`config.json` `input.keymap` + `CommandRegistry`); toggling a context key activates or deactivates `RawMove` on the very next `PointerMove`.
+- **On `handle_pointer_move_at`:** when `pointer.phase is .Idle`, short-circuits immediately when `!keymap.index.has_pointer_move`; otherwise checks `resolve_trigger_indexed` for `"pointer.move"` in the live context (`config.json` `input.keymap` + `CommandRegistry`). Toggling a context key activates or deactivates `RawMove` on the very next `PointerMove`.
 
 ## Layer 2: `HostState` dispatch (`src/host.blood`)
 
@@ -32,4 +32,5 @@ Implementation details of the two-layer pointer gesture recognizer, unified keym
 ## Keymap & `InputStateMachine` (`src/bindings.blood`, `src/input.blood`)
 
 - `parse_keymap` parses `input.keymap` (or translates legacy `input.bindings` when `input.keymap` is absent); invalid sections are rejected wholesale with bounded diagnostics (`MAX_LOGGED_INVALID_BINDINGS`).
-- `InputStateMachine` evaluates `when` boolean expressions (`&&`, `!`, `==`, `!=`) against reserved host contexts (`canvas`, `overlay`, `selection`, `inkSelection`, `text`, `global`) and script-owned dynamic contexts, tracks multi-step leader prefixes (`leaderTimeoutMs` default `600` ms, cleared on `escape`/`blur`/timeout), and publishes read-only `LeaderState` completions.
+- `KeymapState` builds a `KeymapIndex` (`by_trigger: Map<str, Vec<u64>>`, pre-parsed `WhenAtom` guards, and `has_pointer_move: bool`) whenever config changes; `InputStateMachine.resolve_trigger_indexed` evaluates guards with zero string allocations.
+- `InputStateMachine` stores contexts in `Map<str, str>` (ignoring no-op writes), evaluates `when` boolean expressions (`&&`, `!`, `==`, `!=`) against reserved host contexts (`canvas`, `overlay`, `selection`, `inkSelection`, `text`, `global`) and script-owned dynamic contexts, tracks multi-step leader prefixes (`leaderTimeoutMs` default `600` ms, cleared on `escape`/`blur`/timeout), and publishes read-only `LeaderState` completions.

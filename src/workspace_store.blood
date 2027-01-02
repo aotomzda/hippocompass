@@ -82,6 +82,7 @@ pub fn WorkspaceStore.new(path: str) -> WorkspaceStore {
 priv fn valid_props_json_or_empty(raw: str) -> str {
     let trimmed = std.text.trim(raw)
     if trimmed.is_empty() { return "{}" }
+    if trimmed == "{}" || trimmed == "null" { return trimmed.clone() }
     let ok = try {
         let _ = std.json.Value.parse(trimmed)?
         true
@@ -160,20 +161,34 @@ priv fn push_json_stroke(mut buf: std.bytes.Bytes, s: Stroke) {
     buf.push_str("]}")
 }
 
-pub fn WorkspaceSnapshot.encode(snap: WorkspaceSnapshot) -> Option<str> {
+priv fn encode_workspace_parts(
+    schema_version: u64,
+    ink_default_width: f32,
+    ink_default_color: Option<ui.Color>,
+    ink_width_mode: PenWidthMode,
+    ink_strokes: [Stroke],
+    scenes: [PersistedSceneRecord],
+    nodes: [PersistedNodeRecord],
+    workspace_apps: [WorkspaceAppRecord],
+    app_hot_states: Map<str, str>,
+    app_node_hot_states: Map<str, Map<str, str>>,
+    shared_resources: Map<str, str>,
+    shapes: [CanvasShape],
+    archived_sketches: [ArchivedSketch],
+) -> Option<str> {
     let buf = std.bytes.Bytes.new()
-    let dw = positive_finite_or_f32(snap.ink.default_width, DEFAULT_STROKE_WIDTH)
-    buf.push_str("{\"schema_version\":${snap.schema_version},\"ink\":{\"defaultWidth\":$dw,\"defaultColor\":")
-    push_json_opt_color(mut buf, snap.ink.default_color)
-    buf.push_str(",\"widthMode\":\"${snap.ink.width_mode.as_str()}\",\"strokes\":[")
-    for i in 0u64..snap.ink.strokes.len() {
+    let dw = positive_finite_or_f32(ink_default_width, DEFAULT_STROKE_WIDTH)
+    buf.push_str("{\"schema_version\":$schema_version,\"ink\":{\"defaultWidth\":$dw,\"defaultColor\":")
+    push_json_opt_color(mut buf, ink_default_color)
+    buf.push_str(",\"widthMode\":\"${ink_width_mode.as_str()}\",\"strokes\":[")
+    for i in 0u64..ink_strokes.len() {
         if i > 0u64 { buf.push_byte(',') }
-        push_json_stroke(mut buf, snap.ink.strokes[i])
+        push_json_stroke(mut buf, ink_strokes[i])
     }
     buf.push_str("]},\"scenes\":[")
-    for i in 0u64..snap.scenes.len() {
+    for i in 0u64..scenes.len() {
         if i > 0u64 { buf.push_byte(',') }
-        let sc = snap.scenes[i]
+        let sc = scenes[i]
         let ka = if sc.keep_alive { "true" } else { "false" }
         let hid = if sc.hidden { "true" } else { "false" }
         let sus = if sc.suspended { "true" } else { "false" }
@@ -207,9 +222,9 @@ pub fn WorkspaceSnapshot.encode(snap: WorkspaceSnapshot) -> Option<str> {
         buf.push_str("}}")
     }
     buf.push_str("],\"nodes\":[")
-    for i in 0u64..snap.nodes.len() {
+    for i in 0u64..nodes.len() {
         if i > 0u64 { buf.push_byte(',') }
-        let nd = snap.nodes[i]
+        let nd = nodes[i]
         let pka = if nd.pause.keep_alive { "true" } else { "false" }
         let ptm = if is_finite_f64(nd.pause.timeout_ms) && nd.pause.timeout_ms >= 0.0 { nd.pause.timeout_ms } else { 0.0 }
         let phm = if is_finite_f64(nd.pause.hibernate_ms) && nd.pause.hibernate_ms >= 0.0 { nd.pause.hibernate_ms } else { DEFAULT_HIBERNATE_MS }
@@ -242,11 +257,11 @@ pub fn WorkspaceSnapshot.encode(snap: WorkspaceSnapshot) -> Option<str> {
         buf.push_byte('}')
     }
     buf.push_str("]")
-    if !snap.workspace_apps.is_empty() {
+    if !workspace_apps.is_empty() {
         buf.push_str(",\"workspaceApps\":[")
-        for i in 0u64..snap.workspace_apps.len() {
+        for i in 0u64..workspace_apps.len() {
             if i > 0u64 { buf.push_byte(',') }
-            let a = snap.workspace_apps[i]
+            let a = workspace_apps[i]
             let ahm = if is_finite_f64(a.hibernate_ms) && a.hibernate_ms >= 0.0 { a.hibernate_ms } else { DEFAULT_HIBERNATE_MS }
             buf.push_str("{\"id\":")
             buf.push_str(json_escape_str(a.id))
@@ -260,11 +275,11 @@ pub fn WorkspaceSnapshot.encode(snap: WorkspaceSnapshot) -> Option<str> {
                 buf.push_str(json_escape_str(a.groups[g]))
             }
             buf.push_str("],\"keepAlive\":${if a.keep_alive { "true" } else { "false" }},\"hidden\":${if a.hidden { "true" } else { "false" }},\"suspended\":${if a.suspended { "true" } else { "false" }},\"hibernateMs\":$ahm,\"createdMs\":${a.created_ms}")
-            if snap.app_hot_states.get_view(a.id) is .Some(hs) {
+            if app_hot_states.get_view(a.id) is .Some(hs) {
                 buf.push_str(",\"hotState\":")
                 buf.push_str(json_escape_str(hs.to_owned()))
             }
-            if snap.app_node_hot_states.get_view(a.id) is .Some(nm) && !nm.is_empty() {
+            if app_node_hot_states.get_view(a.id) is .Some(nm) && !nm.is_empty() {
                 buf.push_str(",\"nodeHotStates\":{")
                 let nkeys: Vec<str> = []
                 nm.for_each { k, _v => nkeys.push(k.clone()) }
@@ -282,32 +297,32 @@ pub fn WorkspaceSnapshot.encode(snap: WorkspaceSnapshot) -> Option<str> {
         }
         buf.push_byte(']')
     }
-    if !snap.shared_resources.is_empty() {
+    if !shared_resources.is_empty() {
         let rkeys: Vec<str> = []
-        snap.shared_resources.for_each { k, _v => rkeys.push(k.clone()) }
+        shared_resources.for_each { k, _v => rkeys.push(k.clone()) }
         rkeys.sort()
         buf.push_str(",\"sharedResources\":{")
         for i in 0u64..rkeys.len() {
             if i > 0u64 { buf.push_byte(',') }
             buf.push_str(json_escape_str(rkeys[i]))
             buf.push_byte(':')
-            buf.push_str(valid_props_json_or_empty(snap.shared_resources.get_view(rkeys[i]) ?? "null"))
+            buf.push_str(valid_props_json_or_empty(shared_resources.get_view(rkeys[i]) ?? "null"))
         }
         buf.push_byte('}')
     }
-    if !snap.shapes.is_empty() {
+    if !shapes.is_empty() {
         buf.push_str(",\"shapes\":[")
-        for i in 0u64..snap.shapes.len() {
+        for i in 0u64..shapes.len() {
             if i > 0u64 { buf.push_byte(',') }
-            push_persisted_shape(mut buf, snap.shapes[i])
+            push_persisted_shape(mut buf, shapes[i])
         }
         buf.push_byte(']')
     }
-    if !snap.archived_sketches.is_empty() {
+    if !archived_sketches.is_empty() {
         buf.push_str(",\"archivedSketches\":[")
-        for i in 0u64..snap.archived_sketches.len() {
+        for i in 0u64..archived_sketches.len() {
             if i > 0u64 { buf.push_byte(',') }
-            let a = snap.archived_sketches[i]
+            let a = archived_sketches[i]
             buf.push_str("{\"id\":")
             buf.push_str(json_escape_str(a.id))
             buf.push_str(",\"createdMs\":${a.created_ms},\"appId\":")
@@ -329,11 +344,27 @@ pub fn WorkspaceSnapshot.encode(snap: WorkspaceSnapshot) -> Option<str> {
         buf.push_byte(']')
     }
     buf.push_byte('}')
+    buf.push_byte('\n')
     let raw = buf.to_str() catch { std.Malformed { .. } => return .None }
-    let pretty = std.json.format_pretty(raw) catch { std.json.Bad { .. } => return .None }
-    let out = pretty
-    out.push("\n")
-    .Some(out)
+    .Some(raw)
+}
+
+priv fn WorkspaceSnapshot.encode(snap: WorkspaceSnapshot) -> Option<str> {
+    encode_workspace_parts(
+        snap.schema_version,
+        snap.ink.default_width,
+        snap.ink.default_color,
+        snap.ink.width_mode,
+        snap.ink.strokes,
+        snap.scenes,
+        snap.nodes,
+        snap.workspace_apps,
+        snap.app_hot_states,
+        snap.app_node_hot_states,
+        snap.shared_resources,
+        snap.shapes,
+        snap.archived_sketches,
+    )
 }
 
 priv fn decode_color_obj(v: std.json.Value) -> Option<ui.Color> {
@@ -896,10 +927,7 @@ pub fn WorkspaceStore.load(store: WorkspaceStore, mut logs: Vec<str>) -> Option<
     .Some(move decoded)
 }
 
-pub fn WorkspaceStore.save(store: WorkspaceStore, snap: WorkspaceSnapshot) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let .Some(encoded) = snap.encode() else {
-        fail std.sys.io(std.sys.IoKind.Invalid, store.path)
-    }
+pub fn WorkspaceStore.save_encoded(store: WorkspaceStore, encoded: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if (try std.path.parent(store.path)).ok() is .Some(parent) {
         if !parent.is_empty() && parent != "." {
             std.sys.Fs.make_dir_all(parent)?
@@ -978,6 +1006,94 @@ priv fn snapshot_live_unit_hot_state(mut state: HostState, content_id: NodeId) -
         }
     }
     (move unit_hs, move node_hs)
+}
+
+/// Encode the live workspace directly from borrowed host collections without deep-cloning
+/// strokes, shapes, apps, shared resources, or archived sketches.
+pub fn encode_live_workspace_json(mut state: HostState) -> Option<str> needs { std.sys.Clock } {
+    let host_elems = state.root_scene.collect_host_element_records()
+    let nodes: Vec<PersistedNodeRecord> = Vec.with_capacity(host_elems.len())
+    for rec in move host_elems {
+        let es = rec.2
+        nodes.push(PersistedNodeRecord {
+            key: rec.0
+            parent_key: rec.1
+            label: es.label
+            fill: es.fill
+            bounds: rec.3
+            owner_key: .None
+            export_name: es.export_name
+            props_json: es.props_json
+            script: es.script
+            groups: es.groups
+            pause: es.pause
+            hot_state_json: .None
+        })
+    }
+
+    let unit_entries: Vec<(NodeId, str, str, Option<Rect>, str, bool, bool, bool, f64)> = []
+    let app_unit_entries: Vec<(NodeId, str)> = []
+    for u in state.units {
+        if u.origin is .SceneNode || u.origin is .Tool {
+            unit_entries.push((
+                u.content_id,
+                u.id.clone(),
+                u.dir.clone(),
+                u.bounds,
+                u.props_json.clone(),
+                u.keep_alive,
+                u.hidden,
+                u.suspended,
+                u.hibernate_ms,
+            ))
+        } else if u.origin is .WorkspaceApp {
+            app_unit_entries.push((u.content_id, u.id.clone()))
+        }
+    }
+    let scenes: Vec<PersistedSceneRecord> = []
+    for ue in move unit_entries {
+        let (unit_hs, node_hs) = snapshot_live_unit_hot_state(mut state, ue.0)
+        scenes.push(PersistedSceneRecord {
+            id: ue.1
+            script: ue.2
+            bounds: ue.3
+            props_json: ue.4
+            keep_alive: ue.5
+            hidden: ue.6
+            suspended: ue.7
+            hibernate_ms: ue.8
+            hot_state_json: move unit_hs
+            node_hot_states: move node_hs
+        })
+    }
+
+    let app_hot_states: Map<str, str> = Map.new()
+    let app_node_hot_states: Map<str, Map<str, str>> = Map.new()
+    for ae in move app_unit_entries {
+        let (unit_hs, node_hs) = snapshot_live_unit_hot_state(mut state, ae.0)
+        if unit_hs is .Some(hs) {
+            app_hot_states.insert(ae.1.clone(), move hs)
+        }
+        if !node_hs.is_empty() {
+            app_node_hot_states.insert(ae.1, move node_hs)
+        }
+    }
+
+    encode_workspace_parts(
+        WORKSPACE_SCHEMA_VERSION,
+        state.drawing.default_width,
+        state.drawing.default_color,
+        state.drawing.width_mode,
+        state.drawing.strokes,
+        scenes,
+        nodes,
+        state.workspace_bus.apps,
+        app_hot_states,
+        app_node_hot_states,
+        state.workspace_bus.resources,
+        state.shapes.shapes,
+        state.sketch_archive.items,
+    )
 }
 
 /// Capture a durable `WorkspaceSnapshot` of ink, host-owned nodes, and `ScriptUnit` hot states.
@@ -1445,7 +1561,11 @@ test "workspace snapshot encode/decode round-trip and atomic MemFs store" {
         let logs: Vec<str> = []
         assert store.load(mut logs) is .None
         assert logs.is_empty()
-        store.save(snap)?
+        let .Some(encoded_snap) = snap.encode() else {
+            assert false
+            return
+        }
+        store.save_encoded(encoded_snap)?
         let loaded = store.load(mut logs)
         assert loaded is .Some(_)
         assert logs.is_empty()

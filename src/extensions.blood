@@ -257,32 +257,48 @@ pub fn extensions_load_or_reload(mut state: HostState, now_ms: u64) -> bool need
     subdirs.sort()
 
     let fp_buf = std.bytes.Bytes.new()
-    let desired: Vec<UnitSpec> = []
-    for sub in subdirs {
+    let unit_fps: Vec<(str, str, str)> = []
+    for sub in move subdirs {
         let unit_dir = std.path.join(root, sub)
-        let (srcs, ufp) = scan_source_dir(unit_dir)
+        let ufp = fingerprint_source_dir(unit_dir)
         fp_buf.push_str(sub)
         fp_buf.push_byte('=')
         fp_buf.push_str(ufp)
         fp_buf.push_str(";\n")
-        desired.push(UnitSpec {
-            origin: .Extension
-            id: sub.clone()
-            node_key: extension_node_key(sub)
-            dir: unit_dir
-            props_json: "{}"
-            pass_props_to_enter: false
-            sources: move srcs
-            fingerprint: ufp
-        })
+        unit_fps.push((move sub, move unit_dir, move ufp))
     }
     let combined_fp = match (try fp_buf.to_str()) {
         .Ok(s) => s
         .Err(_) => "invalid-utf8-fingerprint"
     }
     let ext_count = state.unit_count(.Extension)
-    if combined_fp == state.extensions.last_fingerprint && ext_count == desired.len() {
+    if combined_fp == state.extensions.last_fingerprint && ext_count == unit_fps.len() {
         return false
+    }
+    let desired: Vec<UnitSpec> = []
+    for pair in move unit_fps {
+        let sub = pair.0
+        let unit_dir = pair.1
+        let ufp = pair.2
+        let reused: Option<Map<str, str>> = for u in state.units {
+            if u.origin == .Extension && u.id == sub && u.dir == unit_dir && u.last_fingerprint == ufp && (u.live || (u.rt is .None && u.last_error is .None)) {
+                break .Some(u.sources.clone())
+            }
+        } else { .None }
+        let (srcs, final_fp) = match reused {
+            .Some(existing) => (move existing, move ufp)
+            .None => scan_source_dir(unit_dir)
+        }
+        desired.push(UnitSpec {
+            origin: .Extension
+            id: sub.clone()
+            node_key: extension_node_key(sub)
+            dir: move unit_dir
+            props_json: "{}"
+            pass_props_to_enter: false
+            sources: move srcs
+            fingerprint: move final_fp
+        })
     }
     let changed = reconcile_origin_units(mut state, .Extension, move desired, now_ms)
     state.extensions.last_fingerprint = combined_fp
@@ -303,10 +319,10 @@ pub fn scene_nodes_reconcile(mut state: HostState, now_ms: u64) -> bool needs { 
     }
 
     let fp_buf = std.bytes.Bytes.new()
-    let desired: Vec<UnitSpec> = []
+    let staged: Vec<(SceneNodeConfig, str, str)> = []
     for sp in enabled {
         let unit_dir = resolve_scene_script_dir(state.paths.config, sp.script)
-        let (srcs, ufp) = scan_source_dir(unit_dir)
+        let ufp = fingerprint_source_dir(unit_dir)
         fp_buf.push_str(sp.id)
         fp_buf.push_byte('|')
         fp_buf.push_str(unit_dir)
@@ -323,28 +339,44 @@ pub fn scene_nodes_reconcile(mut state: HostState, now_ms: u64) -> bool needs { 
         fp_buf.push_str("|${sp.hibernate_ms}|")
         fp_buf.push_str(ufp)
         fp_buf.push_str(";\n")
+        staged.push((sp.clone(), unit_dir, ufp))
+    }
+    let combined_fp = match (try fp_buf.to_str()) {
+        .Ok(s) => s
+        .Err(_) => "invalid-utf8-fingerprint"
+    }
+    if combined_fp == state.scene_nodes.last_fingerprint && state.unit_count(.SceneNode) == staged.len() {
+        return false
+    }
+    let desired: Vec<UnitSpec> = []
+    for item in move staged {
+        let sp = item.0
+        let unit_dir = item.1
+        let ufp = item.2
+        let reused: Option<Map<str, str>> = for u in state.units {
+            if u.origin == .SceneNode && u.id == sp.id && u.dir == unit_dir && u.last_fingerprint == ufp && (u.live || (u.rt is .None && u.last_error is .None)) {
+                break .Some(u.sources.clone())
+            }
+        } else { .None }
+        let (srcs, final_fp) = match reused {
+            .Some(existing) => (move existing, move ufp)
+            .None => scan_source_dir(unit_dir)
+        }
         desired.push(UnitSpec {
             origin: .SceneNode
             id: sp.id.clone()
             node_key: scene_node_key(sp.id)
-            dir: unit_dir
+            dir: move unit_dir
             props_json: sp.props_json.clone()
             pass_props_to_enter: true
             sources: move srcs
-            fingerprint: ufp
+            fingerprint: move final_fp
             bounds: sp.bounds
             keep_alive: sp.keep_alive
             hidden: sp.hidden
             suspended: sp.suspended
             hibernate_ms: sp.hibernate_ms
         })
-    }
-    let combined_fp = match (try fp_buf.to_str()) {
-        .Ok(s) => s
-        .Err(_) => "invalid-utf8-fingerprint"
-    }
-    if combined_fp == state.scene_nodes.last_fingerprint && state.unit_count(.SceneNode) == desired.len() {
-        return false
     }
     let changed = reconcile_origin_units(mut state, .SceneNode, move desired, now_ms)
     state.scene_nodes.last_fingerprint = combined_fp
@@ -1634,7 +1666,7 @@ pub fn config_extensions_load_or_reload(mut state: HostState, now_ms: u64) -> bo
     }
     state.config_extensions.reconcile_fetch_queue(enabled, cache_root, now_ms, mut state.logs)
     let fp_buf = std.bytes.Bytes.new()
-    let desired: Vec<UnitSpec> = []
+    let staged: Vec<(ConfigExtensionSpec, str, str, bool)> = []
     for sp0 in enabled {
         let sp = sp0.clone()
         let dir_opt: Option<str> = if sp.source == "local" {
@@ -1649,20 +1681,17 @@ pub fn config_extensions_load_or_reload(mut state: HostState, now_ms: u64) -> bo
                 .None => .None
             }
         }
-        let (dir, srcs, ufp) = match dir_opt {
-            .Some(d) => {
-                let (s, f) = scan_source_dir(d)
-                (d, move s, f)
-            }
+        let (dir, ufp, from_live) = match dir_opt {
+            .Some(d) => (d, fingerprint_source_dir(d), false)
             .None => {
                 // Preserve an already-live unit while fetching or on transient failure instead of unmounting it.
-                let kept_live: Option<(str, Map<str, str>, str)> = for u in state.units {
+                let kept_live: Option<(str, str)> = for u in state.units {
                     if u.origin == .ConfigExtension && u.id == sp.id && u.live {
-                        break .Some((u.dir.clone(), u.sources.clone(), u.last_fingerprint.clone()))
+                        break .Some((u.dir.clone(), u.last_fingerprint.clone()))
                     }
                 } else { .None }
                 match kept_live {
-                    .Some(triple) => triple
+                    .Some((ld, lfp)) => (ld, lfp, true)
                     .None => continue
                 }
             }
@@ -1683,28 +1712,57 @@ pub fn config_extensions_load_or_reload(mut state: HostState, now_ms: u64) -> bo
         fp_buf.push_str("|${sp.hibernate_ms}|")
         fp_buf.push_str(ufp)
         fp_buf.push_str(";\n")
+        staged.push((sp, dir, ufp, from_live))
+    }
+    let combined_fp = match (try fp_buf.to_str()) {
+        .Ok(s) => s
+        .Err(_) => "invalid-utf8-fingerprint"
+    }
+    if combined_fp == state.config_extensions.last_fingerprint && state.unit_count(.ConfigExtension) == staged.len() {
+        return false
+    }
+    let desired: Vec<UnitSpec> = []
+    for item in move staged {
+        let sp = item.0
+        let dir = item.1
+        let ufp = item.2
+        let from_live = item.3
+        let (srcs, final_fp) = if from_live {
+            let kept: Option<Map<str, str>> = for u in state.units {
+                if u.origin == .ConfigExtension && u.id == sp.id && u.live {
+                    break .Some(u.sources.clone())
+                }
+            } else { .None }
+            match kept {
+                .Some(ks) => (move ks, move ufp)
+                .None => continue
+            }
+        } else {
+            let reused: Option<Map<str, str>> = for u in state.units {
+                if u.origin == .ConfigExtension && u.id == sp.id && u.dir == dir && u.last_fingerprint == ufp && (u.live || (u.rt is .None && u.last_error is .None)) {
+                    break .Some(u.sources.clone())
+                }
+            } else { .None }
+            match reused {
+                .Some(existing) => (move existing, move ufp)
+                .None => scan_source_dir(dir)
+            }
+        }
         desired.push(UnitSpec {
             origin: .ConfigExtension
-            id: sp.id
+            id: move sp.id
             node_key: "${CONFIG_EXTENSION_NODE_KEY_PREFIX}${sp.id}"
-            dir: dir
-            props_json: sp.props_json
+            dir: move dir
+            props_json: move sp.props_json
             pass_props_to_enter: true
             sources: move srcs
-            fingerprint: ufp
+            fingerprint: move final_fp
             bounds: sp.bounds
             keep_alive: sp.keep_alive
             hidden: sp.hidden
             suspended: sp.suspended
             hibernate_ms: sp.hibernate_ms
         })
-    }
-    let combined_fp = match (try fp_buf.to_str()) {
-        .Ok(s) => s
-        .Err(_) => "invalid-utf8-fingerprint"
-    }
-    if combined_fp == state.config_extensions.last_fingerprint && state.unit_count(.ConfigExtension) == desired.len() {
-        return false
     }
     let changed = reconcile_origin_units(mut state, .ConfigExtension, move desired, now_ms)
     state.config_extensions.last_fingerprint = combined_fp

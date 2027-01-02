@@ -87,6 +87,7 @@ pub struct SvgCacheKey {
 
 pub struct SvgTextureCache {
     priv entries: Map<SvgCacheKey, SvgCacheEntry> = Map.new()
+    priv last_used_ticks: Map<SvgCacheKey, u64> = Map.new()
     priv pending_requests: Map<SvgCacheKey, SvgRasterRequest> = Map.new()
     pub pending_uploads: Vec<SvgUploadJob> = []
     pub pending_releases: Vec<ui.ImageId> = []
@@ -544,14 +545,12 @@ pub fn SvgTextureCache.request_hashed(
     let prev_h: u64 = 0u64
     let crop_match = false
     let is_upgrade = false
-    if cache.entries.remove(key) is .Some(entry) {
-        let e = entry
-        e.last_used_tick = cur_tick
-        prev_bucket = .Some(e.bucket_px)
-        prev_w = e.width
-        prev_h = e.height
-        crop_match = same_crop(e.crop, san_crop)
-        cache.entries.insert(key, move e)
+    if cache.entries.get_view(key) is .Some(entry) {
+        prev_bucket = .Some(entry.bucket_px)
+        prev_w = entry.width
+        prev_h = entry.height
+        crop_match = same_crop(entry.crop, san_crop)
+        cache.last_used_ticks.insert(key, cur_tick)
         is_upgrade = true
     }
 
@@ -614,12 +613,17 @@ priv fn evict_lru_if_needed(mut cache: SvgTextureCache) {
         let oldest_key: Option<SvgCacheKey> = .None
         let oldest_tick: u64 = 18_446_744_073_709_551_615u64
         cache.entries.for_each { k, ev =>
-            if ev.last_used_tick < oldest_tick {
-                oldest_tick = ev.last_used_tick
+            let used = match cache.last_used_ticks.get_view(k) {
+                .Some(t) => t
+                .None => ev.last_used_tick
+            }
+            if used < oldest_tick {
+                oldest_tick = used
                 oldest_key = .Some(k)
             }
         }
         let .Some(ek) = oldest_key else { break }
+        let _ = cache.last_used_ticks.remove(ek)
         if cache.entries.remove(ek) is .Some(rem) {
             if cache.total_bytes >= rem.byte_size {
                 cache.total_bytes -= rem.byte_size
@@ -730,6 +734,7 @@ pub fn SvgTextureCache.commit_upload(
         viewbox
         text_spans: move text_spans
     })
+    cache.last_used_ticks.insert(key, cache.tick)
     cache.total_bytes += byte_size
     evict_lru_if_needed(mut cache)
 }
@@ -754,6 +759,7 @@ pub fn SvgTextureCache.release_owner(mut cache: SvgTextureCache, owner_id: u64) 
         if ev.owner_id == owner_id { drop_entries.push(k) }
     }
     for k in drop_entries {
+        let _ = cache.last_used_ticks.remove(k)
         if cache.entries.remove(k) is .Some(rem) {
             if cache.total_bytes >= rem.byte_size {
                 cache.total_bytes -= rem.byte_size

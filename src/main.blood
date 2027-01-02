@@ -55,7 +55,9 @@ pub fn main() -> u8 {
                 let now_ns = if s.draw_diag.enabled { std.sys.Clock.now() } else { 0u64 }
                 let now_ms = if s.draw_diag.enabled { now_ns / 1_000_000u64 } else { host_clock_ms() }
                 s.last_now_ms = now_ms
-                if !s.frame_armed && !is_frame {
+                let skip_timer_scan = s.units.is_empty()
+                    || (msg is .PointerMove { .. } && (s.active_drag is .Some(.Draw) || (s.pointer.phase is .Idle && !s.keymap.index.has_pointer_move)))
+                if !s.frame_armed && !is_frame && !skip_timer_scan {
                     let wake_opt = next_timer_wake_ms(s, now_ms)
                     if wake_opt is .Some(_) || !s.svg_cache.pending_requests.is_empty() {
                         let wait_ms = wake_opt ?? 16u64
@@ -142,7 +144,7 @@ pub fn main() -> u8 {
                     s.flush_camera(false)
                 }
                 if is_up || is_tick || s.pending_workspace_save {
-                    s.flush_workspace(false)
+                    s.flush_workspace_debounced(now_ms, false)
                 }
                 if s.draw_diag.enabled {
                     s.draw_diag.flush()

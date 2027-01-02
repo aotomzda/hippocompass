@@ -5,6 +5,17 @@
 /// - `resolve_element_runtimes` skips unchanged frames and `next_timer_wake_ms` reports idle `.None`
 namespace hippocompass
 
+priv fn active_filter_centerline_for_test(mut f: ActiveStrokeFilter, stroke: Stroke) -> Option<SmoothedCenterline> {
+    let _ = f.advance_prefix(stroke)
+    let (restore_kind, prev, plen, ok) = f.apply_tail()
+    if !ok {
+        return .None
+    }
+    let cl_opt = centerline_from_filtered_d(f.prefix_view())
+    f.restore_tail(restore_kind, prev, plen)
+    cl_opt
+}
+
 test "incremental ActiveStrokeFilter matches reference smoothed_centerline bit-for-bit" {
     let style = StrokeStyle.theme_default(true)
     let stroke = Stroke { id: 1u64, points: [], style }
@@ -22,7 +33,7 @@ test "incremental ActiveStrokeFilter matches reference smoothed_centerline bit-f
             Vec2.new(fi * 3.0, std.f32.sin(fi * 0.15) * 40.0)
         }
         stroke.points.push(p)
-        let (inc, _, _) = filter.centerline_with_stats(stroke)
+        let inc = active_filter_centerline_for_test(mut filter, stroke)
         let ref_cl = smoothed_centerline(stroke.points, stroke.style.width)
         assert inc == ref_cl
         i += 1u64
@@ -76,7 +87,7 @@ test "sharp corners and hairpins preserve exact apex, ActiveStrokeFilter parity,
     let filter = ActiveStrokeFilter.new()
     for p in hairpin_pts {
         stroke.points.push(p)
-        let (inc, _, _) = filter.centerline_with_stats(stroke)
+        let inc = active_filter_centerline_for_test(mut filter, stroke)
         let ref_cl = smoothed_centerline(stroke.points, stroke.style.width)
         assert inc == ref_cl
     }
@@ -113,7 +124,7 @@ test "sharp corners and hairpins preserve exact apex, ActiveStrokeFilter parity,
     let mixed_filter = ActiveStrokeFilter.new()
     for p in mixed_pts {
         mixed.points.push(p)
-        let (inc, _, _) = mixed_filter.centerline_with_stats(mixed)
+        let inc = active_filter_centerline_for_test(mut mixed_filter, mixed)
         let ref_cl = smoothed_centerline(mixed.points, mixed.style.width)
         assert inc == ref_cl
     }
@@ -1154,7 +1165,7 @@ test "capture-scale smoothing removes zoomed-out pixel staircases while preservi
     let diag_filter = ActiveStrokeFilter.new()
     for p in diag_pts {
         diag_stroke.points.push(p)
-        let (inc, _, _) = diag_filter.centerline_with_stats(diag_stroke)
+        let inc = active_filter_centerline_for_test(mut diag_filter, diag_stroke)
         let ref_cl = smoothed_centerline_at_zoom(diag_stroke.points, diag_stroke.style.width, zoom)
         assert inc == ref_cl
     }
@@ -1336,7 +1347,7 @@ test "ink remains C1-smooth across capture and view zooms in World and Screen wi
             let filter = ActiveStrokeFilter.new()
             for p in diag_pts {
                 stroke.points.push(p)
-                let (inc, _, _) = filter.centerline_with_stats(stroke)
+                let inc = active_filter_centerline_for_test(mut filter, stroke)
                 let ref_cl = smoothed_centerline_at_zoom(stroke.points, w, cz)
                 assert inc == ref_cl
             }
@@ -1588,16 +1599,11 @@ test "off-origin Screen-Relative ink stays sub-pixel accurate from zoom 0.001 to
     std.test.assert_msg(max_gpu_err_px < 0.8, "deep-zoom GPU radial err=$max_gpu_err_px px")
 
     // Workspace snapshot encode/decode preserves sub-f32 precision of points_f64.
-    let snap = WorkspaceSnapshot {
-        schema_version: WORKSPACE_SCHEMA_VERSION
-        ink: PersistedInk {
-            default_width: 4.0
-            default_color: .None
-            width_mode: .Screen
-            strokes: [clone_stroke(circ)]
-        }
+    let op0 = state.drawing.strokes[1u64].points_f64[1u64]
+    let enc_opt = provide { std.sys.Clock.Fixed } {
+        encode_live_workspace_json(mut state)
     }
-    let .Some(encoded) = snap.encode() else {
+    let .Some(encoded) = enc_opt else {
         std.test.fail_msg("encode failed")
         return
     }
@@ -1607,9 +1613,8 @@ test "off-origin Screen-Relative ink stays sub-pixel accurate from zoom 0.001 to
             return
         }
     }
-    assert decoded.ink.strokes.len() == 1u64
-    let dp0 = decoded.ink.strokes[0u64].points_f64[1u64]
-    let op0 = circ.points_f64[1u64]
+    assert decoded.ink.strokes.len() == 2u64
+    let dp0 = decoded.ink.strokes[1u64].points_f64[1u64]
     assert std.f64.abs(dp0.x - op0.x) * 1000.0 < 0.01
     assert std.f64.abs(dp0.y - op0.y) * 1000.0 < 0.01
 }
@@ -1867,4 +1872,143 @@ test "off-origin drawing past 200719 percent stays exact and super-zoom renders 
         return
     }
     std.test.assert_msg(sz_ix < comp_ix, "expected editor.ink.superzoom ($sz_ix) before editor.ink.completed ($comp_ix)")
+}
+
+test "incremental sync_active_layer matches full centerline prims bit-for-bit across corners, micro-moves, and tail overwrites" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    let style = StrokeStyle.theme_default(true)
+    let samples: [Vec2d] = [
+        Vec2d.new(0.0, 0.0),
+        Vec2d.new(0.05, 0.02),
+        Vec2d.new(40.0, 0.0),
+        Vec2d.new(80.0, 0.0),
+        Vec2d.new(80.0, 40.0),
+        Vec2d.new(80.05, 40.04),
+        Vec2d.new(80.0, 80.0),
+        Vec2d.new(40.0, 20.0),
+        Vec2d.new(40.0, 20.0),
+        Vec2d.new(40.0, 90.0),
+        Vec2d.new(40.0, 20.0),
+        Vec2d.new(39.9, 20.0),
+        Vec2d.new(10.0, 20.0),
+        Vec2d.new(10.0, 20.1),
+        Vec2d.new(10.0, 20.0),
+        Vec2d.new(-30.0, 25.0),
+        Vec2d.new(-60.0, 60.0),
+        Vec2d.new(-60.0, 10.0),
+        Vec2d.new(-10.0, 10.0),
+    ]
+    assert state.drawing.begin_at_zoom_d(samples[0u64], style, 1.0)
+    for idx in 1u64..samples.len() {
+        let _ = state.drawing.extend_d(samples[idx])
+        state.ink_prim_cache.sync_active_only(state.drawing)
+        let .Some(act) = state.drawing.active else {
+            assert false
+            return
+        }
+        let ref_prims: Vec<CanvasPrim> = []
+        let (ref_cl_opt, _, _) = stroke_centerline_stats_for_stroke(act)
+        if ref_cl_opt is .Some(ref_cl) {
+            append_world_centerline_prims(
+                ref_cl,
+                state.ink_prim_cache.active_origin,
+                state.ink_prim_cache.active_octave_scale,
+                act.style,
+                mut ref_prims,
+            )
+        }
+        let inc_prims = state.ink_prim_cache.active_prims.view_of()
+        std.test.assert_msg(
+            inc_prims.len() == ref_prims.len(),
+            "step $idx: inc len ${inc_prims.len()} != ref len ${ref_prims.len()}",
+        )
+        for pi in 0u64..ref_prims.len() {
+            std.test.assert_msg(
+                prim_eq(inc_prims[pi], ref_prims[pi]),
+                "step $idx: prim $pi diverged from full reference",
+            )
+        }
+    }
+}
+
+test "ActiveDrag.MoveStroke updates transient moving layer without re-smoothing other strokes and handles cancel" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    let style = StrokeStyle.theme_default(true)
+    for i in 0u64..5u64 {
+        let y = (i.to_f64() - 2.0) * 60.0
+        assert state.drawing.begin_at_zoom_d(Vec2d.new(-40.0, y), style, 1.0)
+        assert state.drawing.extend_d(Vec2d.new(40.0, y))
+        assert state.drawing.finish() is .Some(_)
+    }
+    state.sync_caches()
+    let target_id = state.drawing.strokes[2u64].id
+    let orig_x0 = state.drawing.strokes[2u64].points_f64[0u64].x
+    let orig_y0 = state.drawing.strokes[2u64].points_f64[0u64].y
+    let smoothed_initial = state.ink_prim_cache.smoothed_count
+    assert smoothed_initial == 5u64
+
+    // Select tool enables MoveStroke on dragging a hit stroke.
+    state.shapes.active_tool = .Select
+    let start_s = state.view_transform().world_to_viewport(Vec2.new(0.0, 0.0))
+    let _ = state.handle_pointer_down(.Primary, start_s)
+    let _ = state.handle_pointer_move(Vec2.new(start_s.x + 20.0, start_s.y + 10.0))
+    assert state.ink_prim_cache.moving_stroke_id == .Some(target_id)
+    let smoothed_after_begin = state.ink_prim_cache.smoothed_count
+    // Additional DragMove steps must NOT re-smooth any stroke.
+    for step in 1u64..=5u64 {
+        let fs = step.to_f32()
+        let _ = state.handle_pointer_move(Vec2.new(start_s.x + 20.0 + fs * 10.0, start_s.y + 10.0 + fs * 4.0))
+    }
+    assert state.ink_prim_cache.smoothed_count == smoothed_after_begin
+
+    // Normal DragEnd commits surgically (+1 re-smooth, not +5).
+    assert state.handle_pointer_up(.Primary, Vec2.new(start_s.x + 70.0, start_s.y + 30.0), false)
+    assert state.ink_prim_cache.moving_stroke_id is .None
+    assert state.ink_prim_cache.smoothed_count <= smoothed_after_begin + 1u64
+    let moved_x0 = state.drawing.strokes[2u64].points_f64[0u64].x
+    let moved_y0 = state.drawing.strokes[2u64].points_f64[0u64].y
+    assert std.f64.abs((moved_x0 - orig_x0) - 70.0) < 0.5
+    assert std.f64.abs((moved_y0 - orig_y0) - 30.0) < 0.5
+
+    // Cancelled DragEnd restores original stroke coordinates and clears transient layer.
+    let s2 = state.view_transform().world_to_viewport(Vec2.new((moved_x0 + 40.0).to_f32(), moved_y0.to_f32()))
+    let _ = state.handle_pointer_down(.Primary, s2)
+    let _ = state.handle_pointer_move(Vec2.new(s2.x + 25.0, s2.y + 15.0))
+    assert state.ink_prim_cache.moving_stroke_id == .Some(target_id)
+    let smoothed_before_cancel = state.ink_prim_cache.smoothed_count
+    assert state.handle_pointer_cancel()
+    assert state.ink_prim_cache.moving_stroke_id is .None
+    assert state.ink_prim_cache.smoothed_count <= smoothed_before_cancel + 1u64
+    let restored_x0 = state.drawing.strokes[2u64].points_f64[0u64].x
+    let restored_y0 = state.drawing.strokes[2u64].points_f64[0u64].y
+    assert std.f64.abs(restored_x0 - moved_x0) < 0.5
+    assert std.f64.abs(restored_y0 - moved_y0) < 0.5
+}
+
+test "per-tier max_seg_overhang_w bounds tile probe pad below whole-stroke extent" {
+    let state = HostState.new_in_memory(Viewport.new(960.0, 640.0))
+    let style = StrokeStyle.theme_default(true)
+    assert state.drawing.begin_at_zoom_d(Vec2d.new(10.0, 10.0), style, 1.0)
+    for i in 1u64..=50u64 {
+        let v = 10.0 + i.to_f64() * 100.0
+        let _ = state.drawing.extend_d(Vec2d.new(v, v))
+    }
+    assert state.drawing.finish() is .Some(_)
+    state.sync_caches()
+    let .Some(oct) = state.ink_prim_cache.octaves.get_view(0i32) else {
+        assert false
+        return
+    }
+    assert oct.full.max_seg_overhang_w > 0.0
+    assert oct.max_extent_w > 4000.0
+    std.test.assert_msg(
+        oct.full.max_seg_overhang_w < oct.max_extent_w * 0.1,
+        "expected per-tier overhang ${oct.full.max_seg_overhang_w} << extent ${oct.max_extent_w}",
+    )
+    let sc = ui.Scene.open<HostMsg>(256, 960.0, 640.0)
+    let sh = ui.Window.headless(.Dark)
+    sc.prefer(.Instant)
+    sc.pending = .Rebuild(.Msg)
+    let _ = sc.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    assert sh.core.fb.strokes.len() > 0u64
 }

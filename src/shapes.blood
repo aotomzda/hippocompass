@@ -278,14 +278,19 @@ pub struct ShapeDocument {
     pub selected_region: Option<Rectd> = .None
     pub active_tool: ActiveSketchTool = .Pen
     pub spatial: SpatialIndex = SpatialIndex.new()
+    priv id_to_index: Map<u64, u64> = Map.new()
     pub revision: u64 = 0u64
 }
 
 pub fn ShapeDocument.new() -> ShapeDocument { ShapeDocument {} }
 
 pub fn ShapeDocument.clone_doc(src: ShapeDocument) -> ShapeDocument {
-    let shapes: Vec<CanvasShape> = []
-    for s in src.shapes { shapes.push(clone_shape(s)) }
+    let shapes: Vec<CanvasShape> = Vec.with_capacity(src.shapes.len())
+    let id_to_index: Map<u64, u64> = Map.new()
+    for i in 0u64..src.shapes.len() {
+        id_to_index.insert(src.shapes[i].id, i)
+        shapes.push(clone_shape(src.shapes[i]))
+    }
     let out = ShapeDocument {
         next_id: src.next_id
         shapes: move shapes
@@ -293,10 +298,18 @@ pub fn ShapeDocument.clone_doc(src: ShapeDocument) -> ShapeDocument {
         selected_region: src.selected_region
         active_tool: src.active_tool
         spatial: SpatialIndex.new()
+        id_to_index: move id_to_index
         revision: src.revision
     }
     out.rebuild_spatial()
     out
+}
+
+priv fn ShapeDocument.rebuild_id_index(mut doc: ShapeDocument) {
+    doc.id_to_index.clear()
+    for i in 0u64..doc.shapes.len() {
+        doc.id_to_index.insert(doc.shapes[i].id, i)
+    }
 }
 
 pub fn ShapeDocument.is_empty(doc: ShapeDocument) -> bool {
@@ -325,6 +338,8 @@ pub fn ShapeDocument.add_shape_with_id(mut doc: ShapeDocument, shape: CanvasShap
     }
     if s.id >= doc.next_id && s.id < MAX_U64_ID { doc.next_id = s.id + 1u64 }
     sync_shape_spatial(mut doc, s)
+    let new_idx = doc.shapes.len()
+    doc.id_to_index.insert(s.id, new_idx)
     doc.shapes.push(clone_shape(s))
     doc.revision += 1u64
     s
@@ -350,16 +365,18 @@ pub fn ShapeDocument.add_shape(mut doc: ShapeDocument, shape: CanvasShape) -> Op
         role_hint: s.role_hint.clone()
     }
     sync_shape_spatial(mut doc, created)
+    let new_idx = doc.shapes.len()
+    doc.id_to_index.insert(id, new_idx)
     doc.shapes.push(clone_shape(created))
     doc.revision += 1u64
     .Some(created)
 }
 
 pub fn ShapeDocument.find_index(doc: ShapeDocument, id: u64) -> Option<u64> {
-    for i in 0u64..doc.shapes.len() {
-        if doc.shapes[i].id == id { return .Some(i) }
+    match doc.id_to_index.get_view(id) {
+        .Some(i) if i < doc.shapes.len() && doc.shapes[i].id == id => .Some(i)
+        _ => .None
     }
-    .None
 }
 
 pub fn ShapeDocument.get(doc: ShapeDocument, id: u64) -> Option<CanvasShape> {
@@ -377,6 +394,7 @@ pub fn ShapeDocument.remove_shape_op(mut doc: ShapeDocument, id: u64) -> Option<
         if i != idx { next.push(clone_shape(doc.shapes[i])) }
     }
     doc.shapes = move next
+    doc.rebuild_id_index()
     doc.spatial.remove(id)
     if doc.selected_shape == .Some(id) { doc.selected_shape = .None }
     doc.revision += 1u64
@@ -389,13 +407,14 @@ pub fn ShapeDocument.insert_shape_at(mut doc: ShapeDocument, shape: CanvasShape,
         return
     }
     let at = if index > doc.shapes.len() { doc.shapes.len() } else { index }
-    let next: Vec<CanvasShape> = []
+    let next: Vec<CanvasShape> = Vec.with_capacity(doc.shapes.len() + 1u64)
     for i in 0u64..doc.shapes.len() {
         if i == at { next.push(clone_shape(s)) }
         next.push(clone_shape(doc.shapes[i]))
     }
     if at == doc.shapes.len() { next.push(clone_shape(s)) }
     doc.shapes = move next
+    doc.rebuild_id_index()
     if s.id >= doc.next_id && s.id < MAX_U64_ID { doc.next_id = s.id + 1u64 }
     sync_shape_spatial(mut doc, s)
     doc.revision += 1u64
@@ -432,6 +451,7 @@ pub fn ShapeDocument.clear_op(mut doc: ShapeDocument) -> Option<ShapeOp> {
     for s in doc.shapes { saved.push(clone_shape(s)) }
     doc.shapes.clear()
     doc.spatial = SpatialIndex.new()
+    doc.id_to_index.clear()
     doc.selected_shape = .None
     doc.revision += 1u64
     .Some(.ClearShapes { shapes: move saved })
@@ -452,6 +472,7 @@ pub fn ShapeDocument.restore_persisted(mut doc: ShapeDocument, move shapes: Vec<
         }
     }
     doc.shapes = move kept
+    doc.rebuild_id_index()
     doc.selected_shape = .None
     doc.selected_region = .None
     doc.next_id = if max_id < MAX_U64_ID { max_id + 1u64 } else { MAX_U64_ID }
@@ -463,13 +484,27 @@ pub fn ShapeDocument.hit_test_d(doc: ShapeDocument, wx: f64, wy: f64, tol: f64) 
     if !is_finite_f64(wx) || !is_finite_f64(wy) || !is_finite_f64(tol) { return .None }
     let r = if tol > 0.0 { tol } else { 0.0 }
     let cands = doc.spatial.query_rect_d(Rectd.new(wx - r, wy - r, r * 2.0, r * 2.0), 0.0)
-    let cand_set: Set<u64> = Set.new()
-    for id in cands { cand_set.insert(id) }
-    let i = doc.shapes.len()
-    while i > 0u64 {
-        i -= 1u64
-        let s = doc.shapes[i]
-        if !cand_set.contains(s.id) { continue }
+    if cands.is_empty() { return .None }
+    let cand_indices: Vec<u64> = Vec.with_capacity(cands.len())
+    for id in cands {
+        if doc.find_index(id) is .Some(idx) {
+            cand_indices.push(idx)
+        }
+    }
+    if cand_indices.is_empty() { return .None }
+    let si: u64 = 1u64
+    while si < cand_indices.len() {
+        let key_v = cand_indices[si]
+        let j = si
+        while j > 0u64 && cand_indices[j - 1u64] < key_v {
+            cand_indices[j] = cand_indices[j - 1u64]
+            j -= 1u64
+        }
+        cand_indices[j] = key_v
+        si += 1u64
+    }
+    for idx in cand_indices {
+        let s = doc.shapes[idx]
         match s.kind {
             .Line | .Arrow => {
                 let d_sq = point_segment_dist_sq_d(Vec2d.new(wx, wy), Vec2d.new(s.x0, s.y0), Vec2d.new(s.x1, s.y1))
@@ -492,11 +527,29 @@ pub fn ShapeDocument.hit_test_d(doc: ShapeDocument, wx: f64, wy: f64, tol: f64) 
 
 pub fn ShapeDocument.query_region_d(doc: ShapeDocument, area: Rectd) -> Vec<u64> {
     let cands = doc.spatial.query_rect_d(area, 0.0)
-    let cand_set: Set<u64> = Set.new()
-    for id in cands { cand_set.insert(id) }
-    let out: Vec<u64> = []
-    for s in doc.shapes {
-        if cand_set.contains(s.id) && rects_d_intersect(shape_bounds_d(s), area) {
+    if cands.is_empty() { return [] }
+    let cand_indices: Vec<u64> = Vec.with_capacity(cands.len())
+    for id in cands {
+        if doc.find_index(id) is .Some(idx) {
+            cand_indices.push(idx)
+        }
+    }
+    // Sort ascending for deterministic draw order.
+    let si: u64 = 1u64
+    while si < cand_indices.len() {
+        let key_v = cand_indices[si]
+        let j = si
+        while j > 0u64 && cand_indices[j - 1u64] > key_v {
+            cand_indices[j] = cand_indices[j - 1u64]
+            j -= 1u64
+        }
+        cand_indices[j] = key_v
+        si += 1u64
+    }
+    let out: Vec<u64> = Vec.with_capacity(cand_indices.len())
+    for idx in cand_indices {
+        let s = doc.shapes[idx]
+        if rects_d_intersect(shape_bounds_d(s), area) {
             out.push(s.id)
         }
     }
@@ -1086,4 +1139,47 @@ test "shapes NaN/Inf, negative stroke width, duplicate/MAX_U64_ID guards, and Sk
         ArchivedSketch { id: "sketch-129", created_ms: 2u64, bounds: Rectd.new(0.0, 0.0, 10.0, 10.0) },
     ])
     assert arch.next_seq == 130u64
+}
+
+test "ShapeDocument id_to_index, hit_test_d, and query_region_d stay consistent across mutations" {
+    let sdoc = ShapeDocument.new()
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let ids: Vec<u64> = []
+    for i in 0u64..4u64 {
+        let y = i.to_f64() * 80.0
+        let .Some(sh) = sdoc.add_shape(CanvasShape {
+            id: 0u64
+            kind: .Rect { radius: 4.0 }
+            x0: 0.0
+            y0: y
+            x1: 50.0
+            y1: y + 40.0
+            stroke_color: white
+        }) else { assert false; return }
+        ids.push(sh.id)
+    }
+    for i in 0u64..4u64 {
+        assert sdoc.find_index(ids[i]) == .Some(i)
+        assert sdoc.hit_test_d(25.0, i.to_f64() * 80.0 + 20.0, 4.0) == .Some(ids[i])
+    }
+    assert sdoc.query_region_d(Rectd.new(-10.0, -10.0, 70.0, 130.0)) == [ids[0u64], ids[1u64]]
+
+    assert sdoc.translate_shape(ids[1u64], 200.0, 0.0)
+    assert sdoc.hit_test_d(225.0, 100.0, 4.0) == .Some(ids[1u64])
+    assert sdoc.query_region_d(Rectd.new(-10.0, -10.0, 70.0, 130.0)) == [ids[0u64]]
+
+    let .Some(rm_op) = sdoc.remove_shape_op(ids[0u64]) else { assert false; return }
+    assert sdoc.find_index(ids[0u64]) is .None
+    assert sdoc.find_index(ids[1u64]) == .Some(0u64)
+    assert sdoc.find_index(ids[2u64]) == .Some(1u64)
+    assert sdoc.find_index(ids[3u64]) == .Some(2u64)
+
+    assert apply_shape_op_backward(mut sdoc, rm_op)
+    for i in 0u64..4u64 {
+        assert sdoc.find_index(ids[i]) == .Some(i)
+    }
+    assert apply_shape_op_forward(mut sdoc, rm_op)
+    assert sdoc.find_index(ids[0u64]) is .None
+    assert sdoc.hit_test_d(25.0, 180.0, 4.0) == .Some(ids[2u64])
+    assert sdoc.query_region_d(Rectd.new(-10.0, 150.0, 70.0, 130.0)) == [ids[2u64], ids[3u64]]
 }

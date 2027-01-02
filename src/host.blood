@@ -6,6 +6,7 @@ namespace hippocompass
 pub const DEFAULT_WINDOW_WIDTH: f32 = 960.0
 pub const DEFAULT_WINDOW_HEIGHT: f32 = 640.0
 pub const WATCH_INTERVAL_MS: u64 = 200u64
+pub const WORKSPACE_SAVE_DEBOUNCE_MS: u64 = 1500u64
 
 /// Active Layer-2 world/tool drag operation (exists only between `DragBegin` and `DragEnd`).
 @derive(Eq, Show)
@@ -73,6 +74,7 @@ pub struct HostState {
     pub ink_prim_cache: InkPrimCache = InkPrimCache.new()
     pub render_plan_cache: RenderPlanCache = RenderPlanCache.new()
     pub element_lod_cache: Map<u64, ElementScreenLod> = Map.new()
+    pub element_lod_key: Option<(TransformKey, u64)> = .None
     pub tool_dir: Option<str> = .None
     pub units: Vec<ScriptUnit> = []
     pub extensions: ExtensionsPipeline = ExtensionsPipeline.empty()
@@ -94,6 +96,7 @@ pub struct HostState {
     pub workspace_last_saved_defaults_rev: u64 = 0u64
     pub workspace_ever_saved: bool = false
     pub pending_workspace_save: bool = false
+    pub workspace_dirty_since_ms: Option<u64> = .None
     pub persisted_scene_hot_states: Map<str, str> = Map.new()
     pub persisted_node_hot_states: Map<str, str> = Map.new()
     pub persisted_extra_scenes: Vec<PersistedSceneRecord> = []
@@ -204,32 +207,33 @@ pub fn HostState.load(move paths: Paths, viewport: Viewport) -> HostState needs 
         state.extensions.root_dir = .Some(edir)
         let _ = extensions_load_or_reload(mut state, host_clock_ms())
     }
+    let any_mounted = false
     let _ = state.config_extensions.apply_config(state.config.value, mut state.logs)
     let ce_now = host_clock_ms()
     if config_extensions_load_or_reload(mut state, ce_now) {
-        let _ = resolve_element_runtimes(mut state, ce_now)
-        refresh_element_surfaces(mut state, ce_now)
+        any_mounted = true
     }
     let _ = state.scene_nodes.apply_config(state.config.value, mut state.logs)
     let sn_now = host_clock_ms()
     if scene_nodes_reconcile(mut state, sn_now) {
-        let _ = resolve_element_runtimes(mut state, sn_now)
-        refresh_element_surfaces(mut state, sn_now)
+        any_mounted = true
     }
     if !state.persisted_extra_scenes.is_empty() {
         mount_persisted_extra_scenes(mut state, host_clock_ms())
-        let _ = resolve_element_runtimes(mut state, host_clock_ms())
-        refresh_element_surfaces(mut state, host_clock_ms())
+        any_mounted = true
     }
     if !state.persisted_deferred_nodes.is_empty() {
         attach_deferred_persisted_nodes(mut state)
-        let _ = resolve_element_runtimes(mut state, host_clock_ms())
-        refresh_element_surfaces(mut state, host_clock_ms())
+        any_mounted = true
     }
     if !state.workspace_bus.apps.is_empty() {
         mount_persisted_workspace_apps(mut state, host_clock_ms())
-        let _ = resolve_element_runtimes(mut state, host_clock_ms())
-        refresh_element_surfaces(mut state, host_clock_ms())
+        any_mounted = true
+    }
+    if any_mounted {
+        let rt_now = host_clock_ms()
+        let _ = resolve_element_runtimes(mut state, rt_now)
+        refresh_element_surfaces(mut state, rt_now)
     }
     state.workspace_last_saved_ink_rev = state.drawing.completed_revision
     state.workspace_last_saved_scene_rev = state.root_scene.revision
@@ -276,24 +280,35 @@ pub fn HostState.init_draw_diag(mut state: HostState) needs { std.sys.Fs, std.sy
 
 priv fn HostState.sync_scene_and_grid_caches(mut state: HostState, vt: ViewTransform) {
     state.render_plan_cache.sync(state.root_scene)
-    let vis = vt.visible_world_rect(0.0)
-    let next_lods: Map<u64, ElementScreenLod> = Map.new()
-    for rn in state.render_plan_cache.nodes {
-        if rn.kind is .Element { subtree_bounds, .. } {
-            let prev_lod: Option<ElementScreenLod> = match state.element_lod_cache.get_view(rn.id.raw) {
-                .Some(p) => match p {
-                    .Culled => .Some(.Culled)
-                    .Proxy => .Some(.Proxy)
-                    .Summary => .Some(.Summary)
-                    .Full => .Some(.Full)
+    let lod_key = (TransformKey.from_vt(vt), state.root_scene.revision)
+    if state.element_lod_key != .Some(lod_key) {
+        let vis = vt.visible_world_rect(0.0)
+        let has_elem = for rn in state.render_plan_cache.nodes {
+            if rn.kind is .Element { .. } { break true }
+        } else { false }
+        if has_elem {
+            let next_lods: Map<u64, ElementScreenLod> = Map.new()
+            for rn in state.render_plan_cache.nodes {
+                if rn.kind is .Element { subtree_bounds, .. } {
+                    let prev_lod: Option<ElementScreenLod> = match state.element_lod_cache.get_view(rn.id.raw) {
+                        .Some(p) => match p {
+                            .Culled => .Some(.Culled)
+                            .Proxy => .Some(.Proxy)
+                            .Summary => .Some(.Summary)
+                            .Full => .Some(.Full)
+                        }
+                        .None => .None
+                    }
+                    let lod = classify_element_screen_lod(subtree_bounds, vis, vt.zoom, prev_lod)
+                    next_lods.insert(rn.id.raw, lod)
                 }
-                .None => .None
             }
-            let lod = classify_element_screen_lod(subtree_bounds, vis, vt.zoom, prev_lod)
-            next_lods.insert(rn.id.raw, lod)
+            state.element_lod_cache = move next_lods
+        } else if !state.element_lod_cache.is_empty() {
+            state.element_lod_cache.clear()
         }
+        state.element_lod_key = .Some(lod_key)
     }
-    state.element_lod_cache = move next_lods
     state.grid_cache.sync(vt)
     let (minor, major) = grid_resolved_colors(state)
     if state.grid_cache.geometry_view() is .Some(g) {
@@ -431,25 +446,7 @@ pub fn compute_zui_landmarks_raw(
         trim_landmarks(mut out, cap)
     }
     if drawing.strokes.len() > 0u64 {
-        let has_ink = false
-        let ix0 = 0.0f64
-        let iy0 = 0.0f64
-        let ix1 = 0.0f64
-        let iy1 = 0.0f64
-        for st in drawing.strokes {
-            if stroke_padded_bounds_d(st) is .Some((x0, y0, x1, y1)) {
-                if !is_finite_f64(x0) || !is_finite_f64(y0) || !is_finite_f64(x1) || !is_finite_f64(y1) { continue }
-                if !has_ink {
-                    ix0 = x0; iy0 = y0; ix1 = x1; iy1 = y1; has_ink = true
-                } else {
-                    if x0 < ix0 { ix0 = x0 }
-                    if y0 < iy0 { iy0 = y0 }
-                    if x1 > ix1 { ix1 = x1 }
-                    if y1 > iy1 { iy1 = y1 }
-                }
-            }
-        }
-        if has_ink {
+        if drawing.total_bounds_d() is .Some((ix0, iy0, ix1, iy1)) {
             push_landmark_candidate(vt, "ink", "ink", "Ink (${drawing.strokes.len()})", ix0, iy0, ix1 - ix0, iy1 - iy0, mut out)
             trim_landmarks(mut out, cap)
         }
@@ -566,6 +563,7 @@ priv fn collect_svg_requests_rec(
     vis_world: Rect,
     mut cache: SvgTextureCache,
 ) {
+    if !surf.has_svg { return }
     if surf.kind is .Svg {
         if !surf.svg_markup.is_empty() && surf.w > 0.0 && surf.h > 0.0 {
             let bg_opt: Option<ui.Color> = resolve_color_spec(surf.fill, theme)
@@ -600,9 +598,10 @@ pub fn HostState.sync_svg_surfaces(mut state: HostState, now_ms: u64) {
     state.svg_cache.note_zoom(vt.zoom, now_ms)
     let theme: ui.tokens.Theme = if state.system_dark { .Dark } else { .Light }
     for ui_idx in 0u64..state.units.len() {
-        if !state.units[ui_idx].live { continue }
+        if !state.units[ui_idx].live || !state.units[ui_idx].has_svg_surfaces { continue }
         let owner_id = state.units[ui_idx].content_id.raw
         state.units[ui_idx].surfaces.for_each { nid_raw, surf =>
+            if !surf.has_svg { return }
             let eb = state.root_scene.node_bounds(NodeId.new(nid_raw))
             collect_svg_requests_rec(surf, owner_id, vt.zoom, theme, true, eb, vis_world, mut state.svg_cache)
         }
@@ -726,7 +725,7 @@ priv fn wheel_trigger(shift: bool, alt: bool) -> str {
 pub fn HostState.handle_click(mut state: HostState, button: BindingButton, screen_point: Vec2) -> bool {
     state.sync_input_contexts()
     let trigger = button_trigger(button, "click")
-    let .Some(entry) = state.input_state.resolve_trigger(state.keymap.current, trigger) else {
+    let .Some(entry) = state.input_state.resolve_trigger_indexed(state.keymap.current, state.keymap.index, trigger) else {
         return false
     }
     if !state.commands.contains(entry.command) { return false }
@@ -753,10 +752,10 @@ pub fn HostState.handle_wheel(mut state: HostState, event: WheelInput) -> bool {
     if !state.tools.is_active(NAVIGATION_TOOL) { return false }
     state.sync_input_contexts()
     let mod_trig = wheel_trigger(event.shift, event.alt)
-    let resolved: Option<KeymapEntry> = match state.input_state.resolve_trigger(state.keymap.current, mod_trig) {
+    let resolved: Option<KeymapEntry> = match state.input_state.resolve_trigger_indexed(state.keymap.current, state.keymap.index, mod_trig) {
         .Some(e) => .Some(e)
         .None => if mod_trig != "wheel" {
-            state.input_state.resolve_trigger(state.keymap.current, "wheel")
+            state.input_state.resolve_trigger_indexed(state.keymap.current, state.keymap.index, "wheel")
         } else {
             .None
         }
@@ -860,7 +859,7 @@ priv fn HostState.begin_active_drag(
 ) -> bool {
     state.sync_input_contexts()
     let drag_trigger = button_trigger(button, "drag")
-    let drag_cmd: Option<str> = match state.input_state.resolve_trigger(state.keymap.current, drag_trigger) {
+    let drag_cmd: Option<str> = match state.input_state.resolve_trigger_indexed(state.keymap.current, state.keymap.index, drag_trigger) {
         .Some(e) if state.commands.contains(e.command) => .Some(e.command)
         _ => .None
     }
@@ -895,10 +894,13 @@ priv fn HostState.begin_active_drag(
                         let _ = state.tools.select_node(state.root_scene, .None)
                         let wdx = (cur_world_d.x - start_world_d.x).to_f32()
                         let wdy = (cur_world_d.y - start_world_d.y).to_f32()
+                        state.ink_prim_cache.sync(state.drawing, vt)
                         let moved = state.drawing.translate_stroke_raw(sid, wdx, wdy)
+                        if moved {
+                            state.ink_prim_cache.begin_move_stroke(state.drawing, sid, 0.0, 0.0)
+                        }
                         state.active_drag = .Some(.MoveStroke { id: sid, total_dx_d: if moved { wdx.to_f64() } else { 0.0 }, total_dy_d: if moved { wdy.to_f64() } else { 0.0 } })
                         state.input_state.begin_gesture(drag_trigger, CMD_INK_MOVE, now_ns / 1_000_000u64)
-                        if moved { state.sync_caches() }
                         return true
                     }
                     state.shapes.selected_shape = .None
@@ -1011,12 +1013,16 @@ priv fn HostState.begin_active_drag(
             let node_cleared = state.tools.select_node(state.root_scene, .None)
             let wdx = (cur_world_d.x - start_world_d.x).to_f32()
             let wdy = (cur_world_d.y - start_world_d.y).to_f32()
+            state.ink_prim_cache.sync(state.drawing, vt)
             let moved = state.drawing.translate_stroke_raw(sid, wdx, wdy)
+            if moved {
+                state.ink_prim_cache.begin_move_stroke(state.drawing, sid, 0.0, 0.0)
+            }
             let total_dx_d = if moved { wdx.to_f64() } else { 0.0 }
             let total_dy_d = if moved { wdy.to_f64() } else { 0.0 }
             state.active_drag = .Some(.MoveStroke { id: sid, total_dx_d, total_dy_d })
             state.input_state.begin_gesture(drag_trigger, CMD_INK_MOVE, now_ns / 1_000_000u64)
-            if moved || sel_changed || node_cleared { state.sync_caches() }
+            if sel_changed || node_cleared { state.sync_scene_and_grid_caches(vt) }
             return moved
         }
         return false
@@ -1120,12 +1126,21 @@ priv fn HostState.update_active_drag(
             let wdx = (cur_w.x - prev_w.x).to_f32()
             let wdy = (cur_w.y - prev_w.y).to_f32()
             if state.drawing.translate_stroke_raw(id, wdx, wdy) {
+                let next_dx = total_dx_d + wdx.to_f64()
+                let next_dy = total_dy_d + wdy.to_f64()
                 state.active_drag = .Some(.MoveStroke {
                     id
-                    total_dx_d: total_dx_d + wdx.to_f64()
-                    total_dy_d: total_dy_d + wdy.to_f64()
+                    total_dx_d: next_dx
+                    total_dy_d: next_dy
                 })
-                state.sync_caches()
+                if state.ink_prim_cache.moving_stroke_id == .Some(id) {
+                    state.ink_prim_cache.update_move_stroke(
+                        state.ink_prim_cache.moving_offset.x + wdx.to_f64(),
+                        state.ink_prim_cache.moving_offset.y + wdy.to_f64(),
+                    )
+                } else {
+                    state.sync_caches()
+                }
                 return true
             }
             false
@@ -1251,16 +1266,22 @@ priv fn HostState.end_active_drag(
             if cancelled {
                 if state.drawing.translate_stroke_raw(id, -total_dx, -total_dy) {
                     changed = true
-                    state.sync_caches()
                 }
-            } else if is_finite_f32(total_dx) && is_finite_f32(total_dy) && (total_dx != 0.0 || total_dy != 0.0) {
-                let _ = state.history.record_op(
-                    "Move Stroke #$id",
-                    now_ns / 1_000_000u64,
-                    .None,
-                    .Ink { op: .TranslateStroke { id, dx: total_dx, dy: total_dy } },
-                )
-                drain_history_effects(mut state)
+                state.ink_prim_cache.end_move_stroke(state.drawing)
+                state.sync_caches()
+            } else {
+                state.ink_prim_cache.end_move_stroke(state.drawing)
+                state.sync_caches()
+                if is_finite_f32(total_dx) && is_finite_f32(total_dy) && (total_dx != 0.0 || total_dy != 0.0) {
+                    let _ = state.history.record_op(
+                        "Move Stroke #$id",
+                        now_ns / 1_000_000u64,
+                        .None,
+                        .Ink { op: .TranslateStroke { id, dx: total_dx, dy: total_dy } },
+                    )
+                    drain_history_effects(mut state)
+                    changed = true
+                }
             }
         }
         .MoveShape { id, total_dx_d, total_dy_d } => {
@@ -1377,7 +1398,7 @@ priv fn HostState.dispatch_pointer_action(mut state: HostState, action: PointerA
             if !state.tools.is_active(HOLD_MENU_TOOL) { return false }
             state.sync_input_contexts()
             let hold_trigger = button_trigger(button, "hold")
-            let .Some(entry) = state.input_state.resolve_trigger(state.keymap.current, hold_trigger) else {
+            let .Some(entry) = state.input_state.resolve_trigger_indexed(state.keymap.current, state.keymap.index, hold_trigger) else {
                 return false
             }
             if !state.commands.contains(entry.command) { return false }
@@ -1397,7 +1418,7 @@ priv fn HostState.dispatch_pointer_action(mut state: HostState, action: PointerA
         }
         .RawMove { current_screen, dx, dy, .. } => {
             state.sync_input_contexts()
-            let .Some(entry) = state.input_state.resolve_trigger(state.keymap.current, "pointer.move") else {
+            let .Some(entry) = state.input_state.resolve_trigger_indexed(state.keymap.current, state.keymap.index, "pointer.move") else {
                 return false
             }
             if !state.commands.contains(entry.command) { return false }
@@ -1470,18 +1491,18 @@ pub fn HostState.handle_pointer_down_at(mut state: HostState, button: BindingBut
     }
     state.sync_input_contexts()
     let click_trigger = button_trigger(button, "click")
-    let click_bound = match state.input_state.resolve_trigger(state.keymap.current, click_trigger) {
+    let click_bound = match state.input_state.resolve_trigger_indexed(state.keymap.current, state.keymap.index, click_trigger) {
         .Some(e) => state.commands.contains(e.command)
         .None => false
     }
     let hold_trigger = button_trigger(button, "hold")
-    let hold_bound = match state.input_state.resolve_trigger(state.keymap.current, hold_trigger) {
+    let hold_bound = match state.input_state.resolve_trigger_indexed(state.keymap.current, state.keymap.index, hold_trigger) {
         .Some(e) => state.commands.contains(e.command)
         .None => false
     }
     let arm_hold = hold_bound && state.tools.is_active(HOLD_MENU_TOOL)
     let drag_trigger = button_trigger(button, "drag")
-    let lane: PointerLane = match state.input_state.resolve_trigger(state.keymap.current, drag_trigger) {
+    let lane: PointerLane = match state.input_state.resolve_trigger_indexed(state.keymap.current, state.keymap.index, drag_trigger) {
         .Some(de) => match state.commands.find(de.command) {
             .Some(ce) => {
                 let effective_lane = de.lane ?? ce.lane
@@ -1510,10 +1531,14 @@ pub fn HostState.handle_pointer_down(mut state: HostState, button: BindingButton
 /// Handle raw pointer move at viewport-local `screen_point`, recording draw diagnostics at `now_ns` when enabled.
 pub fn HostState.handle_pointer_move_at(mut state: HostState, screen_point: Vec2, now_ns: u64) -> bool {
     let raw_move_active = if state.pointer.phase is .Idle {
-        state.sync_input_contexts()
-        match state.input_state.resolve_trigger(state.keymap.current, "pointer.move") {
-            .Some(e) => state.commands.contains(e.command)
-            .None => false
+        if !state.keymap.index.has_pointer_move {
+            false
+        } else {
+            state.sync_input_contexts()
+            match state.input_state.resolve_trigger_indexed(state.keymap.current, state.keymap.index, "pointer.move") {
+                .Some(e) => state.commands.contains(e.command)
+                .None => false
+            }
         }
     } else {
         false
@@ -1702,16 +1727,19 @@ pub fn HostState.flush_camera(mut state: HostState, force: bool) needs { std.sys
 /// Immediately persist the living workspace snapshot (ink, placed nodes, scenes, hot states).
 pub fn HostState.save_workspace(mut state: HostState) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let .Some(store) = state.workspace_store.clone() else { return false }
-    let snap = capture_workspace_snapshot(mut state)
-    let ok = store.save(snap) catch {
+    let .Some(encoded) = encode_live_workspace_json(mut state) else {
+        state.logs.push("hippocompass: could not encode workspace state at ${store.path}")
+        return false
+    }
+    store.save_encoded(encoded) catch {
         err => {
             state.logs.push("hippocompass: could not save workspace state at ${store.path}: $err")
             return false
         }
     }
-    let _ = ok
     state.workspace_ever_saved = true
     state.pending_workspace_save = false
+    state.workspace_dirty_since_ms = .None
     state.workspace_last_saved_ink_rev = state.drawing.completed_revision
     state.workspace_last_saved_scene_rev = state.root_scene.revision
     state.workspace_last_saved_defaults_rev = state.drawing.defaults_revision
@@ -1722,13 +1750,10 @@ pub fn HostState.save_workspace(mut state: HostState) -> bool needs { std.sys.Fs
     true
 }
 
-/// Persist workspace state when dirty (or explicitly requested via `workspace.save`).
-/// Preserves Day-0 empty workspace invariant: never creates `workspace.json` while empty and unmodified.
-pub fn HostState.flush_workspace(mut state: HostState, force: bool) needs { std.sys.Fs, std.sys.Clock } {
-    if state.workspace_store is .None { return }
+priv fn HostState.is_workspace_dirty(state: HostState) -> bool {
     let defaults_dirty = state.workspace_ever_saved
         && state.drawing.defaults_revision != state.workspace_last_saved_defaults_rev
-    let dirty = state.pending_workspace_save
+    state.pending_workspace_save
         || state.drawing.completed_revision != state.workspace_last_saved_ink_rev
         || state.root_scene.revision != state.workspace_last_saved_scene_rev
         || state.workspace_bus.resource_revision != state.workspace_last_saved_bus_rev
@@ -1736,7 +1761,16 @@ pub fn HostState.flush_workspace(mut state: HostState, force: bool) needs { std.
         || state.shapes.revision != state.workspace_last_saved_shapes_rev
         || state.sketch_archive.revision != state.workspace_last_saved_archive_rev
         || defaults_dirty
-    if !dirty && !force { return }
+}
+
+/// Persist workspace state when dirty (or explicitly requested via `workspace.save`).
+/// Preserves Day-0 empty workspace invariant: never creates `workspace.json` while empty and unmodified.
+pub fn HostState.flush_workspace(mut state: HostState, force: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if state.workspace_store is .None { return }
+    if !state.is_workspace_dirty() && !force {
+        state.workspace_dirty_since_ms = .None
+        return
+    }
     if !state.workspace_ever_saved && !state.pending_workspace_save {
         let snap_empty = state.drawing.strokes.is_empty()
             && state.shapes.shapes.is_empty()
@@ -1745,9 +1779,31 @@ pub fn HostState.flush_workspace(mut state: HostState, force: bool) needs { std.
             && state.workspace_bus.apps.is_empty()
             && state.workspace_bus.resources.is_empty()
             && state.units.is_empty()
-        if snap_empty { return }
+        if snap_empty {
+            state.workspace_dirty_since_ms = .None
+            return
+        }
     }
     let _ = state.save_workspace()
+}
+
+/// Debounced workspace flush for the interactive event loop: coalesces rapid edits for
+/// `WORKSPACE_SAVE_DEBOUNCE_MS` while flushing immediately on `force` or explicit `workspace.save`.
+pub fn HostState.flush_workspace_debounced(mut state: HostState, now_ms: u64, force: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if state.workspace_store is .None { return }
+    if force || state.pending_workspace_save {
+        state.flush_workspace(force)
+        return
+    }
+    if !state.is_workspace_dirty() {
+        state.workspace_dirty_since_ms = .None
+        return
+    }
+    let since = state.workspace_dirty_since_ms ?? now_ms
+    state.workspace_dirty_since_ms = .Some(since)
+    if now_ms >= since && now_ms - since >= WORKSPACE_SAVE_DEBOUNCE_MS {
+        state.flush_workspace(false)
+    }
 }
 
 test "host state click selection, draw precedence, middle pan, and hold menu" {
@@ -2334,19 +2390,21 @@ pub fn HostState.execute_command_at_depth(mut state: HostState, id: str, ctx: Co
         let by = 0.0f64
         let br = 0.0f64
         let bb = 0.0f64
-        // Union ink bounds.
-        if state.drawing.strokes.len() > 0u64 {
-            for st in state.drawing.strokes {
-                if stroke_padded_bounds_d(st) is .Some((sx0, sy0, sx1, sy1)) {
-                    if !sx0.is_finite() || !sy0.is_finite() || !sx1.is_finite() || !sy1.is_finite() { continue }
-                    if !has_bounds {
-                        bx = sx0; by = sy0; br = sx1; bb = sy1; has_bounds = true
-                    } else {
-                        if sx0 < bx { bx = sx0 }
-                        if sy0 < by { by = sy0 }
-                        if sx1 > br { br = sx1 }
-                        if sy1 > bb { bb = sy1 }
-                    }
+        // Union ink bounds (O(octaves) when cache is synced, cached fallback otherwise).
+        let ink_bounds: Option<(f64, f64, f64, f64)> = match state.ink_prim_cache.total_bounds_f64() {
+            .Some(b) if state.ink_prim_cache.base_completed_rev == state.drawing.completed_revision
+                && state.ink_prim_cache.base_mutated_rev == state.drawing.mutated_revision => .Some(b)
+            _ => state.drawing.total_bounds_d()
+        }
+        if ink_bounds is .Some((sx0, sy0, sx1, sy1)) {
+            if sx0.is_finite() && sy0.is_finite() && sx1.is_finite() && sy1.is_finite() {
+                if !has_bounds {
+                    bx = sx0; by = sy0; br = sx1; bb = sy1; has_bounds = true
+                } else {
+                    if sx0 < bx { bx = sx0 }
+                    if sy0 < by { by = sy0 }
+                    if sx1 > br { br = sx1 }
+                    if sy1 > bb { bb = sy1 }
                 }
             }
         }
@@ -3912,4 +3970,49 @@ test "Stage 3 host integration: enterFrame, jumpToParent, jumpToRoot, and ZUI la
     assert state.camera.anchor is .None
     assert std.f64.abs(state.camera.camera.center_d().x) < 1.0e-6
     assert std.f64.abs(state.camera.camera.zoom_d() - 1.0) < 1.0e-6
+}
+
+test "flush_workspace_debounced preserves Day-0 blank invariant, coalesces edits, and flushes compact JSON" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.SystemEnv } {
+        let state = HostState.load(Paths.for_root("."), Viewport.new(960.0, 640.0))
+        let style = StrokeStyle.theme_default(true)
+
+        // Day-0 blank workspace never creates state/workspace.json.
+        state.flush_workspace_debounced(0u64, false)
+        state.flush_workspace_debounced(5000u64, false)
+        let exists0 = std.sys.Fs.exists("state/workspace.json") catch { std.sys.IoError { .. } => false }
+        assert !exists0
+
+        // Rapid edits stay buffered until WORKSPACE_SAVE_DEBOUNCE_MS elapses.
+        assert state.drawing.begin_at_zoom_d(Vec2d.new(0.0, 0.0), style, 1.0)
+        assert state.drawing.extend_d(Vec2d.new(20.0, 10.0))
+        assert state.drawing.finish_op() is .Some(_)
+        state.flush_workspace_debounced(1000u64, false)
+        state.flush_workspace_debounced(1000u64 + WORKSPACE_SAVE_DEBOUNCE_MS - 1u64, false)
+        let exists1 = std.sys.Fs.exists("state/workspace.json") catch { std.sys.IoError { .. } => false }
+        assert !exists1
+
+        // Reaching debounce deadline writes compact single-line JSON (optional trailing newline).
+        state.flush_workspace_debounced(1000u64 + WORKSPACE_SAVE_DEBOUNCE_MS, false)
+        let exists2 = std.sys.Fs.exists("state/workspace.json") catch { std.sys.IoError { .. } => false }
+        assert exists2
+        let raw = std.sys.Fs.read_text("state/workspace.json")?
+        assert !std.text.trim(raw).contains("\n")
+
+        // force = true flushes immediately.
+        assert state.drawing.begin_at_zoom_d(Vec2d.new(30.0, 30.0), style, 1.0)
+        assert state.drawing.extend_d(Vec2d.new(50.0, 40.0))
+        assert state.drawing.finish_op() is .Some(_)
+        state.flush_workspace_debounced(3000u64, true)
+        assert !state.is_workspace_dirty()
+
+        // pending_workspace_save flushes immediately even before debounce deadline.
+        assert state.drawing.begin_at_zoom_d(Vec2d.new(60.0, 60.0), style, 1.0)
+        assert state.drawing.extend_d(Vec2d.new(80.0, 70.0))
+        assert state.drawing.finish_op() is .Some(_)
+        state.pending_workspace_save = true
+        state.flush_workspace_debounced(3001u64, false)
+        assert !state.pending_workspace_save
+        assert !state.is_workspace_dirty()
+    }
 }

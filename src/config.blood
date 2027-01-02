@@ -27,7 +27,20 @@ pub struct ConfigStore {
     pub value: std.json.Value
     pub encoded: str = "{}"
     priv last_attempt: Option<ConfigReadAttempt> = .None
+    priv last_stat_sig: Option<(u64, i64, u64, i64)> = .None
     priv last_valid: bool = true
+}
+
+/// Return a POSIX stat signature `(len, mtime_ns, inode, ctime_ns)` when the underlying
+/// filesystem provides real POSIX metadata. Returns `.None` on `MemFs` (`mode == 0`, `mtime == 0`)
+/// so virtual-filesystem tests always fall through to content comparison.
+priv fn file_stat_sig(path: str) -> Option<(u64, i64, u64, i64)> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    if st.mode != 0u16 && st.modified.ns != 0i64 {
+        .Some((st.len, st.modified.ns, st.inode, st.changed.ns))
+    } else {
+        .None
+    }
 }
 
 priv fn empty_json_object() -> std.json.Value {
@@ -56,6 +69,7 @@ pub fn ConfigStore.load(path: str, mut logs: Vec<str>) -> ConfigStore needs { st
         }
     }
     store.last_attempt = .Some(.Ok { text: text.clone() })
+    store.last_stat_sig = file_stat_sig(path)
     let parsed = std.json.Value.parse(text) catch {
         err => {
             store.last_valid = false
@@ -77,39 +91,37 @@ pub fn ConfigStore.load(path: str, mut logs: Vec<str>) -> ConfigStore needs { st
 /// Scan the config file on disk. Returns `.Valid` only when a new valid JSON object loaded.
 /// Invalid/unreadable snapshots log once per distinct attempt and keep the previous good snapshot.
 pub fn ConfigStore.scan(mut store: ConfigStore, mut logs: Vec<str>) -> ConfigChange needs { std.sys.Fs } {
-    let attempted: ConfigReadAttempt = match (std.sys.Fs.read_text(store.path) catch {
+    let cur_sig = file_stat_sig(store.path)
+    if store.last_stat_sig is .Some(prev_sig) && cur_sig == .Some(prev_sig) {
+        return .Unchanged
+    }
+    let text = std.sys.Fs.read_text(store.path) catch {
         std.sys.IoError { .. } => {
+            store.last_stat_sig = .None
             if store.last_attempt == .Some(.Unreadable) { return .Unchanged }
             store.last_attempt = .Some(.Unreadable)
             logs.push("hippocompass: config unreadable at ${store.path}; keeping previous config")
             return .Invalid
         }
         std.Malformed { .. } => {
+            store.last_stat_sig = cur_sig
             if store.last_attempt == .Some(.InvalidUtf8) { return .Unchanged }
             store.last_attempt = .Some(.InvalidUtf8)
             store.last_valid = false
             logs.push("hippocompass: invalid UTF-8 config at ${store.path}; keeping previous config")
             return .Invalid
         }
-    }) {
-        text => ConfigReadAttempt.Ok { text }
     }
-    if store.last_attempt == .Some(attempted.clone()) {
+    let same_text = match store.last_attempt {
+        .Some(.Ok { text: prev }) => prev == text
+        _ => false
+    }
+    if same_text {
+        store.last_stat_sig = cur_sig
         return .Unchanged
     }
-    store.last_attempt = .Some(attempted.clone())
-    let text = match attempted {
-        .Ok { text } => text
-        .Unreadable => {
-            logs.push("hippocompass: config unreadable at ${store.path}; keeping previous config")
-            return .Invalid
-        }
-        .InvalidUtf8 => {
-            store.last_valid = false
-            logs.push("hippocompass: invalid UTF-8 config at ${store.path}; keeping previous config")
-            return .Invalid
-        }
-    }
+    store.last_attempt = .Some(.Ok { text: text.clone() })
+    store.last_stat_sig = cur_sig
     let parsed = std.json.Value.parse(text) catch {
         err => {
             store.last_valid = false
@@ -161,6 +173,7 @@ pub fn ConfigStore.persist_value(mut store: ConfigStore, move newval: std.json.V
         }
     }
     store.last_attempt = .Some(.Ok { text: encoded.clone() })
+    store.last_stat_sig = file_stat_sig(store.path)
     store.last_valid = true
     store.encoded = raw_encoded
     store.value = move newval

@@ -313,6 +313,7 @@ pub struct OctaveLodTier {
     pub built_count: u64 = 0u64
     pub tiles: Map<InkTileKey, ScaleTile> = Map.new()
     pub segments: u64 = 0u64
+    pub max_seg_overhang_w: f64 = 0.0
 }
 
 pub fn OctaveLodTier.new() -> OctaveLodTier { OctaveLodTier {} }
@@ -321,6 +322,7 @@ pub fn OctaveLodTier.clear(mut tier: OctaveLodTier) {
     tier.built_count = 0u64
     tier.tiles.clear()
     tier.segments = 0u64
+    tier.max_seg_overhang_w = 0.0
 }
 
 /// Intrinsic scale octave holding all strokes captured near `capture_zoom ≈ 2^(-octave)`.
@@ -430,6 +432,9 @@ priv fn append_centerline_to_octave_tier(
     let st = ui.canvas.StrokeStyle { width: width_local, ink, caps: ui.CAP_ROUND }
     let max_ov: f64 = 0.0
     let cur = cl.start
+    let active_tile: Option<ScaleTile> = .None
+    let active_tx: i64 = 0i64
+    let active_ty: i64 = 0i64
     for seg in cl.segments {
         match seg {
             .Line { to } => {
@@ -457,7 +462,32 @@ priv fn append_centerline_to_octave_tier(
                 if ov_t > max_ov { max_ov = ov_t }
                 let ov_b = cy1 - (oy + tile_size)
                 if ov_b > max_ov { max_ov = ov_b }
-                append_prim_to_tile_map(mut tier.tiles, tx, ty, tile_size, prim, cx0 - hw, cy0 - hw, cx1 + hw, cy1 + hw, seg_occ, stroke_idx, track_index, rev)
+                if std.mem.take(mut active_tile) is .Some(at) {
+                    if tx == active_tx && ty == active_ty {
+                        let t_cur = at
+                        t_cur.append_prim(prim, cx0 - hw, cy0 - hw, cx1 + hw, cy1 + hw, seg_occ, stroke_idx, track_index, rev)
+                        active_tile = .Some(move t_cur)
+                    } else {
+                        tier.tiles.insert(ink_tile_key(active_tx, active_ty), move at)
+                        let next_t = match tier.tiles.remove(ink_tile_key(tx, ty)) {
+                            .Some(existing) => existing
+                            .None => ScaleTile { tx, ty, origin_x: ox, origin_y: oy }
+                        }
+                        next_t.append_prim(prim, cx0 - hw, cy0 - hw, cx1 + hw, cy1 + hw, seg_occ, stroke_idx, track_index, rev)
+                        active_tx = tx
+                        active_ty = ty
+                        active_tile = .Some(move next_t)
+                    }
+                } else {
+                    let next_t = match tier.tiles.remove(ink_tile_key(tx, ty)) {
+                        .Some(existing) => existing
+                        .None => ScaleTile { tx, ty, origin_x: ox, origin_y: oy }
+                    }
+                    next_t.append_prim(prim, cx0 - hw, cy0 - hw, cx1 + hw, cy1 + hw, seg_occ, stroke_idx, track_index, rev)
+                    active_tx = tx
+                    active_ty = ty
+                    active_tile = .Some(move next_t)
+                }
                 cur = to
             }
             .Quad { control, to } => {
@@ -494,10 +524,38 @@ priv fn append_centerline_to_octave_tier(
                 if ov_t > max_ov { max_ov = ov_t }
                 let ov_b = cy1 - (oy + tile_size)
                 if ov_b > max_ov { max_ov = ov_b }
-                append_prim_to_tile_map(mut tier.tiles, tx, ty, tile_size, prim, cx0 - hw, cy0 - hw, cx1 + hw, cy1 + hw, seg_occ, stroke_idx, track_index, rev)
+                if std.mem.take(mut active_tile) is .Some(at) {
+                    if tx == active_tx && ty == active_ty {
+                        let t_cur = at
+                        t_cur.append_prim(prim, cx0 - hw, cy0 - hw, cx1 + hw, cy1 + hw, seg_occ, stroke_idx, track_index, rev)
+                        active_tile = .Some(move t_cur)
+                    } else {
+                        tier.tiles.insert(ink_tile_key(active_tx, active_ty), move at)
+                        let next_t = match tier.tiles.remove(ink_tile_key(tx, ty)) {
+                            .Some(existing) => existing
+                            .None => ScaleTile { tx, ty, origin_x: ox, origin_y: oy }
+                        }
+                        next_t.append_prim(prim, cx0 - hw, cy0 - hw, cx1 + hw, cy1 + hw, seg_occ, stroke_idx, track_index, rev)
+                        active_tx = tx
+                        active_ty = ty
+                        active_tile = .Some(move next_t)
+                    }
+                } else {
+                    let next_t = match tier.tiles.remove(ink_tile_key(tx, ty)) {
+                        .Some(existing) => existing
+                        .None => ScaleTile { tx, ty, origin_x: ox, origin_y: oy }
+                    }
+                    next_t.append_prim(prim, cx0 - hw, cy0 - hw, cx1 + hw, cy1 + hw, seg_occ, stroke_idx, track_index, rev)
+                    active_tx = tx
+                    active_ty = ty
+                    active_tile = .Some(move next_t)
+                }
                 cur = to
             }
         }
+    }
+    if std.mem.take(mut active_tile) is .Some(at) {
+        tier.tiles.insert(ink_tile_key(active_tx, active_ty), move at)
     }
     max_ov
 }
@@ -510,6 +568,7 @@ priv fn sync_octave_tier_suffix(
     rel_lod: InkRelLod,
     octave_scale: f64,
     tile_size: f64,
+    exclude_stroke_idx: Option<u64>,
 ) -> (u64, f64) {
     let target_len = stroke_indices.len()
     if tier.built_count >= target_len { return (0u64, 0.0) }
@@ -520,6 +579,10 @@ priv fn sync_octave_tier_suffix(
     let idx = tier.built_count
     while idx < target_len {
         let si = stroke_indices[idx]
+        if exclude_stroke_idx == .Some(si) {
+            idx += 1u64
+            continue
+        }
         let st = doc.strokes[si]
         if base_entries[si].centerline is .Some(base_cl) {
             if tol <= 0.0 {
@@ -534,6 +597,9 @@ priv fn sync_octave_tier_suffix(
         }
         idx += 1u64
         appends += 1u64
+    }
+    if max_ov > tier.max_seg_overhang_w {
+        tier.max_seg_overhang_w = max_ov
     }
     tier.built_count = target_len
     (appends, max_ov)
@@ -573,6 +639,18 @@ pub struct InkPrimCache {
     pub active_filtered_points: u64 = 0u64
     pub active_segments: u64 = 0u64
     pub active_filter: ActiveStrokeFilter = ActiveStrokeFilter.new()
+    priv active_built_stroke_id: u64 = 0u64
+    priv active_built_width: f32 = 0.0
+    priv active_built_color: ui.Color = ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+    priv active_built_capture_zoom: f32 = 0.0
+    priv active_committed_filtered: u64 = 0u64
+    priv active_committed_prims: u64 = 0u64
+    pub moving_stroke_id: Option<u64> = .None
+    pub moving_offset: Vec2d = Vec2d.zero()
+    pub moving_origin: Vec2d = Vec2d.zero()
+    pub moving_octave_scale: f64 = 1.0
+    pub moving_prims: Vec<CanvasPrim> = []
+    pub moving_prims_rev: u64 = 0u64
     priv superzoom_key: Option<(TransformKey, u64)> = .None
     priv superzoom_seen_strokes: u64 = 0u64
     priv superzoom_empty_valid: bool = false
@@ -617,6 +695,155 @@ priv fn InkPrimCache.clear_octaves(mut cache: InkPrimCache) {
     cache.superzoom_prims.clear()
 }
 
+/// O(octaves) union of all completed ink bounds in `f64` world space.
+pub fn InkPrimCache.total_bounds_f64(cache: InkPrimCache) -> Option<(f64, f64, f64, f64)> {
+    let has_any = false
+    let x0 = 0.0f64
+    let y0 = 0.0f64
+    let x1 = 0.0f64
+    let y1 = 0.0f64
+    for k in cache.octave_keys {
+        if cache.octaves.get_view(k) is .Some(oct) {
+            if !oct.has_bounds { continue }
+            if !has_any {
+                x0 = oct.min_x; y0 = oct.min_y; x1 = oct.max_x; y1 = oct.max_y; has_any = true
+            } else {
+                if oct.min_x < x0 { x0 = oct.min_x }
+                if oct.min_y < y0 { y0 = oct.min_y }
+                if oct.max_x > x1 { x1 = oct.max_x }
+                if oct.max_y > y1 { y1 = oct.max_y }
+            }
+        }
+    }
+    if has_any { .Some((x0, y0, x1, y1)) } else { .None }
+}
+
+priv fn make_base_entry(st: Stroke) -> BaseStrokeCache {
+    let (cl_opt, flen, _) = stroke_centerline_stats_for_stroke(st)
+    let k = ink_scale_octave(normalize_capture_zoom(st.capture_zoom).to_f64())
+    let b64 = stroke_padded_bounds_d(st)
+    let chunks: Vec<SegChunk> = match cl_opt {
+        .Some(cl) => build_centerline_chunks(cl)
+        .None => []
+    }
+    BaseStrokeCache {
+        stroke_id: st.id
+        filtered_len: flen
+        octave: k
+        style: st.style
+        bounds_f64: b64
+        chunks: move chunks
+        centerline: move cl_opt
+    }
+}
+
+priv fn InkPrimCache.rebuild_single_octave(
+    mut cache: InkPrimCache,
+    k: i32,
+    doc: DrawingDocument,
+    exclude_stroke_idx: Option<u64>,
+) {
+    let .Some(old_oct) = cache.octaves.remove(k) else { return }
+    let prev_raw = old_oct.raw_points
+    let prev_filt = old_oct.filtered_points
+    let prev_segs = old_oct.full.segments
+    let next_oct = ScaleOctave.new(k)
+    next_oct.stroke_indices = old_oct.stroke_indices
+    for si in next_oct.stroke_indices {
+        if si >= doc.strokes.len() || si >= cache.base_entries.len() { continue }
+        let st = doc.strokes[si]
+        next_oct.raw_points += st.points.len()
+        next_oct.filtered_points += cache.base_entries[si].filtered_len
+        if exclude_stroke_idx == .Some(si) { continue }
+        if cache.base_entries[si].bounds_f64 is .Some((x0, y0, x1, y1)) {
+            next_oct.expand_bounds(x0, y0, x1, y1)
+        }
+        let hw_w = st.style.width.to_f64() * 0.5
+        if is_finite_f64(hw_w) && hw_w > next_oct.max_hw_w { next_oct.max_hw_w = hw_w }
+    }
+    let (_, ov) = sync_octave_tier_suffix(mut next_oct.full, next_oct.stroke_indices, doc, cache.base_entries, .Full, next_oct.scale, next_oct.tile_world_size, exclude_stroke_idx)
+    if ov > next_oct.max_seg_overhang_w { next_oct.max_seg_overhang_w = ov }
+    cache.completed_raw_points = (cache.completed_raw_points - (if prev_raw <= cache.completed_raw_points { prev_raw } else { cache.completed_raw_points })) + next_oct.raw_points
+    cache.completed_filtered_points = (cache.completed_filtered_points - (if prev_filt <= cache.completed_filtered_points { prev_filt } else { cache.completed_filtered_points })) + next_oct.filtered_points
+    cache.completed_segments = (cache.completed_segments - (if prev_segs <= cache.completed_segments { prev_segs } else { cache.completed_segments })) + next_oct.full.segments
+    cache.octaves.insert(k, move next_oct)
+    cache.superzoom_key = .None
+    cache.superzoom_empty_valid = false
+    cache.superzoom_prims.clear()
+}
+
+/// Begin O(1) live dragging of `stroke_id`: extract its primitives into the transient
+/// `moving_prims` layer and rebuild only its single scale octave without that stroke.
+pub fn InkPrimCache.begin_move_stroke(
+    mut cache: InkPrimCache,
+    doc: DrawingDocument,
+    stroke_id: u64,
+    initial_dx: f64,
+    initial_dy: f64,
+) {
+    let .Some(si) = doc.find_index(stroke_id) else { return }
+    cache.sync_base(doc)
+    if si >= cache.base_entries.len() { return }
+    // Ensure octaves are synced before extracting the moving stroke.
+    let k = cache.base_entries[si].octave
+    if !cache.octaves.contains(k) { return }
+    cache.moving_prims.clear()
+    cache.moving_origin = Vec2d.zero()
+    let oct_scale = ink_octave_scale(k)
+    let tile_size = INK_OCTAVE_TILE_BASE * oct_scale
+    cache.moving_octave_scale = oct_scale
+    if cache.base_entries[si].centerline is .Some(cl) {
+        let otx = ink_tile_coord_f64(cl.start.x, tile_size)
+        let oty = ink_tile_coord_f64(cl.start.y, tile_size)
+        if std.f64.abs(cl.start.x / tile_size) >= INK_TILE_MAX_COORD.to_f64()
+            || std.f64.abs(cl.start.y / tile_size) >= INK_TILE_MAX_COORD.to_f64()
+        {
+            cache.moving_origin = cl.start
+        } else {
+            cache.moving_origin = Vec2d.new(otx.to_f64() * tile_size, oty.to_f64() * tile_size)
+        }
+        append_world_centerline_prims(cl, cache.moving_origin, oct_scale, doc.strokes[si].style, mut cache.moving_prims)
+    }
+    cache.moving_stroke_id = .Some(stroke_id)
+    cache.moving_offset = Vec2d.new(initial_dx, initial_dy)
+    cache.moving_prims_rev += 1u64
+    cache.rebuild_single_octave(k, doc, .Some(si))
+}
+
+/// Update the transient moving stroke offset in O(1) without touching `base_entries` or octaves.
+pub fn InkPrimCache.update_move_stroke(mut cache: InkPrimCache, total_dx: f64, total_dy: f64) {
+    cache.moving_offset = Vec2d.new(total_dx, total_dy)
+}
+
+/// Clear the transient moving stroke layer and surgically commit the moved stroke into
+/// `base_entries` and its single scale octave without re-smoothing other strokes.
+pub fn InkPrimCache.end_move_stroke(mut cache: InkPrimCache, doc: DrawingDocument) {
+    let .Some(mid) = cache.moving_stroke_id else { return }
+    cache.moving_stroke_id = .None
+    cache.moving_offset = Vec2d.zero()
+    cache.moving_prims.clear()
+    cache.moving_prims_rev += 1u64
+    if cache.base_entries.len() == doc.strokes.len() && cache.stroke_ids.len() == doc.strokes.len() {
+        if doc.find_index(mid) is .Some(si) {
+            if cache.base_entries[si].stroke_id == mid && cache.stroke_ids[si] == mid {
+                let k = cache.base_entries[si].octave
+                if cache.octaves.contains(k) {
+                    cache.base_entries[si] = make_base_entry(doc.strokes[si])
+                    cache.smoothed_count += 1u64
+                    cache.rebuild_single_octave(k, doc, .None)
+                    cache.base_completed_rev = doc.completed_revision
+                    cache.base_mutated_rev = doc.mutated_revision
+                    cache.completed_rev = .Some(doc.completed_revision)
+                    cache.mutated_rev = doc.mutated_revision
+                    return
+                }
+            }
+        }
+    }
+    cache.mutated_rev = 0u64
+    cache.base_mutated_rev = 0u64
+}
+
 /// Incrementally smooth newly committed strokes once into `base_entries` (reused across all relative LODs).
 pub fn InkPrimCache.sync_base(mut cache: InkPrimCache, doc: DrawingDocument) {
     if !doc.has_ink() {
@@ -633,43 +860,111 @@ pub fn InkPrimCache.sync_base(mut cache: InkPrimCache, doc: DrawingDocument) {
     {
         return
     }
-    let prefix_ok = cache.base_mutated_rev == doc.mutated_revision
-        && cache.base_entries.len() <= doc.strokes.len()
+    // Surgical single-stroke update when exactly one existing stroke was translated/restyled.
+    if doc.mutated_revision == cache.base_mutated_rev + 1u64
+        && cache.base_entries.len() == doc.strokes.len()
         && cache.base_completed_rev <= doc.completed_revision
-    if prefix_ok {
-        for i in 0..cache.base_entries.len() {
-            if cache.base_entries[i].stroke_id != doc.strokes[i].id {
-                prefix_ok = false
-                break
+    {
+        if doc.last_mutated_stroke_id is .Some(mid) {
+            if doc.find_index(mid) is .Some(si) {
+                if cache.base_entries[si].stroke_id == mid {
+                    cache.base_entries[si] = make_base_entry(doc.strokes[si])
+                    cache.smoothed_count += 1u64
+                    cache.base_completed_rev = doc.completed_revision
+                    cache.base_mutated_rev = doc.mutated_revision
+                    return
+                }
             }
         }
     }
+    let blen = cache.base_entries.len()
+    let prefix_ok = cache.base_mutated_rev == doc.mutated_revision
+        && blen <= doc.strokes.len()
+        && cache.base_completed_rev <= doc.completed_revision
+        && (blen == 0u64 || cache.base_entries[blen - 1u64].stroke_id == doc.strokes[blen - 1u64].id)
     if !prefix_ok {
         cache.base_entries.clear()
     }
     let start_i = cache.base_entries.len()
     for i in start_i..doc.strokes.len() {
-        let st = doc.strokes[i]
-        let (cl_opt, flen, _) = stroke_centerline_stats_for_stroke(st)
-        let k = ink_scale_octave(normalize_capture_zoom(st.capture_zoom).to_f64())
-        let b64 = stroke_padded_bounds_d(st)
-        let chunks: Vec<SegChunk> = match cl_opt {
-            .Some(cl) => build_centerline_chunks(cl)
-            .None => []
-        }
-        cache.base_entries.push(BaseStrokeCache {
-            stroke_id: st.id
-            filtered_len: flen
-            octave: k
-            style: st.style
-            bounds_f64: b64
-            chunks: move chunks
-            centerline: move cl_opt
-        })
+        cache.base_entries.push(make_base_entry(doc.strokes[i]))
         cache.smoothed_count += 1u64
     }
     cache.base_completed_rev = doc.completed_revision
     cache.base_mutated_rev = doc.mutated_revision
+}
+
+priv fn emit_active_segment_into(
+    prev_pt: Vec2d,
+    seg: CenterlineSegment,
+    origin: Vec2d,
+    inv_scale: f64,
+    st: ui.canvas.StrokeStyle,
+    mut out: Vec<CanvasPrim>,
+) -> Vec2d {
+    match seg {
+        .Line { to } => {
+            out.push(.Line {
+                a: ui.canvas.Pt.new(((prev_pt.x - origin.x) * inv_scale).to_f32(), ((prev_pt.y - origin.y) * inv_scale).to_f32())
+                b: ui.canvas.Pt.new(((to.x - origin.x) * inv_scale).to_f32(), ((to.y - origin.y) * inv_scale).to_f32())
+                style: st
+            })
+            to
+        }
+        .Quad { control, to } => {
+            out.push(.Quad {
+                p0: ui.canvas.Pt.new(((prev_pt.x - origin.x) * inv_scale).to_f32(), ((prev_pt.y - origin.y) * inv_scale).to_f32())
+                ctrl: ui.canvas.Pt.new(((control.x - origin.x) * inv_scale).to_f32(), ((control.y - origin.y) * inv_scale).to_f32())
+                p1: ui.canvas.Pt.new(((to.x - origin.x) * inv_scale).to_f32(), ((to.y - origin.y) * inv_scale).to_f32())
+                style: st
+            })
+            to
+        }
+    }
+}
+
+priv fn emit_filtered_range_prims(
+    pts: [Vec2d],
+    start_i: u64,
+    end_i: u64,
+    origin: Vec2d,
+    inv_scale: f64,
+    st: ui.canvas.StrokeStyle,
+    is_final_end: bool,
+    mut out: Vec<CanvasPrim>,
+) {
+    let flen = pts.len()
+    if flen < 2u64 { return }
+    let last = flen - 1u64
+    if last == 1u64 {
+        if start_i == 0u64 && is_final_end {
+            let _ = emit_active_segment_into(pts[0u64], .Line { to: pts[1u64] }, origin, inv_scale, st, mut out)
+        }
+        return
+    }
+    let cur = if start_i == 0u64 {
+        let first_mid = point_mid(pts[0u64], pts[1u64])
+        emit_active_segment_into(pts[0u64], .Line { to: first_mid }, origin, inv_scale, st, mut out)
+    } else {
+        point_mid(pts[start_i - 1u64], pts[start_i])
+    }
+    let lo = if start_i < 1u64 { 1u64 } else { start_i }
+    let hi = if end_i > last { last } else { end_i }
+    for i in lo..hi {
+        let prev = pts[i - 1u64]
+        let control = pts[i]
+        let next = pts[i + 1u64]
+        let next_mid = point_mid(control, next)
+        if is_sharp_corner(prev, control, next) {
+            cur = emit_active_segment_into(cur, .Line { to: control }, origin, inv_scale, st, mut out)
+            cur = emit_active_segment_into(cur, .Line { to: next_mid }, origin, inv_scale, st, mut out)
+        } else {
+            cur = emit_active_segment_into(cur, .Quad { control, to: next_mid }, origin, inv_scale, st, mut out)
+        }
+    }
+    if is_final_end {
+        let _ = emit_active_segment_into(cur, .Line { to: pts[last] }, origin, inv_scale, st, mut out)
+    }
 }
 
 priv fn InkPrimCache.sync_active_layer(mut cache: InkPrimCache, doc: DrawingDocument) -> bool {
@@ -678,38 +973,104 @@ priv fn InkPrimCache.sync_active_layer(mut cache: InkPrimCache, doc: DrawingDocu
         cache.active_hits += 1u64
         return true
     }
-    cache.active_prims.clear()
-    cache.active_origin = Vec2d.zero()
-    cache.active_octave = 0i32
-    cache.active_octave_scale = 1.0
-    cache.active_raw_points = 0u64
-    cache.active_filtered_points = 0u64
-    cache.active_segments = 0u64
     match doc.active {
         .Some(active_stroke) => {
             cache.active_raw_points = active_stroke.points.len()
-            let (cl_opt, flen, _slen) = cache.active_filter.centerline_with_stats(active_stroke)
-            cache.active_filtered_points = flen
-            if cl_opt is .Some(cl) {
-                let k = ink_scale_octave(normalize_capture_zoom(active_stroke.capture_zoom).to_f64())
-                let oct_scale = ink_octave_scale(k)
-                let tile_size = INK_OCTAVE_TILE_BASE * oct_scale
-                let otx = ink_tile_coord_f64(cl.start.x, tile_size)
-                let oty = ink_tile_coord_f64(cl.start.y, tile_size)
-                cache.active_octave = k
-                cache.active_octave_scale = oct_scale
-                if std.f64.abs(cl.start.x / tile_size) >= INK_TILE_MAX_COORD.to_f64()
-                    || std.f64.abs(cl.start.y / tile_size) >= INK_TILE_MAX_COORD.to_f64()
-                {
-                    cache.active_origin = cl.start
-                } else {
-                    cache.active_origin = Vec2d.new(otx.to_f64() * tile_size, oty.to_f64() * tile_size)
+            let eff_ink = active_stroke.style.effective_color()
+            let cz = normalize_capture_zoom(active_stroke.capture_zoom)
+            let did_reset = cache.active_filter.advance_prefix(active_stroke)
+            let style_changed = active_stroke.id != cache.active_built_stroke_id
+                || active_stroke.style.width != cache.active_built_width
+                || eff_ink != cache.active_built_color
+                || cz != cache.active_built_capture_zoom
+            let full_rebuild = did_reset || style_changed || cache.active_committed_prims > cache.active_prims.len()
+            let width_w = active_stroke.style.width.to_f64()
+            let valid_w = is_finite_f64(width_w) && width_w > 0.0
+            let (restore_kind, saved_prev, plen, ok) = cache.active_filter.apply_tail()
+            if !ok {
+                cache.active_prims.clear()
+                cache.active_committed_filtered = 0u64
+                cache.active_committed_prims = 0u64
+                cache.active_filtered_points = plen
+                cache.active_segments = 0u64
+            } else {
+                let pts = cache.active_filter.prefix_view()
+                let flen = pts.len()
+                cache.active_filtered_points = flen
+                if full_rebuild {
+                    cache.active_prims.clear()
+                    cache.active_committed_filtered = 0u64
+                    cache.active_committed_prims = 0u64
+                    cache.active_built_stroke_id = active_stroke.id
+                    cache.active_built_width = active_stroke.style.width
+                    cache.active_built_color = eff_ink
+                    cache.active_built_capture_zoom = cz
+                    let k = ink_scale_octave(cz.to_f64())
+                    let oct_scale = ink_octave_scale(k)
+                    let tile_size = INK_OCTAVE_TILE_BASE * oct_scale
+                    let otx = ink_tile_coord_f64(pts[0u64].x, tile_size)
+                    let oty = ink_tile_coord_f64(pts[0u64].y, tile_size)
+                    cache.active_octave = k
+                    cache.active_octave_scale = oct_scale
+                    if std.f64.abs(pts[0u64].x / tile_size) >= INK_TILE_MAX_COORD.to_f64()
+                        || std.f64.abs(pts[0u64].y / tile_size) >= INK_TILE_MAX_COORD.to_f64()
+                    {
+                        cache.active_origin = pts[0u64]
+                    } else {
+                        cache.active_origin = Vec2d.new(otx.to_f64() * tile_size, oty.to_f64() * tile_size)
+                    }
                 }
-                cache.active_segments = cl.segments.len()
-                append_world_centerline_prims(cl, cache.active_origin, oct_scale, active_stroke.style, mut cache.active_prims)
+                if valid_w {
+                    let inv_scale = 1.0 / cache.active_octave_scale
+                    let st = ui.canvas.StrokeStyle { width: (width_w * inv_scale).to_f32(), ink: eff_ink, caps: ui.CAP_ROUND }
+                    // Freeze only interior indices safely behind the tail rule (cannot be modified by apply_tail).
+                    // `plen - 2` is safe because apply_tail can overwrite `plen - 1` or truncate to `plen - 1`.
+                    let safe_end = if plen >= 4u64 { plen - 2u64 } else { 0u64 }
+                    cache.active_prims.truncate(cache.active_committed_prims)
+                    if safe_end > cache.active_committed_filtered {
+                        emit_filtered_range_prims(
+                            pts,
+                            cache.active_committed_filtered,
+                            safe_end,
+                            cache.active_origin,
+                            inv_scale,
+                            st,
+                            false,
+                            mut cache.active_prims,
+                        )
+                        cache.active_committed_filtered = safe_end
+                        cache.active_committed_prims = cache.active_prims.len()
+                    }
+                    emit_filtered_range_prims(
+                        pts,
+                        cache.active_committed_filtered,
+                        if flen > 0u64 { flen - 1u64 } else { 0u64 },
+                        cache.active_origin,
+                        inv_scale,
+                        st,
+                        true,
+                        mut cache.active_prims,
+                    )
+                } else {
+                    cache.active_prims.clear()
+                    cache.active_committed_filtered = 0u64
+                    cache.active_committed_prims = 0u64
+                }
+                cache.active_segments = cache.active_prims.len()
+                cache.active_filter.restore_tail(restore_kind, saved_prev, plen)
             }
         }
         .None => {
+            cache.active_prims.clear()
+            cache.active_origin = Vec2d.zero()
+            cache.active_octave = 0i32
+            cache.active_octave_scale = 1.0
+            cache.active_raw_points = 0u64
+            cache.active_filtered_points = 0u64
+            cache.active_segments = 0u64
+            cache.active_built_stroke_id = 0u64
+            cache.active_committed_filtered = 0u64
+            cache.active_committed_prims = 0u64
             cache.active_filter.reset()
         }
     }
@@ -1307,57 +1668,72 @@ pub fn InkPrimCache.sync_with_diag(
 
     if need_struct_sync {
         completed_hit = false
-        let prefix_ok = cache.mutated_rev == doc.mutated_revision
-            && cache.stroke_ids.len() <= doc.strokes.len()
-        if prefix_ok {
-            for i in 0..cache.stroke_ids.len() {
-                if cache.stroke_ids[i] != doc.strokes[i].id {
-                    prefix_ok = false
-                    break
+        let slen_cached = cache.stroke_ids.len()
+        let single_mutated = cache.moving_stroke_id is .None
+            && doc.mutated_revision == cache.mutated_rev + 1u64
+            && slen_cached == doc.strokes.len()
+            && doc.last_mutated_stroke_id is .Some(_)
+        let handled_single = false
+        if single_mutated {
+            if doc.last_mutated_stroke_id is .Some(mid) {
+                if doc.find_index(mid) is .Some(si) {
+                    if cache.stroke_ids[si] == mid {
+                        let k = cache.base_entries[si].octave
+                        if cache.octaves.contains(k) {
+                            cache.rebuild_single_octave(k, doc, .None)
+                            handled_single = true
+                            appends += 1u64
+                        }
+                    }
                 }
             }
         }
-        if !prefix_ok {
-            cache.clear_octaves()
-        }
-        let start_i = cache.stroke_ids.len()
-        for i in start_i..doc.strokes.len() {
-            let st = doc.strokes[i]
-            let k = cache.base_entries[i].octave
-            let flen = cache.base_entries[i].filtered_len
-            let b64 = cache.base_entries[i].bounds_f64
-            let seg_count: u64 = 0u64
-            let oct = match cache.octaves.remove(k) {
-                .Some(existing) => existing
-                .None => {
-                    insert_sorted_i32(mut cache.octave_keys, k)
-                    ScaleOctave.new(k)
+        if !handled_single {
+            let prefix_ok = cache.mutated_rev == doc.mutated_revision
+                && slen_cached <= doc.strokes.len()
+                && (slen_cached == 0u64 || cache.stroke_ids[slen_cached - 1u64] == doc.strokes[slen_cached - 1u64].id)
+            if !prefix_ok {
+                cache.clear_octaves()
+            }
+            let start_i = cache.stroke_ids.len()
+            for i in start_i..doc.strokes.len() {
+                let st = doc.strokes[i]
+                let k = cache.base_entries[i].octave
+                let flen = cache.base_entries[i].filtered_len
+                let b64 = cache.base_entries[i].bounds_f64
+                let seg_count: u64 = 0u64
+                let oct = match cache.octaves.remove(k) {
+                    .Some(existing) => existing
+                    .None => {
+                        insert_sorted_i32(mut cache.octave_keys, k)
+                        ScaleOctave.new(k)
+                    }
                 }
-            }
-            oct.stroke_indices.push(i)
-            oct.raw_points += st.points.len()
-            oct.filtered_points += flen
-            if b64 is .Some((x0, y0, x1, y1)) {
-                oct.expand_bounds(x0, y0, x1, y1)
-            }
-            let hw_w = st.style.width.to_f64() * 0.5
-            if is_finite_f64(hw_w) && hw_w > oct.max_hw_w { oct.max_hw_w = hw_w }
-            let prev_segs = oct.full.segments
-            let (_, ov) = sync_octave_tier_suffix(mut oct.full, oct.stroke_indices, doc, cache.base_entries, .Full, oct.scale, oct.tile_world_size)
-            if ov > oct.max_seg_overhang_w { oct.max_seg_overhang_w = ov }
-            seg_count = oct.full.segments - prev_segs
-            cache.octaves.insert(k, move oct)
-            cache.stroke_ids.push(st.id)
-            cache.completed_raw_points += st.points.len()
-            cache.completed_filtered_points += flen
-            cache.completed_segments += seg_count
-            appends += 1u64
-            if collect_diag {
-                committed_geom.push(DrawStrokeGeom {
-                    id: st.id
-                    filtered: flen
-                    segments: seg_count
-                })
+                oct.stroke_indices.push(i)
+                oct.raw_points += st.points.len()
+                oct.filtered_points += flen
+                if b64 is .Some((x0, y0, x1, y1)) {
+                    oct.expand_bounds(x0, y0, x1, y1)
+                }
+                let hw_w = st.style.width.to_f64() * 0.5
+                if is_finite_f64(hw_w) && hw_w > oct.max_hw_w { oct.max_hw_w = hw_w }
+                let prev_segs = oct.full.segments
+                let (_, ov) = sync_octave_tier_suffix(mut oct.full, oct.stroke_indices, doc, cache.base_entries, .Full, oct.scale, oct.tile_world_size, .None)
+                if ov > oct.max_seg_overhang_w { oct.max_seg_overhang_w = ov }
+                seg_count = oct.full.segments - prev_segs
+                cache.octaves.insert(k, move oct)
+                cache.stroke_ids.push(st.id)
+                cache.completed_raw_points += st.points.len()
+                cache.completed_filtered_points += flen
+                cache.completed_segments += seg_count
+                appends += 1u64
+                if collect_diag {
+                    committed_geom.push(DrawStrokeGeom {
+                        id: st.id
+                        filtered: flen
+                        segments: seg_count
+                    })
+                }
             }
         }
         cache.completed_rev = .Some(doc.completed_revision)
@@ -1365,6 +1741,10 @@ pub fn InkPrimCache.sync_with_diag(
     }
 
     // Lazily populate Mid/Low relative-LOD tiers only for visible non-culled octaves.
+    let moving_excl: Option<u64> = match cache.moving_stroke_id {
+        .Some(mid) => doc.find_index(mid)
+        .None => .None
+    }
     let z = vt.zoom_d()
     let (v0x, v0y, v1x, v1y) = vt.visible_world_bounds_f64(0.0)
     for k in cache.octave_keys {
@@ -1392,8 +1772,8 @@ pub fn InkPrimCache.sync_with_diag(
                 let o = oct
                 let (added, _): (u64, f64) = match rel_lod {
                     .Full => (0u64, 0.0)
-                    .Mid => sync_octave_tier_suffix(mut o.mid, o.stroke_indices, doc, cache.base_entries, .Mid, o.scale, o.tile_world_size)
-                    .Low => sync_octave_tier_suffix(mut o.low, o.stroke_indices, doc, cache.base_entries, .Low, o.scale, o.tile_world_size)
+                    .Mid => sync_octave_tier_suffix(mut o.mid, o.stroke_indices, doc, cache.base_entries, .Mid, o.scale, o.tile_world_size, moving_excl)
+                    .Low => sync_octave_tier_suffix(mut o.low, o.stroke_indices, doc, cache.base_entries, .Low, o.scale, o.tile_world_size, moving_excl)
                 }
                 cache.octaves.insert(k, move o)
                 if added > 0u64 {
@@ -1625,6 +2005,86 @@ priv fn canvas_stroke_style(s: UiCanvasStroke, sc: f32) -> ui.canvas.StrokeStyle
     }
 }
 
+priv fn emit_script_canvas_prims(
+    mut v: ui.View<HostMsg>,
+    w: f32,
+    h: f32,
+    surf: UiSurfaceNode,
+    sc: f32,
+    total: u64,
+    chunk: u64,
+) {
+    let batch_idx: u64 = 0u64
+    let offset: u64 = 0u64
+    while offset < total {
+        let end = offset + chunk
+        if end > total { end = total }
+        let start = offset
+        let stop = end
+        let ckey = if batch_idx == 0u64 { "c" } else { "c.$batch_idx" }
+        v.canvas_static(ckey, ui.Size { w, h }) { mut c =>
+            for i in start..stop {
+                match surf.prims[i] {
+                    .Line { x1, y1, x2, y2, stroke } => {
+                        c.line(
+                            ui.canvas.Pt.new(x1 * sc, y1 * sc),
+                            ui.canvas.Pt.new(x2 * sc, y2 * sc),
+                            canvas_stroke_style(stroke, sc),
+                        )
+                    }
+                    .Quad { x0, y0, cx, cy, x1, y1, stroke } => {
+                        c.quad_bezier(
+                            ui.canvas.Pt.new(x0 * sc, y0 * sc),
+                            ui.canvas.Pt.new(cx * sc, cy * sc),
+                            ui.canvas.Pt.new(x1 * sc, y1 * sc),
+                            canvas_stroke_style(stroke, sc),
+                        )
+                    }
+                    .Cubic { x0, y0, c1x, c1y, c2x, c2y, x1, y1, stroke } => {
+                        c.cubic_bezier(
+                            ui.canvas.Pt.new(x0 * sc, y0 * sc),
+                            ui.canvas.Pt.new(c1x * sc, c1y * sc),
+                            ui.canvas.Pt.new(c2x * sc, c2y * sc),
+                            ui.canvas.Pt.new(x1 * sc, y1 * sc),
+                            canvas_stroke_style(stroke, sc),
+                        )
+                    }
+                    .Arc { cx, cy, radius, a0, a1, stroke } => {
+                        c.arc(
+                            ui.canvas.Pt.new(cx * sc, cy * sc),
+                            radius * sc,
+                            a0,
+                            a1,
+                            canvas_stroke_style(stroke, sc),
+                        )
+                    }
+                    .Ring { cx, cy, radius, a0, a1, level, stroke } => {
+                        c.ring(
+                            ui.canvas.Pt.new(cx * sc, cy * sc),
+                            radius * sc,
+                            a0,
+                            a1,
+                            level,
+                            canvas_stroke_style(stroke, sc),
+                        )
+                    }
+                    .Tri { x0, y0, x1, y1, x2, y2, color } => {
+                        c.tri_solid(
+                            ui.canvas.Pt.new(x0 * sc, y0 * sc),
+                            ui.canvas.Pt.new(x1 * sc, y1 * sc),
+                            ui.canvas.Pt.new(x2 * sc, y2 * sc),
+                            color,
+                            0u32,
+                        )
+                    }
+                }
+            }
+        }
+        offset = end
+        batch_idx += 1u64
+    }
+}
+
 priv fn draw_script_canvas_body(
     mut v: ui.View<HostMsg>,
     key: str,
@@ -1644,74 +2104,19 @@ priv fn draw_script_canvas_body(
     let drag_aid = surf.drag_action_id
     let ptr_aid = surf.pointer_action_id
     v.stack(key, inner_box) { mut v =>
-        let batch_idx: u64 = 0u64
-        let offset: u64 = 0u64
-        while offset < total {
-            let end = offset + chunk
-            if end > total { end = total }
-            let start = offset
-            let stop = end
-            let ckey = if batch_idx == 0u64 { "c" } else { "c.$batch_idx" }
-            v.canvas_static(ckey, ui.Size { w, h }) { mut c =>
-                for i in start..stop {
-                    match surf.prims[i] {
-                        .Line { x1, y1, x2, y2, stroke } => {
-                            c.line(
-                                ui.canvas.Pt.new(x1 * sc, y1 * sc),
-                                ui.canvas.Pt.new(x2 * sc, y2 * sc),
-                                canvas_stroke_style(stroke, sc),
-                            )
-                        }
-                        .Quad { x0, y0, cx, cy, x1, y1, stroke } => {
-                            c.quad_bezier(
-                                ui.canvas.Pt.new(x0 * sc, y0 * sc),
-                                ui.canvas.Pt.new(cx * sc, cy * sc),
-                                ui.canvas.Pt.new(x1 * sc, y1 * sc),
-                                canvas_stroke_style(stroke, sc),
-                            )
-                        }
-                        .Cubic { x0, y0, c1x, c1y, c2x, c2y, x1, y1, stroke } => {
-                            c.cubic_bezier(
-                                ui.canvas.Pt.new(x0 * sc, y0 * sc),
-                                ui.canvas.Pt.new(c1x * sc, c1y * sc),
-                                ui.canvas.Pt.new(c2x * sc, c2y * sc),
-                                ui.canvas.Pt.new(x1 * sc, y1 * sc),
-                                canvas_stroke_style(stroke, sc),
-                            )
-                        }
-                        .Arc { cx, cy, radius, a0, a1, stroke } => {
-                            c.arc(
-                                ui.canvas.Pt.new(cx * sc, cy * sc),
-                                radius * sc,
-                                a0,
-                                a1,
-                                canvas_stroke_style(stroke, sc),
-                            )
-                        }
-                        .Ring { cx, cy, radius, a0, a1, level, stroke } => {
-                            c.ring(
-                                ui.canvas.Pt.new(cx * sc, cy * sc),
-                                radius * sc,
-                                a0,
-                                a1,
-                                level,
-                                canvas_stroke_style(stroke, sc),
-                            )
-                        }
-                        .Tri { x0, y0, x1, y1, x2, y2, color } => {
-                            c.tri_solid(
-                                ui.canvas.Pt.new(x0 * sc, y0 * sc),
-                                ui.canvas.Pt.new(x1 * sc, y1 * sc),
-                                ui.canvas.Pt.new(x2 * sc, y2 * sc),
-                                color,
-                                0u32,
-                            )
-                        }
-                    }
-                }
+        if total > 0u64 && !surf.has_animated_canvas && surf.prims_hash != 0u64 {
+            let memo_stamp: u64 = 14695981039346656037u64
+            memo_stamp = (memo_stamp ^ owner_or_node_id).wrapping_mul(1099511628211u64)
+            memo_stamp = (memo_stamp ^ surf.prims_hash).wrapping_mul(1099511628211u64)
+            memo_stamp = (memo_stamp ^ w.to_bits().to_u64()).wrapping_mul(1099511628211u64)
+            memo_stamp = (memo_stamp ^ h.to_bits().to_u64()).wrapping_mul(1099511628211u64)
+            memo_stamp = (memo_stamp ^ sc.to_bits().to_u64()).wrapping_mul(1099511628211u64)
+            if v.begin_memo("prims", memo_stamp) is .Some(m) {
+                emit_script_canvas_prims(mut v, w, h, surf, sc, total, chunk)
+                v.end_memo(move m)
             }
-            offset = end
-            batch_idx += 1u64
+        } else {
+            emit_script_canvas_prims(mut v, w, h, surf, sc, total, chunk)
         }
         if drag_aid is .Some(daid) {
             v.on_drag(|ev: ui.DragEvent| -> Option<HostMsg> {
@@ -3342,7 +3747,7 @@ priv fn draw_element_node(
                             let clip_st = v.style(ui.Style { clip_children: true })
                             v.stack(key, ui.Box { w: .Fill, h: .Fill, pad }) { mut v =>
                                 v.stack("bounds", ui.Box { w: .Fixed(rw), h: .Fixed(rh), style: clip_st }) { mut v =>
-                                    draw_surface_node_flow(mut v, node_id.raw, u.content_id.raw, false, surf, zero_lt, 0u64, s.focused_widget.clone(), theme, true, s.svg_cache)
+                                    draw_surface_node_flow(mut v, node_id.raw, u.content_id.raw, false, surf, zero_lt, 0u64, s.focused_widget, theme, true, s.svg_cache)
                                 }
                             }
                             return
@@ -3350,7 +3755,7 @@ priv fn draw_element_node(
                     }
                 }
                 v.stack(key, ui.Box.fill()) { mut v =>
-                    draw_surface_node(mut v, node_id.raw, u.content_id.raw, surf, lt, 0u64, s.focused_widget.clone(), theme, s.svg_cache)
+                    draw_surface_node(mut v, node_id.raw, u.content_id.raw, surf, lt, 0u64, s.focused_widget, theme, s.svg_cache)
                 }
                 return
             }
@@ -3453,7 +3858,7 @@ priv fn emit_octave_tier(
     let zoom_st = v.style(ui.Style { scale: (vt.zoom_d() * oct.scale * 0.5).to_f32(), anchor_x: 0.0, anchor_y: 0.0, transition: .Snap })
     let lod_tag = rel_lod.tag()
     let ts = oct.tile_world_size
-    let pad = oct.max_extent_w
+    let pad = tier.max_seg_overhang_w + oct.max_hw_w
     let tx0 = ink_tile_coord_f64(vis_f64.0 - pad, ts)
     let ty0 = ink_tile_coord_f64(vis_f64.1 - pad, ts)
     let tx1 = ink_tile_coord_f64(vis_f64.2 + pad, ts)
@@ -3578,6 +3983,15 @@ priv fn draw_ink_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransfor
             }
         }
         emit_world_ink_octaves(mut v, INK_COMPLETED_KEY, vt, s.ink_prim_cache, vis_f64)
+        if !s.ink_prim_cache.moving_prims.is_empty() {
+            let mwt = world_ink_transform_scaled(
+                vt,
+                s.ink_prim_cache.moving_origin.x + s.ink_prim_cache.moving_offset.x,
+                s.ink_prim_cache.moving_origin.y + s.ink_prim_cache.moving_offset.y,
+                s.ink_prim_cache.moving_octave_scale,
+            )
+            emit_world_ink_layer(mut v, "editor.ink.moving", s.ink_prim_cache.moving_prims_rev, mwt, s.ink_prim_cache.moving_prims)
+        }
         if !s.ink_prim_cache.active_prims.is_empty() {
             let awt = world_ink_transform_scaled(
                 vt,
@@ -3823,17 +4237,105 @@ priv fn draw_one_shape_screen(mut v: ui.View<HostMsg>, key_prefix: str, s: Canva
     }
 }
 
+priv fn draw_one_shape_screen_batched(
+    mut v: ui.View<HostMsg>,
+    key_prefix: str,
+    s: CanvasShape,
+    vt: ViewTransform,
+    size: ui.Size,
+    selected: bool,
+    mut line_prims: Vec<CanvasPrim>,
+) {
+    let is_preview = key_prefix == "sh.preview"
+    let p0_d = world_to_vp_d(vt, s.x0, s.y0)
+    let p1_d = world_to_vp_d(vt, s.x1, s.y1)
+    let raw_min_x = if p0_d.x <= p1_d.x { p0_d.x } else { p1_d.x }
+    let raw_min_y = if p0_d.y <= p1_d.y { p0_d.y } else { p1_d.y }
+    let raw_max_x = if p0_d.x >= p1_d.x { p0_d.x } else { p1_d.x }
+    let raw_max_y = if p0_d.y >= p1_d.y { p0_d.y } else { p1_d.y }
+    let vw_d = size.w.to_f64()
+    let vh_d = size.h.to_f64()
+    let accent = ui.Color.srgb(96u8, 165u8, 250u8, 1.0)
+    let stroke_col = if selected { accent } else { s.stroke_color }
+    let bw = if is_finite_f32(s.stroke_width) && s.stroke_width > 0.5 { clamp_f32(s.stroke_width, 0.5, 64.0) } else { 1.5 }
+    match s.kind {
+        .Line | .Arrow => {
+            let .Some((cx0, cy0, cx1, cy1)) = clip_segment_d(p0_d.x, p0_d.y, p1_d.x, p1_d.y, -24.0, -24.0, vw_d + 24.0, vh_d + 24.0) else {
+                return
+            }
+            let p0 = ui.canvas.Pt.new(cx0.to_f32(), cy0.to_f32())
+            let p1 = ui.canvas.Pt.new(cx1.to_f32(), cy1.to_f32())
+            let sx = cx1 - cx0
+            let sy = cy1 - cy0
+            let len_d = std.f64.hypot(sx, sy)
+            let p1_visible = p1_d.x >= -24.0 && p1_d.x <= vw_d + 24.0 && p1_d.y >= -24.0 && p1_d.y <= vh_d + 24.0
+            if is_finite_f64(len_d) && len_d >= 1.0 {
+                let st_line = ui.canvas.StrokeStyle { width: bw, ink: stroke_col, caps: ui.CAP_ROUND }
+                line_prims.push(.Line { a: p0, b: p1, style: st_line })
+                if s.kind is .Arrow && p1_visible {
+                    let ux = sx / len_d
+                    let uy = sy / len_d
+                    let head_len = if len_d * 0.35 < 14.0 { len_d * 0.35 } else { 14.0 }
+                    let head_w = head_len * 0.45
+                    let bx = cx1 - ux * head_len
+                    let by = cy1 - uy * head_len
+                    let nx = -uy * head_w
+                    let ny = ux * head_w
+                    line_prims.push(.Line { a: p1, b: ui.canvas.Pt.new((bx + nx).to_f32(), (by + ny).to_f32()), style: st_line })
+                    line_prims.push(.Line { a: p1, b: ui.canvas.Pt.new((bx - nx).to_f32(), (by - ny).to_f32()), style: st_line })
+                }
+                if !s.label.is_empty() && len_d >= 36.0 {
+                    let mx = (cx0 + cx1).to_f32() * 0.5
+                    let my = (cy0 + cy1).to_f32() * 0.5 - 14.0
+                    let approx_w = (s.label.len().to_f32() * 6.5) + 12.0
+                    let max_lx = if size.w - 4.0 > 4.0 { size.w - 4.0 } else { 4.0 }
+                    let max_ly = if size.h - 4.0 > 4.0 { size.h - 4.0 } else { 4.0 }
+                    let lx = clamp_f32(mx - approx_w * 0.5, 4.0, max_lx)
+                    let ly = clamp_f32(my - 9.0, 4.0, max_ly)
+                    let pill_st = v.style(ui.Style {
+                        bg: .Some(ui.Color.srgb(15u8, 23u8, 42u8, 0.90))
+                        border: .Some(stroke_col)
+                        border_w: 1.0
+                        radius: 6.0
+                    })
+                    let lbl_st = v.style(ui.Style {
+                        font: ui.Font { size_pt: 11.0, face: ui.FACE_MEDIUM }
+                        color: .Some(ui.Color.srgb(241u8, 245u8, 249u8, 1.0))
+                    })
+                    let lpad = ui.Insets { left: lx, top: ly, right: 0.0, bottom: 0.0, specified: true }
+                    v.stack("${key_prefix}.pill.pos", ui.Box { w: .Fill, h: .Fill, pad: lpad }) { mut v =>
+                        v.stack("${key_prefix}.pill", ui.Box { w: .Hug, h: .Hug, style: pill_st, pad: ui.Insets { left: 7.0, right: 7.0, top: 2.0, bottom: 2.0, specified: true } }) { mut v =>
+                            v.text("${key_prefix}.lbl", s.label, lbl_st)
+                        }
+                        v.decorative()
+                    }
+                }
+            }
+        }
+        _ => {
+            let _ = is_preview
+            let _ = raw_min_x; let _ = raw_min_y; let _ = raw_max_x; let _ = raw_max_y
+            draw_one_shape_screen(mut v, key_prefix, s, vt, size, selected)
+        }
+    }
+}
+
 priv fn draw_shapes_overlay(mut v: ui.View<HostMsg>, s: HostState, vt: ViewTransform, size: ui.Size) {
     let dragging_shape = s.active_drag is .Some(.DrawShape { .. }) || s.active_drag is .Some(.SelectRegion { .. })
     if !s.shapes.has_any_visual() && !dragging_shape { return }
     let (vx0, vy0, vx1, vy1) = vt.visible_world_bounds_f64(24.0)
     let hit_ids = s.shapes.query_region_d(Rectd.new(vx0, vy0, vx1 - vx0, vy1 - vy0))
+    let line_prims: Vec<CanvasPrim> = []
     v.stack("editor.shapes", ui.Box.fill()) { mut v =>
         for sid in hit_ids {
-            if s.shapes.get(sid) is .Some(sh) {
+            if s.shapes.find_index(sid) is .Some(sidx) {
+                let sh = s.shapes.shapes[sidx]
                 let sel = s.shapes.selected_shape == .Some(sid)
-                draw_one_shape_screen(mut v, "sh.${sid}", sh, vt, size, sel)
+                draw_one_shape_screen_batched(mut v, "sh.${sid}", sh, vt, size, sel, mut line_prims)
             }
+        }
+        if !line_prims.is_empty() {
+            emit_chunked_canvas(mut v, "sh.lines", size, line_prims)
         }
         if s.active_drag is .Some(drag) {
             match drag {
@@ -4095,6 +4597,7 @@ pub fn host_draw(s: HostState, mut v: ui.View<HostMsg>) {
             rnodes_fresh.view_of()
         }
         let vis = vt.visible_world_rect(0.0)
+        let lod_cache_fresh = s.element_lod_key == .Some((TransformKey.from_vt(vt), s.root_scene.revision))
         let error_cards_drawn: u64 = 0u64
         let ridx: u64 = 0u64
         while ridx < rnodes.len() {
@@ -4148,7 +4651,7 @@ pub fn host_draw(s: HostState, mut v: ui.View<HostMsg>) {
                     }
                 }
                 .Element { label, fill, bounds, subtree_bounds, subtree_end } => {
-                    let prev_lod: Option<ElementScreenLod> = match s.element_lod_cache.get_view(rn.id.raw) {
+                    let cached_lod: Option<ElementScreenLod> = match s.element_lod_cache.get_view(rn.id.raw) {
                         .Some(p) => match p {
                             .Culled => .Some(.Culled)
                             .Proxy => .Some(.Proxy)
@@ -4157,7 +4660,14 @@ pub fn host_draw(s: HostState, mut v: ui.View<HostMsg>) {
                         }
                         .None => .None
                     }
-                    let lod = classify_element_screen_lod(subtree_bounds, vis, vt.zoom, prev_lod)
+                    let lod: ElementScreenLod = if lod_cache_fresh {
+                        match cached_lod {
+                            .Some(cl) => cl
+                            .None => classify_element_screen_lod(subtree_bounds, vis, vt.zoom, .None)
+                        }
+                    } else {
+                        classify_element_screen_lod(subtree_bounds, vis, vt.zoom, cached_lod)
+                    }
                     match lod {
                         .Culled => {
                             ridx = subtree_end
@@ -5586,6 +6096,7 @@ test "headless ui.Scene renders UiSurfaceKind.Svg fallback then image after mock
         w: 64.0
         h: 64.0
         svg_markup: move svg_markup
+        has_svg: true
     }
     let _ = state.overlays.open(OverlayEntry {
         id: "test.svg"
@@ -5627,6 +6138,7 @@ test "headless ui.Scene lifts SVG <text> overlays as native text nodes" {
         w: 200.0
         h: 100.0
         svg_markup: move svg_markup
+        has_svg: true
     }
     let _ = state.overlays.open(OverlayEntry {
         id: "test.svgtext"

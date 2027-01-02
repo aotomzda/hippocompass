@@ -736,11 +736,11 @@ pub enum InkOp {
 }
 
 priv fn clone_stroke(s: Stroke) -> Stroke {
-    let pts: Vec<Vec2> = []
+    let pts: Vec<Vec2> = Vec.with_capacity(s.points.len())
     for p in s.points { pts.push(p) }
-    let pts_d: Vec<Vec2d> = []
+    let pts_d: Vec<Vec2d> = Vec.with_capacity(s.points_f64.len())
     for pd in s.points_f64 { pts_d.push(pd) }
-    let prs: Vec<f32> = []
+    let prs: Vec<f32> = Vec.with_capacity(s.pressures.len())
     for pr in s.pressures { prs.push(pr) }
     Stroke {
         id: s.id
@@ -773,6 +773,7 @@ pub struct DrawingDocument {
     pub completed_revision: u64 = 0u64
     pub defaults_revision: u64 = 0u64
     pub mutated_revision: u64 = 0u64
+    pub last_mutated_stroke_id: Option<u64> = .None
     pub default_width: f32 = DEFAULT_STROKE_WIDTH
     pub default_color: Option<ui.Color> = .None
     pub width_mode: PenWidthMode = .World
@@ -780,9 +781,64 @@ pub struct DrawingDocument {
     pub strokes: Vec<Stroke> = []
     pub active: Option<Stroke> = .None
     pub spatial: SpatialIndex = SpatialIndex.new()
+    priv id_to_index: Map<u64, u64> = Map.new()
+    priv cached_bounds_d: Option<(f64, f64, f64, f64)> = .None
+    priv cached_bounds_valid: bool = true
 }
 
 pub fn DrawingDocument.new() -> DrawingDocument { DrawingDocument {} }
+
+/// O(1) lookup from stroke ID to its index inside `doc.strokes`.
+pub fn DrawingDocument.find_index(doc: DrawingDocument, id: u64) -> Option<u64> {
+    match doc.id_to_index.get_view(id) {
+        .Some(i) if i < doc.strokes.len() && doc.strokes[i].id == id => .Some(i)
+        _ => .None
+    }
+}
+
+priv fn union_bounds_d(cur: Option<(f64, f64, f64, f64)>, add: (f64, f64, f64, f64)) -> Option<(f64, f64, f64, f64)> {
+    let (x0, y0, x1, y1) = add
+    if !is_finite_f64(x0) || !is_finite_f64(y0) || !is_finite_f64(x1) || !is_finite_f64(y1) {
+        return cur
+    }
+    match cur {
+        .None => .Some((x0, y0, x1, y1))
+        .Some((ax0, ay0, ax1, ay1)) => .Some((
+            if x0 < ax0 { x0 } else { ax0 },
+            if y0 < ay0 { y0 } else { ay0 },
+            if x1 > ax1 { x1 } else { ax1 },
+            if y1 > ay1 { y1 } else { ay1 },
+        ))
+    }
+}
+
+priv fn DrawingDocument.rebuild_id_index(mut doc: DrawingDocument) {
+    doc.id_to_index.clear()
+    for i in 0u64..doc.strokes.len() {
+        doc.id_to_index.insert(doc.strokes[i].id, i)
+    }
+}
+
+priv fn DrawingDocument.note_stroke_bounds_added(mut doc: DrawingDocument, stroke: Stroke) {
+    if !doc.cached_bounds_valid { return }
+    if stroke_padded_bounds_d(stroke) is .Some(b) {
+        doc.cached_bounds_d = union_bounds_d(doc.cached_bounds_d, b)
+    }
+}
+
+/// Cached union of all completed strokes' padded `f64` bounds.
+pub fn DrawingDocument.total_bounds_d(doc: DrawingDocument) -> Option<(f64, f64, f64, f64)> {
+    if doc.cached_bounds_valid {
+        return doc.cached_bounds_d
+    }
+    let acc: Option<(f64, f64, f64, f64)> = .None
+    for i in 0u64..doc.strokes.len() {
+        if stroke_padded_bounds_d(doc.strokes[i]) is .Some(b) {
+            acc = union_bounds_d(acc, b)
+        }
+    }
+    acc
+}
 
 /// Replace completed strokes and pen defaults from a restored workspace snapshot.
 pub fn DrawingDocument.restore_persisted(
@@ -815,6 +871,7 @@ pub fn DrawingDocument.restore_persisted(
     doc.selected_stroke = .None
     doc.next_id = max_id + 1u64
     doc.rebuild_spatial()
+    doc.last_mutated_stroke_id = .None
     doc.revision += 1u64
     doc.completed_revision += 1u64
     doc.mutated_revision += 1u64
@@ -829,14 +886,30 @@ priv fn sync_stroke_spatial(mut doc: DrawingDocument, stroke: Stroke) {
 
 pub fn DrawingDocument.rebuild_spatial(mut doc: DrawingDocument) {
     doc.spatial.clear()
+    doc.id_to_index.clear()
+    let acc: Option<(f64, f64, f64, f64)> = .None
     for i in 0u64..doc.strokes.len() {
-        sync_stroke_spatial(mut doc, doc.strokes[i])
+        let s = doc.strokes[i]
+        doc.id_to_index.insert(s.id, i)
+        match stroke_padded_bounds_d(s) {
+            .Some((x0, y0, x1, y1)) => {
+                doc.spatial.upsert_d(s.id, Rectd.new(x0, y0, x1 - x0, y1 - y0))
+                acc = union_bounds_d(acc, (x0, y0, x1, y1))
+            }
+            .None => { let _ = doc.spatial.remove(s.id) }
+        }
     }
+    doc.cached_bounds_d = acc
+    doc.cached_bounds_valid = true
 }
 
 pub fn DrawingDocument.clone_document(src: DrawingDocument) -> DrawingDocument {
-    let strokes: Vec<Stroke> = []
-    for s in src.strokes { strokes.push(clone_stroke(s)) }
+    let strokes: Vec<Stroke> = Vec.with_capacity(src.strokes.len())
+    let id_to_index: Map<u64, u64> = Map.new()
+    for i in 0u64..src.strokes.len() {
+        id_to_index.insert(src.strokes[i].id, i)
+        strokes.push(clone_stroke(src.strokes[i]))
+    }
     let active: Option<Stroke> = match src.active {
         .Some(a) => .Some(clone_stroke(a))
         .None => .None
@@ -846,6 +919,7 @@ pub fn DrawingDocument.clone_document(src: DrawingDocument) -> DrawingDocument {
         revision: src.revision
         completed_revision: src.completed_revision
         mutated_revision: src.mutated_revision
+        last_mutated_stroke_id: src.last_mutated_stroke_id
         default_width: src.default_width
         default_color: src.default_color
         width_mode: src.width_mode
@@ -853,18 +927,16 @@ pub fn DrawingDocument.clone_document(src: DrawingDocument) -> DrawingDocument {
         strokes: move strokes
         active: move active
         spatial: src.spatial.clone_index()
+        id_to_index: move id_to_index
+        cached_bounds_d: src.cached_bounds_d
+        cached_bounds_valid: src.cached_bounds_valid
     }
 }
 
 /// Select (or clear) a completed stroke by ID. Returns true if selection changed.
 pub fn DrawingDocument.select_stroke(mut doc: DrawingDocument, id: Option<u64>) -> bool {
     let next: Option<u64> = match id {
-        .Some(target) => {
-            let exists = for s in doc.strokes {
-                if s.id == target { break true }
-            } else { false }
-            if exists { .Some(target) } else { .None }
-        }
+        .Some(target) => if doc.find_index(target) is .Some(_) { .Some(target) } else { .None }
         .None => .None
     }
     if doc.selected_stroke == next { return false }
@@ -875,66 +947,59 @@ pub fn DrawingDocument.select_stroke(mut doc: DrawingDocument, id: Option<u64>) 
 /// Padded `f64` world bounds of the currently selected stroke, if any.
 pub fn DrawingDocument.selected_stroke_bounds_d(doc: DrawingDocument) -> Option<Rectd> {
     let .Some(sid) = doc.selected_stroke else { return .None }
-    for s in doc.strokes {
-        if s.id == sid {
-            if stroke_padded_bounds_d(s) is .Some((x0, y0, x1, y1)) {
-                return .Some(Rectd.new(x0, y0, x1 - x0, y1 - y0))
-            }
-            return .None
-        }
+    let .Some(i) = doc.find_index(sid) else { return .None }
+    if stroke_padded_bounds_d(doc.strokes[i]) is .Some((x0, y0, x1, y1)) {
+        .Some(Rectd.new(x0, y0, x1 - x0, y1 - y0))
+    } else {
+        .None
     }
-    .None
 }
 
 /// Padded world bounds of the currently selected stroke, if any.
 pub fn DrawingDocument.selected_stroke_bounds(doc: DrawingDocument) -> Option<Rect> {
     let .Some(sid) = doc.selected_stroke else { return .None }
-    for s in doc.strokes {
-        if s.id == sid { return stroke_padded_bounds(s) }
-    }
-    .None
+    let .Some(i) = doc.find_index(sid) else { return .None }
+    stroke_padded_bounds(doc.strokes[i])
 }
 
 /// Translate a completed stroke's points by `(dx, dy)` in-place without pushing history (for live drag).
 pub fn DrawingDocument.translate_stroke_raw(mut doc: DrawingDocument, id: u64, dx: f32, dy: f32) -> bool {
     if !is_finite_f32(dx) || !is_finite_f32(dy) { return false }
     if dx == 0.0 && dy == 0.0 { return false }
-    let found = for i in 0u64..doc.strokes.len() {
-        if doc.strokes[i].id == id {
-            let n = doc.strokes[i].points.len()
-            let has_f64 = doc.strokes[i].points_f64.len() == n
-            if !has_f64 {
-                let init_d: Vec<Vec2d> = Vec.with_capacity(n)
-                for j in 0u64..n {
-                    init_d.push(Vec2d.from_vec2(doc.strokes[i].points[j]))
-                }
-                doc.strokes[i].points_f64 = move init_d
-            }
-            for j in 0u64..n {
-                let pd = doc.strokes[i].points_f64[j]
-                let nx = pd.x + dx.to_f64()
-                let ny = pd.y + dy.to_f64()
-                if !is_finite_f64(nx) || !is_finite_f64(ny) || !is_finite_f32(nx.to_f32()) || !is_finite_f32(ny.to_f32()) {
-                    return false
-                }
-            }
-            for j in 0u64..n {
-                let pd = doc.strokes[i].points_f64[j]
-                let nx = pd.x + dx.to_f64()
-                let ny = pd.y + dy.to_f64()
-                doc.strokes[i].points_f64[j] = Vec2d.new(nx, ny)
-                doc.strokes[i].points[j] = Vec2.new(nx.to_f32(), ny.to_f32())
-            }
-            sync_stroke_spatial(mut doc, doc.strokes[i])
-            break true
+    let .Some(i) = doc.find_index(id) else { return false }
+    let n = doc.strokes[i].points.len()
+    let has_f64 = doc.strokes[i].points_f64.len() == n
+    if !has_f64 {
+        let init_d: Vec<Vec2d> = Vec.with_capacity(n)
+        for j in 0u64..n {
+            init_d.push(Vec2d.from_vec2(doc.strokes[i].points[j]))
         }
-    } else { false }
-    if found {
-        doc.revision += 1u64
-        doc.completed_revision += 1u64
-        doc.mutated_revision += 1u64
+        doc.strokes[i].points_f64 = move init_d
     }
-    found
+    let dx_d = dx.to_f64()
+    let dy_d = dy.to_f64()
+    for j in 0u64..n {
+        let pd = doc.strokes[i].points_f64[j]
+        let nx = pd.x + dx_d
+        let ny = pd.y + dy_d
+        if !is_finite_f64(nx) || !is_finite_f64(ny) || !is_finite_f32(nx.to_f32()) || !is_finite_f32(ny.to_f32()) {
+            return false
+        }
+    }
+    for j in 0u64..n {
+        let pd = doc.strokes[i].points_f64[j]
+        let nx = pd.x + dx_d
+        let ny = pd.y + dy_d
+        doc.strokes[i].points_f64[j] = Vec2d.new(nx, ny)
+        doc.strokes[i].points[j] = Vec2.new(nx.to_f32(), ny.to_f32())
+    }
+    sync_stroke_spatial(mut doc, doc.strokes[i])
+    doc.cached_bounds_valid = false
+    doc.last_mutated_stroke_id = .Some(id)
+    doc.revision += 1u64
+    doc.completed_revision += 1u64
+    doc.mutated_revision += 1u64
+    true
 }
 
 /// Translate a completed stroke by `(dx, dy)` and return its reversible `InkOp`.
@@ -949,29 +1014,21 @@ pub fn DrawingDocument.translate_stroke(mut doc: DrawingDocument, id: u64, dx: f
 }
 
 priv fn DrawingDocument.apply_stroke_style_raw(mut doc: DrawingDocument, id: u64, style: StrokeStyle) -> bool {
-    for i in 0u64..doc.strokes.len() {
-        if doc.strokes[i].id == id {
-            doc.strokes[i].style = style
-            sync_stroke_spatial(mut doc, doc.strokes[i])
-            doc.revision += 1u64
-            doc.completed_revision += 1u64
-            doc.mutated_revision += 1u64
-            return true
-        }
-    }
-    false
+    let .Some(i) = doc.find_index(id) else { return false }
+    doc.strokes[i].style = style
+    sync_stroke_spatial(mut doc, doc.strokes[i])
+    doc.cached_bounds_valid = false
+    doc.last_mutated_stroke_id = .Some(id)
+    doc.revision += 1u64
+    doc.completed_revision += 1u64
+    doc.mutated_revision += 1u64
+    true
 }
 
 /// Restyle a completed stroke's width and/or color and return its reversible `InkOp`.
 pub fn DrawingDocument.restyle_stroke_op(mut doc: DrawingDocument, id: u64, width: Option<f32>, color: Option<ui.Color>) -> Option<InkOp> {
-    let before_opt: Option<StrokeStyle> = .None
-    for s in doc.strokes {
-        if s.id == id {
-            before_opt = .Some(s.style)
-            break
-        }
-    }
-    let .Some(before) = before_opt else { return .None }
+    let .Some(i) = doc.find_index(id) else { return .None }
+    let before = doc.strokes[i].style
     let next_w = match width {
         .Some(w) if is_finite_f32(w) && w > 0.0 => clamp_f32(w, 1.0e-6, 1.0e6)
         _ => before.width
@@ -1011,6 +1068,9 @@ priv fn DrawingDocument.insert_stroke_at(mut doc: DrawingDocument, index: u64, m
         next.push(move st)
     }
     doc.strokes = move next
+    doc.rebuild_id_index()
+    doc.cached_bounds_valid = false
+    doc.last_mutated_stroke_id = .None
     doc.revision += 1u64
     doc.completed_revision += 1u64
     doc.mutated_revision += 1u64
@@ -1031,6 +1091,9 @@ priv fn DrawingDocument.remove_stroke_raw(mut doc: DrawingDocument, id: u64) -> 
     doc.strokes = move kept
     if removed is .Some(_) {
         let _ = doc.spatial.remove(id)
+        doc.rebuild_id_index()
+        doc.cached_bounds_valid = false
+        doc.last_mutated_stroke_id = .None
         if doc.selected_stroke == .Some(id) {
             doc.selected_stroke = .None
         }
@@ -1151,6 +1214,7 @@ pub fn DrawingDocument.apply_ink_op_backward(mut doc: DrawingDocument, move op: 
         .ClearStrokes { strokes } => {
             doc.strokes = move strokes
             doc.rebuild_spatial()
+            doc.last_mutated_stroke_id = .None
             doc.revision += 1u64
             doc.completed_revision += 1u64
             doc.mutated_revision += 1u64
@@ -1164,7 +1228,11 @@ pub fn DrawingDocument.apply_ink_op_forward(mut doc: DrawingDocument, move op: I
         .CommitStroke { stroke } => {
             let sid = stroke.id
             sync_stroke_spatial(mut doc, stroke)
+            doc.note_stroke_bounds_added(stroke)
+            let new_idx = doc.strokes.len()
+            doc.id_to_index.insert(sid, new_idx)
             doc.strokes.push(move stroke)
+            doc.last_mutated_stroke_id = .None
             if sid >= doc.next_id { doc.next_id = sid + 1u64 }
             doc.revision += 1u64
             doc.completed_revision += 1u64
@@ -1182,6 +1250,10 @@ pub fn DrawingDocument.apply_ink_op_forward(mut doc: DrawingDocument, move op: I
         .ClearStrokes { .. } => {
             doc.strokes.clear()
             doc.spatial.clear()
+            doc.id_to_index.clear()
+            doc.cached_bounds_d = .None
+            doc.cached_bounds_valid = true
+            doc.last_mutated_stroke_id = .None
             doc.selected_stroke = .None
             doc.revision += 1u64
             doc.completed_revision += 1u64
@@ -1196,15 +1268,14 @@ pub fn DrawingDocument.reapply_ink_op(mut doc: DrawingDocument, move op: InkOp) 
     match move op {
         .CommitStroke { stroke } => {
             let sid = stroke.id
-            let exists = for s in doc.strokes {
-                if s.id == sid { break true }
-            } else {
-                false
-            }
-            if exists { return .None }
+            if doc.find_index(sid) is .Some(_) { return .None }
             let snap = clone_stroke(stroke)
             sync_stroke_spatial(mut doc, stroke)
+            doc.note_stroke_bounds_added(stroke)
+            let new_idx = doc.strokes.len()
+            doc.id_to_index.insert(sid, new_idx)
             doc.strokes.push(move stroke)
+            doc.last_mutated_stroke_id = .None
             if sid >= doc.next_id { doc.next_id = sid + 1u64 }
             doc.revision += 1u64
             doc.completed_revision += 1u64
@@ -1220,12 +1291,8 @@ pub fn DrawingDocument.reapply_ink_op(mut doc: DrawingDocument, move op: InkOp) 
             .Some(.TranslateStroke { id, dx, dy })
         }
         .RestyleStroke { id, after, .. } => {
-            let cur_style: Option<StrokeStyle> = for s in doc.strokes {
-                if s.id == id { break .Some(s.style) }
-            } else {
-                .None
-            }
-            let .Some(before) = cur_style else { return .None }
+            let .Some(i) = doc.find_index(id) else { return .None }
+            let before = doc.strokes[i].style
             if after == before { return .None }
             if !doc.apply_stroke_style_raw(id, after) { return .None }
             .Some(.RestyleStroke { id, before, after })
@@ -1234,6 +1301,10 @@ pub fn DrawingDocument.reapply_ink_op(mut doc: DrawingDocument, move op: InkOp) 
             if doc.strokes.is_empty() { return .None }
             let prev = std.mem.take(mut doc.strokes)
             doc.spatial.clear()
+            doc.id_to_index.clear()
+            doc.cached_bounds_d = .None
+            doc.cached_bounds_valid = true
+            doc.last_mutated_stroke_id = .None
             doc.active = .None
             doc.selected_stroke = .None
             doc.revision += 1u64
@@ -1251,6 +1322,10 @@ pub fn DrawingDocument.clear_op(mut doc: DrawingDocument) -> (u64, Option<InkOp>
     if n == 0u64 && !had_active { return (0u64, .None) }
     let prev = std.mem.take(mut doc.strokes)
     doc.spatial.clear()
+    doc.id_to_index.clear()
+    doc.cached_bounds_d = .None
+    doc.cached_bounds_valid = true
+    doc.last_mutated_stroke_id = .None
     doc.active = .None
     doc.selected_stroke = .None
     doc.revision += 1u64
@@ -1269,34 +1344,52 @@ pub fn DrawingDocument.clear(mut doc: DrawingDocument) -> u64 {
 }
 
 /// Hit-test completed strokes in reverse draw order (topmost first) within `radius` world units
-/// using double precision (`f64`) and the hierarchical spatial index.
+/// using double precision (`f64`), the hierarchical spatial index, and O(1) `id_to_index`.
 pub fn DrawingDocument.hit_test_d(doc: DrawingDocument, world_x: f64, world_y: f64, radius: f64) -> Option<u64> {
     if !is_finite_f64(world_x) || !is_finite_f64(world_y) { return .None }
     let r = if is_finite_f64(radius) && radius >= 0.0 { radius } else { 6.0 }
     let query_rect = Rectd.new(world_x - r, world_y - r, r * 2.0, r * 2.0)
     let cand_ids = doc.spatial.query_rect_d(query_rect, 0.0)
     if cand_ids.is_empty() { return .None }
-    let cand_set: Set<u64> = Set.new()
-    for cid in cand_ids { cand_set.insert(cid) }
+    let cand_indices: Vec<u64> = Vec.with_capacity(cand_ids.len())
+    for cid in cand_ids {
+        if doc.find_index(cid) is .Some(idx) {
+            cand_indices.push(idx)
+        }
+    }
+    if cand_indices.is_empty() { return .None }
+    // Sort descending so topmost (highest index) strokes are tested first.
+    let si: u64 = 1u64
+    while si < cand_indices.len() {
+        let key_v = cand_indices[si]
+        let j = si
+        while j > 0u64 && cand_indices[j - 1u64] < key_v {
+            cand_indices[j] = cand_indices[j - 1u64]
+            j -= 1u64
+        }
+        cand_indices[j] = key_v
+        si += 1u64
+    }
     let query = Vec2d.new(world_x, world_y)
-    let i = doc.strokes.len()
-    while i > 0u64 {
-        i -= 1u64
-        let s = doc.strokes[i]
-        if !cand_set.contains(s.id) { continue }
+    for idx in cand_indices {
+        let s = doc.strokes[idx]
         let tol = r + s.style.width.to_f64() * 0.5
         let tol_sq = tol * tol
-        let pts = stroke_points_d(s)
-        let pn = pts.len()
+        let pn = s.points.len()
+        let use_f64 = s.points_f64.len() == pn && pn > 0u64
         if pn == 1u64 {
-            let ex = world_x - pts[0].x
-            let ey = world_y - pts[0].y
+            let p0 = if use_f64 { s.points_f64[0] } else { Vec2d.from_vec2(s.points[0]) }
+            let ex = world_x - p0.x
+            let ey = world_y - p0.y
             if ex * ex + ey * ey <= tol_sq { return .Some(s.id) }
         } else if pn >= 2u64 {
+            let prev = if use_f64 { s.points_f64[0] } else { Vec2d.from_vec2(s.points[0]) }
             for j in 0u64..(pn - 1u64) {
-                if point_segment_dist_sq_d(query, pts[j], pts[j + 1u64]) <= tol_sq {
+                let cur = if use_f64 { s.points_f64[j + 1u64] } else { Vec2d.from_vec2(s.points[j + 1u64]) }
+                if point_segment_dist_sq_d(query, prev, cur) <= tol_sq {
                     return .Some(s.id)
                 }
+                prev = cur
             }
         }
     }
@@ -1492,7 +1585,11 @@ pub fn DrawingDocument.finish_op(mut doc: DrawingDocument) -> Option<(u64, InkOp
     let id = stroke.id
     let snap = clone_stroke(stroke)
     sync_stroke_spatial(mut doc, stroke)
+    doc.note_stroke_bounds_added(stroke)
+    let new_idx = doc.strokes.len()
+    doc.id_to_index.insert(id, new_idx)
     doc.strokes.push(move stroke)
+    doc.last_mutated_stroke_id = .None
     doc.revision += 1u64
     doc.completed_revision += 1u64
     .Some((id, .CommitStroke { stroke: move snap }))
@@ -1542,10 +1639,13 @@ pub fn ActiveStrokeFilter.reset(mut f: ActiveStrokeFilter) {
     f.pending_last = .None
 }
 
-pub fn ActiveStrokeFilter.centerline_with_stats(mut f: ActiveStrokeFilter, stroke: Stroke) -> (Option<SmoothedCenterline>, u64, u64) {
+/// Advance `f.prefix` and `f.pending_last` in O(1) for newly appended raw points.
+/// Returns `true` if the filter reset (stroke ID, width, zoom changed, or raw length shrank).
+pub fn ActiveStrokeFilter.advance_prefix(mut f: ActiveStrokeFilter, stroke: Stroke) -> bool {
     let n = stroke.points.len()
     let has_f64 = stroke.points_f64.len() == n && !stroke.points_f64.is_empty()
     let cz = normalize_capture_zoom(stroke.capture_zoom)
+    let did_reset = false
     if stroke.id != f.stroke_id || stroke.style.width != f.width || cz != f.capture_zoom || n < f.scanned_raw {
         f.stroke_id = stroke.id
         f.width = stroke.style.width
@@ -1554,6 +1654,7 @@ pub fn ActiveStrokeFilter.centerline_with_stats(mut f: ActiveStrokeFilter, strok
         f.scanned_raw = 0u64
         f.prefix.clear()
         f.pending_last = .None
+        did_reset = true
     }
     while f.scanned_raw < n {
         let p = if has_f64 { stroke.points_f64[f.scanned_raw] } else { Vec2d.from_vec2(stroke.points[f.scanned_raw]) }
@@ -1572,13 +1673,19 @@ pub fn ActiveStrokeFilter.centerline_with_stats(mut f: ActiveStrokeFilter, strok
             f.pending_last = .Some(p)
         }
     }
+    did_reset
+}
+
+/// Apply the exact final-sample tail rule onto `f.prefix`, returning `(restore_kind, saved_prev)`.
+/// Must be balanced with `restore_tail(restore_kind, saved_prev, orig_plen)`.
+pub fn ActiveStrokeFilter.apply_tail(mut f: ActiveStrokeFilter) -> (u8, Vec2d, u64, bool) {
     let plen = f.prefix.len()
-    if plen == 0u64 { return (.None, 0u64, 0u64) }
-    let .Some(last) = f.pending_last else { return (.None, plen, 0u64) }
+    if plen == 0u64 { return (0u8, Vec2d.zero(), 0u64, false) }
+    let .Some(last) = f.pending_last else { return (0u8, Vec2d.zero(), plen, false) }
     let prev = f.prefix[plen - 1u64]
     let restore_kind: u8 = 0u8
     if plen == 1u64 {
-        if last == prev { return (.None, 1u64, 0u64) }
+        if last == prev { return (0u8, prev, plen, false) }
         f.prefix.push(last)
         restore_kind = 1u8
     } else if last == prev {
@@ -1593,22 +1700,21 @@ pub fn ActiveStrokeFilter.centerline_with_stats(mut f: ActiveStrokeFilter, strok
         f.prefix[plen - 1u64] = last
         restore_kind = 2u8
     }
-    let flen = f.prefix.len()
-    let cl_opt = centerline_from_filtered_d(f.prefix)
+    (restore_kind, prev, plen, true)
+}
+
+pub fn ActiveStrokeFilter.restore_tail(mut f: ActiveStrokeFilter, restore_kind: u8, prev: Vec2d, orig_plen: u64) {
     if restore_kind == 1u8 {
-        f.prefix.truncate(plen)
+        f.prefix.truncate(orig_plen)
     } else if restore_kind == 2u8 {
-        f.prefix[plen - 1u64] = prev
+        f.prefix[orig_plen - 1u64] = prev
     } else if restore_kind == 3u8 {
         f.prefix.push(prev)
     }
-    match cl_opt {
-        .Some(cl) => {
-            let slen = cl.segments.len()
-            (.Some(move cl), flen, slen)
-        }
-        .None => (.None, flen, 0u64)
-    }
+}
+
+pub fn ActiveStrokeFilter.prefix_view(f: ActiveStrokeFilter) -> [Vec2d] {
+    f.prefix.view_of()
 }
 
 test "drawing lifecycle, revisions, and InkPrimCache single-smooth caching" {
@@ -1913,4 +2019,48 @@ test "drawing NaN tolerance guard, translate overflow rejection, and defaults_re
     let .Some((sid, _)) = doc.finish_op() else { assert false; return }
     assert !doc.translate_stroke_raw(sid, 3.0e38, 0.0)
     assert doc.strokes[0].points[0].x == 1.0e38
+}
+
+test "DrawingDocument id_to_index and hit_test_d stay consistent across mutations, undo, redo, and clear" {
+    let doc = DrawingDocument.new()
+    let style = StrokeStyle.theme_default(true)
+    let ids: Vec<u64> = []
+    for i in 0u64..4u64 {
+        let y = i.to_f64() * 50.0
+        assert doc.begin_at_zoom_d(Vec2d.new(0.0, y), style, 1.0)
+        assert doc.extend_d(Vec2d.new(40.0, y))
+        let .Some((sid, _)) = doc.finish_op() else { assert false; return }
+        ids.push(sid)
+    }
+    for i in 0u64..4u64 {
+        assert doc.find_index(ids[i]) == .Some(i)
+        assert doc.hit_test_d(20.0, i.to_f64() * 50.0, 5.0) == .Some(ids[i])
+    }
+
+    assert doc.translate_stroke_raw(ids[1u64], 100.0, 0.0)
+    assert doc.hit_test_d(20.0, 50.0, 5.0) is .None
+    assert doc.hit_test_d(120.0, 50.0, 5.0) == .Some(ids[1u64])
+
+    let .Some(rm_op) = doc.remove_stroke_op(ids[0u64]) else { assert false; return }
+    assert doc.find_index(ids[0u64]) is .None
+    assert doc.find_index(ids[1u64]) == .Some(0u64)
+    assert doc.find_index(ids[2u64]) == .Some(1u64)
+    assert doc.find_index(ids[3u64]) == .Some(2u64)
+    assert doc.hit_test_d(20.0, 100.0, 5.0) == .Some(ids[2u64])
+
+    doc.apply_ink_op_backward(clone_ink_op(rm_op))
+    for i in 0u64..4u64 {
+        assert doc.find_index(ids[i]) == .Some(i)
+    }
+    doc.apply_ink_op_forward(rm_op)
+    assert doc.find_index(ids[0u64]) is .None
+    assert doc.find_index(ids[3u64]) == .Some(2u64)
+
+    let (_, clear_opt) = doc.clear_op()
+    assert doc.find_index(ids[1u64]) is .None
+    assert doc.hit_test_d(120.0, 50.0, 5.0) is .None
+    let .Some(clr_op) = clear_opt else { assert false; return }
+    doc.apply_ink_op_backward(clr_op)
+    assert doc.find_index(ids[1u64]) == .Some(0u64)
+    assert doc.hit_test_d(120.0, 50.0, 5.0) == .Some(ids[1u64])
 }

@@ -237,6 +237,7 @@ pub struct ScriptBridge {
     pub workspace_bus: WorkspaceBus = WorkspaceBus.new()
     pub opencode: OpenCodeBridgeState = OpenCodeBridgeState.new()
     pub allow_studio: bool = false
+    priv restore_readonly: bool = false
     pub now_ms: u64 = 0u64
     pub workspace_dirty: bool = false
     pub pending_app_removes: Vec<str> = []
@@ -347,15 +348,17 @@ pub fn bridge_take_from_state(mut state: HostState, scope: ScriptScope) -> Scrip
     let workspace_bus = std.mem.replace(mut state.workspace_bus, WorkspaceBus.new())
     let opencode = std.mem.replace(mut state.opencode, OpenCodeBridgeState.new())
     let history = std.mem.replace(mut state.history, HistorySession.new())
-    let active_leader = state.active_leader.clone()
+    let config_json = std.mem.replace(mut state.config.encoded, "{}")
+    let extension_status_json = std.mem.replace(mut state.config_extensions.status_json, "{}")
+    let active_leader = std.mem.replace(mut state.active_leader, LeaderState {})
     let camera = std.mem.replace(mut state.camera, CameraController.new(Camera.new(), .None))
     let (signals, sources) = unit_take_signals_and_sources(mut state, cid)
     ScriptBridge {
         scope
         viewport: state.viewport
         camera: move camera
-        config_json: state.config.encoded.clone()
-        extension_status_json: if allow_studio { state.config_extensions.status_json.clone() } else { "{}" }
+        config_json: move config_json
+        extension_status_json: move extension_status_json
         scene: move scene
         tools: move tools
         commands: move commands
@@ -368,6 +371,7 @@ pub fn bridge_take_from_state(mut state: HostState, scope: ScriptScope) -> Scrip
         workspace_bus: move workspace_bus
         opencode: move opencode
         allow_studio
+        restore_readonly: true
         now_ms: state.last_now_ms
         history: move history
         system_dark: state.system_dark
@@ -392,6 +396,11 @@ pub fn bridge_return_to_state(mut state: HostState, move b: ScriptBridge) {
     state.sketch_archive = move b.sketch_archive
     state.workspace_bus = move b.workspace_bus
     state.opencode = move b.opencode
+    if b.restore_readonly {
+        state.config.encoded = move b.config_json
+        state.config_extensions.status_json = move b.extension_status_json
+        state.active_leader = move b.active_leader
+    }
     if b.workspace_dirty {
         state.pending_workspace_save = true
     }
@@ -3544,6 +3553,39 @@ pub fn script_bootstrap_source(entry_code: str, mode: BootstrapMode) -> str {
     if (typeof fn !== "function") return false;
     if (payload !== undefined) fn(payload); else fn();
     return true;
+  };
+  __exp.__hippo_dispatch = function(ms, exportName, argsArr) {
+    if (typeof ms === "number" && isFinite(ms) && ms >= 0) __nowMs = ms;
+    const fn = __exp[exportName];
+    if (typeof fn !== "function") {
+      throw new Error("The session does not export '" + exportName + "'");
+    }
+    const res = fn.apply(__exp, Array.isArray(argsArr) ? argsArr : []);
+    let best = null;
+    for (let i = 0; i < __timers.length; i += 1) {
+      const t = __timers[i];
+      if (t.active && (best === null || t.due < best)) best = t.due;
+    }
+    return {
+      v: res === false ? false : true,
+      vp: __viewportChanged.__hasListeners(),
+      ev: __nodeEvents.__hasListeners(),
+      due: best
+    };
+  };
+  __exp.__hippo_poll_timers_meta = function(ms) {
+    const fired = __exp.__hippo_poll_timers(ms);
+    let best = null;
+    for (let i = 0; i < __timers.length; i += 1) {
+      const t = __timers[i];
+      if (t.active && (best === null || t.due < best)) best = t.due;
+    }
+    return {
+      fired,
+      vp: __viewportChanged.__hasListeners(),
+      ev: __nodeEvents.__hasListeners(),
+      due: best
+    };
   };
   return __exp;
 })()
